@@ -37,8 +37,14 @@ if [ ! -x "$SEED" ]; then
     # this script shipped without it and would have inherited the same red run.
     # --retry-all-errors is the load-bearing flag: plain --retry ignores a 503
     # that arrives as a well-formed HTTP response.
+    #
+    # NO FIXED --retry-delay. With one, five retries spanned 15 s, and on
+    # 2026-12-01 the public repo's first CI run got six 500s inside that window
+    # and failed with nothing wrong (the same URL answered 200 minutes later).
+    # Without it curl backs off exponentially (1, 2, 4 ... s), so eight retries
+    # ride out about four minutes of a bad patch; --retry-max-time caps it.
     curl --fail --location --silent --show-error \
-         --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 15 \
+         --retry 8 --retry-max-time 300 --retry-all-errors --connect-timeout 15 \
          -o "$SEED.tmp" \
         "https://github.com/Heniokhos-Systems/KernRift/releases/download/$SEED_RELEASE/$SEED_ASSET"
     # Sanity-check before trusting it as a compiler: an ELF of a plausible size.

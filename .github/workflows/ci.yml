@@ -65,7 +65,12 @@ jobs:
 
       - name: Bootstrap the pinned KernRift compiler
         run: |
+          # pipefail: without it the pipeline's status is tail's, so a failed
+          # bootstrap left KRC empty and the NEXT step failed with
+          # `krc: command not found` (the public repo's first run, 2026-12-01).
+          set -o pipefail
           KRC="$(ci/bootstrap-krc.sh | tail -1)"
+          if [ ! -x "$KRC" ]; then echo "::error::ci/bootstrap-krc.sh produced no compiler (got '$KRC')"; exit 1; fi
           echo "KRC=$KRC" >> "$GITHUB_ENV"
 
       - name: Gate
@@ -167,7 +172,12 @@ jobs:
 
       - name: Bootstrap the pinned KernRift compiler
         run: |
+          # pipefail: without it the pipeline's status is tail's, so a failed
+          # bootstrap left KRC empty and the NEXT step failed with
+          # `krc: command not found` (the public repo's first run, 2026-12-01).
+          set -o pipefail
           KRC="$(ci/bootstrap-krc.sh | tail -1)"
+          if [ ! -x "$KRC" ]; then echo "::error::ci/bootstrap-krc.sh produced no compiler (got '$KRC')"; exit 1; fi
           echo "KRC=$KRC" >> "$GITHUB_ENV"
 
       - name: Hard gate
