@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// sha384_check.kr -- hash fixed messages with sha384 and print them, so a
+// reference implementation can judge the answer.
+//
+// HOSTED, NOT IN THE KERNEL, because the thing being checked is arithmetic and
+// the thing doing the checking is Python's hashlib. Booting a kernel to compare
+// a digest adds a boot to the failure surface and tells you nothing the host
+// cannot. tools/sha384_ref.py generates the expected values and diffs them.
+//
+// THE MESSAGE LENGTHS ARE NOT ARBITRARY. 111, 112, 127 and 128 are the padding
+// boundaries: the trailer is 16 bytes and the 0x80 marker is 1, so 111 is the
+// largest message whose padding still fits in its own block and 112 is the
+// first that needs another. sha512.kr's header names that pair as the classic
+// place to be off by one, and SHA-384 shares the padding code -- so these
+// lengths are the ones that would catch a regression in sha512_pad through
+// either digest.
+
+import "hostsys.kr"
+import "../crypto/sha512.kr"
+
+static u8[256] msg
+static u8[64]  dig
+static u8[160] line
+
+fn hexnib(uint64 v) -> uint64 {
+    if v < 10 { return 48 + v }
+    return 87 + v
+}
+
+// BOTH DIGESTS, and SHA-512 is not along for the ride. Adding SHA-384 split
+// sha512_final into sha512_pad + sha512_emit, so the padding SHA-512 has always
+// used is now shared code -- and a refactor that quietly broke it would be
+// invisible to a checker that only looked at the new function.
+fn emit(uint64 n) {
+    // `n` bytes of `msg`, filled with a fixed, position-dependent pattern so a
+    // length bug shows up as a different digest rather than the same one.
+    uint64 i = 0
+    while i < n {
+        store8(msg + i, 97 + (i % 26))
+        i = i + 1
+    }
+    sha384_hash(msg, n, dig)
+    uint64 j = 0
+    while j < 48 {
+        uint64 b = load8(dig + j)
+        store8(line + j * 2, hexnib(b >> 4))
+        store8(line + j * 2 + 1, hexnib(b & 15))
+        j = j + 1
+    }
+    store8(line + 96, 10)
+    h_write_all(1, line, 97)
+
+    sha512_hash(msg, n, dig)
+    uint64 k = 0
+    while k < 64 {
+        uint64 c = load8(dig + k)
+        store8(line + k * 2, hexnib(c >> 4))
+        store8(line + k * 2 + 1, hexnib(c & 15))
+        k = k + 1
+    }
+    store8(line + 128, 10)
+    h_write_all(1, line, 129)
+}
+
+fn main() {
+    // The empty message first: it exercises padding with nothing to pad around,
+    // and it is the one vector whose expected value everybody recognises.
+    emit(0)
+    emit(1)
+    emit(55)
+    emit(56)
+    emit(111)
+    emit(112)
+    emit(127)
+    emit(128)
+    emit(129)
+    emit(255)
+    h_exit(0)
+}

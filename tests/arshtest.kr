@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arshtest.kr -- ARSH's transport, attacked rather than demonstrated.
+//
+// Every cryptographic primitive underneath is already gated against an outside
+// witness: x25519 against RFC 7748 and OpenSSL, ed25519 against RFC 8032,
+// chacha20-poly1305 cross-sealed with python-cryptography, HKDF against RFC
+// 8448. NONE OF THAT IS RE-TESTED HERE. What is new in net/arsh.kr is the
+// transcript, the key schedule and the record framing, so that is what this
+// goes after.
+//
+// A HANDSHAKE THAT SUCCEEDS PROVES ALMOST NOTHING. Two ends that agree on a key
+// agree on it whether or not anyone else could also have derived it, and a
+// record layer that round-trips does so whether or not it would notice a forged
+// tag. The refusals are the test; the successes are the control that shows the
+// refusals are not simply a broken layer.
+
+static u8[112] arsh_test_cctx
+static u8[112] arsh_test_sctx
+static u8[32]  arsh_test_hostsk
+static u8[32]  arsh_test_hostpk
+static u8[32]  arsh_test_ephsk
+static u8[32]  arsh_test_cepk
+static u8[128] arsh_test_reply
+static u8[256] arsh_test_rec
+static u8[256] arsh_test_out
+static u8[256] arsh_test_pt
+
+fn arsh_t(uint64 cond, uint64 what) -> uint64 {
+    if cond != 0 { return 1 }
+    puts("ARSHTEST FAIL: ")
+    putsn(what)
+    return 0
+}
+
+fn cmd_arshtest() {
+    uint64 ok = 1
+    uint64 cctx = arsh_test_cctx
+    uint64 sctx = arsh_test_sctx
+    uint64 hsk = arsh_test_hostsk
+    uint64 hpk = arsh_test_hostpk
+    uint64 esk = arsh_test_ephsk
+    uint64 cepk = arsh_test_cepk
+    uint64 reply = arsh_test_reply
+    uint64 rec = arsh_test_rec
+    uint64 out = arsh_test_out
+    uint64 pt = arsh_test_pt
+
+    // A host key of our own. NOT a compiled-in one: this tree has published its
+    // test private keys before and the rule since is that a key which has ever
+    // been in a repository is not a key.
+    if rng_bytes(hsk, 32) == 0 { putsn("ARSHTEST FAIL: rng")  return }
+    ed_publickey(hpk, hsk)
+
+    if arsh_t(arsh_client_init(esk, cepk), "client-init") == 0 { ok = 0 }
+    if arsh_t(arsh_server_accept(sctx, hsk, cepk, reply), "server-accept") == 0 { ok = 0 }
+    if arsh_t(arsh_client_finish(cctx, esk, cepk, reply, hpk), "client-finish") == 0 { ok = 0 }
+
+    // THE SESSION IDS MUST MATCH. Two ends that derived different transcripts
+    // would still each hold a working key and talk past each other -- this is
+    // the assertion that says they agreed on the SAME exchange.
+    if arsh_t(arsh_eq(arsh_session_id(cctx), arsh_session_id(sctx), 32),
+              "session-ids-agree") == 0 { ok = 0 }
+
+    // THE TWO DIRECTIONS MUST NOT SHARE A KEY, and this row exists because
+    // mutation testing showed the suite passing without it. With one key and
+    // two independent sequence counters, c2s sequence 0 and s2c sequence 0
+    // produce the SAME NONCE UNDER THE SAME KEY -- which under
+    // chacha20-poly1305 loses confidentiality and forgeability together. Every
+    // other row was satisfied by that arrangement because each side simply
+    // agreed with the other.
+    if arsh_t(arsh_eq(arsh_key_for(cctx, 1), arsh_key_for(cctx, 0), 32) == 0,
+              "directions-have-different-keys") == 0 { ok = 0 }
+
+    // Client to server, then server to client: separate keys, separate
+    // sequences, so both directions have to be exercised.
+    uint64 rl = arsh_seal(cctx, 1, "hello arsh", 10, rec, 256)
+    if arsh_t(rl == 30, "seal-c2s-length") == 0 { ok = 0 }
+    if arsh_t(arsh_open(sctx, 1, rec, rl, out, 256) == 10, "open-c2s") == 0 { ok = 0 }
+    if arsh_t(arsh_eq(out, "hello arsh", 10), "c2s-plaintext") == 0 { ok = 0 }
+
+    // AND A RECORD MUST NOT OPEN IN THE WRONG DIRECTION. The strongest form of
+    // the row above: seal as client-to-server and try to open it as
+    // server-to-client. Shared keys would let this through.
+    uint64 rlx = arsh_seal(cctx, 1, "direction!", 10, rec, 256)
+    if arsh_t(arsh_open(sctx, 0, rec, rlx, out, 256) == 0,
+              "wrong-direction-refused") == 0 { ok = 0 }
+    if arsh_t(arsh_open(sctx, 1, rec, rlx, out, 256) == 10,
+              "right-direction-still-opens") == 0 { ok = 0 }
+
+    uint64 rl2 = arsh_seal(sctx, 0, "reply arsh", 10, rec, 256)
+    if arsh_t(arsh_open(cctx, 0, rec, rl2, out, 256) == 10, "open-s2c") == 0 { ok = 0 }
+    if arsh_t(arsh_eq(out, "reply arsh", 10), "s2c-plaintext") == 0 { ok = 0 }
+
+    // --- the refusals ---------------------------------------------------------
+
+    // A FLIPPED CIPHERTEXT BYTE. If this opens, the tag is not being checked at
+    // all and every guarantee above is decoration.
+    uint64 rl3 = arsh_seal(cctx, 1, "tamper me!", 10, rec, 256)
+    store8(rec + 6, load8(rec + 6) ^ 1)
+    if arsh_t(arsh_open(sctx, 1, rec, rl3, out, 256) == 0, "flipped-ciphertext-refused") == 0 { ok = 0 }
+
+    // A FLIPPED LENGTH BYTE. The length is the AAD, so changing it must fail
+    // the tag -- this is what stops a peer being told to expect a different
+    // amount of data than was authenticated.
+    store8(rec + 6, load8(rec + 6) ^ 1)          // undo the ciphertext flip
+    store8(rec + 3, load8(rec + 3) ^ 2)
+    if arsh_t(arsh_open(sctx, 1, rec, rl3, out, 256) == 0, "flipped-length-refused") == 0 { ok = 0 }
+    store8(rec + 3, load8(rec + 3) ^ 2)
+
+    // A RECORD SHORTER THAN IT CLAIMS. Refused on the length arithmetic before
+    // any decryption, because a declared length past the buffer is how a parser
+    // becomes a way to read memory it was not given.
+    if arsh_t(arsh_open(sctx, 1, rec, rl3 - 1, out, 256) == 0, "short-record-refused") == 0 { ok = 0 }
+    if arsh_t(arsh_open(sctx, 1, rec, 19, out, 256) == 0, "runt-record-refused") == 0 { ok = 0 }
+
+    // A REPLAY. The nonce is the sequence number, so a record replayed after
+    // its successor has been accepted decrypts under the wrong nonce and fails.
+    if arsh_t(arsh_open(sctx, 1, rec, rl3, out, 256) == 10, "valid-after-tampering") == 0 { ok = 0 }
+    if arsh_t(arsh_open(sctx, 1, rec, rl3, out, 256) == 0, "replay-refused") == 0 { ok = 0 }
+
+    // THE WRONG HOST KEY. A different key, a real signature, and the client
+    // must still refuse: the question is not "did someone sign this" but "did
+    // the server I pinned sign this".
+    u8[32] otherpk_arr
+    uint64 otherpk = otherpk_arr
+    uint64 oi = 0
+    while oi < 32 { store8(otherpk + oi, load8(hpk + oi))  oi = oi + 1 }
+    store8(otherpk, load8(otherpk) ^ 0xFF)
+    if arsh_t(arsh_client_finish(cctx, esk, cepk, reply, otherpk) == 0,
+              "wrong-host-key-refused") == 0 { ok = 0 }
+
+    // A FORGED SIGNATURE under the right host key: the signature bytes changed,
+    // everything else intact. Separates "we checked the key" from "we checked
+    // the signature", which the row above cannot.
+    store8(reply + 70, load8(reply + 70) ^ 1)
+    if arsh_t(arsh_client_finish(cctx, esk, cepk, reply, hpk) == 0,
+              "forged-signature-refused") == 0 { ok = 0 }
+    store8(reply + 70, load8(reply + 70) ^ 1)
+
+    // A SUBSTITUTED SERVER EPHEMERAL KEY -- the man in the middle. The
+    // signature covers the exchange hash, which covers that key, so changing it
+    // must break verification even though the host key is genuine.
+    store8(reply, load8(reply) ^ 1)
+    if arsh_t(arsh_client_finish(cctx, esk, cepk, reply, hpk) == 0,
+              "substituted-ephemeral-refused") == 0 { ok = 0 }
+    store8(reply, load8(reply) ^ 1)
+
+    // AND THE HANDSHAKE STILL WORKS, so every refusal above is a refusal and
+    // not a client that had stopped accepting anything.
+    if arsh_t(arsh_client_finish(cctx, esk, cepk, reply, hpk),
+              "handshake-still-valid") == 0 { ok = 0 }
+
+    // --- the channel layer -----------------------------------------------
+    //
+    // Pure functions, and the direction table is the security-relevant half:
+    // three of the five opcodes are one-way, and a peer that accepted one from
+    // the wrong side would act on an instruction it must not take. A client
+    // that honoured EXEC would run whatever a server asked it to.
+    if arsh_t(arsh_ch_data() != arsh_ch_close(), "opcodes-are-distinct") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_stderr() != arsh_ch_data(), "stderr-is-not-data") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_exit() != arsh_ch_exec(), "exit-is-not-exec") == 0 { ok = 0 }
+
+    // Both directions, both ways round, so a table that simply said yes could
+    // not pass.
+    if arsh_t(arsh_ch_allowed(arsh_ch_data(), 1), "data-allowed-from-client") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(arsh_ch_data(), 0), "data-allowed-from-server") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(arsh_ch_close(), 1), "close-allowed-from-client") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(arsh_ch_close(), 0), "close-allowed-from-server") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(arsh_ch_exec(), 1), "exec-allowed-from-client") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(arsh_ch_exec(), 0) == 0, "exec-refused-from-server") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(arsh_ch_stderr(), 0), "stderr-allowed-from-server") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(arsh_ch_stderr(), 1) == 0, "stderr-refused-from-client") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(arsh_ch_exit(), 0), "exit-allowed-from-server") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(arsh_ch_exit(), 1) == 0, "exit-refused-from-client") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(arsh_ch_exec_pty(), 1), "exec-pty-allowed-from-client") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(arsh_ch_exec_pty(), 0) == 0, "exec-pty-refused-from-server") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(arsh_ch_winch(), 1), "winch-allowed-from-client") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(arsh_ch_winch(), 0) == 0, "winch-refused-from-server") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(0, 1) == 0, "opcode-zero-refused") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(arsh_ch_auth(), 1), "auth-allowed-from-client") == 0 { ok = 0 }
+    // AND REFUSED FROM A SERVER, which is the half that matters. A client that
+    // honoured an AUTH would be authenticating the machine it dialled against
+    // the machine it dialled -- and worse, a server could use it to make a
+    // client sign something of the server's choosing.
+    if arsh_t(arsh_ch_allowed(arsh_ch_auth(), 0) == 0, "auth-refused-from-server") == 0 { ok = 0 }
+    // PUT is client -> server only, exactly like AUTH: a server that honoured a
+    // PUT would be pushing bytes into the client's own upload buffer.
+    if arsh_t(arsh_ch_allowed(arsh_ch_put(), 1), "put-allowed-from-client") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(arsh_ch_put(), 0) == 0, "put-refused-from-server") == 0 { ok = 0 }
+    // THE UNASSIGNED PROBE MOVES WHEN THE TABLE GROWS. It was 8 until AUTH took
+    // that number and 9 until PUT took that one; each time this assertion began
+    // testing an assigned opcode and went red -- correctly. 10 is the next free
+    // one; whoever assigns it moves this again, and the red row is how they find
+    // out they must.
+    if arsh_t(arsh_ch_allowed(10, 1) == 0, "unassigned-opcode-refused-from-client") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(10, 0) == 0, "unassigned-opcode-refused-from-server") == 0 { ok = 0 }
+
+    // The window size, both ways round. Big-endian and NOT the host's order:
+    // 24 rows would arrive as 6144 under a byte swap, which is a plausible
+    // enough number that nothing downstream would object -- it would simply
+    // draw off the bottom of a terminal that has 24 lines.
+    store8(pt + 0, 0)  store8(pt + 1, 0)  store8(pt + 2, 0)  store8(pt + 3, 0)
+    arsh_winch_put(pt, 24, 80)
+    if arsh_t(arsh_winch_rows(pt) == 24, "winch-rows-round-trip") == 0 { ok = 0 }
+    if arsh_t(arsh_winch_cols(pt) == 80, "winch-cols-round-trip") == 0 { ok = 0 }
+    if arsh_t(load8(pt + 1) == 24, "winch-rows-are-big-endian") == 0 { ok = 0 }
+    if arsh_t(load8(pt + 3) == 80, "winch-cols-are-big-endian") == 0 { ok = 0 }
+    // A size past one byte, so a field that was only ever exercised below 256
+    // cannot pass by ignoring its high half.
+    arsh_winch_put(pt, 300, 1000)
+    if arsh_t(arsh_winch_rows(pt) == 300, "winch-rows-past-one-byte") == 0 { ok = 0 }
+    if arsh_t(arsh_winch_cols(pt) == 1000, "winch-cols-past-one-byte") == 0 { ok = 0 }
+
+    // The exit byte, with the shell's own convention. The signal case is the
+    // one worth stating: wait4 packs the signal in the LOW seven bits and the
+    // exit code in the SECOND byte, so reading the wrong half turns "killed by
+    // SIGKILL" into "exited 0" -- a program that was shot reported as success.
+    if arsh_t(arsh_exit_byte(0) == 0, "exit-zero") == 0 { ok = 0 }
+    if arsh_t(arsh_exit_byte(1 << 8) == 1, "exit-one") == 0 { ok = 0 }
+    if arsh_t(arsh_exit_byte(127 << 8) == 127, "exit-127") == 0 { ok = 0 }
+    if arsh_t(arsh_exit_byte(255 << 8) == 255, "exit-255") == 0 { ok = 0 }
+    if arsh_t(arsh_exit_byte(9) == 137, "killed-by-sigkill-is-137") == 0 { ok = 0 }
+    if arsh_t(arsh_exit_byte(15) == 143, "killed-by-sigterm-is-143") == 0 { ok = 0 }
+    // A signalled child whose status ALSO has bits in the second byte must
+    // still report the signal, which is the case that separates reading the
+    // low seven bits from reading the whole word.
+    if arsh_t(arsh_exit_byte((3 << 8) | 11) == 139, "signal-wins-over-the-code-byte") == 0 { ok = 0 }
+
+    // AND THE OPCODE SURVIVES A REAL RECORD, so the framing above is not merely
+    // a table of constants: seal an EXEC, open it, and the first plaintext byte
+    // is the opcode the sealer wrote.
+    //
+    // A FRESH HANDSHAKE FIRST. Every refusal above left one context's sequence
+    // numbers where the attack put them, and a seal/open pair across two
+    // contexts that disagree about the sequence fails for a reason that has
+    // nothing to do with the opcode being tested.
+    if arsh_t(arsh_client_init(esk, cepk), "channel-handshake-client") == 0 { ok = 0 }
+    if arsh_t(arsh_server_accept(sctx, hsk, cepk, reply), "channel-handshake-server") == 0 { ok = 0 }
+    if arsh_t(arsh_client_finish(cctx, esk, cepk, reply, hpk), "channel-handshake-agrees") == 0 { ok = 0 }
+    store8(pt, arsh_ch_exec())
+    store8(pt + 1, 105)
+    store8(pt + 2, 100)
+    uint64 chn = arsh_seal(cctx, 1, pt, 3, rec, 256)
+    if arsh_t(chn == 23, "exec-record-is-sealed") == 0 { ok = 0 }
+    if arsh_t(arsh_open(sctx, 1, rec, chn, out, 256) == 3, "exec-record-opens") == 0 { ok = 0 }
+    if arsh_t(load8(out) == arsh_ch_exec(), "the-opcode-survives-the-round-trip") == 0 { ok = 0 }
+    if arsh_t(arsh_ch_allowed(load8(out), 1), "and-the-receiver-allows-it") == 0 { ok = 0 }
+
+    // --- the auth record ------------------------------------------------------
+    //
+    // THE REFUSALS AGAIN, because a client that signs and a server that accepts
+    // prove only that the two agree. What has to be true is that a signature
+    // made for THIS session cannot be made to work for another, and that a
+    // signature nobody made does not verify.
+    u8[96] auth_arr
+    uint64 authp = auth_arr
+    u8[32] csk_arr
+    u8[32] cpk_arr
+    uint64 csk = csk_arr
+    uint64 cpk = cpk_arr
+    if rng_bytes(csk, 32) == 0 { putsn("ARSHTEST FAIL: rng2")  return }
+    ed_publickey(cpk, csk)
+    if arsh_t(arsh_auth_make(authp, csk, cpk, cctx) == arsh_auth_len(),
+              "auth-make-length") == 0 { ok = 0 }
+    if arsh_t(arsh_eq(arsh_auth_key(authp), cpk, 32), "auth-carries-its-key") == 0 { ok = 0 }
+    if arsh_t(arsh_auth_check(authp, arsh_auth_len(), sctx), "auth-verifies") == 0 { ok = 0 }
+
+    // A FORGED SIGNATURE, key intact.
+    store8(authp + 40, load8(authp + 40) ^ 1)
+    if arsh_t(arsh_auth_check(authp, arsh_auth_len(), sctx) == 0,
+              "auth-forged-signature-refused") == 0 { ok = 0 }
+    store8(authp + 40, load8(authp + 40) ^ 1)
+
+    // A SUBSTITUTED KEY: a real signature by somebody, presented under another
+    // name. Verification is against the key IN the record, so this must fail --
+    // otherwise the record would authenticate whoever the sender claimed.
+    store8(authp, load8(authp) ^ 1)
+    if arsh_t(arsh_auth_check(authp, arsh_auth_len(), sctx) == 0,
+              "auth-substituted-key-refused") == 0 { ok = 0 }
+    store8(authp, load8(authp) ^ 1)
+
+    // THE WRONG LENGTH, refused on arithmetic before anything is verified.
+    if arsh_t(arsh_auth_check(authp, arsh_auth_len() - 1, sctx) == 0,
+              "auth-short-record-refused") == 0 { ok = 0 }
+
+    // AND THE ONE THAT MATTERS MOST: A REPLAY INTO ANOTHER SESSION. A fresh
+    // handshake has a different exchange hash, so an auth minted for the first
+    // must not verify against the second. If it did, anyone who ever saw one
+    // authenticated connection could open another.
+    u8[112] sctx2_arr
+    u8[32] esk2_arr
+    u8[32] cepk2_arr
+    u8[128] reply2_arr
+    uint64 sctx2 = sctx2_arr
+    uint64 esk2 = esk2_arr
+    uint64 cepk2 = cepk2_arr
+    uint64 reply2 = reply2_arr
+    if arsh_t(arsh_client_init(esk2, cepk2), "auth-second-init") == 0 { ok = 0 }
+    if arsh_t(arsh_server_accept(sctx2, hsk, cepk2, reply2), "auth-second-accept") == 0 { ok = 0 }
+    if arsh_t(arsh_eq(arsh_session_id(sctx), arsh_session_id(sctx2), 32) == 0,
+              "auth-sessions-really-differ") == 0 { ok = 0 }
+    if arsh_t(arsh_auth_check(authp, arsh_auth_len(), sctx2) == 0,
+              "auth-replay-into-another-session-refused") == 0 { ok = 0 }
+    // And it still verifies against its own, so the row above is a refusal
+    // rather than a check that had stopped accepting anything.
+    if arsh_t(arsh_auth_check(authp, arsh_auth_len(), sctx),
+              "auth-still-verifies-in-its-own-session") == 0 { ok = 0 }
+
+    // THE DOMAIN PREFIX IS NOT DECORATION. Without it the auth signature and the
+    // host key's handshake signature would be over identical bytes -- the bare
+    // session id -- and one could be replayed as the other. The message this
+    // builds must therefore NOT be the session id alone.
+    u8[41] am_arr
+    uint64 am = am_arr
+    arsh_auth_msg(am, sctx)
+    if arsh_t(arsh_auth_msg_len() > 32, "auth-message-is-longer-than-a-session-id") == 0 { ok = 0 }
+    if arsh_t(arsh_eq(am, arsh_auth_domain(), arsh_auth_domain_len()),
+              "auth-message-starts-with-its-domain") == 0 { ok = 0 }
+    if arsh_t(arsh_eq(am + arsh_auth_domain_len(), arsh_session_id(sctx), 32),
+              "auth-message-then-carries-the-session") == 0 { ok = 0 }
+
+    if ok != 0 { putsn("ARSHTEST OK") } else { putsn("ARSHTEST FAIL") }
+}

@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// begonia_heap.kr — heap facts for the phone entry, in their own file.
+//
+// SEPARATE FOR THE SAME SCOPING REASON arm64_heap.kr is: blockdev_ram.kr sizes
+// its ramdisk from `ar_heap_len`, which is a STATIC, and a static must be
+// declared before use. Imports must precede every declaration in a file, so
+// the entry cannot define it above its own `import "blockdev_ram.kr"`.
+//
+// THE ADDRESS IS NOT THE ONE arm64_heap.kr USES. That file picks 0x41000000
+// because QEMU virt's RAM starts at 0x40000000 and nothing else is there. On
+// begonia the same reasoning gives a different answer: the image is loaded at
+// 0x40078000 by LK, and phone-os-project's bring-up used 0x42010730 and
+// 0x42020000 as DRAM scratch on this exact handset without trouble. So this sits
+// in the range that was actually observed to be free, rather than the range that
+// merely looks free.
+//
+// A `static u8[16MiB]` would instead put 16 MB of zeroes in the boot image, and
+// LK has to gzip and copy that.
+// FOURTEEN MiB, NOT SIXTEEN, AND THE TWO MiB WENT TO USB. The MTU3 controller
+// DMAs its QMU descriptors and bulk payload straight out of DRAM, which needs a
+// non-cacheable window; mmu_arm64.kr maps L2 block 23 (0x42E00000-0x43000000)
+// Device-nGnRE for it. That block was taken from the TOP OF THIS HEAP rather
+// than from an unused-looking address elsewhere, because "unused-looking" on
+// this handset is how you find TEE-reserved DRAM and reset the SoC. This window
+// has been written every boot since Stage A, so it is the memory this tree has
+// actually demonstrated it owns.
+//
+// THE COUPLING IS REAL AND UNCHECKED BY ANY GATE: BEG_HEAP_BASE + BEG_HEAP_LEN
+// must equal 0x42E00000, the Device block's base. Grow this back to 16 MiB and
+// the heap allocator starts handing out the DMA window -- which will not fault,
+// because it is mapped; it will just silently share memory with the USB engine.
+import "../../core/heap_core.kr"
+
+static uint64 BEG_HEAP_BASE = 0x42000000
+static uint64 BEG_HEAP_LEN  = 14680064         // 14 MiB (14 * 1024 * 1024 folds too -- see docs/KERNRIFT_GAPS.md G7)
+static uint64 ar_heap_len   = 14680064         // must equal BEG_HEAP_LEN
+
+// arfs.kr stamps mtimes from the kernel's timer tick. There is no timer here, so
+// every mtime is 0 -- fine, since no test asserts on time, and stated so a future
+// one does not quietly rely on it advancing.
+static uint64 tick_count = 0
+
+// A FREE-LIST HEAP, WHERE THERE WAS A BUMP ALLOCATOR WHOSE dealloc DID NOTHING.
+//
+// That was stated as a limitation and it was worse than one. The network stack
+// allocates per packet -- tcp_emit takes a buffer for every segment it sends,
+// dhcp and every read loop take scratch -- and frees it, and the free went
+// nowhere. MEASURED on the handset: a dozen 1 MiB fetches over WiFi and `mem`
+// read "heap used 14680064" of 14680064. The next fetch got 45 KB/s and a wrong
+// checksum, the one after could not connect, and `net dhcp` failed with E281
+// because it could not allocate 548 bytes. It first looked like a radio problem.
+//
+// The allocator is core/heap_core.kr, the one the kernel heap and the program
+// arena already use: first fit, split, deferred coalescing, poisoned payloads.
+// Its block format needs a 16-byte header per allocation, which is nothing next
+// to the ramdisk's one half-heap block.
+static uint64 beg_heap_ready = 0
+static uint64 beg_heap_dirty = 0
+static uint64 beg_heap_fails = 0
+
+fn beg_heap_init() {
+    store64(BEG_HEAP_BASE, BEG_HEAP_LEN - 16)
+    store64(BEG_HEAP_BASE + 8, 0)
+    beg_heap_ready = 1
+}
+
+@builtin_override
+fn alloc(uint64 n) -> uint64 {
+    if beg_heap_ready == 0 { beg_heap_init() }
+    if n == 0 { return 0 }
+    if ar_heap_size_overflows(n) != 0 { beg_heap_fails = beg_heap_fails + 1  return 0 }
+    uint64 want = (n + 15) & 0xFFFFFFFFFFFFFFF0
+    uint64 end = BEG_HEAP_BASE + BEG_HEAP_LEN
+    uint64 p = heap_fit_in(BEG_HEAP_BASE, end, want)
+    if p != 0 { return p }
+    // Frees since the last merge may add up to enough: merge once, then ask again.
+    if beg_heap_dirty != 0 {
+        beg_heap_dirty = 0
+        heap_coalesce_in(BEG_HEAP_BASE, end)
+        p = heap_fit_in(BEG_HEAP_BASE, end, want)
+        if p != 0 { return p }
+    }
+    beg_heap_fails = beg_heap_fails + 1
+    return 0
+}
+
+// O(1): the block is marked free and merging waits for an allocation that needs
+// it. A pointer OUTSIDE the heap is ignored, because the header is 16 bytes below
+// it and writing there would scribble on whatever lives at that address. A
+// pointer inside the heap that is not the start of a block is NOT detected --
+// that would need a walk per free -- and corrupts the heap like it would on any
+// allocator without per-block magic.
+@builtin_override
+fn dealloc(uint64 p) {
+    if p == 0 { return }
+    if p < BEG_HEAP_BASE + 16 { return }
+    if p >= BEG_HEAP_BASE + BEG_HEAP_LEN { return }
+    store64(p - 8, 0)
+    beg_heap_dirty = 1
+}
+
+// Bytes in live blocks, and the largest free block after merging -- `mem`.
+fn beg_heap_in_use() -> uint64 {
+    if beg_heap_ready == 0 { return 0 }
+    uint64 end = BEG_HEAP_BASE + BEG_HEAP_LEN
+    uint64 b = BEG_HEAP_BASE
+    uint64 t = 0
+    while b < end {
+        uint64 sz = load64(b)
+        if load64(b + 8) != 0 { t = t + 16 + sz }
+        b = b + 16 + sz
+    }
+    return t
+}
+fn beg_heap_fails_v() -> uint64 { return beg_heap_fails }
+fn ar_heap_base() -> uint64 { return BEG_HEAP_BASE }

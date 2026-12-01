@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// begonia_where.kr — which store aborts?
+//
+// ESTABLISHED SO FAR, none of which this re-tests:
+//   * our code runs (begonia_probe.kr: spin then PSCI reset -> phone cycled)
+//   * fb_base 0x7E605000 and vramSize 0x17E8000 are CORRECT -- read from
+//     /proc/device-tree/chosen on rooted Android, matching this tree's hardcodes
+//   * the panel is video mode, so a landed write must become visible
+//   * plain DRAM stores work: every spin loop keeps its counters on the stack at
+//     0x41000000, and those loops demonstrably complete
+//   * begonia_fbwrite.kr filled 25 MB of framebuffer and then PSCI-reset, and the
+//     phone did NOT cycle -- so the fill aborted. The same spin-then-reset tail
+//     worked in the earlier probe, which is what makes this a fault and not
+//     slowness.
+//
+// SO THE QUESTION IS NARROW: which address aborts, and how far into the
+// framebuffer carveout does writability extend?
+//
+// TIMING AS A MULTI-BIT CHANNEL. A reset is one bit, and one bit per flash cycle
+// is too slow when each cycle costs a manual recovery. So each stage that
+// SUCCEEDS is followed by a spin, and the spins DOUBLE: 1, 4, 16 units. The delay
+// before the phone resets therefore says how far it got, and the buckets are
+// 1 : 5 : 21 -- ratios nobody can confuse even timing by eye:
+//
+//   never resets, splash forever -> stage A aborted: even ordinary DRAM outside
+//                                  our stack is not writable. Fundamental.
+//   resets almost at once        -> A ok, B aborted: LK's own fb_base is not
+//                                  writable by us.
+//   resets after ~5x that        -> A, B ok, C aborted: fb_base is writable but
+//                                  the calibrated scanout base below it is not,
+//                                  which would mean the offset walks out of the
+//                                  permitted window.
+//   resets after ~21x that       -> ALL THREE single stores landed, and the
+//                                  earlier 25 MB fill aborted somewhere later in
+//                                  the range -- i.e. writability is partial and
+//                                  the region has a boundary to find.
+//
+// ONE WORD PER STAGE, not a fill: the point is which address faults, and a fill
+// only obscures that behind however many megabytes it got through.
+
+static uint64 A_DRAM    = 0x40200000          // plain DRAM, above our image
+static uint64 B_FBBASE  = 0x7E605000          // what LK published as fb_base
+static uint64 C_SCANOUT = 0x7E39B3B0          // fb_base - 0x269C50, what we paint
+static uint64 MARK      = 0x0000C0C0
+
+// PSCI_SYSTEM_RESET via smc; /psci method = "smc" per begonia's own DTB. Words
+// encoded from the ARMv8-A spec, verified both directions with llvm-mc.
+fn psci_system_reset() {
+    asm {
+        "movz x0, #0x0009";
+        "movk x0, #0x8400, lsl #16";
+        "smc #0"
+    } clobbers(x0, x1, x2, x3)
+}
+
+// One unit of delay. Deliberately the same inner shape as the loop that is
+// already known to complete on this handset, so "it is still spinning" is not a
+// competing explanation for a late reset.
+fn spin_units(uint64 units) {
+    uint64 u = 0
+    while u < units {
+        uint64 o = 0
+        while o < 1000 {
+            uint64 i = 0
+            while i < 250000 { i = i + 1 }
+            o = o + 1
+        }
+        u = u + 1
+    }
+}
+
+fn main() -> uint64 {
+    // No cache or watchdog writes anywhere in this image. Both are stores whose
+    // accessibility is part of what is being measured, and either could abort
+    // first and make every bucket below mean something else.
+
+    // A: ordinary DRAM. If this aborts, nothing else here is interpretable.
+    store32(A_DRAM, MARK)
+    asm { "dsb sy" }
+    spin_units(1)
+
+    // B: the address the bootloader itself advertised as the framebuffer.
+    store32(B_FBBASE, MARK)
+    asm { "dsb sy" }
+    spin_units(4)
+
+    // C: the calibrated scanout base -- 0x269C50 BELOW fb_base, which is where
+    // every paint in this tree actually starts. It is a different page from B and
+    // there is no reason to assume they share permissions.
+    store32(C_SCANOUT, MARK)
+    asm { "dsb sy" }
+    spin_units(16)
+
+    psci_system_reset()
+    while 1 { }
+    return 0
+}

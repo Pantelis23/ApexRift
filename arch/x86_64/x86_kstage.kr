@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arch/x86_64/x86_kstage.kr -- boot the kernel on this machine's own disk, and
+// fall back to the one that booted when it does not work.
+//
+// THE x86_64 HALF OF begonia's kstage (boards/begonia/begonia.kr), and the same
+// safety argument, restated here because it is the whole design:
+//
+//   * ARMING IS EXPLICIT AND IT NAMES AN IMAGE. `kstage <file>` copies a kernel
+//     to /staged.img; `kstage arm` writes /staged.arm -- a magic, the image's
+//     FNV-1a and its length, computed from the bytes read BACK off the disk.
+//     The loader enters the image only if what it reads at boot matches that
+//     record. Re-staging therefore disarms, because the new image has a
+//     different checksum.
+//   * THE LOADER JUMPS ONCE, AND SAYS SO ON THE DISK. /staged.jump is written
+//     immediately before the jump, so a staged kernel cannot enter itself in a
+//     loop, and the kernel that comes back after a failed swap sees it and does
+//     not try again.
+//
+//     IT WAS A WORD IN RAM, as begonia's is, and that was wrong for this
+//     architecture. Under SeaBIOS RAM survives a reset -- measured, a word
+//     stored before `reboot` read back after it. Under OVMF at -m 2048 the same
+//     word read back 0xFFFFFFFF and the crash record called the boot CLOBBERED:
+//     the firmware had used that memory. A RAM latch there is no latch, and the
+//     failure is precise and bad -- a staged kernel that hangs is reset by the
+//     watchdog, the latch is gone, and the loader enters it again, every thirty
+//     seconds, forever. The disk is the one thing both firmware paths leave
+//     alone, and the volume is mounted read-write at boot anyway.
+//
+//     The cost is that a cold boot no longer clears it. `kstage retry` does.
+//   * THE LATCH ALONE CANNOT TELL SUCCESS FROM FAILURE. begonia shipped that
+//     way and alternated between the two kernels on every warm reboot. So the
+//     loader records ITS OWN build stamp beside the latch, and whichever kernel
+//     reaches the shell compares: a different stamp means the jump worked and
+//     the latch is cleared; its own stamp means it is the kernel that jumped,
+//     back after the swap failed, and the latch stays.
+//   * A HUNG STAGED KERNEL IS RESET BY THE WATCHDOG, armed just before the jump
+//     (arch/x86_64/x86_wdt_esb.kr). The staged kernel stops it when it reaches
+//     its shell. Without a 6300ESB the loader still runs and says so: a hang
+//     then needs a manual reset, after which the same latch holds.
+//
+// THE PERSISTENT VOLUME IS THE VIRTIO DISK. On the ramdisk every one of these
+// commands refuses: an image staged there is gone at the next reset, and `kstage
+// arm` would report a machine armed to boot a file that will not exist.
+
+static uint64 E_KSTAGE_VOLATILE   = 328
+static uint64 E_KSTAGE_NOT_IMAGE  = 329
+static uint64 E_KSTAGE_TOO_BIG    = 330
+static uint64 E_KSTAGE_NOT_STAGED = 331
+static uint64 E_KSTAGE_ARM_RECORD = 332
+static uint64 E_KSTAGE_MISMATCH   = 333
+static uint64 E_KSTAGE_LATCH      = 334
+
+fn kst_name()     -> uint64 { return "staged.img" }
+fn kst_arm_name() -> uint64 { return "staged.arm" }
+fn kst_max()      -> uint64 { return 0x800000 }           // 8 MiB of image
+fn kst_arm_magic() -> uint64 { return 0x4B53544147415245 } // "KSTAGARE", as begonia
+fn kst_arm_len()  -> uint64 { return 24 }
+
+// The latch: a magic and the stamp of the kernel that jumped, in /staged.jump.
+fn kst_jump_name() -> uint64 { return "staged.jump" }
+fn kst_latch_magic() -> uint64 { return 0x4B53544A554D5021 } // "KSTJUMP!"
+static u8[16] kst_latch_buf
+
+// 1 if /staged.jump holds a latch. Reads it into kst_latch_buf. A file that is
+// there but short or wrong reads as SET: the latch exists to stop a jump, and a
+// damaged one should keep doing that until somebody looks.
+fn kst_latch_seen() -> uint64 {
+    if fs_ready == 0 { return 0 }
+    if bd_backend() != BD_BACKEND_VIRTIO { return 0 }
+    uint64 ino = fs_lookup(FS_ROOT_INODE, kst_jump_name())
+    if ino == 0 { return 0 }
+    store64(kst_latch_buf + 8, 0)
+    fs_read(ino, 0, kst_latch_buf, 16)
+    return 1
+}
+fn kst_jumper() -> uint64 { return load64(kst_latch_buf + 8) }
+
+fn kst_latch_set() -> uint64 {
+    store64(kst_latch_buf, kst_latch_magic())
+    store64(kst_latch_buf + 8, kst_stamp_id())
+    fs_unlink(FS_ROOT_INODE, kst_jump_name())
+    uint64 ino = fs_create(FS_ROOT_INODE, kst_jump_name())
+    if ino == 0 { return ar_set_err(E_KSTAGE_LATCH) }
+    if fs_write(ino, 0, kst_latch_buf, 16) != 16 { return ar_set_err(E_KSTAGE_LATCH) }
+    // READ BACK BEFORE IT IS TRUSTED. Everything after this call can hang, and
+    // a latch that did not land is a boot loop behind a watchdog.
+    if kst_latch_seen() == 0 { return ar_set_err(E_KSTAGE_LATCH) }
+    if kst_jumper() != kst_stamp_id() { return ar_set_err(E_KSTAGE_LATCH) }
+    return 1
+}
+fn kst_latch_clear() { fs_unlink(FS_ROOT_INODE, kst_jump_name()) }
+
+// How long a staged kernel gets to reach its shell before the watchdog resets
+// the machine. A multiboot boot to the prompt takes well under two seconds on
+// TCG; thirty leaves room for a slow host without leaving a hung machine alone
+// for long.
+static uint64 KST_WDT_MS = 30000
+
+fn kst_fnv(uint64 p, uint64 n) -> uint64 {
+    uint64 h = 14695981039346656037
+    uint64 i = 0
+    while i < n {
+        h = (h ^ load8(p + i)) * 1099511628211
+        i = i + 1
+    }
+    return h
+}
+
+// Which kernel is this. tools/stamp-image.py writes the stamp into every build
+// run.sh makes; two UNSTAMPED images read as the same kernel, which makes a swap
+// between them look failed -- the safe direction.
+fn kst_stamp_id() -> uint64 { return kst_fnv(ar_build_stamp(), cstr_len(ar_build_stamp())) }
+
+fn kst_persistent() -> uint64 {
+    if bd_backend() == BD_BACKEND_VIRTIO { return 1 }
+    return ar_set_err(E_KSTAGE_VOLATILE)
+}
+
+// Is this a kernel the trampoline can enter? Returns the entry point, or 0 with
+// the error set. The same three questions `kexec` asks, asked before anything
+// is written or armed rather than at the moment of the jump.
+fn kst_image_entry(uint64 buf, uint64 len) -> uint64 {
+    if len < 4096 { return ar_set_err(E_KSTAGE_NOT_IMAGE) }
+    uint64 mbo = x86_mb_header(buf, len)
+    if mbo == 0xFFFFFFFF { return ar_set_err(E_KSTAGE_NOT_IMAGE) }
+    if (load32(buf + mbo + 4) & 0x10000) == 0 { return ar_set_err(E_KSTAGE_NOT_IMAGE) }
+    if load32(buf + mbo + 16) != 0x400000 { return ar_set_err(E_KSTAGE_NOT_IMAGE) }
+    uint64 entry = load32(buf + mbo + 28)
+    if entry == 0 { return ar_set_err(E_KSTAGE_NOT_IMAGE) }
+    return entry
+}
+
+// Read a file whole into a fresh allocation. Returns the buffer and leaves its
+// length in `lenp`, or 0 with the error set.
+fn kst_slurp(uint64 ino, uint64 lenp) -> uint64 {
+    u8[24] st_arr
+    uint64 st = st_arr
+    if fs_stat(ino, st) == 0 { return 0 }
+    if load64(st) == 2 { return ar_set_err(E_IS_DIR) }
+    uint64 n = load64(st + 8)
+    if n > kst_max() { return ar_set_err(E_KSTAGE_TOO_BIG) }
+    uint64 buf = alloc(n + 1)
+    if buf == 0 { return 0 }
+    if n != 0 {
+        if fs_read(ino, 0, buf, n) != n { dealloc(buf)  return 0 }
+    }
+    store64(lenp, n)
+    return buf
+}
+
+// `kstage <file>` -- copy a kernel to /staged.img.
+fn kst_stage(uint64 path) -> uint64 {
+    if kst_persistent() == 0 { return 0 }
+    uint64 ino = fs_resolve(cwd_inode, path)
+    if ino == 0 { return 0 }
+    u8[8] len_arr
+    uint64 lenp = len_arr
+    uint64 buf = kst_slurp(ino, lenp)
+    if buf == 0 { return 0 }
+    uint64 n = load64(lenp)
+    if kst_image_entry(buf, n) == 0 { dealloc(buf)  return 0 }
+    fs_unlink(FS_ROOT_INODE, kst_arm_name())
+    fs_unlink(FS_ROOT_INODE, kst_name())
+    uint64 out = fs_create(FS_ROOT_INODE, kst_name())
+    if out == 0 { dealloc(buf)  return 0 }
+    if fs_write(out, 0, buf, n) != n { dealloc(buf)  return 0 }
+    puts("kstage: staged ")
+    put_u64(n)
+    puts(" bytes, fnv1a ")
+    put_hex(kst_fnv(buf, n))
+    nl()
+    putsn("  any earlier arm record was removed; `kstage arm` makes this the boot kernel.")
+    dealloc(buf)
+    return 1
+}
+
+// Read /staged.img back and return it, length in `lenp`. The checksum an arm
+// record carries is always computed over THIS, never over a copy in RAM.
+fn kst_read_staged(uint64 lenp) -> uint64 {
+    uint64 ino = fs_lookup(FS_ROOT_INODE, kst_name())
+    if ino == 0 { return ar_set_err(E_KSTAGE_NOT_STAGED) }
+    return kst_slurp(ino, lenp)
+}
+
+fn kst_arm() -> uint64 {
+    if kst_persistent() == 0 { return 0 }
+    u8[8] len_arr
+    uint64 lenp = len_arr
+    uint64 buf = kst_read_staged(lenp)
+    if buf == 0 { return 0 }
+    uint64 n = load64(lenp)
+    if kst_image_entry(buf, n) == 0 { dealloc(buf)  return 0 }
+    u8[32] rec_arr
+    uint64 rec = rec_arr
+    store64(rec, kst_arm_magic())
+    store64(rec + 8, kst_fnv(buf, n))
+    store64(rec + 16, n)
+    dealloc(buf)
+    fs_unlink(FS_ROOT_INODE, kst_arm_name())
+    uint64 ino = fs_create(FS_ROOT_INODE, kst_arm_name())
+    if ino == 0 { return 0 }
+    if fs_write(ino, 0, rec, kst_arm_len()) != kst_arm_len() { return 0 }
+    putsn("kstage: ARMED -- the next boot enters /staged.img")
+    puts("  bytes ")
+    put_u64(n)
+    puts(", fnv1a ")
+    put_hex(load64(rec + 8))
+    nl()
+    if esb_is_present() == 0 {
+        putsn("  NO WATCHDOG on this machine: a staged kernel that hangs stays hung until")
+        putsn("  it is reset by hand. The latch still holds across that reset.")
+    }
+    return 1
+}
+
+fn kst_disarm() -> uint64 {
+    if kst_persistent() == 0 { return 0 }
+    if fs_lookup(FS_ROOT_INODE, kst_arm_name()) == 0 {
+        putsn("kstage: not armed")
+        return 1
+    }
+    if fs_unlink(FS_ROOT_INODE, kst_arm_name()) == 0 { return 0 }
+    putsn("kstage: disarmed -- this kernel boots and stays")
+    return 1
+}
+
+fn kst_status() {
+    if kst_latch_seen() != 0 {
+        putsn("jump latch SET (/staged.jump)")
+        puts("  the kernel that jumped  ")
+        put_hex(kst_jumper())
+        nl()
+        puts("  this kernel             ")
+        put_hex(kst_stamp_id())
+        nl()
+        if kst_jumper() == kst_stamp_id() {
+            putsn("  this is the kernel that jumped, so the staged one did not come back.")
+            putsn("  No retry until `kstage retry`.")
+        }
+    } else {
+        putsn("jump latch clear: an armed image would be entered at boot")
+    }
+    puts("watchdog: ")
+    if esb_is_present() == 0 { putsn("none") } else {
+        if esb_enabled() != 0 { putsn("6300ESB, RUNNING") } else { putsn("6300ESB, stopped") }
+    }
+    if kst_persistent() == 0 {
+        putsn("volume: the ramdisk -- nothing can be staged or armed here")
+        return
+    }
+    puts("staged.img present: ")
+    if fs_lookup(FS_ROOT_INODE, kst_name()) != 0 { putsn("yes") } else { putsn("no") }
+    uint64 aino = fs_lookup(FS_ROOT_INODE, kst_arm_name())
+    if aino == 0 { putsn("NOT armed") return }
+    u8[32] rec_arr
+    uint64 rec = rec_arr
+    if fs_read(aino, 0, rec, kst_arm_len()) != kst_arm_len() {
+        putsn("staged.arm is short -- it will be refused at boot")
+        return
+    }
+    if load64(rec) != kst_arm_magic() {
+        putsn("staged.arm has the wrong magic -- it will be refused at boot")
+        return
+    }
+    puts("ARMED: expects ")
+    put_u64(load64(rec + 16))
+    puts(" bytes, fnv1a ")
+    put_hex(load64(rec + 8))
+    nl()
+}
+
+// Called once the shell is about to run: the one place that can honestly say
+// the boot worked.
+fn kst_arrived() {
+    if esb_enabled() != 0 {
+        if esb_stop() != 0 {
+            putsn("[kstage] watchdog inherited from the loader, stopped")
+        } else {
+            putsn("[kstage] watchdog inherited from the loader DID NOT STOP -- this machine will reset")
+        }
+    }
+    if kst_latch_seen() == 0 { return }
+    if kst_jumper() == kst_stamp_id() { return }
+    kst_latch_clear()
+    putsn("[kstage] the staged kernel reached its shell; it is entered again next boot")
+}
+
+// The loader. Called once from main, after the filesystem and the PCI walk.
+fn kst_autoboot() {
+    if fs_ready == 0 { return }
+    if bd_backend() != BD_BACKEND_VIRTIO { return }
+    uint64 aino = fs_lookup(FS_ROOT_INODE, kst_arm_name())
+    if aino == 0 { return }
+    if kst_latch_seen() != 0 {
+        // TWO KERNELS FIND THE LATCH SET, and neither may jump: the staged one
+        // that just booted (RAM survived the kexec) and the one that jumped,
+        // back after the swap failed. They say different things, because only
+        // one of them is a failure.
+        if kst_jumper() == kst_stamp_id() {
+            putsn("[kstage] the staged image was entered and this kernel came back -- not trying again")
+        } else {
+            putsn("[kstage] this is the staged kernel")
+        }
+        return
+    }
+    u8[32] rec_arr
+    uint64 rec = rec_arr
+    if fs_read(aino, 0, rec, kst_arm_len()) != kst_arm_len() || load64(rec) != kst_arm_magic() {
+        ar_set_err(E_KSTAGE_ARM_RECORD)
+        putsn("[kstage] staged.arm is not a readable arm record -- refusing (E332)")
+        return
+    }
+    u8[8] len_arr
+    uint64 lenp = len_arr
+    uint64 buf = kst_read_staged(lenp)
+    if buf == 0 {
+        puts("[kstage] armed, but the image could not be read: ")
+        putsn(ar_strerror(ar_errno()))
+        return
+    }
+    uint64 n = load64(lenp)
+    // THE CHECKSUM DECIDES, AT BOOT. Arming proved the bytes were good then;
+    // this proves they are good now, through the disk, on the boot about to
+    // jump into them.
+    if n != load64(rec + 16) || kst_fnv(buf, n) != load64(rec + 8) {
+        dealloc(buf)
+        ar_set_err(E_KSTAGE_MISMATCH)
+        putsn("[kstage] /staged.img is not the image that was armed -- refusing (E333)")
+        return
+    }
+    uint64 entry = kst_image_entry(buf, n)
+    if entry == 0 {
+        dealloc(buf)
+        putsn("[kstage] the armed image is not a kernel this path enters -- refusing (E329)")
+        return
+    }
+    puts("[kstage] entering the staged kernel, bytes ")
+    put_u64(n)
+    puts(", fnv1a ")
+    put_hex(load64(rec + 8))
+    nl()
+    // THE WATCHDOG, THEN THE LATCH, THEN THE JUMP. Everything after the latch
+    // can hang, so both are in place first.
+    if esb_arm(KST_WDT_MS) != 0 {
+        putsn("[kstage] watchdog armed: a staged kernel that never reaches its shell resets this machine")
+    } else {
+        putsn("[kstage] no watchdog: a staged kernel that hangs needs a manual reset")
+    }
+    if kst_latch_set() == 0 {
+        esb_stop()
+        dealloc(buf)
+        putsn("[kstage] the jump latch could not be written -- refusing to jump without it (E334)")
+        return
+    }
+    if kx_prepare(buf, n, entry) != 0 {
+        hlog_puts("KSTAGE")
+        call_ptr(x86_kexec_tramp_at())
+    }
+    // Only reached if the trampoline refused its base or did not take.
+    putsn("[kstage] the swap did not happen -- carrying on with this kernel")
+    esb_stop()
+    dealloc(buf)
+}
+
+fn cmd_kstage(uint64 args) {
+    if load8(args) == 0 { sh_usage("kstage <file> | arm | disarm | status | retry")  return }
+    if fs_gate("kstage") == 0 { return }
+    if cstr_eq(args, "status") != 0 { kst_status()  return }
+    if cstr_eq(args, "retry") != 0 {
+        if kst_persistent() == 0 { sh_err("kstage", ar_errno())  return }
+        kst_latch_clear()
+        putsn("kstage: latch cleared; an armed image is entered at the next boot")
+        return
+    }
+    if cstr_eq(args, "arm") != 0 { if kst_arm() == 0 { sh_err("kstage", ar_errno()) }  return }
+    if cstr_eq(args, "disarm") != 0 { if kst_disarm() == 0 { sh_err("kstage", ar_errno()) }  return }
+    if kst_stage(args) == 0 { sh_err("kstage", ar_errno()) }
+}

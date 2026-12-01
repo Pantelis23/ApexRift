@@ -1,0 +1,714 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// fallback.kr — the known-good chain: what this handset falls back TO.
+//
+// Plans 1-4 gave the phone a way to notice it is broken and a way to reset out
+// of a broken kernel. What they did not give it is somewhere to go: every reset
+// lands in the FLASHED kernel, and the flashed kernel is whatever was last put
+// there with a cable. This file is the other half -- a list of images that
+// failed, two slots holding an image that worked, and the decision that picks
+// between them.
+//
+// Spec: docs/superpowers/specs/2026-09-15-kernel-self-diagnosis-design.md, the
+// `boards/begonia/fallback.kr` section. Plan: plan 5 of 5.
+//
+// WHY THIS IS A SEPARATE FILE and not more of begonia.kr: every piece here
+// decides whether the next boot happens at all, and that is worth keeping where
+// it can be read in one sitting. begonia.kr is nineteen thousand lines.
+//
+// THE INVARIANT THE WHOLE FILE RESTS ON: **only F writes bad.lst.** F is the
+// flashed kernel -- the floor, the thing every reset lands in -- and it is
+// identified as "the kernel that was not jumped". That test only became
+// trustworthy with plan 4 Task 3: before it, a target record that outlived its
+// jump made a cold-booted F read itself as jumped, and an F that thinks it was
+// jumped is an F that condemns images on behalf of a kernel that is not running.
+// See beg_jumped() and docs/PHONE.md's stale-record entry.
+
+// --- bad.lst ------------------------------------------------------------------
+//
+// FNV-1a of every image file that failed, one per line. Written only by F, read
+// by the chooser before it jumps anywhere.
+//
+// FIXED-WIDTH LINES, 16 HEX DIGITS AND A NEWLINE. Seventeen bytes, every entry
+// the same, and that is not tidiness:
+//
+//   * append is "write at size" -- ArFS has no append call, so the offset has
+//     to be computed, and with fixed lines the entry count is size/17 rather
+//     than something that has to be found by scanning for newlines;
+//   * a TORN WRITE IS DETECTABLE. A file whose size is not a multiple of 17
+//     was interrupted, and the partial tail is visible as arithmetic instead of
+//     as a line that parses into a plausible wrong number.
+//
+// A TORN TAIL IS OVERWRITTEN, NOT REFUSED. The reader rounds the entry count
+// DOWN, so a partial line is invisible to lookups, and the next append starts
+// at that rounded offset -- which lands on top of the partial line and repairs
+// the file. Refusing instead would be the worse failure: a torn bad.lst that
+// cannot be appended to is a handset that silently stops recording failures,
+// and the first symptom would be a bad image being retried forever.
+static uint64 FB_BAD_LINE = 17
+static uint64 FB_BAD_MAX  = 64
+
+// THE CAP, AND WHAT HAPPENS AT IT. An unbounded list grows by one line on every
+// failed boot for the life of the handset. At the cap the OLDEST entry is
+// dropped, not the newest refused, and the direction matters: refusing to add
+// means the image that just failed is not recorded and will be chosen again
+// immediately, which is a reset loop. Dropping the oldest means an image that
+// failed sixty-four failures ago may be retried once -- and if it is still
+// broken it is re-listed within one boot. One is a loop; the other is a retry.
+//
+// 64 entries is 1088 bytes, so the rewrite that drops the oldest is a single
+// block read and a single block write.
+fn fb_bad_name() -> uint64 { return "bad.lst" }
+
+static uint64 E_FB_BAD_WRITE = 354
+
+// The entry count, rounded DOWN past any torn tail. 0 when the file is absent,
+// which is the normal state of a handset that has never failed a boot.
+fn fb_bad_count() -> uint64 {
+    uint64 ino = fs_lookup(FS_ROOT_INODE, fb_bad_name())
+    if ino == 0 { return 0 }
+    u8[24] st_arr
+    uint64 st = st_arr
+    if fs_stat_i(ino, st) == 0 { return 0 }
+    return load64(st + 8) / FB_BAD_LINE
+}
+
+// One entry, as the u64 it was written from. Returns 0 for an unreadable line,
+// and 0 is not a legal FNV of a real image in any practical sense -- but the
+// caller compares against a specific value rather than testing for zero, so a
+// damaged line simply fails to match rather than matching everything.
+fn fb_bad_at(uint64 i) -> uint64 {
+    uint64 ino = fs_lookup(FS_ROOT_INODE, fb_bad_name())
+    if ino == 0 { return 0 }
+    u8[24] line_arr
+    uint64 line = line_arr
+    memset(line, 0, 24)
+    if fs_read(ino, i * FB_BAD_LINE, line, 16) != 16 { return 0 }
+    store8(line + 16, 0)
+    uint64 e = 0
+    return cstr_parse_hex(line, e)
+}
+
+// Is this image's FNV already condemned?
+fn fb_bad_has(uint64 fnv) -> uint64 {
+    uint64 n = fb_bad_count()
+    uint64 i = 0
+    while i < n {
+        if fb_bad_at(i) == fnv { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// Format one entry into `buf` (17 bytes): 16 hex digits and a newline.
+fn fb_bad_fmt(uint64 buf, uint64 fnv) {
+    cstr_u64_hex(buf, 17, fnv, 16)
+    store8(buf + 16, 10)
+}
+
+// APPEND, AND ONLY F MAY CALL IT. Returns 1 on success, 0 on a refusal or a
+// write failure -- and a failure here is journaled by the caller rather than
+// made fatal: a handset that cannot write bad.lst has a storage problem, and
+// refusing to boot over it would turn a degraded phone into a dead one.
+//
+// ALREADY-LISTED IS A SUCCESS, NOT A DUPLICATE. The same image can fail twice
+// (a jump that dies before its verdict, then again after a retry), and writing
+// it twice would spend two of the sixty-four slots on one fact.
+fn fb_bad_add(uint64 fnv) -> uint64 {
+    // THE GUARD, NOT A COMMENT. A jumped kernel that bad-lists is how a good
+    // image gets condemned by the broken one that replaced it: the jumped
+    // kernel's own target record names ITSELF, so it would list the image it is
+    // running. Only the kernel that was not jumped -- F -- settles anything.
+    if beg_jumped() != 0 { return 0 }
+    if fnv == 0 { return 0 }
+    if fb_bad_has(fnv) != 0 { return 1 }
+
+    uint64 ino = fs_lookup(FS_ROOT_INODE, fb_bad_name())
+    if ino == 0 {
+        ino = fs_create(FS_ROOT_INODE, fb_bad_name())
+        if ino == 0 { ar_set_err(E_FB_BAD_WRITE)  return 0 }
+    }
+    uint64 n = fb_bad_count()
+    u8[24] line_arr
+    uint64 line = line_arr
+    fb_bad_fmt(line, fnv)
+
+    if n < FB_BAD_MAX {
+        // The rounded offset is what repairs a torn tail: n is the count with
+        // any partial line rounded away, so n * 17 lands ON that partial line.
+        if fs_write(ino, n * FB_BAD_LINE, line, FB_BAD_LINE) != FB_BAD_LINE {
+            ar_set_err(E_FB_BAD_WRITE)
+            return 0
+        }
+        return 1
+    }
+
+    // AT THE CAP: shift every entry up by one and put the new one last. Read
+    // the whole file once, write it once -- 1088 bytes, one block each way.
+    u8[1088] all_arr
+    uint64 all = all_arr
+    uint64 keep = (FB_BAD_MAX - 1) * FB_BAD_LINE
+    if fs_read(ino, FB_BAD_LINE, all, keep) != keep {
+        ar_set_err(E_FB_BAD_WRITE)
+        return 0
+    }
+    uint64 j = 0
+    while j < FB_BAD_LINE {
+        store8(all + keep + j, load8(line + j))
+        j = j + 1
+    }
+    if fs_write(ino, 0, all, FB_BAD_MAX * FB_BAD_LINE) != FB_BAD_MAX * FB_BAD_LINE {
+        ar_set_err(E_FB_BAD_WRITE)
+        return 0
+    }
+    return 1
+}
+
+// --- the settle ----------------------------------------------------------------
+//
+// WHAT THE LAST JUMP CAME TO, decided once, by F, on the boot after it.
+//
+// A jump that worked needs nothing done about it. A jump that FAILED has to be
+// recorded, or the chooser picks the same image again on the next boot and the
+// handset resets in a circle -- which is the 2026-09-15 incident with a loop
+// around it.
+//
+// TWO WAYS A JUMP FAILS, AND THE SECOND IS THE ONE THAT MATTERS:
+//
+//   1. The verdict record says BAD. The jumped kernel got far enough to judge
+//      itself and reset on purpose. There is evidence, and it names the checks.
+//   2. There is NO verdict record and the jump latch is still set. The jumped
+//      kernel never reached a verdict at all -- it hung, or it came up mute and
+//      the watchdog took it. This case leaves no evidence of its own, which is
+//      exactly why the latch exists: the latch is the previous boot saying "I
+//      jumped", and a jump with no verdict after it did not arrive.
+//
+// GOOD and UNKNOWN settle nothing. UNKNOWN is not a failure -- a handset with
+// no USB host cannot judge its own console and says so -- and condemning an
+// image for it would bad-list every kernel ever booted without a cable.
+//
+// AND NEITHER DOES A CLEAR LATCH WITH NO VERDICT, which is an ordinary cold
+// boot: nothing jumped, so there is nothing to settle. Reading that state as a
+// failure would condemn an image on every power-on.
+fn fb_settle() {
+    // ONLY F. The same rule as fb_bad_add's own guard and for the same reason,
+    // checked here as well so the decision reads in one place rather than only
+    // at the moment of writing.
+    if beg_jumped() != 0 { return }
+    // A RE-ENTERED BOOT SETTLES NOTHING. It wrote its own verdict record at
+    // entry (plan 3), so the record it would read is its own and not a previous
+    // boot's -- beg_hl_report_previous declines the same boot for the same
+    // reason, and the two must agree or the capture and the settle disagree
+    // about whose verdict they are looking at.
+    if beg_reentered != 0 { return }
+    // NOTHING WAS JUMPED INTO, so there is nothing this boot is the sequel to.
+    if beg_tgt_found == 0 { return }
+
+    uint64 bad = 0
+    if beg_prev_vrd_seen_v() != 0 {
+        if beg_prev_vrd_value() == HV_BAD { bad = 1 }
+    }
+    else {
+        if kstage_latch_seen() != 0 { bad = 1 }
+    }
+    if bad == 0 { return }
+
+    // AN UNSTAGED UPLOAD IS NEVER CONDEMNED. Its bytes exist nowhere but in the
+    // RAM of a kernel that is gone, so the FNV in the target record names
+    // nothing the chooser could ever pick again -- and bad.lst is a list of
+    // files to skip, not a history of failures. Plan 4 Task 4 writes src = 4
+    // for exactly this path and journals every use of it.
+    if beg_tgt_src_v == 4 {
+        jr_event(JR_WARN, "fallback", 0, "the failed jump was an unstaged upload -- nothing to bad-list")
+        return
+    }
+
+    if fb_bad_add(beg_tgt_fnv_v) != 0 {
+        jr_event(JR_ERR, "fallback", 0, "the last jump failed -- its image is bad-listed and will be skipped")
+    }
+    else {
+        // REPORTED, NOT FATAL. A handset that cannot write bad.lst will retry a
+        // broken image, which is bad; refusing to boot over it is worse.
+        jr_event(JR_ERR, "fallback", ar_errno(), "the last jump failed and bad.lst could not record it")
+    }
+}
+
+// --- the known-good slots ------------------------------------------------------
+//
+// TWO SLOTS AND A RECORD NAMING THE LIVE ONE. `good-a.img` and `good-b.img`
+// hold images that booted and judged themselves GOOD; `good.arm` says which of
+// the two is the live one and what it should contain.
+//
+// TWO, NOT ONE, AND THE REASON IS THE ONLY REASON: promotion writes the slot
+// `good.arm` does NOT name, so the live slot is never the slot being written.
+// At every instant of a promotion -- including the instant the power goes --
+// one complete, verified known-good image exists. A single slot rewritten in
+// place has a window in which the handset has no fallback at all, and that
+// window is minutes long on a 13.5 MB image.
+//
+// ArFS HAS NO RENAME, so the arm record written last IS the commit point.
+// Power loss leaves either the old record over an untouched slot or the new
+// record over bytes that were read back and verified first.
+//
+// THE RECORD IS FORTY BYTES AND NOT THIRTY-TWO, which is a deliberate
+// divergence from `staged.arm` rather than an oversight. That record answers
+// "what is staged"; this one also has to answer "WHICH SLOT", and encoding the
+// slot in the magic -- two magics, one per slot -- would make the most
+// important field of the record a property of a constant rather than data
+// anybody can read. The length check is the same mechanism `kstage status` and
+// the boot reader already use: fs_read clamps and returns a count, so a record
+// of the wrong length is detected by arithmetic and refused.
+fn fb_goodarm_name()  -> uint64 { return "good.arm" }
+fn fb_goodarm_magic() -> uint64 { return 0x4B474F4F44415221 }   // "KGOODAR!"
+fn fb_goodarm_len()   -> uint64 { return 40 }
+fn fb_slot_a_name()   -> uint64 { return "good-a.img" }
+fn fb_slot_b_name()   -> uint64 { return "good-b.img" }
+fn fb_slot_name(uint64 slot) -> uint64 {
+    if slot == 0 { return fb_slot_a_name() }
+    return fb_slot_b_name()
+}
+
+static uint64 E_FB_GOOD_RECORD = 355
+static uint64 E_FB_GOOD_FNV    = 356
+
+// What `good.arm` last said. Filled by fb_good_read(); `valid` is 0 when there
+// is no usable record, and the two ways of having none are NOT the same:
+//
+//   * ABSENT is ordinary. A handset that has never promoted anything has no
+//     good.arm, and that is the state every phone ships in. No code, no error,
+//     the chooser simply has no G to consider.
+//   * PRESENT AND WRONG is a fault. A record of the wrong length or with the
+//     wrong magic means something wrote over it, and that is worth a code --
+//     silently treating it as absent would hide a volume going bad behind a
+//     handset that merely stopped falling back.
+static uint64 fb_good_valid = 0
+static uint64 fb_good_slot  = 0
+static uint64 fb_good_fnv   = 0
+static uint64 fb_good_len   = 0
+static uint64 fb_good_stamp = 0
+fn fb_good_valid_v() -> uint64 { return fb_good_valid }
+fn fb_good_slot_v()  -> uint64 { return fb_good_slot }
+fn fb_good_fnv_v()   -> uint64 { return fb_good_fnv }
+fn fb_good_len_v()   -> uint64 { return fb_good_len }
+fn fb_good_stamp_v() -> uint64 { return fb_good_stamp }
+
+fn fb_good_read() -> uint64 {
+    fb_good_valid = 0
+    fb_good_slot  = 0
+    fb_good_fnv   = 0
+    fb_good_len   = 0
+    fb_good_stamp = 0
+    uint64 ino = fs_lookup(FS_ROOT_INODE, fb_goodarm_name())
+    if ino == 0 { return 0 }
+    u8[40] gr_arr
+    uint64 gr = gr_arr
+    memset(gr, 0, 40)
+    uint64 got = fs_read(ino, 0, gr, fb_goodarm_len())
+    if got != fb_goodarm_len() {
+        ar_set_err(E_FB_GOOD_RECORD)
+        return 0
+    }
+    if load64(gr) != fb_goodarm_magic() {
+        ar_set_err(E_FB_GOOD_RECORD)
+        return 0
+    }
+    // THE SLOT IS RANGE-CHECKED, because it indexes a filename. A record
+    // claiming slot 7 must not be resolved by fb_slot_name's else-branch into
+    // "b" and then verified against b's contents.
+    uint64 sl = load64(gr + 8)
+    if sl > 1 {
+        ar_set_err(E_FB_GOOD_RECORD)
+        return 0
+    }
+    fb_good_slot  = sl
+    fb_good_fnv   = load64(gr + 16)
+    fb_good_len   = load64(gr + 24)
+    fb_good_stamp = load64(gr + 32)
+    fb_good_valid = 1
+    return 1
+}
+
+// The commit. Written last, after the bytes it vouches for are on the volume
+// and have been read back -- see the promotion in Task 5.
+fn fb_good_write(uint64 slot, uint64 fnv, uint64 len, uint64 stamp) -> uint64 {
+    u8[40] gw_arr
+    uint64 gw = gw_arr
+    store64(gw,      fb_goodarm_magic())
+    store64(gw + 8,  slot)
+    store64(gw + 16, fnv)
+    store64(gw + 24, len)
+    store64(gw + 32, stamp)
+    fs_unlink(FS_ROOT_INODE, fb_goodarm_name())
+    uint64 ino = fs_create(FS_ROOT_INODE, fb_goodarm_name())
+    if ino == 0 { ar_set_err(E_FB_GOOD_RECORD)  return 0 }
+    if fs_write(ino, 0, gw, fb_goodarm_len()) != fb_goodarm_len() {
+        ar_set_err(E_FB_GOOD_RECORD)
+        return 0
+    }
+    return 1
+}
+
+// Does the live slot still contain what the record says it does?
+//
+// THIS COSTS A FULL READ -- about ten seconds for 13.5 MB, measured. It is paid
+// only on a boot that is actually considering G, which is a boot where the
+// staged image is missing or condemned: the failure path, where ten seconds is
+// not the problem. It is NOT paid on an ordinary boot.
+//
+// The buffer is the upload buffer, which is where every other whole-image read
+// on this board lands. That means a verify CLOBBERS a staged load, so the
+// chooser verifies before it loads, never after.
+fn fb_good_verify() -> uint64 {
+    if fb_good_valid == 0 { return 0 }
+    uint64 ino = fs_lookup(FS_ROOT_INODE, fb_slot_name(fb_good_slot))
+    if ino == 0 { ar_set_err(E_FB_GOOD_FNV)  return 0 }
+    uint64 dst = beg_upload_base() + 8
+    uint64 got = fs_read(ino, 0, dst, fb_good_len)
+    if got != fb_good_len {
+        ar_set_err(E_FB_GOOD_FNV)
+        return 0
+    }
+    if beg_fnv1a(dst, got) != fb_good_fnv {
+        ar_set_err(E_FB_GOOD_FNV)
+        return 0
+    }
+    return 1
+}
+
+// --- the chooser's second branch: the known-good image -------------------------
+//
+// kstage_autoboot is the first branch: it tries the STAGED image and returns
+// without jumping when there is none, when the record does not verify, or --
+// added by this plan -- when the image is condemned or is this kernel itself.
+// This runs after it and tries the known-good slot.
+//
+// WHY A SECOND FUNCTION RATHER THAN MORE OF kstage_autoboot: every failure path
+// in that function ends in `kstage_back(ks_reuse)` and a return, and threading a
+// second candidate through eight of those would rewrite the one piece of boot
+// code whose failure mode is a handset that reaches no shell at all. This reads
+// the volume kstage_autoboot left mounted -- kstage_back declines to unmount
+// when the journal owns it, which is every ordinary boot.
+//
+// ONE JUMP PER RESET, STILL. The latch is checked here as well as there: it
+// survives the reset it describes, so a staged kernel that hung leaves it set,
+// and F coming back up must not then spend the same power cycle jumping into G.
+// A cold boot clears DRAM, which is the operator saying "try again" with the
+// only input a dark phone has.
+// HOW BADLY THE RUNNING KERNEL HAS TO BE DOING before the slot is preferred to
+// it. Two consecutive boots that never reached a healthy verdict: one is a
+// power cut, a cable pulled, an operator who changed their mind. Two in a row is
+// the kernel.
+//
+// NOT THREE, which is where begonia_boot_attempts sends the handset to fastboot
+// instead. The fallback has to get its chance BEFORE that, or the one automatic
+// recovery this board has would only ever fire on the boot that had already
+// given up on automatic recovery.
+static uint64 FB_GOOD_AFTER = 2
+
+fn fb_try_good() {
+    if beg_jumped() != 0 { return }
+    if beg_reentered != 0 { return }
+    if kstage_latch_seen() != 0 { return }
+    // THE RUNNING KERNEL GETS TO RUN UNLESS THERE IS EVIDENCE AGAINST IT, and
+    // this test is what makes the slot a FALLBACK rather than a PREFERENCE.
+    //
+    // WHAT IT WAS BEFORE, and what that did on 2026-09-25: any known-good slot
+    // whose stamp differed from the running kernel was entered, on every boot,
+    // unconditionally. So a freshly flashed kernel booted, was found to differ
+    // from a slot promoted days earlier, and handed the boot straight back to
+    // the older image -- `fastboot flash` became a no-op that reported success.
+    // The handset was measured doing exactly this: flashed 20260925-022646, and
+    // it reported running 20260925-003330 sixteen seconds later.
+    //
+    // AND MEASURED AGAIN WITH THIS GATE IN PLACE: flashed 20260925-023751 and
+    // it reported running 20260925-023751, with the slot still holding the
+    // older image and still differing from the running kernel. That is the
+    // whole claim, on the exact condition that defeated the previous flash.
+    //
+    // It is the same mistake the staged-image arm made, in the second of the
+    // two mechanisms that can hand a boot away, and it has the same remedy:
+    // automatic entry needs a REASON, not merely an opportunity.
+    //
+    // TWO REASONS QUALIFY. The running image is condemned by name in bad.lst --
+    // somebody or some settle decided it is broken -- or it has failed to reach
+    // a healthy verdict FB_GOOD_AFTER times in a row, which is the watchdog's
+    // own counter and the only evidence a handset with no console can gather
+    // about itself.
+    //
+    // A STAMP OF 0 CANNOT BE CONDEMNED and must not be treated as if it were:
+    // fb_bad_has would be asked about a hash that names no image.
+    uint64 mine = beg_stamp_id()
+    uint64 condemned = 0
+    if mine != 0 { condemned = fb_bad_has(mine) }
+    if condemned == 0 && begonia_boot_attempts() < FB_GOOD_AFTER {
+        return
+    }
+    // THE TRAMPOLINE CANNOT WORK AT EL2, and this board's entry drops to EL1
+    // only conditionally. beg_kexec refuses there too, but by then the latch
+    // would be spent -- kstage_autoboot makes the same check for the same
+    // reason.
+    if a64_current_el() != 1 { return }
+    if bd_backend() != BD_BACKEND_UFS { return }
+    // ABSENT IS NOT AN ERROR; CORRUPT IS. This file's own rule, and until now
+    // this line broke it: fb_good_read returns 0 for both, so a `good.arm` that
+    // exists and will not parse left NO journal line at all. The handset then
+    // has no fallback and nothing anywhere says why -- which is precisely the
+    // state this phone was left in on 2026-09-24, silently.
+    //
+    // Staying in F is the right ACTION for both cases; only the reporting
+    // differs, and that is the whole point. A missing record means nothing has
+    // been promoted yet, which is ordinary. A record that cannot be read means
+    // a promotion happened and its commit is damaged, which is a fault someone
+    // needs to know about before the next boot needs the slot it names.
+    //
+    // ERRNO BEFORE THE LOOKUP, because fs_lookup SUCCEEDS in exactly the case
+    // being reported and a successful call clears the code.
+    if fb_good_read() == 0 {
+        uint64 terr = ar_errno()
+        if fs_lookup(FS_ROOT_INODE, fb_goodarm_name()) != 0 {
+            jr_event(JR_ERR, "fallback", terr,
+                     "good.arm is present but unusable -- there is no known-good image to fall back to")
+            beg_sh_dec("good: the record is present but unusable, error", terr)
+        }
+        return
+    }
+
+    // CONDEMNED IMAGES ARE NOT CHOSEN, and this is the check that makes bad.lst
+    // mean anything. Without it the settle records a failure every boot and the
+    // chooser walks into it again every boot, which is a reset loop with a log.
+    if fb_bad_has(fb_good_fnv_v()) != 0 {
+        jr_event(JR_WARN, "fallback", 0, "the known-good image is bad-listed -- staying in the flashed kernel")
+        beg_sh_line("good: the known-good image is bad-listed -- staying here.")
+        return
+    }
+    // AND NEITHER IS THIS KERNEL. A slot holding the image that is already
+    // running makes the jump a no-op that costs a boot and spends the latch.
+    // A stamp of 0 means the record cannot say, which is not a match.
+    if fb_good_stamp_v() != 0 {
+        if fb_good_stamp_v() == beg_stamp_id() {
+            jr_event(JR_INFO, "fallback", 0, "the known-good image is the kernel already running -- nothing to fall back to")
+            return
+        }
+    }
+
+    beg_sh_line("good: no staged image to enter -- verifying the known-good slot...")
+    if fb_good_verify() == 0 {
+        jr_event(JR_ERR, "fallback", ar_errno(), "the known-good slot does not match its record -- staying in the flashed kernel")
+        beg_sh_dec("good: the slot does not match its record, error", ar_errno())
+        return
+    }
+    // fb_good_verify left the image in the upload buffer, which is where
+    // beg_kexec takes it from -- so the 13.5 MB read is paid once, not twice.
+    uint64 dst = beg_upload_base() + 8
+    if load32(dst + 0x38) != 0x644d5241 {
+        jr_event(JR_ERR, "fallback", 0, "the known-good slot has no arm64 magic -- staying in the flashed kernel")
+        return
+    }
+    uint64 n = fb_good_len_v()
+    store64(beg_upload_base(), n)
+    fg_st[7] = n
+    // IT VOUCHES FOR ITS OWN BUFFER, exactly as kstage_autoboot does and for
+    // the same reason: beg_kexec refuses a buffer nothing read off the volume,
+    // and this path has no console to be told so on. It checked the length and
+    // the FNV against good.arm and the arm64 magic above.
+    beg_stl_valid = 1
+    beg_stl_fnv = fb_good_fnv_v()
+    beg_stl_len = n
+
+    // THE LATCH IS SPENT BEFORE THE JUMP. Everything after this can hang, and a
+    // latch set on the far side of a hang never gets set at all.
+    store64(kstage_jumper_at(), beg_stamp_id())
+    rec_persist(kstage_jumper_at())
+    kstage_latch_set()
+    // SOURCE 2 FOR SLOT A AND 3 FOR SLOT B, which is what plan 5's settle and
+    // promotion read to tell a fallback boot from a staged one. beg_kexec is
+    // still the ONLY writer of the target record; the source is a parameter.
+    uint64 src = 2
+    if fb_good_slot_v() != 0 { src = 3 }
+    beg_sh_dec("good: entering the known-good image, bytes", n)
+    beg_hlog_put(0x4B474F4F44203E20)                  // "KGOOD > "
+    beg_kexec(1, src, 0)
+    beg_sh_line("good: the fallback jump did not happen -- carrying on.")
+}
+
+// --- promotion -----------------------------------------------------------------
+//
+// An image that was entered from storage, judged itself GOOD, and then kept
+// running for ten minutes becomes the thing this handset falls back to.
+//
+// "THE MAIN LOOP RUNNING THROUGHOUT" IS SATISFIED BY CONSTRUCTION, and that is
+// why this is a poll and not a timer. The spec asks that promotion require the
+// main loop to have been running for the whole ten minutes; implemented as a
+// deadline checked FROM INSIDE that loop, a loop that stops is a promotion that
+// never happens. No liveness counter, nothing to keep in sync, and no way for
+// the check to pass on a kernel whose loop died -- because the check is the
+// loop. The watchdog cannot serve this purpose: its custody ends at the prompt
+// by design, which is where these ten minutes begin.
+//
+// ONLY A JUMPED KERNEL PROMOTES ITSELF. F is the floor -- it is already the
+// image every reset lands in, so promoting it would spend forty seconds to make
+// a spare copy of the thing that is never missing.
+//
+// ONLY FROM THE STAGED SLOT (src 1). A kernel entered from a good slot (2 or 3)
+// IS the known-good image already, and copying it to the other slot produces a
+// duplicate at the price of the whole promotion. An unstaged upload (4) cannot
+// be promoted at all: its bytes exist nowhere but in the RAM of a kernel that
+// will be gone, which is the reason plan 4 refuses unstaged swaps in the first
+// place.
+//
+// UNKNOWN NEVER PROMOTES, and the consequence is worth stating where an
+// operator will read it: a handset that boots with no USB host has an UNKNOWN
+// console check, so it never promotes. Promotion needs one boot with a cable.
+static uint64 FB_PROM_SECS = 600
+static uint64 fb_prom_done = 0
+static uint64 fb_prom_t0   = 0
+fn fb_prom_done_v() -> uint64 { return fb_prom_done }
+
+// The copy buffer. 4096 is ArFS's block size, so every read and write is one
+// whole block and neither side does a read-modify-write. A static rather than
+// the upload buffer on purpose: the upload buffer is also the program arena and
+// holds the image this kernel was entered from, and a promotion that clobbered
+// it would break `kexec` for the rest of the boot as a side effect of tidying
+// up the filesystem.
+static u8[4096] FB_COPY_BUF
+
+static uint64 E_FB_PROM_VERIFY = 357
+
+// Copy `len` bytes from one file to another, block at a time, petting the
+// watchdog and servicing USB as it goes -- the same discipline kstage_write
+// uses, and for the same reason: this is tens of seconds of storage I/O inside
+// a loop that is otherwise the only thing feeding the dog.
+fn fb_copy_file(uint64 src_ino, uint64 dst_ino, uint64 len) -> uint64 {
+    uint64 off = 0
+    while off < len {
+        uint64 chunk = len - off
+        if chunk > 4096 { chunk = 4096 }
+        if fs_read(src_ino, off, FB_COPY_BUF, chunk) != chunk { return 0 }
+        if fs_write(dst_ino, off, FB_COPY_BUF, chunk) != chunk { return 0 }
+        if (off & 0xFFFF) == 0 { begonia_wdt_pet()  mtu3_pump(1) }
+        off = off + chunk
+    }
+    return 1
+}
+
+// Read a file back and hash it, block at a time. The read-back is a genuine
+// re-read and not the FNV accumulated during the copy: hashing what we meant to
+// write proves the arithmetic, not the storage, and storage is the thing being
+// trusted here.
+fn fb_file_fnv(uint64 ino, uint64 len) -> uint64 {
+    uint64 h = 0xcbf29ce484222325
+    uint64 off = 0
+    while off < len {
+        uint64 chunk = len - off
+        if chunk > 4096 { chunk = 4096 }
+        if fs_read(ino, off, FB_COPY_BUF, chunk) != chunk { return 0 }
+        uint64 i = 0
+        while i < chunk {
+            h = h ^ load8(FB_COPY_BUF + i)
+            h = h * 0x100000001b3
+            i = i + 1
+        }
+        if (off & 0xFFFF) == 0 { begonia_wdt_pet()  mtu3_pump(1) }
+        off = off + chunk
+    }
+    return h
+}
+
+fn fb_promote() {
+    // THE FREE SLOT IS THE ONE THE RECORD DOES NOT NAME. With no record at all,
+    // slot a is free because nothing is live.
+    uint64 want = 0
+    if fb_good_read() != 0 {
+        if fb_good_slot_v() == 0 { want = 1 }
+    } else {
+        // ABSENT AND CORRUPT ARE NOT THE SAME THING, and fb_good_read returns 0
+        // for both -- which is how this function came to write slot a blind.
+        //
+        // Absent really does mean nothing is live: no record, no slot anyone is
+        // relying on, and slot a is free by construction. A record that EXISTS
+        // and cannot be parsed means the opposite -- some slot IS live and this
+        // function cannot tell which -- and defaulting to a then overwrites
+        // what may be the only intact image. That breaks the one invariant this
+        // whole file exists to hold: the live slot is never written, so one
+        // complete known-good image always survives.
+        //
+        // WITNESSED 2026-09-24. A `good.arm` deliberately truncated to one byte
+        // (the documented way to stop the chooser jumping out of a freshly
+        // flashed kernel) was still on the volume when a later boot earned its
+        // promotion. Promotion took this branch, overwrote slot a and wrote a
+        // fresh record naming it. Nothing was lost because the copy succeeded,
+        // but a failure halfway would have left no good image at all.
+        //
+        // ERRNO BEFORE THE LOOKUP. fs_lookup SUCCEEDS in exactly the case being
+        // reported, and a successful call clears the code -- the same trap that
+        // made `good` print "error 0" for a corrupt record on 2026-09-23.
+        uint64 gerr = ar_errno()
+        if fs_lookup(FS_ROOT_INODE, fb_goodarm_name()) != 0 {
+            jr_event(JR_ERR, "fallback", gerr,
+                     "promotion refused: good.arm is present but unusable, so neither slot can be proven free")
+            beg_sh_line("promote: refused -- good.arm is present but unusable.")
+            beg_sh_dec("  neither slot can be proven free, error", gerr)
+            return
+        }
+    }
+    uint64 sino = fs_lookup(FS_ROOT_INODE, kstage_name())
+    if sino == 0 { return }
+
+    beg_sh_dec("promote: this image has run for minutes, writing it to slot", want)
+    beg_sh_line("  about forty seconds of storage -- the prompt is quiet until it finishes.")
+
+    fs_unlink(FS_ROOT_INODE, fb_slot_name(want))
+    uint64 dino = fs_create(FS_ROOT_INODE, fb_slot_name(want))
+    if dino == 0 {
+        jr_event(JR_ERR, "fallback", ar_errno(), "promotion could not create the slot file")
+        return
+    }
+    if fb_copy_file(sino, dino, beg_tgt_len_v) == 0 {
+        jr_event(JR_ERR, "fallback", ar_errno(), "promotion could not copy the image into the slot")
+        return
+    }
+    // THE READ-BACK, AND IT IS THE POINT OF THE EXERCISE. Bytes that went to
+    // the device are not bytes that came back from it.
+    uint64 back = fb_file_fnv(dino, beg_tgt_len_v)
+    if back != beg_tgt_fnv_v {
+        ar_set_err(E_FB_PROM_VERIFY)
+        jr_event(JR_ERR, "fallback", E_FB_PROM_VERIFY, "promotion read back different bytes -- the slot is NOT committed")
+        beg_sh_hex("promote: read back", back)
+        beg_sh_hex("  expected", beg_tgt_fnv_v)
+        // THE RECORD IS NOT REWRITTEN, so the previous known-good image stays
+        // live and this half-written slot is simply the one that is not named.
+        return
+    }
+    // THE COMMIT, AND IT IS ONE WRITE. ArFS has no rename, so the arm record
+    // written last is what makes the new slot live. Power loss before this line
+    // leaves the old record over its untouched slot; after it, the new record
+    // over bytes that were just read back and verified.
+    if fb_good_write(want, beg_tgt_fnv_v, beg_tgt_len_v, beg_tgt_stamp_v) == 0 {
+        jr_event(JR_ERR, "fallback", ar_errno(), "promotion verified the slot but could not commit good.arm")
+        return
+    }
+    jr_event(JR_INFO, "fallback", 0, "this image is now the known-good fallback")
+    beg_sh_dec("promote: committed -- slot", want)
+}
+
+// Called from the main loop, once per pass. Everything it needs is cheap except
+// the promotion itself, which happens at most once per boot.
+fn fb_promote_poll(uint64 now) {
+    if fb_prom_done != 0 { return }
+    if beg_jumped() == 0 { return }
+    if beg_tgt_found == 0 { return }
+    if beg_tgt_src_v != 1 { return }
+    // GOOD, AND STILL GOOD. hl_verdict() is re-read every pass rather than
+    // latched at the moment it first said GOOD, so a check that regresses
+    // during the ten minutes resets the clock instead of being outrun by it.
+    if hl_verdict() != HV_GOOD {
+        fb_prom_t0 = 0
+        return
+    }
+    if fb_prom_t0 == 0 { fb_prom_t0 = now  return }
+    if now - fb_prom_t0 < FB_PROM_SECS * BEG_HL_HZ { return }
+    // ONE ATTEMPT PER BOOT, SET BEFORE THE WORK AND NOT AFTER IT. A promotion
+    // that fails half-way must not be retried on the next pass: it would spend
+    // another forty seconds and fail the same way, every pass, for ever.
+    fb_prom_done = 1
+    fb_promote()
+}

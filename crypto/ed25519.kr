@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// ed25519.kr — Ed25519 signatures, RFC 8032.
+//
+// Signing and verification over the twisted Edwards curve birationally equivalent to
+// Curve25519. Built on std/field25519.kr and std/sha512.kr, both of which had to
+// exist first: Ed25519 is DEFINED over SHA-512, and substituting SHA-256 would
+// produce a scheme that verifies against itself and nothing else in the world.
+//
+// VERIFIED BEFORE IT WAS WRITTEN. tools/ed25519_model.py implements this exact design
+// in Python and checks the three things that are hard to check afterwards:
+//
+//   * mod-L reduction against Python's `% L` on 308 cases, including L-1, L, L+1 and
+//     2^512-1;
+//   * the EXTENDED-COORDINATE point formulas against an independent affine
+//     implementation -- the check that would have caught the X25519 ladder bug
+//     directly, because projective coordinates let a wrong formula produce a point
+//     that is perfectly self-consistent;
+//   * that decode REJECTS a y with no square root (92 of 200 random values), so the
+//     curve check is present rather than assumed.
+//
+// Anchored on RFC 8032 s7.1 TEST 1-3 and cross-checked against python-cryptography.
+//
+// SIGNED ARITHMETIC IS USED HERE, in the scalar reduction only. That is possible
+// because KernRift has int8..int64 with SAR/SDIV/SMOD -- verified in the freestanding
+// kernel target specifically, and verified that signedness survives a `load64` into
+// an `i64`, which is how modL reads its limbs. (An earlier commit in this tree
+// claimed the language had no signed types. It was wrong; see the correction in
+// std/field25519.kr's header.)
+//
+// WHAT IS NOT CLAIMED. Scalar multiplication here is double-and-add and is NOT
+// constant time -- it branches on scalar bits. For VERIFICATION that is harmless:
+// every input is public. For SIGNING it is a real side-channel against an attacker
+// who can time the host, and it is called out rather than glossed: the fix is a
+// fixed-window ladder with cswap, which is deferred, not overlooked.
+
+// --- curve constants ------------------------------------------------------------
+//
+// Little-endian encodings, computed rather than transcribed:
+//   d      = -121665/121666 mod p
+//   2d     = 2d mod p, which is what the addition formula actually consumes
+//   sqrt-1 = 2^((p-1)/4), needed when the square-root candidate is off by that factor
+fn ed_d_bytes() -> uint64 {
+    return "\xa3\x78\x59\x13\xca\x4d\xeb\x75\xab\xd8\x41\x41\x4d\x0a\x70\x00\x98\xe8\x79\x77\x79\x40\xc7\x8c\x73\xfe\x6f\x2b\xee\x6c\x03\x52"
+}
+fn ed_d2_bytes() -> uint64 {
+    return "\x59\xf1\xb2\x26\x94\x9b\xd6\xeb\x56\xb1\x83\x82\x9a\x14\xe0\x00\x30\xd1\xf3\xee\xf2\x80\x8e\x19\xe7\xfc\xdf\x56\xdc\xd9\x06\x24"
+}
+fn ed_sqrtm1_bytes() -> uint64 {
+    return "\xb0\xa0\x0e\x4a\x27\x1b\xee\xc4\x78\xe4\x2f\xad\x06\x18\x43\x2f\xa7\xd7\xfb\x3d\x99\x00\x4d\x2b\x0b\xdf\xc1\x4f\x80\x24\x83\x2b"
+}
+// The base point's y is 4/5 mod p; x is recovered from it, so only y is a constant.
+fn ed_by_bytes() -> uint64 {
+    return "\x58\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66"
+}
+
+// --- points ---------------------------------------------------------------------
+//
+// Extended coordinates (X:Y:Z:T) with x = X/Z, y = Y/Z and x*y = T/Z. Four field
+// elements of 80 bytes each, laid out consecutively.
+static uint64 ED_POINT_SIZE = 320
+
+fn ed_X(uint64 p) -> uint64 { return p }
+fn ed_Y(uint64 p) -> uint64 { return p + 80 }
+fn ed_Z(uint64 p) -> uint64 { return p + 160 }
+fn ed_T(uint64 p) -> uint64 { return p + 240 }
+
+// The neutral element (0 : 1 : 1 : 0).
+fn ed_identity(uint64 p) {
+    f25_zero(ed_X(p))
+    f25_one(ed_Y(p))
+    f25_one(ed_Z(p))
+    f25_zero(ed_T(p))
+}
+
+fn ed_copy(uint64 d, uint64 s) {
+    uint64 i = 0
+    while i < 40 { store64(d + (i * 8), load64(s + (i * 8))); i = i + 1 }
+}
+
+// r = p + q, the unified twisted-Edwards addition in extended coordinates.
+//
+// UNIFIED means the same formula handles doubling and the identity, so there is no
+// special case to get wrong and no branch on the point. Every temporary is computed
+// before r is touched, so r may safely alias p or q -- which ed_scalarmult relies on.
+fn ed_add(uint64 r, uint64 p, uint64 q) {
+    u64[10] A
+    u64[10] B
+    u64[10] C
+    u64[10] Dd
+    u64[10] E
+    u64[10] F
+    u64[10] G
+    u64[10] H
+    u64[10] t
+    u64[10] d2
+    uint64 pA = A
+    uint64 pB = B
+    uint64 pC = C
+    uint64 pD = Dd
+    uint64 pE = E
+    uint64 pF = F
+    uint64 pG = G
+    uint64 pH = H
+    uint64 pt = t
+    uint64 pd2 = d2
+
+    f25_frombytes(pd2, ed_d2_bytes())
+
+    f25_sub(pA, ed_Y(p), ed_X(p))
+    f25_sub(pt, ed_Y(q), ed_X(q))
+    f25_mul(pA, pA, pt)                 // A = (Y1-X1)(Y2-X2)
+
+    f25_add(pB, ed_Y(p), ed_X(p))
+    f25_add(pt, ed_Y(q), ed_X(q))
+    f25_mul(pB, pB, pt)                 // B = (Y1+X1)(Y2+X2)
+
+    f25_mul(pC, ed_T(p), ed_T(q))
+    f25_mul(pC, pC, pd2)                // C = T1 * 2d * T2
+
+    f25_mul(pD, ed_Z(p), ed_Z(q))
+    f25_add(pD, pD, pD)                 // D = 2 * Z1 * Z2
+
+    f25_sub(pE, pB, pA)                 // E = B - A
+    f25_sub(pF, pD, pC)                 // F = D - C
+    f25_add(pG, pD, pC)                 // G = D + C
+    f25_add(pH, pB, pA)                 // H = B + A
+
+    f25_mul(ed_X(r), pE, pF)
+    f25_mul(ed_Y(r), pG, pH)
+    f25_mul(ed_Z(r), pF, pG)
+    f25_mul(ed_T(r), pE, pH)
+}
+
+// r = e * p, double-and-add over 256 bits of a little-endian scalar.
+//
+// NOT CONSTANT TIME. See the header: fine for verification, a real side channel for
+// signing, and deferred rather than overlooked.
+fn ed_scalarmult(uint64 r, uint64 p, uint64 e32) {
+    u64[40] acc
+    u64[40] base
+    uint64 pa = acc
+    uint64 pb = base
+    ed_identity(pa)
+    ed_copy(pb, p)
+
+    uint64 i = 256
+    while i > 0 {
+        i = i - 1
+        ed_add(pa, pa, pa)                              // double
+        if ((load8(e32 + (i >> 3)) >> (i & 7)) & 1) != 0 {
+            ed_add(pa, pa, pb)                          // and add
+        }
+    }
+    ed_copy(r, pa)
+}
+
+fn ed_base(uint64 p) {
+    u64[10] y
+    u64[10] x
+    uint64 py = y
+    uint64 px = x
+    f25_frombytes(py, ed_by_bytes())
+    // The base point's x is the EVEN root, per RFC 8032.
+    ed_recover_x(px, py, 0)
+    f25_copy(ed_X(p), px)
+    f25_copy(ed_Y(p), py)
+    f25_one(ed_Z(p))
+    f25_mul(ed_T(p), px, py)
+}
+
+// x from y on the curve, with `sign` choosing the root. Returns 0 if y is not on the
+// curve -- which is a rejection the caller MUST honour.
+//
+//   x^2 = (y^2 - 1) / (d*y^2 + 1)
+//
+// For p = 5 mod 8 the candidate root may be off by a factor of sqrt(-1); that is
+// tried, and if it still does not square back then y simply has no root. Skipping
+// that final check is how a decoder accepts a point that is not on the curve.
+fn ed_recover_x(uint64 xout, uint64 y, uint64 sign) -> uint64 {
+    u64[10] y2
+    u64[10] num
+    u64[10] den
+    u64[10] xx
+    u64[10] x
+    u64[10] chk
+    u64[10] one
+    u64[10] dd
+    uint64 py2 = y2
+    uint64 pnum = num
+    uint64 pden = den
+    uint64 pxx = xx
+    uint64 px = x
+    uint64 pchk = chk
+    uint64 pone = one
+    uint64 pdd = dd
+
+    f25_one(pone)
+    f25_frombytes(pdd, ed_d_bytes())
+    f25_sq(py2, y)
+    f25_sub(pnum, py2, pone)            // y^2 - 1
+    f25_mul(pden, pdd, py2)
+    f25_add(pden, pden, pone)           // d*y^2 + 1
+    f25_inv(pden, pden)
+    f25_mul(pxx, pnum, pden)            // xx = (y^2-1)/(d*y^2+1)
+
+    f25_pow_p3_8(px, pxx)
+    f25_sq(pchk, px)
+    if f25_eq(pchk, pxx) == 0 {
+        u64[10] i
+        uint64 pi = i
+        f25_frombytes(pi, ed_sqrtm1_bytes())
+        f25_mul(px, px, pi)
+        f25_sq(pchk, px)
+        if f25_eq(pchk, pxx) == 0 { return 0 }      // y is not on the curve
+    }
+
+    // A zero root with a sign bit demanding odd is the one remaining inconsistency
+    // RFC 8032 s5.1.3 calls out explicitly.
+    if f25_is_zero(px) != 0 {
+        if sign != 0 { return 0 }
+    }
+
+    if f25_is_odd(px) != sign { f25_neg(px, px) }
+    f25_copy(xout, px)
+    return 1
+}
+
+// 32-byte compressed encoding: y, with the low bit of x in bit 255.
+fn ed_encode(uint64 out32, uint64 p) {
+    u64[10] zi
+    u64[10] x
+    u64[10] y
+    uint64 pzi = zi
+    uint64 px = x
+    uint64 py = y
+    f25_inv(pzi, ed_Z(p))
+    f25_mul(px, ed_X(p), pzi)
+    f25_mul(py, ed_Y(p), pzi)
+    f25_tobytes(out32, py)
+    store8(out32 + 31, load8(out32 + 31) | (f25_is_odd(px) << 7))
+}
+
+// Decode a compressed point. Returns 0 on any rejection.
+//
+// THREE WAYS TO REJECT, and all three matter:
+//   * y not canonical (y >= p). Accepting it would let one point have two encodings,
+//     which breaks the "signatures are unique" property callers assume.
+//   * y with no square root -- not a curve point at all.
+//   * x == 0 with the sign bit set, per RFC 8032 s5.1.3.
+fn ed_decode(uint64 p, uint64 in32) -> uint64 {
+    u8[32] tmp
+    uint64 pt = tmp
+    uint64 i = 0
+    while i < 32 { store8(pt + i, load8(in32 + i)); i = i + 1 }
+    uint64 sign = (load8(pt + 31) >> 7) & 1
+    store8(pt + 31, load8(pt + 31) & 0x7F)
+
+    u64[10] y
+    uint64 py = y
+    f25_frombytes(py, pt)
+
+    // Canonicality: re-encode and compare. If the input was >= p its canonical form
+    // differs, and that is a non-canonical encoding.
+    u8[32] re
+    uint64 pre = re
+    f25_tobytes(pre, py)
+    uint64 diff = 0
+    i = 0
+    while i < 32 { diff = diff | (load8(pre + i) ^ load8(pt + i)); i = i + 1 }
+    if diff != 0 { return 0 }
+
+    u64[10] x
+    uint64 px = x
+    if ed_recover_x(px, py, sign) == 0 { return 0 }
+
+    f25_copy(ed_X(p), px)
+    f25_copy(ed_Y(p), py)
+    f25_one(ed_Z(p))
+    f25_mul(ed_T(p), px, py)
+    return 1
+}
+
+// Projective equality: X1*Z2 == X2*Z1 and Y1*Z2 == Y2*Z1. Comparing coordinates
+// directly would call equal points unequal, since (X:Y:Z) and (2X:2Y:2Z) are the
+// same point -- and verification compares two points that are computed by completely
+// different routes, so they will not share a Z.
+fn ed_equal(uint64 p, uint64 q) -> uint64 {
+    u64[10] a
+    u64[10] b
+    uint64 pa = a
+    uint64 pb = b
+    f25_mul(pa, ed_X(p), ed_Z(q))
+    f25_mul(pb, ed_X(q), ed_Z(p))
+    if f25_eq(pa, pb) == 0 { return 0 }
+    f25_mul(pa, ed_Y(p), ed_Z(q))
+    f25_mul(pb, ed_Y(q), ed_Z(p))
+    return f25_eq(pa, pb)
+}
+
+// --- scalar arithmetic mod L ----------------------------------------------------
+//
+// L = 2^252 + 27742317777372353535851937790883648493, the order of the base point's
+// subgroup. Unlike p it is not Mersenne-like, so there is no cheap fold; this is
+// TweetNaCl's modL, working in base-256 limbs.
+//
+// THE SIGNED ARITHMETIC IS THE ALGORITHM, not a convenience. `x[j] += carry -
+// 16*x[i]*L[..]` goes negative on essentially every iteration, and `(x[j]+128) >> 8`
+// must be an ARITHMETIC shift for the carry to be right. With a logical shift a
+// negative limb yields an enormous positive carry and the result is wrong for some
+// inputs and right for others -- the worst possible failure shape. Verified that
+// `i64` shifts are arithmetic in the freestanding kernel, and that signedness
+// survives `load64` into an `i64`, which is how the limbs are read here.
+//
+// Checked in tools/ed25519_model.py against Python's `% L` on 308 values including
+// L-1, L, L+1 and 2^512-1.
+fn ed_l_limb(uint64 i) -> uint64 {
+    if i == 0  { return 0xED }
+    if i == 1  { return 0xD3 }
+    if i == 2  { return 0xF5 }
+    if i == 3  { return 0x5C }
+    if i == 4  { return 0x1A }
+    if i == 5  { return 0x63 }
+    if i == 6  { return 0x12 }
+    if i == 7  { return 0x58 }
+    if i == 8  { return 0xD6 }
+    if i == 9  { return 0x9C }
+    if i == 10 { return 0xF7 }
+    if i == 11 { return 0xA2 }
+    if i == 12 { return 0xDE }
+    if i == 13 { return 0xF9 }
+    if i == 14 { return 0xDE }
+    if i == 15 { return 0x14 }
+    if i == 31 { return 0x10 }
+    return 0
+}
+
+// Reduce 64 signed base-256 limbs at `x` into 32 canonical bytes at `out32`.
+// `x` is modified.
+fn ed_modl(uint64 x, uint64 out32) {
+    uint64 i = 63
+    while i >= 32 {
+        i64 carry = 0
+        uint64 j = i - 32
+        uint64 lim = i - 12
+        while j < lim {
+            i64 xj = load64(x + (j * 8))
+            i64 xi = load64(x + (i * 8))
+            i64 lv = ed_l_limb(j - (i - 32))
+            xj = xj + carry - (16 * xi * lv)
+            carry = (xj + 128) >> 8              // arithmetic: xj is often negative
+            xj = xj - (carry * 256)
+            store64(x + (j * 8), xj)
+            j = j + 1
+        }
+        i64 xt = load64(x + (j * 8))
+        store64(x + (j * 8), xt + carry)
+        store64(x + (i * 8), 0)
+        i = i - 1
+    }
+
+    i64 carry2 = 0
+    uint64 j2 = 0
+    while j2 < 32 {
+        i64 xj = load64(x + (j2 * 8))
+        i64 x31 = load64(x + 248)                // limb 31
+        i64 lv = ed_l_limb(j2)
+        xj = xj + carry2 - ((x31 >> 4) * lv)
+        carry2 = xj >> 8
+        store64(x + (j2 * 8), xj & 255)
+        j2 = j2 + 1
+    }
+    j2 = 0
+    while j2 < 32 {
+        i64 xj = load64(x + (j2 * 8))
+        i64 lv = ed_l_limb(j2)
+        store64(x + (j2 * 8), xj - (carry2 * lv))
+        j2 = j2 + 1
+    }
+    j2 = 0
+    while j2 < 32 {
+        i64 xj = load64(x + (j2 * 8))
+        i64 xn = load64(x + ((j2 + 1) * 8))
+        store64(x + ((j2 + 1) * 8), xn + (xj >> 8))
+        store8(out32 + j2, xj & 255)
+        j2 = j2 + 1
+    }
+}
+
+// out32 = in64 mod L, from a 64-byte little-endian value (i.e. a SHA-512 digest).
+fn ed_sc_reduce(uint64 out32, uint64 in64) {
+    i64[64] x
+    uint64 px = x
+    uint64 i = 0
+    while i < 64 { store64(px + (i * 8), load8(in64 + i)); i = i + 1 }
+    ed_modl(px, out32)
+}
+
+// out32 = (a*b + c) mod L, all 32-byte little-endian.
+//
+// The schoolbook product cannot overflow: byte limbs give products under 2^16 and at
+// most 32 of them accumulate per position, so every intermediate stays under 2^21.
+fn ed_sc_muladd(uint64 out32, uint64 a32, uint64 b32, uint64 c32) {
+    i64[64] x
+    uint64 px = x
+    uint64 i = 0
+    while i < 64 { store64(px + (i * 8), 0); i = i + 1 }
+    i = 0
+    while i < 32 {
+        uint64 ai = load8(a32 + i)
+        uint64 j = 0
+        while j < 32 {
+            uint64 k = (i + j) * 8
+            store64(px + k, load64(px + k) + (ai * load8(b32 + j)))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < 32 {
+        store64(px + (i * 8), load64(px + (i * 8)) + load8(c32 + i))
+        i = i + 1
+    }
+    ed_modl(px, out32)
+}
+
+// Is s < L? Compares from the top byte down.
+//
+// THE MALLEABILITY CHECK. RFC 8032 s5.1.7 requires rejecting a signature whose S is
+// not canonical: without it, given one valid signature an attacker produces another
+// that also verifies, by adding L to S. Anything that treats a signature as a unique
+// identifier then breaks.
+fn ed_sc_lt_l(uint64 s32) -> uint64 {
+    uint64 i = 32
+    while i > 0 {
+        i = i - 1
+        uint64 sv = load8(s32 + i)
+        uint64 lv = ed_l_limb(i)
+        if sv < lv { return 1 }
+        if sv > lv { return 0 }
+    }
+    return 0                                     // exactly L is not < L
+}
+
+// --- the scheme -----------------------------------------------------------------
+
+// Expand a 32-byte seed: the clamped scalar and the 32-byte nonce prefix.
+//
+// THE CLAMP IS THE SAME AS X25519's and matters for the same reasons: clearing the
+// low three bits removes the small-subgroup component, and forcing bit 254 fixes the
+// scalar's length.
+fn ed_secret_expand(uint64 sk32, uint64 a32, uint64 prefix32) {
+    u8[64] h
+    uint64 ph = h
+    sha512_hash(sk32, 32, ph)
+    uint64 i = 0
+    while i < 32 { store8(a32 + i, load8(ph + i)); i = i + 1 }
+    store8(a32, load8(a32) & 248)
+    store8(a32 + 31, load8(a32 + 31) & 127)
+    store8(a32 + 31, load8(a32 + 31) | 64)
+    i = 0
+    while i < 32 { store8(prefix32 + i, load8(ph + 32 + i)); i = i + 1 }
+}
+
+fn ed_publickey(uint64 pk32, uint64 sk32) {
+    u8[32] a
+    u8[32] prefix
+    u64[40] A
+    uint64 pa = a
+    uint64 pp = prefix
+    uint64 pA = A
+    ed_secret_expand(sk32, pa, pp)
+    u64[40] B
+    uint64 pB = B
+    ed_base(pB)
+    ed_scalarmult(pA, pB, pa)
+    ed_encode(pk32, pA)
+}
+
+// sig64 = R || S over msg.
+//
+// r = SHA512(prefix || M) mod L, and THE PREFIX IS WHAT MAKES THIS DETERMINISTIC AND
+// SAFE. Ed25519 has no random nonce; r comes from the second half of the seed hash,
+// so signing the same message twice gives the same signature and no entropy failure
+// can leak the key. Using an actual random r, or reusing one across two messages, is
+// how ECDSA implementations lose private keys.
+fn ed_sign(uint64 sig64, uint64 sk32, uint64 msg, uint64 mlen) {
+    u8[32] a
+    u8[32] prefix
+    u8[32] pk
+    u8[64] hbuf
+    u8[32] r
+    u8[32] k
+    u64[40] B
+    u64[40] Pt
+    uint64 pa = a
+    uint64 pp = prefix
+    uint64 ppk = pk
+    uint64 ph = hbuf
+    uint64 pr = r
+    uint64 pk2 = k
+    uint64 pB = B
+    uint64 pPt = Pt
+
+    ed_secret_expand(sk32, pa, pp)
+    ed_base(pB)
+    ed_scalarmult(pPt, pB, pa)
+    ed_encode(ppk, pPt)
+
+    // r = SHA512(prefix || M) mod L, hashed incrementally so the message is never
+    // copied into a buffer of its own.
+    u8[216] ctx
+    uint64 pc = ctx
+    sha512_init(pc)
+    sha512_update(pc, pp, 32)
+    sha512_update(pc, msg, mlen)
+    sha512_final(pc, ph)
+    ed_sc_reduce(pr, ph)
+
+    // R = r * B
+    ed_scalarmult(pPt, pB, pr)
+    ed_encode(sig64, pPt)
+
+    // k = SHA512(R || A || M) mod L
+    sha512_init(pc)
+    sha512_update(pc, sig64, 32)
+    sha512_update(pc, ppk, 32)
+    sha512_update(pc, msg, mlen)
+    sha512_final(pc, ph)
+    ed_sc_reduce(pk2, ph)
+
+    // S = (k*a + r) mod L
+    ed_sc_muladd(sig64 + 32, pk2, pa, pr)
+}
+
+// 1 if sig64 is a valid signature on msg under pk32, else 0.
+//
+// Checks S*B == R + k*A. Every rejection below is required by RFC 8032 s5.1.7, and
+// each is a separate row in the gate because a verifier that always returns 1 passes
+// any test that only feeds it valid signatures.
+fn ed_verify(uint64 pk32, uint64 msg, uint64 mlen, uint64 sig64) -> uint64 {
+    if ed_sc_lt_l(sig64 + 32) == 0 { return 0 }          // S must be canonical
+
+    u64[40] A
+    u64[40] R
+    uint64 pA = A
+    uint64 pR = R
+    if ed_decode(pA, pk32) == 0 { return 0 }             // A must be a curve point
+    if ed_decode(pR, sig64) == 0 { return 0 }            // so must R
+
+    u8[64] hbuf
+    u8[32] k
+    uint64 ph = hbuf
+    uint64 pk2 = k
+    u8[216] ctx
+    uint64 pc = ctx
+    sha512_init(pc)
+    sha512_update(pc, sig64, 32)
+    sha512_update(pc, pk32, 32)
+    sha512_update(pc, msg, mlen)
+    sha512_final(pc, ph)
+    ed_sc_reduce(pk2, ph)
+
+    u64[40] lhs
+    u64[40] rhs
+    u64[40] B
+    uint64 plhs = lhs
+    uint64 prhs = rhs
+    uint64 pB = B
+    ed_base(pB)
+    ed_scalarmult(plhs, pB, sig64 + 32)                  // S * B
+    ed_scalarmult(prhs, pA, pk2)                         // k * A
+    ed_add(prhs, prhs, pR)                               // R + k*A
+    return ed_equal(plhs, prhs)
+}

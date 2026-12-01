@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arm64_svcprog.kr — a program in an ARX container, running on arm64, calling
+// back into ApexRift for console output, file I/O and allocation.
+//
+// THIS IS THE THING THE arxsvc SPLIT WAS FOR. tests/fixtures/arm64_svc_witness.kr
+// proves the launcher enters and leaves a program correctly; it does not prove a
+// program can DO anything. This loads a real container off a real ArFS volume,
+// hands it the services table, and checks that the file it wrote through those
+// services matches the one the kernel put there.
+//
+// THE CONTAINER IS arm64 CODE AND THE ABI IS THE TABLE, not int 0x80 -- and
+// that is now a deliberate choice rather than the only one. This comment used to
+// explain it by saying arm64 had no EL0 to be on the wrong side of the table and
+// no SVC dispatcher. Both exist, and every shipped arm64 program traps. The
+// table-ABI program is launched HERE, explicitly, through svc_run_program rather
+// than arx_run_payload, because that ring-0 launcher is still a live code path
+// and the only thing that exercises it. The EL0 half of this same file covers
+// the other one.
+
+import "../arch/arm64/arm64_heap.kr"
+import "../std/uart_pl011.kr"
+import "../std/cstr.kr"
+import "../core/heap_core.kr"
+import "../core/arena.kr"
+import "../core/blockdev.kr"
+import "../core/blockdev_noufs.kr"
+import "../core/blockdev_ram.kr"
+import "../core/blockdev_novirtio.kr"
+import "../core/errno.kr"
+import "../core/arfs.kr"
+import "../core/fsjournal.kr"
+import "../core/arx.kr"
+import "../core/arxsvc.kr"
+import "../arch/arm64/arxsvc_a64.kr"
+import "../arch/arm64/a64_vectors.kr"
+import "../arch/arm64/a64_svc.kr"
+import "fixtures/arx_svc_a64_fixture.kr"
+import "fixtures/arx_svc_el0_fixture.kr"
+
+// The kernel-side allocator. Bump, and dealloc is a no-op: this harness runs
+// once and exits, so nothing here needs reclamation. It is NOT evidence about
+// ar_heap's behaviour, and the ARENA below is a separate region for the same
+// reason the real kernel keeps them apart.
+@builtin_override
+fn alloc(uint64 n) -> uint64 {
+    uint64 want = (n + 15) & 0xFFFFFFFFFFFFFFF0
+    if want > A64_HEAP_LEN - a64_bump {
+        uint64 m = "svcprog: heap exhausted\n"
+        write(1, m, str_len(m))
+        while 1 { }
+    }
+    uint64 p = A64_HEAP_BASE + a64_bump
+    a64_bump = a64_bump + want
+    return p
+}
+@builtin_override
+fn dealloc(uint64 _p) { }
+
+// --- the arena ---------------------------------------------------------------
+//
+// core/arena.kr, the same allocator the kernel and tests/arm64_krc.kr use. This
+// harness used to carry its own bump with a no-op free, which was a second
+// implementation of the one thing every program here depends on -- and the
+// second implementation is what made a self-compile impossible on the other
+// harness. One allocator, or the two drift.
+//
+// arena_heap_init reserves the first AR_STACK_BYTES as the program's stack,
+// which is also what svc_stack_top() assumes, so the reservation that used to
+// be a hand-placed bump offset is now the allocator's own invariant.
+//
+// ar_mm_set_nx IS A STUB. core/arena.kr calls it to mark that stack
+// no-execute; that needs page tables and this runs with the MMU off. See the
+// ar_mm_protect note below for why the same caveat applies.
+static uint64 A64_ARENA_BASE = 0x46000000
+static uint64 A64_ARENA_LEN  = 16777216
+fn ar_mm_set_nx(uint64 _base, uint64 _len) -> uint64 { return 1 }
+
+// W^X, WHICH THIS HARNESS CANNOT APPLY AND MUST NOT PRETEND TO.
+//
+// core/arx.kr refuses a container it cannot protect, so the loader needs this
+// to return 1 to proceed. The real implementation is kernel.kr's and needs page
+// tables; this runs with the MMU off, so there is nothing to protect.
+//
+// RETURNING 1 IS A CLAIM THIS FILE CANNOT BACK -- it means "protection applied"
+// when nothing was. Acceptable only because what is under test here is the
+// SERVICE PATH, and W^X is covered on the x86_64 gate, which has an MMU. The
+// same caveat tests/fixtures/arm64_witness.kr states, for the same stub: do not
+// reuse it in a witness that means to test the loader's refusals.
+fn ar_mm_sync_icache(uint64 base, uint64 len) { a64_vec_sync_icache(base, len) }
+fn ar_mm_protect(uint64 _base, uint64 _len, uint64 _w, uint64 _x) -> uint64 { return 1 }
+
+// The loader asks the embedder which architecture it is running on, so it can
+// refuse a container built for another one. 2 is arm64.
+fn arx_host_arch() -> uint64 { return 2 }
+
+// tick_count (value 0) comes from arch/arm64/arm64_heap.kr; declared once there.
+
+// The crash record. core/record.kr is brought up by the ENTRY, not by the
+// service layer, and this harness has no persistent region to put a ring in --
+// so events are counted rather than stored. Counting is not nothing: the guard
+// paths in svc_ptr_ok and svc_path_ok record on refusal only, so a non-zero
+// count here would mean a service rejected one of the program's pointers, which
+// is a result worth seeing even without the ring behind it.
+static uint64 rec_events = 0
+fn rec_event(uint64 _kind, uint64 _code, uint64 _arg) {
+    rec_events = rec_events + 1
+}
+
+// EMBEDDER-SUPPLIED, like arena_alloc and arx_host_arch. core/arxsvc.kr reads
+// fs_ready before every file service -- "is there a volume at all" -- and the
+// real one is a kernel.kr static. Anything embedding the service layer has to
+// declare it and keep it honest; this harness sets it once mkfs succeeds.
+static uint64 fs_ready = 0
+
+static u8[32] NB
+fn a64_dec(uint64 v) { uint64 n = fmt_uint(NB, v)  write(1, NB, n) }
+// a64_vectors.kr's reporter needs these three by name.
+static u8[32] HB
+fn put_hex(uint64 v) { cstr_u64_hex0x(HB, 32, v, 8)  puts(HB) }
+@builtin_override
+fn print(uint64 v) -> uint64 { a64_dec(v)  return 0 }
+// A fault at EL0 or EL1 during this witness is fatal: the program died, and
+// continuing would report a missing output file as an ordinary failed check.
+fn a64_fault_after_report() {
+    putsn("SVCPROG DONE")
+    while 1 { }
+}
+static u8[8] ONEC
+fn putc(uint64 c) { store8(ONEC, c)  write(1, ONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { uint64 c = "\n"  write(1, c, 1) }
+fn putsn(uint64 s) { puts(s)  nl() }
+
+static uint64 fails = 0
+fn row(uint64 name, uint64 ok) {
+    if ok != 0 { puts("PASS ") } else { puts("FAIL ")  fails = fails + 1 }
+    putsn(name)
+}
+
+fn main() -> uint64 {
+    pl011_init()
+    putsn("=== ARX services on arm64 ===")
+
+    ar_arena_base = A64_ARENA_BASE
+    ar_arena_len  = A64_ARENA_LEN
+    arena_heap_init()
+    row("arena-ready", arena_largest_free() != 0)
+
+    uint64 bd = bd_init()
+    row("blockdev", bd != 0)
+    if bd == 0 { putsn("SVCPROG DONE")  while 1 { }  return 0 }
+
+    fs_bufs_init()
+    uint64 mk = fs_mkfs()
+    row("mkfs", mk != 0)
+    if mk != 0 { fs_ready = 1 }
+
+    // The input the program will read back out through the services.
+    uint64 SVCIN = "the quick brown fox jumps over the lazy dog 0123456789"
+    uint64 svlen = cstr_len(SVCIN)
+    uint64 svin = fs_create(1, "/svc_in.txt")
+    row("input-create", svin != 0)
+    row("input-write", fs_write(svin, 0, SVCIN, svlen) == svlen)
+
+    // The container, written to the volume as a file and loaded back from it --
+    // not handed over as a pointer. The loader's job includes reading it.
+    uint64 svbuf = alloc(ARX_SVC_A64_LEN)
+    arx_svc_a64_build(svbuf)
+    uint64 svfile = fs_create(1, "/svc.arx")
+    row("arx-create", svfile != 0)
+    row("arx-write", fs_write(svfile, 0, svbuf, ARX_SVC_A64_LEN) == ARX_SVC_A64_LEN)
+
+    svc_init()
+    // WITHOUT THIS svc_stack_base IS 0 and svc_stack_top() returns 0x1FFFC0 --
+    // an address below RAM base on this machine. The launcher sets SP to it and
+    // the program runs on memory that does not exist.
+    svc_stack_init()
+    row("svc-table", svc_table_ptr() != 0)
+    row("svc-stack-in-arena", ar_arena_contains(svc_stack_top(), 8) != 0)
+    puts("  program stack top ")  a64_dec(svc_stack_top())  nl()
+
+    uint64 entry = arx_load(1, "/svc.arx")
+    row("arx-load", entry != 0)
+    if entry == 0 {
+        puts("  load error ")  a64_dec(ar_errno())  nl()
+        putsn("SVCPROG DONE")
+        while 1 { }
+        return 0
+    }
+    // Without this flag the launcher makes the wrong call shape and the program
+    // reads whatever was in x0 as its table pointer.
+    row("wants-services-flag", (arx_last_flags() & ARX_FLAG_SERVICES) != 0)
+
+    // DIRECT FIRST, THEN THROUGH THE LAUNCHER. Two mechanisms, and when the
+    // result differs the difference names which one is broken. call_ptr is what
+    // tests/fixtures/arm64_witness.kr already uses to run an arm64 container, so
+    // it is the known-good half of the comparison.
+    puts("  entry at ")  a64_dec(entry)  nl()
+    uint64 direct = call_ptr(entry, svc_table_ptr())
+    row("direct-call-result", direct == ARX_SVC_A64_EXPECT)
+    puts("  direct returned ")  a64_dec(direct)  nl()
+
+    // svc_run_program, NOT arx_run_payload. The launcher now erets to EL0 on
+    // this architecture, and a table-ABI program at EL0 faults on its first
+    // slot read -- correctly, which is the whole point of the isolation. The
+    // ring-0 launcher is still shipped code and this is the only thing that
+    // exercises it, so it is called by name rather than reached by policy.
+    uint64 rc = svc_run_program(entry, svc_table_ptr())
+    // A wrong value NAMES the broken service rather than just failing: 48879-81
+    // are the table checks in _start, 3841-3849 each identify one failed call.
+    row("program-result", rc == ARX_SVC_A64_EXPECT)
+    puts("  returned ")  a64_dec(rc)  nl()
+
+    // THE REAL ASSERTION. The program wrote this file entirely through the
+    // services table; the kernel never touched it. Comparing it against the
+    // input is what says file_open, file_read, file_write, file_close and the
+    // allocator all worked -- a return value alone would pass on a program that
+    // computed the right number and did nothing.
+    uint64 svout = fs_resolve(1, "/svc_out.txt")
+    row("output-exists", svout != 0)
+    if svout != 0 {
+        u8[128] ob
+        uint64 got = fs_read(svout, 0, ob, 128)
+        row("output-length", got == svlen)
+        uint64 same = 1
+        uint64 i = 0
+        while i < svlen {
+            if load8(ob + i) != load8(SVCIN + i) { same = 0 }
+            i = i + 1
+        }
+        row("output-matches-input", same)
+    }
+
+    arx_release()
+    svc_handles_reset()
+
+    // ---------------------------------------------------------------------
+    // AND NOW THE SAME PROGRAM AT EL0, through the trap gate.
+    //
+    // A SECOND CONTAINER, NOT THE SAME ONE: tools/svc_prog_el0.kr reaches the
+    // kernel with `svc #0` where tools/svc_prog_a64.kr call_ptr's the table.
+    // Running the table version at EL0 would prove nothing about the gate --
+    // with the MMU off it could still read the table and would never trap.
+    putsn("")
+    putsn("--- the same program at EL0, through svc #0 ---")
+    row("vectors", a64_vectors_init() != 0)
+    row("svc-gate-installed", a64_svc_install() != 0)
+
+    uint64 e0buf = alloc(ARX_SVC_EL0_LEN)
+    arx_svc_el0_build(e0buf)
+    uint64 e0file = fs_create(1, "/el0.arx")
+    row("el0-arx-write", fs_write(e0file, 0, e0buf, ARX_SVC_EL0_LEN) == ARX_SVC_EL0_LEN)
+    // The ring-0 run above left its output behind; remove it so the row below
+    // cannot pass on the PREVIOUS program's file.
+    fs_unlink(1, "/svc_out.txt")
+    row("previous-output-removed", fs_resolve(1, "/svc_out.txt") == 0)
+
+    uint64 e0entry = arx_load(1, "/el0.arx")
+    row("el0-load", e0entry != 0)
+    if e0entry != 0 {
+        uint64 e0rc = a64_el0_run(e0entry, svc_stack_top(), svc_table_ptr())
+        row("el0-program-result", e0rc == ARX_SVC_EL0_EXPECT)
+        // THE SYSCALLS ACTUALLY HAPPENED. Without this the rows above pass on a
+        // program that never left EL1 -- a64_el0_run could have quietly fallen
+        // back to a direct call and every result would be identical. The count
+        // is the gate's own, incremented in a64_svc_dispatch, and svc_prog does
+        // 8 fixed calls plus 400 in its alloc/free loop.
+        puts("  svc calls taken ")  a64_dec(a64_svc_calls_v())  nl()
+        row("el0-syscalls-were-taken", a64_svc_calls_v() > 400)
+        puts("  el0 returned ")  a64_dec(e0rc)  nl()
+        uint64 e0out = fs_resolve(1, "/svc_out.txt")
+        row("el0-output-exists", e0out != 0)
+        if e0out != 0 {
+            u8[128] ob2
+            uint64 g2 = fs_read(e0out, 0, ob2, 128)
+            uint64 same2 = 1
+            if g2 != svlen { same2 = 0 }
+            uint64 k2 = 0
+            while k2 < svlen {
+                if load8(ob2 + k2) != load8(SVCIN + k2) { same2 = 0 }
+                k2 = k2 + 1
+            }
+            row("el0-output-matches-input", same2)
+        }
+        arx_release()
+        svc_handles_reset()
+    }
+
+    // A refusal recorded by svc_ptr_ok or svc_path_ok means a service rejected
+    // one of the program's pointers. The run can still return the right value
+    // with one of these set, so it is reported rather than folded into `fails`.
+    puts("service refusals recorded: ")  a64_dec(rec_events)  nl()
+    row("no-pointer-refusals", rec_events == 0)
+    puts("fails: ")  a64_dec(fails)  nl()
+    if fails == 0 { putsn("SVCPROG OK") }
+    putsn("SVCPROG DONE")
+    while 1 { }
+    return 0
+}
+
+// core/arx.kr asks the embedder for kernel memory when it is loading a MODULE.
+// This harness never loads one -- it has no kernel heap to put one in -- so the
+// refusal is the honest answer rather than a bump allocator that would make a
+// module look loadable here and not on a real machine.
+fn arx_mod_alloc(uint64 _n) -> uint64 { return 0 }
+fn arx_mod_free(uint64 _p) { }

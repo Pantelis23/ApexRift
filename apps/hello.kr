@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// apps/hello.kr -- the sample UI app and the toolkit's end-to-end witness (SPEC 7.4).
+//
+// IT HAS NO IMPORTS and no `main`. tools/build-app.sh concatenates it FIRST, ahead of
+// std/ui.kr, the font and widget files and std/ui_trap_<arch>.kr, which supplies the entry
+// (`_start` calls app_main()). tools/ui_check.kr imports this very file on the fake trap, so
+// the pixels and the console lines the gate pins are the ones the real app produces.
+//
+// Console lines (write(1, ...), which the trap routes to service 1):
+//   hello: clock HH:MM UTC+hh:mm unix=<n>     once, the first time the clock label is set;
+//                                             n is the raw seconds `clock` returned, never
+//                                             shifted by the zone
+//   hello: echo <hex bytes> <text>            Echo pressed, or Enter in the field: the field's
+//                                             bytes in lowercase hex, space-separated, then the
+//                                             text itself. At most 160 bytes are echoed; the
+//                                             label always shows all of them
+//   hello: rect <name> x y w h                with the argument `--rects` (the kernel hands an app
+//                                             only the text after its path: `run hello.arx
+//                                             --rects`), once after the first layout, for title tap field echo echoed
+//                                             clock list (the gate clicks by these)
+//   hello: present refused <code>             ui_flush was refused; the exit code is 5
+// Exit codes: 0 on EV_QUIT; 3 no display (surface_info refused); 4 an allocation
+// refused (the surface buffer, a toolkit block or a widget); 5 present refused.
+//
+// Non-ASCII text is written as \xHH escapes with the readable text in a comment beside it:
+// raw UTF-8 in a string literal is undocumented (docs/KERNRIFT_GAPS.md).
+
+// widgets
+static uint64 HELLO_CTX = 0
+static uint64 HELLO_TITLE = 0
+static uint64 HELLO_TAP = 0
+static uint64 HELLO_FIELD = 0
+static uint64 HELLO_ECHO = 0
+static uint64 HELLO_ECHOED = 0
+static uint64 HELLO_CLOCK = 0
+static uint64 HELLO_LIST = 0
+
+// state
+static uint64 HELLO_N = 0
+static uint64 HELLO_CLOCK_SEEN = 0
+static uint64 HELLO_CLOCK_LEN = 0
+static u8[48] HELLO_CLOCK_BUF
+static u8[48] HELLO_TAP_BUF
+static u8[32] HELLO_CLK
+static u8[1024] HELLO_LINE
+static uint64 HELLO_LL = 0
+
+// ---- the console line ----------------------------------------------------------------------
+
+fn hello_s(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 {
+        if HELLO_LL < 1000 {
+            store8(HELLO_LINE + HELLO_LL, load8(s + i))
+            HELLO_LL = HELLO_LL + 1
+        }
+        i = i + 1
+    }
+}
+
+fn hello_d(uint64 v) {
+    u8[24] tmp
+    uint64 n = 0
+    uint64 t = v
+    if t == 0 {
+        store8(tmp, 48)
+        n = 1
+    }
+    while t != 0 {
+        store8(tmp + n, 48 + (t % 10))
+        t = t / 10
+        n = n + 1
+    }
+    uint64 i = 0
+    while i < n {
+        if HELLO_LL < 1000 {
+            store8(HELLO_LINE + HELLO_LL, load8(tmp + (n - 1 - i)))
+            HELLO_LL = HELLO_LL + 1
+        }
+        i = i + 1
+    }
+}
+
+// two lowercase hex digits
+fn hello_x2(uint64 b) {
+    uint64 HEX = "0123456789abcdef"
+    if HELLO_LL < 1000 {
+        store8(HELLO_LINE + HELLO_LL, load8(HEX + ((b >> 4) & 15)))
+        store8(HELLO_LINE + HELLO_LL + 1, load8(HEX + (b & 15)))
+        HELLO_LL = HELLO_LL + 2
+    }
+}
+
+fn hello_begin() { HELLO_LL = 0 }
+
+fn hello_end() {
+    store8(HELLO_LINE + HELLO_LL, 10)
+    write(1, HELLO_LINE, HELLO_LL + 1)
+    HELLO_LL = 0
+}
+
+fn hello_streq(uint64 a, uint64 b) -> uint64 {
+    uint64 i = 0
+    while load8(a + i) == load8(b + i) {
+        if load8(a + i) == 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// ---- the clock label (D17) -----------------------------------------------------------------
+
+// Write `HH:MM UTC+hh:mm` (or `--:-- UTC+hh:mm` when flags bit 0, "wall time valid", is clear)
+// into out, NUL-terminated; returns the length (15). `tz` is seconds east of UTC in two's
+// complement, so -3600 arrives as 0xFFFF...F1F0.
+fn hello_clock_text(uint64 unix, uint64 tz, uint64 flags, uint64 out) -> uint64 {
+    uint64 neg = tz >> 63
+    uint64 mag = tz
+    if neg != 0 { mag = 0 - tz }
+    uint64 sod = unix % 86400
+    uint64 m = mag % 86400
+    uint64 local = 0
+    if neg != 0 {
+        local = (sod + 86400 - m) % 86400
+    } else {
+        local = (sod + m) % 86400
+    }
+    uint64 hh = local / 3600
+    uint64 mm = (local % 3600) / 60
+    uint64 n = 0
+    if (flags & 1) != 0 {
+        store8(out, 48 + hh / 10)
+        store8(out + 1, 48 + hh % 10)
+        store8(out + 2, 58)
+        store8(out + 3, 48 + mm / 10)
+        store8(out + 4, 48 + mm % 10)
+    } else {
+        store8(out, 45)
+        store8(out + 1, 45)
+        store8(out + 2, 58)
+        store8(out + 3, 45)
+        store8(out + 4, 45)
+    }
+    store8(out + 5, 32)
+    store8(out + 6, 85)
+    store8(out + 7, 84)
+    store8(out + 8, 67)
+    if neg != 0 { store8(out + 9, 45) } else { store8(out + 9, 43) }
+    uint64 oh = (mag / 3600) % 100
+    uint64 om = (mag % 3600) / 60
+    store8(out + 10, 48 + oh / 10)
+    store8(out + 11, 48 + oh % 10)
+    store8(out + 12, 58)
+    store8(out + 13, 48 + om / 10)
+    store8(out + 14, 48 + om % 10)
+    store8(out + 15, 0)
+    n = 15
+    return n
+}
+
+// Read the clock; when the text changed (every minute), set the label. The first time it
+// does, print the console line the gate checks the formatting with.
+fn hello_clock_tick(uint64 ctx) {
+    if ui_svc_clock(HELLO_CLK, 24) != 1 { return }
+    uint64 unix = load64(HELLO_CLK)
+    uint64 tz = load64(HELLO_CLK + 8)
+    uint64 flags = load32(HELLO_CLK + 16)
+    u8[48] t
+    uint64 n = hello_clock_text(unix, tz, flags, t)
+    if HELLO_CLOCK_SEEN != 0 && hello_streq(t, HELLO_CLOCK_BUF) == 1 { return }
+    memcpy(HELLO_CLOCK_BUF, t, n + 1)
+    HELLO_CLOCK_LEN = n
+    ui_label_set(HELLO_CLOCK, HELLO_CLOCK_BUF)
+    if HELLO_CLOCK_SEEN == 0 {
+        hello_begin()
+        hello_s("hello: clock ")
+        hello_s(HELLO_CLOCK_BUF)
+        hello_s(" unix=")
+        hello_d(unix)
+        hello_end()
+    }
+    HELLO_CLOCK_SEEN = 1
+}
+
+// ---- the tree ------------------------------------------------------------------------------
+
+fn hello_tap_label() {
+    hello_begin()
+    hello_s("Tap me (")
+    hello_d(HELLO_N)
+    hello_s(")")
+    memcpy(HELLO_TAP_BUF, HELLO_LINE, HELLO_LL)
+    store8(HELLO_TAP_BUF + HELLO_LL, 0)
+    HELLO_LL = 0
+    ui_label_set(HELLO_TAP, HELLO_TAP_BUF)
+}
+
+// Build the widget tree under ctx's root. Returns the root, or 0 when an allocation is
+// refused. The caller lays it out (ui_layout).
+fn hello_build(uint64 ctx) -> uint64 {
+    HELLO_CTX = ctx
+    HELLO_N = 0
+    HELLO_CLOCK_SEEN = 0
+    HELLO_CLOCK_LEN = 0
+    uint64 root = ui_root(ctx)
+    // "Hello, ApexRift <em dash> <Greek: Geia sou>" -- tonos and a final sigma
+    HELLO_TITLE = ui_label(root, "Hello, ApexRift \xE2\x80\x94 \xCE\x93\xCE\xB5\xCE\xB9\xCE\xAC \xCF\x83\xCE\xBF\xCF\x85")
+    if HELLO_TITLE == 0 { return 0 }
+    ui_label_size(HELLO_TITLE, UI_PX_TITLE)
+    HELLO_TAP = ui_button(root, "Tap me (0)")
+    if HELLO_TAP == 0 { return 0 }
+    uint64 row = ui_row(root)
+    if row == 0 { return 0 }
+    HELLO_FIELD = ui_field(row, 12)
+    if HELLO_FIELD == 0 { return 0 }
+    HELLO_ECHO = ui_button(row, "Echo")
+    if HELLO_ECHO == 0 { return 0 }
+    HELLO_ECHOED = ui_label(root, "")
+    if HELLO_ECHOED == 0 { return 0 }
+    HELLO_CLOCK = ui_label(root, "--:-- UTC+00:00")
+    if HELLO_CLOCK == 0 { return 0 }
+    HELLO_LIST = ui_list(root, 8)
+    if HELLO_LIST == 0 { return 0 }
+    // 30 items alternating Latin and Greek words (15 pairs)
+    uint64 words = alloc(30 * 8)
+    if words == 0 { return 0 }
+    store64(words + 0, "alpha")
+    store64(words + 8, "\xCE\xAC\xCE\xBB\xCF\x86\xCE\xB1")                          // alpha
+    store64(words + 16, "beta")
+    store64(words + 24, "\xCE\xB2\xCE\xAE\xCF\x84\xCE\xB1")                         // vita
+    store64(words + 32, "gamma")
+    store64(words + 40, "\xCE\xB3\xCE\xAC\xCE\xBC\xCE\xBC\xCE\xB1")                 // gamma
+    store64(words + 48, "delta")
+    store64(words + 56, "\xCE\xB4\xCE\xAD\xCE\xBB\xCF\x84\xCE\xB1")                 // delta
+    store64(words + 64, "epsilon")
+    store64(words + 72, "\xCE\xAD\xCF\x88\xCE\xB9\xCE\xBB\xCE\xBF\xCE\xBD")         // epsilon
+    store64(words + 80, "zeta")
+    store64(words + 88, "\xCE\xB6\xCE\xAE\xCF\x84\xCE\xB1")                         // zita
+    store64(words + 96, "eta")
+    store64(words + 104, "\xCE\xAE\xCF\x84\xCE\xB1")                                // ita
+    store64(words + 112, "theta")
+    store64(words + 120, "\xCE\xB8\xCE\xAE\xCF\x84\xCE\xB1")                        // thita
+    store64(words + 128, "iota")
+    store64(words + 136, "\xCE\xB9\xCF\x8E\xCF\x84\xCE\xB1")                        // giota
+    store64(words + 144, "kappa")
+    store64(words + 152, "\xCE\xBA\xCE\xAC\xCF\x80\xCF\x80\xCE\xB1")                // kappa
+    store64(words + 160, "lambda")
+    store64(words + 168, "\xCE\xBB\xCE\xAC\xCE\xBC\xCE\xB4\xCE\xB1")                // lamda
+    store64(words + 176, "mu")
+    store64(words + 184, "\xCE\xBC\xCE\xB9")                                        // mi
+    store64(words + 192, "nu")
+    store64(words + 200, "\xCE\xBD\xCE\xB9")                                        // ni
+    store64(words + 208, "xi")
+    store64(words + 216, "\xCE\xBE\xCE\xB9")                                        // xi
+    store64(words + 224, "omicron")
+    store64(words + 232, "\xCF\x8C\xCE\xBC\xCE\xB9\xCE\xBA\xCF\x81\xCE\xBF\xCE\xBD") // omikron
+    uint64 i = 0
+    while i < 30 {
+        if ui_list_add(HELLO_LIST, load64(words + i * 8)) == 0 {
+            dealloc(words)
+            return 0
+        }
+        i = i + 1
+    }
+    dealloc(words)
+    return root
+}
+
+// ---- --rects -------------------------------------------------------------------------------
+
+fn hello_rect_line(uint64 name, uint64 w) {
+    u64[4] r
+    ui_rect(w, r)
+    hello_begin()
+    hello_s("hello: rect ")
+    hello_s(name)
+    hello_s(" ")
+    hello_d(load64(r))
+    hello_s(" ")
+    hello_d(load64(r + 8))
+    hello_s(" ")
+    hello_d(load64(r + 16))
+    hello_s(" ")
+    hello_d(load64(r + 24))
+    hello_end()
+}
+
+fn hello_print_rects() {
+    hello_rect_line("title", HELLO_TITLE)
+    hello_rect_line("tap", HELLO_TAP)
+    hello_rect_line("field", HELLO_FIELD)
+    hello_rect_line("echo", HELLO_ECHO)
+    hello_rect_line("echoed", HELLO_ECHOED)
+    hello_rect_line("clock", HELLO_CLOCK)
+    hello_rect_line("list", HELLO_LIST)
+}
+
+// ---- events --------------------------------------------------------------------------------
+
+fn hello_echo() {
+    uint64 t = ui_field_text(HELLO_FIELD)
+    uint64 n = ui_strlen(t)
+    ui_label_set(HELLO_ECHOED, t)
+    hello_begin()
+    hello_s("hello: echo ")
+    uint64 shown = n
+    if shown > 160 { shown = 160 }
+    uint64 i = 0
+    while i < shown {
+        if i != 0 { hello_s(" ") }
+        hello_x2(load8(t + i))
+        i = i + 1
+    }
+    hello_s(" ")
+    uint64 j = 0
+    while j < shown {
+        if HELLO_LL < 1000 {
+            store8(HELLO_LINE + HELLO_LL, load8(t + j))
+            HELLO_LL = HELLO_LL + 1
+        }
+        j = j + 1
+    }
+    hello_end()
+}
+
+// A widget ui_next reported as activated. Returns 1 when hello acts on it.
+fn hello_on(uint64 ctx, uint64 w) -> uint64 {
+    if w == HELLO_TAP {
+        HELLO_N = HELLO_N + 1
+        hello_tap_label()
+        return 1
+    }
+    if w == HELLO_ECHO || w == HELLO_FIELD {
+        hello_echo()
+        return 1
+    }
+    return 0
+}
+
+// ---- the app -------------------------------------------------------------------------------
+
+fn hello_present(uint64 ctx) -> uint64 {
+    uint64 rc = ui_flush(ctx)
+    if rc != 1 {
+        hello_begin()
+        hello_s("hello: present refused ")
+        hello_d(rc)
+        hello_end()
+    }
+    return rc
+}
+
+fn app_main() -> uint64 {
+    uint64 ctx = ui_open(0)
+    if ctx == 0 {
+        if ui_open_why() == 2 { return 4 }
+        return 3
+    }
+    if hello_build(ctx) == 0 {
+        ui_close(ctx)
+        return 4
+    }
+    ui_layout(ctx)
+    // the kernel passes only the arguments after the program path, and 0 when it could not
+    // allocate them: never read a 0
+    uint64 cl = app_cmdline()
+    if cl != 0 && hello_streq(cl, "--rects") == 1 { hello_print_rects() }
+    hello_clock_tick(ctx)
+    if hello_present(ctx) != 1 {
+        ui_close(ctx)
+        return 5
+    }
+    while ui_quit_requested(ctx) == 0 {
+        uint64 w = ui_next(ctx, 1000)
+        if w != 0 { hello_on(ctx, w) }
+        hello_clock_tick(ctx)
+        if hello_present(ctx) != 1 {
+            ui_close(ctx)
+            return 5
+        }
+    }
+    ui_close(ctx)
+    return 0
+}

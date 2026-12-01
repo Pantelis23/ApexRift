@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arch/arm64/arxsvc_a64.kr — the arm64 half of the ARX service layer.
+//
+// CNTVCT_EL0/CNTFRQ_EL0, for svc_time_ns_arch below.
+import "a64_el.kr"
+//
+// The twin of arch/x86_64/arxsvc_x86.kr. core/arxsvc.kr is architecture-neutral
+// and calls exactly two things that are not: svc_trampoline to enter a program
+// and svc_exit_asm to leave one. Everything else in the service layer — the
+// handle table, the pointer and path guards, the file and memory services, the
+// service table itself — never mentions a register.
+//
+// WHY THIS FILE IS SHORT AND THE x86 ONE IS NOT. The x86 half also carries the
+// ring-3 machinery and a fault handler that reads the IDT's trap frame. Neither
+// has an arm64 counterpart today:
+//
+//   * RING 3 HAS A COUNTERPART, NOT A REFUSAL. This entry used to say ApexRift
+//     ran everything at one level here with the MMU used for attributes rather
+//     than separation, so ring3_run refused. Both halves of that are now false:
+//     begonia drops to EL1 at entry, mmu_el0_window grants EL0 the program arena
+//     and nothing else, and ring3_run is the ONLY path arx_run_payload takes.
+//     It still returns a code (257) if the SVC gate cannot be installed --
+//     that is a bring-up failure now, not an architecture that lacks a level.
+//   * FAULTS ARRIVE THROUGH arch/arm64/a64_vectors.kr, which installs a real
+//     AArch64 vector table and decodes ESR. That is a different mechanism with
+//     a different frame from the IDT stubs apex_fault_common reads.
+//
+// ---------------------------------------------------------------------------
+// THE CALLING CONVENTION, because the two trampolines have to agree exactly.
+//
+// AAPCS64: arguments in x0-x7, result in x0, x19-x28 callee-saved, x29 the
+// frame pointer, x30 the link register, and SP 16-byte aligned at every public
+// interface. The frame below is 64 bytes holding four pairs:
+//
+//     [sp,  #0]  x29, x30      pushed by the pre-index stp, so this IS the
+//                              frame base and the exit path can post-index off
+//                              it
+//     [sp, #16]  x19, x20
+//     [sp, #32]  x21, x22
+//     [sp, #48]  x23, x24
+//     [sp, #64]  x25, x26      only the EL0 trampoline needs x25 (the exit
+//                              thunk), but BOTH push the pair: the exit path is
+//                              shared and cannot ask which entry it is
+//                              unwinding
+//
+// svc_exit_asm restores that exact layout. THE TWO MUST NOT DRIFT: the exit
+// path is reached from svc_proc_exit, arbitrarily deep inside a program, and it
+// unwinds by trusting this shape. It is the same discipline the x86 half keeps
+// with its five pushes, for the same reason.
+//
+// DAIF IS THE RFLAGS ANALOGUE. The x86 half saves the launcher's RFLAGS because
+// its exit path does not return through iretq and would otherwise leave
+// interrupts masked for the rest of the boot -- a bug that cost that file a
+// long hunt and is documented there at length. The same shape applies here:
+// svc_exit_asm returns with `ret`, not `eret`, so nothing restores the
+// interrupt mask on its own. DAIF is read at entry, carried through
+// svc_save_ksp, and written back on the way out.
+
+// ENTER A PROGRAM. Returns whatever the program returns, OR whatever
+// svc_proc_exit hands to svc_exit_asm -- the two paths converge on the same
+// epilogue, which is the point of building them as a pair.
+//
+// @naked IS LOAD-BEARING, exactly as it is on x86. svc_exit_asm unwinds by
+// setting SP to the saved value and popping this precise frame; a compiler
+// prologue underneath would leave the `ret` popping the middle of a frame
+// nobody built.
+@naked
+fn svc_trampoline(uint64 entry, uint64 arg, uint64 stack_top, uint64 save_fn) -> uint64 {
+    asm { "stp x29, x30, [sp, #-80]!" }
+    asm { "stp x19, x20, [sp, #16]" }
+    asm { "stp x21, x22, [sp, #32]" }
+    asm { "stp x23, x24, [sp, #48]" }
+    asm { "stp x25, x26, [sp, #64]" }
+    asm { "mov x19, x0" }             // entry     -- callee-saved: survives the call
+    asm { "mov x20, x1" }             // arg
+    asm { "mov x21, x2" }             // stack_top
+    asm { "mov x22, x3" }             // save_fn
+    asm { "mov x23, sp" }             // the kernel SP: exactly where the exit
+                                      // path must resume, with this frame and
+                                      // the return address beneath it
+    asm { "mrs x24, daif" }           // the launcher's interrupt mask
+    // svc_save_ksp(ksp, daif, arg) records the first two and RETURNS THE THIRD,
+    // which is how the program's argument survives a call that is free to
+    // clobber every caller-saved register.
+    asm { "mov x0, x23" }
+    asm { "mov x1, x24" }
+    asm { "mov x2, x20" }
+    asm { "blr x22" }
+    // x0 now holds the argument again, which is where the program wants it.
+    asm { "mov sp, x21" }             // switch to the program's stack
+    asm { "blr x19" }
+    asm { "mov sp, x23" }             // back onto the kernel stack
+    asm { "ldp x19, x20, [sp, #16]" }
+    asm { "ldp x21, x22, [sp, #32]" }
+    asm { "ldp x23, x24, [sp, #48]" }
+    asm { "ldp x25, x26, [sp, #64]" }
+    asm { "ldp x29, x30, [sp], #80" }
+    asm { "ret" }
+    // Unreachable: the asm already returned. The compiler cannot see that.
+    return 0
+}
+
+// THE EXIT PATH. Restores the kernel stack to the SAME point the normal return
+// uses and unwinds the identical frame, so a program that calls proc_exit and
+// one that simply returns leave through one sequence and cannot drift apart.
+//
+// x0 already holds the exit code on entry and is never touched below, so it is
+// the result without a move.
+@naked
+fn svc_exit_asm(uint64 code, uint64 ksp, uint64 flags) -> uint64 {
+    asm { "mov sp, x1" }
+    asm { "ldp x19, x20, [sp, #16]" }
+    asm { "ldp x21, x22, [sp, #32]" }
+    asm { "ldp x23, x24, [sp, #48]" }
+    asm { "ldp x25, x26, [sp, #64]" }
+    asm { "ldp x29, x30, [sp], #80" }
+    // THE MASK LAST, after the frame is whole. Everything above runs on a
+    // half-restored stack; this is the only instruction that can let an
+    // interrupt in, and by the time it executes SP is the launcher's with its
+    // return address on top -- the state any function returns in. Same ordering
+    // argument as the x86 half's popfq, and for the same reason.
+    asm { "msr daif, x2" }
+    asm { "ret" }
+    return 0
+}
+
+// --- the unprivileged level, which now exists ------------------------------
+//
+// THIS USED TO REFUSE. Until arch/arm64/a64_svc.kr there was no EL0 on this
+// architecture -- no lower level to drop into and no gate to come back through
+// -- so both of these returned E_ARX_NO_RING3 rather than pretending. The name
+// "ring 3" is the x86_64 one and is kept because the CALLER is architecture-
+// neutral: core/arx.kr and kernel.kr ask for "run this unprivileged" and each
+// architecture answers with what it has.
+//
+// E_ARX_NO_RING3 (257) IS STILL LIVE and still the honest answer when the gate
+// cannot be installed -- a64_el0_run returns 0 for that, and 0 from a launcher
+// reads as "the program ran and exited 0", which is the most misleading answer
+// available. So the code is stamped here rather than passed through.
+static uint64 E_ARX_NO_RING3 = 257
+
+fn ring3_thunk() -> uint64 {
+    uint64 t = a64_el0_thunk()
+    if t == 0 { return ar_set_err(E_ARX_NO_RING3) }
+    return t
+}
+
+fn ring3_run(uint64 entry, uint64 stack_top, uint64 arg) -> uint64 {
+    uint64 r = a64_el0_run(entry, stack_top, arg)
+    if r == 0 {
+        if a64_svc_is_installed() == 0 { return ar_set_err(E_ARX_NO_RING3) }
+    }
+    return r
+}
+
+// RUN A LOADED PAYLOAD, UNPRIVILEGED WHERE UNPRIVILEGED IS POSSIBLE.
+//
+// THIS COMMENT USED TO SAY THERE WAS NO EL0 TO DROP INTO. That was true when it
+// was written and had stopped being true well before it was read: the SVC gate,
+// a64_el0_run and the EL1 drop all landed, and this function went on launching
+// every program at the kernel's own level while the machinery to do otherwise
+// sat beside it. A stale justification is worse than none -- it answers the
+// question a reader came to ask, wrongly.
+//
+// EL0 UNCONDITIONALLY, AND THE FALLBACK THAT WAS HERE FIRST WAS A BUG.
+//
+// It launched at EL1 when no EL0 window was open, on the reasoning that the QEMU
+// harnesses run with the MMU off and an unisolated EL0 claims something it does
+// not have. The reasoning was fine and the code was wrong: ApexRift's arm64
+// programs reach the kernel through `svc #0`, and a64_svc_install owns the
+// LOWER-EL synchronous vector. An svc executed at EL1 takes the CURRENT-EL entry
+// instead, which is the fault reporter -- so the fallback did not run the
+// program less privileged, it ran it into a halt. It survived only because
+// nothing exercised it before the shims moved off the services table.
+//
+// So the level is not a policy this function gets to choose. What IS a policy is
+// whether an unisolated EL0 is acceptable, and that belongs to the embedder:
+// boards/begonia/begonia.kr raises 260 and launches nothing when its window did
+// not open, because on a handset with real storage mounted the alternative is
+// dropping isolation with no symptom at all. A harness with the MMU off has
+// nothing to drop and says so in its own comments.
+//
+// svc_run_program is still the ring-0 launcher and still tested -- by
+// tests/arm64_svcprog.kr, which calls it directly for the table-ABI program that
+// exists to prove that mechanism.
+fn arx_run_payload(uint64 entry, uint64 arg) -> uint64 {
+    return ring3_run(entry, svc_stack_top(), arg)
+}
+
+// The architected counter, in nanoseconds -- core/arxsvc.kr's svc_time_ns on
+// this architecture. The SAME time base mtk_udelay runs on, which is the point:
+// a program measuring a duration and the kernel waiting one now agree.
+//
+// PLACED AT THE END OF THE FILE ON PURPOSE. It was first written immediately
+// above svc_trampoline and landed between that function and its `@naked`, which
+// silently moved the attribute onto THIS function -- giving svc_trampoline a
+// compiler prologue underneath its hand-written frame, exactly the failure its
+// own comment warns about. The phone jumped to 0x3361a867 and took a PC
+// alignment fault on the first program it launched. Nothing in the middle of
+// this file is a safe place for a new declaration.
+//
+// SPLIT BEFORE SCALING, AND NOT FOR TIDINESS. `count * 1000000000 / hz` is the
+// obvious form and it overflows: at this SoC's 13 MHz the counter passes 4.7e10
+// after an hour, and multiplying that by a billion is 4.7e19 against a 64-bit
+// ceiling of 1.8e19 -- so the naive version would wrap after roughly twenty
+// minutes of uptime and report time going backwards. Seconds and remainder are
+// scaled separately: the seconds term is good for centuries, and the remainder
+// is below hz by construction so its product cannot exceed 1.3e16.
+//
+// 0 IS RESERVED FOR "NO TIME BASE" and callers rely on it. CNTFRQ_EL0 reading 0
+// means the firmware never programmed it, which is legal and happens; a caller
+// that spun waiting for a fabricated clock to advance would hang.
+fn svc_time_ns_arch() -> uint64 {
+    uint64 hz = a64_cntfrq()
+    if hz == 0 { return 0 }
+    uint64 c = a64_cntvct()
+    uint64 secs = c / hz
+    uint64 rem = c - secs * hz
+    return secs * 1000000000 + (rem * 1000000000) / hz
+}

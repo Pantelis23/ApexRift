@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// chacha20.kr — the stream cipher, and the engine the random generator runs on.
+//
+// WHY THIS ONE FIRST. It is needed twice: as the keystream half of
+// ChaCha20-Poly1305, and as the expansion function of a CSPRNG. Writing it first
+// means the random generator does not have to wait for a hash.
+//
+// CORRECTNESS IS NOT NEGOTIABLE AND NOT SELF-EVIDENT here. A cipher that is
+// wrong still produces bytes that look perfectly random, encrypts, decrypts
+// against itself, and passes every statistical test -- and cannot talk to
+// anything else in the world, or worse, is weak in a way nothing local reveals.
+// So this is checked against KNOWN ANSWERS from RFC 8439, and the gate compares
+// the keystream byte-for-byte against OpenSSL's implementation of the same
+// cipher. Agreement with itself proves nothing.
+//
+// ENDIANNESS. ChaCha20's state is sixteen 32-bit words and the specification
+// defines the key, the nonce and the output as LITTLE-ENDIAN byte strings. The
+// working state here is held in native word order and converted only at the
+// boundaries, which is where every byte-order bug in a cipher lives.
+
+static uint64 CC_ROUNDS = 20
+
+// "expand 32-byte k", as four little-endian words.
+static uint64 CC_C0 = 0x61707865
+static uint64 CC_C1 = 0x3320646E
+static uint64 CC_C2 = 0x79622D32
+static uint64 CC_C3 = 0x6B206574
+
+// Sixteen words in, sixteen out. Held as bytes so the arrays can be static.
+static u8[64] cc_state
+static u8[64] cc_orig
+static u8[64] cc_out
+
+fn cc_w(uint64 base, uint64 i) -> uint64 { return load32(base + i * 4) }
+fn cc_setw(uint64 base, uint64 i, uint64 v) { store32(base + i * 4, v & 0xFFFFFFFF) }
+
+// A 32-bit left rotation. The mask is not decoration: without it the shifted-out
+// bits stay in the upper half of the 64-bit register and every subsequent
+// addition is wrong in a way that still looks random.
+fn cc_rotl(uint64 v, uint64 n) -> uint64 {
+    uint64 x = v & 0xFFFFFFFF
+    return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+}
+
+fn cc_qr(uint64 ia, uint64 ib, uint64 ic, uint64 id) {
+    uint64 a = cc_w(cc_state, ia)
+    uint64 b = cc_w(cc_state, ib)
+    uint64 c = cc_w(cc_state, ic)
+    uint64 d = cc_w(cc_state, id)
+    a = (a + b) & 0xFFFFFFFF
+    d = cc_rotl(d ^ a, 16)
+    c = (c + d) & 0xFFFFFFFF
+    b = cc_rotl(b ^ c, 12)
+    a = (a + b) & 0xFFFFFFFF
+    d = cc_rotl(d ^ a, 8)
+    c = (c + d) & 0xFFFFFFFF
+    b = cc_rotl(b ^ c, 7)
+    cc_setw(cc_state, ia, a)
+    cc_setw(cc_state, ib, b)
+    cc_setw(cc_state, ic, c)
+    cc_setw(cc_state, id, d)
+}
+
+// Little-endian word from four bytes. Explicit rather than a 32-bit load,
+// because the specification says little-endian and this file must be right on a
+// big-endian machine that does not exist yet.
+fn cc_le32(uint64 p) -> uint64 {
+    return load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16) | (load8(p + 3) << 24)
+}
+fn cc_put_le32(uint64 p, uint64 v) {
+    store8(p + 0, v & 0xFF)
+    store8(p + 1, (v >> 8) & 0xFF)
+    store8(p + 2, (v >> 16) & 0xFF)
+    store8(p + 3, (v >> 24) & 0xFF)
+}
+
+// One 64-byte keystream block for (key, counter, nonce). `key` is 32 bytes,
+// `nonce` is 12. The block lands in cc_out.
+fn cc_block(uint64 key, uint64 counter, uint64 nonce) {
+    cc_setw(cc_state, 0, CC_C0)
+    cc_setw(cc_state, 1, CC_C1)
+    cc_setw(cc_state, 2, CC_C2)
+    cc_setw(cc_state, 3, CC_C3)
+    uint64 i = 0
+    while i < 8 {
+        cc_setw(cc_state, 4 + i, cc_le32(key + i * 4))
+        i = i + 1
+    }
+    cc_setw(cc_state, 12, counter)
+    i = 0
+    while i < 3 {
+        cc_setw(cc_state, 13 + i, cc_le32(nonce + i * 4))
+        i = i + 1
+    }
+    // Keep the input: the output is the permuted state ADDED to it, and a
+    // cipher that forgets this addition is a permutation an attacker can invert.
+    memcpy(cc_orig, cc_state, 64)
+
+    uint64 r = 0
+    while r < (CC_ROUNDS / 2) {
+        // Columns.
+        cc_qr(0, 4, 8, 12)
+        cc_qr(1, 5, 9, 13)
+        cc_qr(2, 6, 10, 14)
+        cc_qr(3, 7, 11, 15)
+        // Diagonals.
+        cc_qr(0, 5, 10, 15)
+        cc_qr(1, 6, 11, 12)
+        cc_qr(2, 7, 8, 13)
+        cc_qr(3, 4, 9, 14)
+        r = r + 1
+    }
+
+    i = 0
+    while i < 16 {
+        cc_put_le32(cc_out + i * 4, (cc_w(cc_state, i) + cc_w(cc_orig, i)) & 0xFFFFFFFF)
+        i = i + 1
+    }
+}
+
+fn cc_out_byte(uint64 i) -> uint64 { return load8(cc_out + i) }
+fn cc_out_base() -> uint64 { return cc_out }
+
+// XOR `len` bytes at `inp` with the keystream for (key, counter, nonce), writing
+// to `outp`. In-place is allowed: outp may equal inp.
+//
+// THE COUNTER ADVANCES PER BLOCK, and a stream cipher that reuses one is not a
+// weak cipher, it is no cipher at all -- two messages under the same key and
+// counter XOR to the plaintexts. The caller owns the nonce; this owns the
+// counter within one call.
+fn cc_xor(uint64 outp, uint64 inp, uint64 len, uint64 key, uint64 counter, uint64 nonce) {
+    uint64 done = 0
+    uint64 ctr = counter
+    while done < len {
+        cc_block(key, ctr, nonce)
+        uint64 n = len - done
+        if n > 64 { n = 64 }
+        uint64 i = 0
+        while i < n {
+            store8(outp + done + i, load8(inp + done + i) ^ load8(cc_out + i))
+            i = i + 1
+        }
+        done = done + n
+        ctr = (ctr + 1) & 0xFFFFFFFF
+    }
+}
+
+// Keystream straight out, for a generator that has nothing to encrypt.
+fn cc_stream(uint64 outp, uint64 len, uint64 key, uint64 counter, uint64 nonce) {
+    uint64 done = 0
+    uint64 ctr = counter
+    while done < len {
+        cc_block(key, ctr, nonce)
+        uint64 n = len - done
+        if n > 64 { n = 64 }
+        memcpy(outp + done, cc_out, n)
+        done = done + n
+        ctr = (ctr + 1) & 0xFFFFFFFF
+    }
+}
+
+// --- known answers ------------------------------------------------------------------
+//
+// A CIPHER CANNOT BE TESTED AGAINST ITSELF. Wrong output is still random-looking,
+// still round-trips, and still passes every statistical check -- it simply cannot
+// talk to anything else, or is weak in a way nothing local shows. So this prints
+// keystream for fixed inputs and the gate compares it against OpenSSL and against
+// Python's `cryptography`, two implementations that share no code with this one.
+//
+// The vectors are RFC 8439 §2.4.2 (key 00..1f, nonce 00:00:00:00:00:00:00:4a:
+// 00:00:00:00, counter 1) plus the same key at counter 0, which catches a block
+// function that is correct only for the counter it was debugged with.
+fn cc_print_stream(uint64 key, uint64 counter, uint64 nonce, uint64 n) {
+    uint64 buf = alloc(n)
+    if buf == 0 { return }
+    cc_stream(buf, n, key, counter, nonce)
+    uint64 i = 0
+    while i < n {
+        put_hex2(load8(buf + i))
+        i = i + 1
+    }
+    nl()
+    dealloc(buf)
+}
+
+fn cmd_cctest() {
+    uint64 key = alloc(32)
+    uint64 nonce = alloc(12)
+    if key == 0 { return }
+    if nonce == 0 { return }
+    uint64 i = 0
+    while i < 32 { store8(key + i, i); i = i + 1 }
+    memset(nonce, 0, 12)
+    store8(nonce + 7, 0x4A)
+
+    puts("cc c1: "); cc_print_stream(key, 1, nonce, 64)
+    puts("cc c0: "); cc_print_stream(key, 0, nonce, 64)
+    // Two blocks in one call, to prove the counter advances BETWEEN blocks: a
+    // stream that repeats its first block is not a stream cipher.
+    puts("cc c1x2: "); cc_print_stream(key, 1, nonce, 128)
+
+    // A different key and nonce, so the test cannot pass by hardcoding one answer.
+    i = 0
+    while i < 32 { store8(key + i, 255 - i); i = i + 1 }
+    memset(nonce, 0, 12)
+    store8(nonce + 0, 0x01)
+    store8(nonce + 11, 0xFF)
+    puts("cc alt: "); cc_print_stream(key, 7, nonce, 64)
+
+    dealloc(nonce)
+    dealloc(key)
+    putsn("CCTEST DONE")
+}

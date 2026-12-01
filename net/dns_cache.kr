@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// dns_cache.kr — remember answers, for as long as the answer said to.
+//
+// From the AOS local-stub design: the parts of it that survive the move are the
+// cache, the upstream failover, and the counters that say whether either is
+// working. The rest of that design solves a Linux problem this tree does not
+// have -- there is no libc resolver to point at 127.0.0.1 and no
+// /etc/resolv.conf to avoid depending on, because the kernel *is* the resolver.
+//
+// WHY THIS IS NOT JUST A SPEED FEATURE. Every lookup that leaves the machine is
+// a UDP datagram answered by whoever replies first, so it is a chance to be
+// lied to. Fewer queries is fewer chances. That only holds if the cache expires
+// honestly, which is the whole difficulty: a cache that keeps an answer past its
+// TTL is not fast, it is wrong, and it is wrong silently and for as long as the
+// machine is up.
+//
+// THE PARSER IS DELIBERATELY NOT INVOLVED. `dns_parse` stays side-effect free
+// apart from the last-answer fields, and insertion happens in `dns_resolve`
+// after the transaction id, the question echo and the rcode have all been
+// checked. A cache filled from inside the parser would be filled from replies
+// that had not finished being validated, which is the one way a cache turns
+// from a defence into the attack surface it is supposed to shrink.
+
+// Sixteen entries, 96 bytes each:
+//   0..63  name, lowercased, NUL-terminated
+//   64..71 stamp, the tick it was stored at
+//   72..79 lifetime in ticks
+//   80..83 address, zero for a negative entry
+//   84     valid
+//   85     negative -- the name does not exist, which is also an answer
+//   86..95 pad
+//
+// THE STAMP IS THE FULL TICK COUNTER, NOT ITS LOW 32 BITS, and that is not
+// future-proofing. Age is `now - stamp`, which is only correct when both are the
+// same width: truncate the stamp and the wraparound stops cancelling, so an
+// entry stamped near a boundary reads as either brand new or centuries old.
+// The first test here that aged an entry deliberately turned a 100-second
+// backdate into a 49-day one, on a machine whose uptime was one second. arp.kr
+// had the same 32-bit stamp and was widened in the same commit: it never
+// backdates, so it only broke past 2^32 ticks of uptime, which is a slower way
+// to find the same bug.
+static uint64 DNS_CACHE_N   = 16
+static uint64 DNS_CACHE_W   = 96
+static uint64 DNS_NAME_CAP  = 64
+static u8[1536] dns_cache
+
+// RFC 2181 section 8 caps a TTL at 2^31-1 and says anything with the top bit
+// set must be treated as zero. Beyond that this clamps to a day: a record
+// offering a 68-year lifetime is not making a promise anyone can keep, and
+// multiplying it by the tick rate is where an unclamped TTL becomes an overflow
+// rather than a long wait.
+static uint64 DNS_TTL_MAX_S = 86400
+// NXDOMAIN is cached for a fixed half minute because the SOA MINIMUM that would
+// say how long is in the authority section, which this resolver does not parse.
+// Guessing longer is how a name that has just been created stays unreachable.
+static uint64 DNS_NEG_TTL_S = 30
+static uint64 DNS_HZ        = 100
+
+static uint64 dns_hits     = 0
+static uint64 dns_neghits  = 0
+static uint64 dns_misses   = 0
+static uint64 dns_inserts  = 0
+static uint64 dns_evicts   = 0
+static uint64 dns_expires  = 0
+static uint64 dns_uncached = 0
+
+fn dns_cent(uint64 i) -> uint64 { return dns_cache + i * DNS_CACHE_W }
+fn dns_cache_size() -> uint64 { return DNS_CACHE_N }
+fn dns_cache_ip(uint64 i) -> uint64 { return net_get32(dns_cent(i) + 80) }
+fn dns_cache_neg(uint64 i) -> uint64 { return load8(dns_cent(i) + 85) }
+fn dns_cache_name(uint64 i) -> uint64 { return dns_cent(i) }
+fn dns_cache_age(uint64 i) -> uint64 { return sys_ticks() - load64(dns_cent(i) + 64) }
+
+fn dns_cache_hits() -> uint64     { return dns_hits }
+fn dns_cache_neghits() -> uint64  { return dns_neghits }
+fn dns_cache_misses() -> uint64   { return dns_misses }
+fn dns_cache_inserts() -> uint64  { return dns_inserts }
+fn dns_cache_evicts() -> uint64   { return dns_evicts }
+fn dns_cache_expires() -> uint64  { return dns_expires }
+fn dns_cache_uncached() -> uint64 { return dns_uncached }
+fn dns_neg_ttl() -> uint64        { return DNS_NEG_TTL_S }
+
+// Expiry is evaluated on READ, the way arp.kr does it and for the same reason:
+// there is no timer to sweep on, and an entry nobody looks at harms nobody.
+// The expiry counter is bumped here rather than at eviction so that "the answer
+// aged out" and "the answer was pushed out by a busier name" stay separate
+// numbers -- they mean different things about the size of this table.
+fn dns_cache_valid(uint64 i) -> uint64 {
+    if load8(dns_cent(i) + 84) == 0 { return 0 }
+    if dns_cache_age(i) >= load64(dns_cent(i) + 72) {
+        store8(dns_cent(i) + 84, 0)
+        dns_expires = dns_expires + 1
+        return 0
+    }
+    return 1
+}
+
+// Seconds left on an entry, which is NOT the TTL it was stored with. Handing a
+// caller the original TTL tells it to keep the answer for the full lifetime
+// starting now, so a name cached at the last second of its life gets a second
+// full lifetime from anyone who believes us.
+fn dns_cache_remaining(uint64 i) -> uint64 {
+    uint64 left = load64(dns_cent(i) + 72) - dns_cache_age(i)
+    return left / DNS_HZ
+}
+
+// DNS names are case-insensitive (RFC 4343), so the key is folded rather than
+// compared. Without this "Example.com" and "example.com" are two entries for
+// one name: correct answers, twice the queries, and a hit rate that reads as a
+// cache that is not working.
+fn dns_fold(uint64 c) -> uint64 {
+    if c >= 65 {
+        if c <= 90 { return c + 32 }
+    }
+    return c
+}
+
+fn dns_cache_name_eq(uint64 i, uint64 name) -> uint64 {
+    uint64 e = dns_cent(i)
+    uint64 k = 0
+    while k < DNS_NAME_CAP {
+        uint64 a = load8(e + k)
+        uint64 b = dns_fold(load8(name + k))
+        if a != b { return 0 }
+        if a == 0 { return 1 }
+        k = k + 1
+    }
+    return 0
+}
+
+// 0 miss, 1 a live address, 2 a live "no such name".
+fn dns_cache_lookup(uint64 name) -> uint64 {
+    uint64 i = 0
+    while i < DNS_CACHE_N {
+        if dns_cache_valid(i) != 0 {
+            if dns_cache_name_eq(i, name) != 0 {
+                if dns_cache_neg(i) != 0 {
+                    dns_neghits = dns_neghits + 1
+                    return 2
+                }
+                dns_hits = dns_hits + 1
+                return 1
+            }
+        }
+        i = i + 1
+    }
+    dns_misses = dns_misses + 1
+    return 0
+}
+
+fn dns_cache_find(uint64 name) -> uint64 {
+    uint64 i = 0
+    while i < DNS_CACHE_N {
+        if dns_cache_valid(i) != 0 {
+            if dns_cache_name_eq(i, name) != 0 { return i }
+        }
+        i = i + 1
+    }
+    return DNS_CACHE_N
+}
+
+// Store an answer. `ttl_s` is the record's TTL in seconds; `neg` marks a name
+// that does not exist. Returns 1 if it was stored, 0 if it was deliberately
+// not -- and NOT storing is a normal outcome here, not a failure.
+fn dns_cache_put(uint64 name, uint64 ip, uint64 ttl_s, uint64 neg) -> uint64 {
+    // A NAME TOO LONG FOR THE KEY IS NOT TRUNCATED, IT IS NOT CACHED. Truncating
+    // at 63 bytes makes every name sharing a long prefix one key, so a lookup
+    // for one host is answered with another host's address. A shorter cache is
+    // a cost; a colliding cache is a redirection.
+    uint64 n = 0
+    while load8(name + n) != 0 {
+        n = n + 1
+        if n >= DNS_NAME_CAP { dns_uncached = dns_uncached + 1  return 0 }
+    }
+    if n == 0 { dns_uncached = dns_uncached + 1  return 0 }
+
+    uint64 ttl = ttl_s
+    if neg != 0 { ttl = DNS_NEG_TTL_S }
+    // RFC 2181 section 8: the top bit set means treat the whole value as zero.
+    if ttl >= 2147483648 { ttl = 0 }
+    // AND A ZERO TTL MEANS USE IT ONCE, DO NOT CACHE IT. That is what servers
+    // doing load balancing or failover are asking for, and a resolver that
+    // caches a zero-TTL record anyway pins a client to one endpoint for as long
+    // as it feels like -- which is the exact behaviour the server set the TTL to
+    // zero to prevent.
+    if ttl == 0 { dns_uncached = dns_uncached + 1  return 0 }
+    if ttl > DNS_TTL_MAX_S { ttl = DNS_TTL_MAX_S }
+
+    uint64 slot = dns_cache_find(name)
+    if slot >= DNS_CACHE_N {
+        uint64 i = 0
+        while i < DNS_CACHE_N {
+            if load8(dns_cent(i) + 84) == 0 {
+                slot = i
+                i = DNS_CACHE_N
+            }
+            i = i + 1
+        }
+    }
+    if slot >= DNS_CACHE_N {
+        // Oldest live entry, as in arp.kr: evicting a fixed slot lets one busy
+        // name be thrown out repeatedly by one-off lookups.
+        uint64 oldest = 0
+        uint64 best = 0
+        uint64 i = 0
+        while i < DNS_CACHE_N {
+            uint64 age = dns_cache_age(i)
+            if age >= best {
+                best = age
+                oldest = i
+            }
+            i = i + 1
+        }
+        slot = oldest
+        dns_evicts = dns_evicts + 1
+    }
+
+    uint64 e = dns_cent(slot)
+    uint64 k = 0
+    while k < DNS_NAME_CAP { store8(e + k, 0)  k = k + 1 }
+    k = 0
+    while k < n { store8(e + k, dns_fold(load8(name + k)))  k = k + 1 }
+    net_put32(e + 80, ip)
+    store64(e + 64, sys_ticks())
+    store64(e + 72, ttl * DNS_HZ)
+    store8(e + 84, 1)
+    store8(e + 85, neg)
+    dns_inserts = dns_inserts + 1
+    return 1
+}
+
+fn dns_cache_flush() {
+    uint64 i = 0
+    while i < DNS_CACHE_N {
+        store8(dns_cent(i) + 84, 0)
+        i = i + 1
+    }
+}
+
+// Counters too, for a gate that needs to start from a known place. Separate
+// from the flush because clearing the numbers that say whether the cache works
+// is not something a `dns flush` should quietly do.
+fn dns_stats_reset() {
+    dns_hits = 0
+    dns_neghits = 0
+    dns_misses = 0
+    dns_inserts = 0
+    dns_evicts = 0
+    dns_expires = 0
+    dns_uncached = 0
+}

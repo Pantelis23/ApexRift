@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/blockdev_novirtio.kr — the "there is no virtio-blk here" half.
+//
+// THE SAME ARCH SPLIT core/record.kr USES, and for the same reason. blockdev.kr
+// is architecture-neutral and dispatches to a virtio backend by name; the
+// driver behind that name is core/virtio_blk.kr, which talks to a PCI device
+// through x86 port I/O (`inl`/`outl`) and cannot exist on arm64. Without this
+// file, importing blockdev.kr on the phone fails to link -- which is exactly
+// how it was discovered: begonia.kr stopped compiling the moment blockdev.kr
+// learned the name `vblk_init`.
+//
+// So an entry imports EXACTLY ONE of these two, next to blockdev.kr:
+//
+//     x86_64  ->  core/virtio_blk.kr        (the real driver)
+//     arm64   ->  core/blockdev_novirtio.kr (this file)
+//
+// vblk_init returning 0 means "no device", which is a path bd_init already has
+// to handle on x86 as well -- a machine booted without `-drive` takes it every
+// time. So the arm64 side is not a special case in the dispatcher, it is the
+// ordinary no-device case with no way to become anything else.
+//
+// NOT A STUB THAT LIES. Every entry point below reports E_BD_NODEV rather than
+// success, so a caller that reaches one has its mistake named instead of
+// silently reading zeros. The read path zeroes the buffer first, matching
+// blockdev.kr's contract that a failed read never leaves the previous block
+// parseable as this one.
+//
+// When arm64 wants virtio for real it will be virtio-MMIO, not this: a
+// different transport (no PCI, no port I/O, registers at a device-tree
+// address), and it belongs in its own file beside virtio_blk.kr rather than
+// inside it behind an `#if`.
+
+fn vblk_init() -> uint64     { return 0 }
+fn vblk_blocks() -> uint64   { return 0 }
+fn vblk_present() -> uint64  { return 0 }
+fn vblk_capacity() -> uint64 { return 0 }
+
+fn vblk_read(uint64 n, uint64 buf) -> uint64 {
+    if buf != 0 { memset(buf, 0, BLOCK_SIZE) }
+    return ar_set_err(E_BD_NODEV)
+}
+fn vblk_write(uint64 _n, uint64 _buf) -> uint64 { return ar_set_err(E_BD_NODEV) }
+fn vblk_zero(uint64 _n) -> uint64               { return ar_set_err(E_BD_NODEV) }
+fn vblk_flush() -> uint64                       { return ar_set_err(E_BD_NODEV) }

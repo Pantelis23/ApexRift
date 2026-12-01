@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// svc_prog_el0.kr — the Stage 1.5 proof program, arm64 EL0 edition.
+//
+// tools/svc_prog.kr with `svc #0` where it has `int 0x80`. The body below the
+// call layer is that file's, unchanged, and must stay so: it is the part under
+// test, and three copies that drift are three different tests wearing one name.
+//
+// THE GATE IS A TRAP, NOT A TABLE, and unlike tools/svc_prog_a64.kr that is not
+// a matter of taste here. This program runs at EL0. The services table lives in
+// kernel memory, and once arch/arm64/mmu_arm64.kr marks that memory
+// EL0-inaccessible, merely READING a slot faults before any call happens --
+// which is exactly the reasoning tools/svc_prog.kr gives for abandoning the
+// table on x86_64. Same conclusion, same reason, different instruction.
+//
+// x8 CARRIES THE NUMBER AND x0-x2 THE ARGUMENTS, which is Linux's AArch64
+// convention rather than an invention: a later real syscall ABI on this
+// architecture will want that shape, and choosing it now makes the migration an
+// entry-stub change instead of a rewrite of every call site. The x86 file makes
+// the same argument for putting argument 4 in r10.
+//
+// WRITING THIS AT ALL NEEDED A COMPILER CHANGE. arm64 inline-asm I/O
+// constraints did not exist -- `in(n -> x8)` was rejected with a list of x86
+// register names -- so there was no way to put a value into a register for a
+// trap. See KernRift 2e26c18.
+
+fn sys1(uint64 n, uint64 a1) -> uint64 {
+    uint64 r = 0
+    asm { "svc #0" } in(n -> x8, a1 -> x0) out(x0 -> r)
+    return r
+}
+fn sys2(uint64 n, uint64 a1, uint64 a2) -> uint64 {
+    uint64 r = 0
+    asm { "svc #0" } in(n -> x8, a1 -> x0, a2 -> x1) out(x0 -> r)
+    return r
+}
+fn sys3(uint64 n, uint64 a1, uint64 a2, uint64 a3) -> uint64 {
+    uint64 r = 0
+    asm { "svc #0" } in(n -> x8, a1 -> x0, a2 -> x1, a3 -> x2) out(x0 -> r)
+    return r
+}
+
+// SVC-PROG-SHARED-BEGIN -- to SVC-PROG-SHARED-END this is BYTE-IDENTICAL across tools/svc_prog.kr and tools/svc_prog_el0.kr (test.sh enforces); only the header and the sysN trap layer differ. tools/svc_prog_a64.kr is the ring-0 table variant, deliberately separate.
+// The shim. @builtin_override shadows a recognized builtin "on every backend",
+// which is the whole mechanism: the compiler's own I/O goes through exactly
+// these names, so wiring krc later is the same shim with no new machinery.
+//
+// Each override calls the sysN form of exactly its own arity. That mattered
+// more under call_ptr, where a caller signature that did not match the target's
+// was undefined behaviour; with a trap the extra registers are simply ignored,
+// but the arity is kept honest so the call sites read as what they are.
+
+@builtin_override
+fn write(uint64 fd, uint64 buf, uint64 len) -> uint64 {
+    return sys2(1, buf, len)
+}
+
+@builtin_override
+fn file_open(uint64 path, uint64 mode) -> uint64 {
+    return sys2(2, path, mode)
+}
+
+@builtin_override
+fn file_read(uint64 h, uint64 buf, uint64 len) -> uint64 {
+    return sys3(3, h, buf, len)
+}
+
+@builtin_override
+fn file_write(uint64 h, uint64 buf, uint64 len) -> uint64 {
+    return sys3(4, h, buf, len)
+}
+
+@builtin_override
+fn file_close(uint64 h) -> uint64 {
+    return sys1(5, h)
+}
+
+@builtin_override
+fn file_size(uint64 h) -> uint64 {
+    return sys1(6, h)
+}
+
+@builtin_override
+fn alloc(uint64 n) -> uint64 {
+    return sys1(7, n)
+}
+
+@builtin_override
+fn dealloc(uint64 p) {
+    sys1(8, p)
+}
+
+// @export is BELT-AND-BRACES here, and the honest reason is worth recording
+// because a review asserted the opposite and measurement disagreed.
+//
+// The claim was: DCE seeds only `main` and @export, so an unreferenced _start
+// is pruned and the compiler silently picks `main` as the entry. That is true
+// of dce_scan in general -- and false for --emit=arx, because main.kr seeds
+// _start explicitly for the flat-payload modes (rv_raw/xt_raw/img_raw) BEFORE
+// dce_scan runs, and arx is one of them. Measured: removing @export leaves the
+// entry at the same offset and the program still runs.
+//
+// It stays because it costs nothing and it is the only thing that would keep
+// this program correct if it were ever built through a mode that lacks that
+// seeding. It is not what makes it work today.
+@export
+fn _start(uint64 _services) -> uint64 {
+    // THE ARGUMENT IS IGNORED, and the validation that used to be here is gone
+    // with the table it validated. Reading load32(services) is a dereference of
+    // a kernel pointer, which is exactly what ring 3 must not do -- keeping the
+    // check "just in case" would make this program fault on the first
+    // instruction of the thing it exists to prove.
+    //
+    // Replaced by a check of the ABI that now exists: syscall 0 is reserved and
+    // the dispatcher must refuse it. That is a real assertion -- it fails if
+    // the trap gate is not wired at all, which is the failure the table version
+    // was really guarding against -- and it costs one trap.
+    if sys1(0, 0) != 0xFFFFFFFFFFFFFFFF { return 48879 }   // 0xBEEF: bad gate
+    return main()
+}
+
+fn main() -> uint64 {
+    write(1, "SVCHELLO\n", 9)
+
+    uint64 h = file_open("/svc_in.txt", 0)
+    if h == 0 { return 3841 }
+    uint64 n = file_size(h)
+    if n == 0 { return 3842 }
+    uint64 buf = alloc(n)
+    if buf == 0 { return 3843 }
+    uint64 got = file_read(h, buf, n)
+    if file_close(h) == 0 { return 3844 }
+    if got != n { return 3845 }
+
+    uint64 o = file_open("/svc_out.txt", 1)
+    if o == 0 { return 3846 }
+    if file_write(o, buf, n) != n { return 3847 }
+    if file_close(o) == 0 { return 3848 }
+    dealloc(buf)
+
+    // A few hundred alloc/free cycles: partial cover for the allocation-volume
+    // risk krc carries, since dealloc runs a full-heap coalesce on every free.
+    uint64 i = 0
+    while i < 200 {
+        uint64 t = alloc(4096)
+        if t == 0 { return 3849 }
+        dealloc(t)
+        i = i + 1
+    }
+
+    return 23130
+}
+// SVC-PROG-SHARED-END

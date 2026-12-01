@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/ansi.kr -- just enough of a terminal to read what one sends.
+//
+// THE PROBLEM, STATED PLAINLY. ApexRift's console is not an ANSI terminal
+// emulator, and `arsh` opens a session on a real pty against a shell that
+// believes it is talking to one. Every escape sequence that shell emits used to
+// arrive at a printer that sanitised anything outside printable ASCII to '.',
+// so a prompt redraw came out as a line of full stops and the output of
+// anything that moves a cursor was unreadable. That is not a small cosmetic
+// problem: it is the difference between a remote shell you can use and one you
+// can only demonstrate.
+//
+// WHAT THIS IS AND IS NOT. It is a RECOGNISER, not an emulator. It knows the
+// SHAPE of an escape sequence well enough to swallow it whole, and it acts on
+// the two that carry meaning a console without a cursor can still honour --
+// erase-display and erase-line. Everything else is consumed and dropped.
+// Dropping is the right answer rather than a shortcut: a cursor movement
+// applied to a console that scrolls in one direction would put text in the
+// wrong place, which is worse than not moving at all, and printing the sequence
+// as dots is worse than both.
+//
+// IT IS A STATE MACHINE BECAUSE THE INPUT IS CHUNKED. Records arrive at
+// whatever size the far end wrote, so an escape sequence is routinely SPLIT
+// ACROSS TWO of them -- ESC at the end of one, '[' at the start of the next.
+// Anything that scanned a buffer for complete sequences would print the halves.
+//
+// AND IT IS BOUNDED. A sequence that never delivers its final byte would
+// otherwise swallow the rest of the session; past 32 bytes the parser gives up
+// and returns to ground, because a stream that malformed is not going to
+// recover and silence is not an acceptable failure mode for a console.
+
+static uint64 ANSI_GROUND = 0
+static uint64 ANSI_ESC    = 1
+static uint64 ANSI_CSI    = 2
+static uint64 ANSI_OSC    = 3      // ESC ] ... a string, ended by BEL or ESC \
+static uint64 ANSI_OSC_ESC = 4     // an ESC seen inside an OSC
+
+static uint64 ANSI_NONE       = 0
+static uint64 ANSI_CHAR       = 1
+static uint64 ANSI_CLEAR      = 2
+static uint64 ANSI_ERASE_LINE = 3
+
+static uint64 ANSI_PARAM_MAX = 32
+// OSC strings carry a window title, which is legitimately long. A bound is
+// still required for the same reason the CSI one is -- an unterminated string
+// would swallow the session -- but it has to be generous enough that a real
+// title does not trip it and cost 256 bytes of output.
+static uint64 ANSI_OSC_MAX = 256
+
+static uint64 ansi_state = 0
+static uint64 ansi_len   = 0       // bytes collected since the CSI began
+static uint64 ansi_param = 0       // the first numeric parameter, 0 if absent
+static uint64 ansi_char_v = 0
+static uint64 ansi_dropped = 0     // sequences swallowed, for the self-test
+
+fn ansi_char() -> uint64    { return ansi_char_v }
+fn ansi_dropped_count() -> uint64 { return ansi_dropped }
+fn ansi_in_escape() -> uint64 {
+    if ansi_state == ANSI_GROUND { return 0 }
+    return 1
+}
+fn ansi_reset() {
+    ansi_state = ANSI_GROUND
+    ansi_len = 0
+    ansi_param = 0
+    ansi_char_v = 0
+}
+
+// One byte in, one instruction out.
+fn ansi_feed(uint64 c) -> uint64 {
+    if ansi_state == ANSI_GROUND {
+        if c == 27 {
+            ansi_state = ANSI_ESC
+            ansi_len = 0
+            return ANSI_NONE
+        }
+        ansi_char_v = c
+        return ANSI_CHAR
+    }
+
+    if ansi_state == ANSI_ESC {
+        if c == 91 {                       // '['
+            ansi_state = ANSI_CSI
+            ansi_param = 0
+            ansi_len = 0
+            return ANSI_NONE
+        }
+        // ESC ] is an OSC -- a string, ended by BEL or ESC \ rather than by a
+        // single byte -- and it needs a state of its own. Routing it through the
+        // CSI collector was the first attempt and it spilled: every byte from
+        // 0x40 to 0x7E is a CSI final, so the FIRST LETTER OF THE TITLE ended
+        // the sequence and the rest of it printed.
+        if c == 93 {                       // ']'
+            ansi_state = ANSI_OSC
+            ansi_len = 0
+            return ANSI_NONE
+        }
+        // INTERMEDIATES COME BEFORE THE FINAL BYTE, and forgetting that is why
+        // `ESC ( 0` -- select the line-drawing charset, which any real shell
+        // emits -- put a stray `0` on the console. It is three bytes, not two:
+        // ESC, the intermediate `(`, then the final `0`. Stay in this state
+        // while intermediates arrive.
+        if c >= 32 { if c <= 47 {
+            ansi_len = ansi_len + 1
+            if ansi_len > ANSI_PARAM_MAX {
+                ansi_state = ANSI_GROUND
+                ansi_dropped = ansi_dropped + 1
+            }
+            return ANSI_NONE
+        } }
+        // 0x30..0x7E is the final byte and ends the sequence. Anything below
+        // 0x20 is a control character that has no business here, and abandoning
+        // is better than swallowing the line it starts.
+        ansi_state = ANSI_GROUND
+        ansi_dropped = ansi_dropped + 1
+        return ANSI_NONE
+    }
+
+    if ansi_state == ANSI_OSC {
+        ansi_len = ansi_len + 1
+        if ansi_len > ANSI_OSC_MAX {
+            ansi_state = ANSI_GROUND
+            ansi_dropped = ansi_dropped + 1
+            return ANSI_NONE
+        }
+        if c == 7 {                        // BEL ends it
+            ansi_state = ANSI_GROUND
+            ansi_dropped = ansi_dropped + 1
+            return ANSI_NONE
+        }
+        if c == 27 {                       // maybe ESC \
+            ansi_state = ANSI_OSC_ESC
+            return ANSI_NONE
+        }
+        return ANSI_NONE
+    }
+
+    if ansi_state == ANSI_OSC_ESC {
+        // Whatever followed the ESC ends the string either way: a `\` is the
+        // proper terminator, and anything else means the producer abandoned it.
+        ansi_state = ANSI_GROUND
+        ansi_dropped = ansi_dropped + 1
+        return ANSI_NONE
+    }
+
+    if ansi_state == ANSI_CSI {
+        ansi_len = ansi_len + 1
+        if ansi_len > ANSI_PARAM_MAX {
+            // Not going to recover. Back to ground, and the byte that broke the
+            // bound is dropped with the rest rather than printed out of order.
+            ansi_state = ANSI_GROUND
+            ansi_dropped = ansi_dropped + 1
+            return ANSI_NONE
+        }
+        if c >= 48 { if c <= 57 {
+            // A digit. Only the FIRST parameter is kept -- it is the only one
+            // any action below reads, and accumulating the rest would be state
+            // nothing consumes.
+            ansi_param = ansi_param * 10 + (c - 48)
+            return ANSI_NONE
+        } }
+        // Parameter separators and private-mode markers keep collecting.
+        if c == 59 { return ANSI_NONE }    // ';'  -- later params ignored
+        if c == 63 { return ANSI_NONE }    // '?'  -- private modes
+        if c >= 32 { if c <= 47 { return ANSI_NONE } }   // intermediates
+        // A FINAL BYTE, 0x40..0x7E, ends the sequence.
+        if c >= 64 { if c <= 126 {
+            ansi_state = ANSI_GROUND
+            if c == 74 {                   // 'J' -- erase in display
+                // 2 is "the whole screen"; 0 (the default) is "to the end",
+                // which a console that cannot address a cursor cannot do
+                // partially. Only the whole-screen form is honoured.
+                if ansi_param == 2 { return ANSI_CLEAR }
+                ansi_dropped = ansi_dropped + 1
+                return ANSI_NONE
+            }
+            if c == 75 {                   // 'K' -- erase in line
+                return ANSI_ERASE_LINE
+            }
+            ansi_dropped = ansi_dropped + 1
+            return ANSI_NONE
+        } }
+        // Anything else inside a CSI is malformed. Abandon the sequence rather
+        // than staying in it: a stray control byte mid-sequence is far more
+        // likely to be the start of real output than part of the escape.
+        ansi_state = ANSI_GROUND
+        ansi_dropped = ansi_dropped + 1
+        return ANSI_NONE
+    }
+
+    ansi_state = ANSI_GROUND
+    return ANSI_NONE
+}
+
+fn ansi_t(uint64 cond, uint64 what) -> uint64 {
+    if cond != 0 { return 1 }
+    puts("ANSITEST FAIL: ")
+    putsn(what)
+    return 0
+}
+
+// Feed a whole string and return what came out as printable text, into `out`.
+// Returns the length. Actions other than CHAR are recorded in the counters.
+static uint64 ansi_saw_clear = 0
+static uint64 ansi_saw_erase = 0
+fn ansi_run(uint64 s, uint64 n, uint64 out) -> uint64 {
+    uint64 i = 0
+    uint64 o = 0
+    while i < n {
+        uint64 a = ansi_feed(load8(s + i))
+        if a == ANSI_CHAR { store8(out + o, ansi_char())  o = o + 1 }
+        if a == ANSI_CLEAR { ansi_saw_clear = ansi_saw_clear + 1 }
+        if a == ANSI_ERASE_LINE { ansi_saw_erase = ansi_saw_erase + 1 }
+        i = i + 1
+    }
+    store8(out + o, 0)
+    return o
+}
+
+static u8[128] ANSI_TB
+static u8[128] ANSI_TIN
+
+fn ansi_selftest() -> uint64 {
+    uint64 ok = 1
+    uint64 out = ANSI_TB
+    uint64 inb = ANSI_TIN
+
+    // Plain text passes through untouched.
+    ansi_reset()
+    if ansi_t(ansi_run("hi", 2, out) == 2, "plain-text-passes") == 0 { ok = 0 }
+    if ansi_t(load8(out) == 104, "and-keeps-its-bytes") == 0 { ok = 0 }
+
+    // A colour sequence is swallowed WHOLE, with the text either side intact.
+    // ESC [ 1 ; 3 2 m
+    ansi_reset()
+    store8(inb + 0, 97)  store8(inb + 1, 27)  store8(inb + 2, 91)
+    store8(inb + 3, 49)  store8(inb + 4, 59)  store8(inb + 5, 51)
+    store8(inb + 6, 50)  store8(inb + 7, 109) store8(inb + 8, 98)
+    if ansi_t(ansi_run(inb, 9, out) == 2, "sgr-is-swallowed-whole") == 0 { ok = 0 }
+    if ansi_t(load8(out) == 97, "the-text-before-survives") == 0 { ok = 0 }
+    if ansi_t(load8(out + 1) == 98, "and-the-text-after") == 0 { ok = 0 }
+
+    // SPLIT ACROSS TWO FEEDS. The reason this is a state machine at all:
+    // records arrive at whatever size the far end wrote, and an escape
+    // routinely straddles two of them.
+    ansi_reset()
+    store8(inb + 0, 27)  store8(inb + 1, 91)
+    if ansi_t(ansi_run(inb, 2, out) == 0, "a-split-escape-prints-nothing-yet") == 0 { ok = 0 }
+    if ansi_t(ansi_in_escape(), "and-the-parser-is-still-inside-it") == 0 { ok = 0 }
+    store8(inb + 0, 51)  store8(inb + 1, 49)  store8(inb + 2, 109)  store8(inb + 3, 120)
+    if ansi_t(ansi_run(inb, 4, out) == 1, "the-rest-completes-it") == 0 { ok = 0 }
+    if ansi_t(load8(out) == 120, "and-the-text-after-survives") == 0 { ok = 0 }
+    if ansi_t(ansi_in_escape() == 0, "and-it-returns-to-ground") == 0 { ok = 0 }
+
+    // ERASE-DISPLAY, and ONLY the whole-screen form. ESC [ 2 J acts; ESC [ J,
+    // which means "to the end of the screen", is dropped -- a console with no
+    // addressable cursor cannot do it partially, and clearing everything
+    // instead would destroy output the far end meant to keep.
+    ansi_reset()
+    ansi_saw_clear = 0
+    store8(inb + 0, 27)  store8(inb + 1, 91)  store8(inb + 2, 50)  store8(inb + 3, 74)
+    ansi_run(inb, 4, out)
+    if ansi_t(ansi_saw_clear == 1, "erase-display-2-clears") == 0 { ok = 0 }
+    ansi_reset()
+    ansi_saw_clear = 0
+    store8(inb + 0, 27)  store8(inb + 1, 91)  store8(inb + 2, 74)
+    ansi_run(inb, 3, out)
+    if ansi_t(ansi_saw_clear == 0, "erase-display-default-does-not") == 0 { ok = 0 }
+
+    // ESC [ K -- erase line.
+    ansi_reset()
+    ansi_saw_erase = 0
+    store8(inb + 0, 27)  store8(inb + 1, 91)  store8(inb + 2, 75)
+    ansi_run(inb, 3, out)
+    if ansi_t(ansi_saw_erase == 1, "erase-line-is-honoured") == 0 { ok = 0 }
+
+    // A TWO-BYTE ESCAPE. ESC ( 0 selects a charset; without the ESC state the
+    // '(' and the '0' would both be printed.
+    ansi_reset()
+    store8(inb + 0, 27)  store8(inb + 1, 40)  store8(inb + 2, 48)  store8(inb + 3, 122)
+    if ansi_t(ansi_run(inb, 4, out) == 1, "a-two-byte-escape-is-swallowed") == 0 { ok = 0 }
+    if ansi_t(load8(out) == 122, "leaving-only-the-text") == 0 { ok = 0 }
+
+    // AN OSC TITLE. ESC ] 0 ; t i t l e BEL -- run through the CSI collector,
+    // which its bound and its final-byte rule both terminate. Without this it
+    // would be a two-byte escape and the title text would land on the console.
+    ansi_reset()
+    store8(inb + 0, 27)  store8(inb + 1, 93)  store8(inb + 2, 48)  store8(inb + 3, 59)
+    store8(inb + 4, 116) store8(inb + 5, 105) store8(inb + 6, 7)   store8(inb + 7, 113)
+    if ansi_t(ansi_run(inb, 8, out) == 1, "an-osc-does-not-spill-its-title") == 0 { ok = 0 }
+    if ansi_t(load8(out) == 113, "and-the-text-after-it-survives") == 0 { ok = 0 }
+
+    // AN OSC ENDED WITH ESC \ rather than BEL, which is the form xterm's own
+    // documentation prefers and which a BEL-only reader treats as unterminated.
+    ansi_reset()
+    store8(inb + 0, 27)  store8(inb + 1, 93)  store8(inb + 2, 48)  store8(inb + 3, 59)
+    store8(inb + 4, 116) store8(inb + 5, 27)  store8(inb + 6, 92)  store8(inb + 7, 119)
+    if ansi_t(ansi_run(inb, 8, out) == 1, "an-osc-ends-at-esc-backslash") == 0 { ok = 0 }
+    if ansi_t(load8(out) == 119, "and-that-text-survives-too") == 0 { ok = 0 }
+
+    // THE BOUND. A CSI that never ends must not swallow the session: past 32
+    // bytes the parser gives up, and text after it prints again.
+    ansi_reset()
+    store8(inb + 0, 27)  store8(inb + 1, 91)
+    ansi_run(inb, 2, out)
+    uint64 i = 0
+    while i < 64 { store8(inb + i, 59)  i = i + 1 }       // ';' forever
+    ansi_run(inb, 64, out)
+    if ansi_t(ansi_in_escape() == 0, "an-endless-csi-is-abandoned") == 0 { ok = 0 }
+    store8(inb, 107)
+    if ansi_t(ansi_run(inb, 1, out) == 1, "and-text-prints-again-after") == 0 { ok = 0 }
+
+    // A CONTROL BYTE INSIDE A SEQUENCE abandons it. A newline mid-CSI is far
+    // more likely to be the start of real output than part of the escape, and
+    // staying in the sequence would eat the line that followed.
+    ansi_reset()
+    store8(inb + 0, 27)  store8(inb + 1, 91)  store8(inb + 2, 49)
+    store8(inb + 3, 10)  store8(inb + 4, 109)
+    ansi_run(inb, 5, out)
+    if ansi_t(ansi_in_escape() == 0, "a-control-byte-abandons-the-sequence") == 0 { ok = 0 }
+
+    ansi_reset()
+    if ok != 0 { putsn("ANSITEST OK") } else { putsn("ANSITEST FAILED") }
+    return ok
+}

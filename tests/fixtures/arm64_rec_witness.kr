@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import "../../std/uart_pl011.kr"
+import "../../arch/arm64/a64_sysreg.kr"
+import "../../core/record.kr"
+
+// a64_sysreg_init takes its scratch address from the caller (see
+// a64_sysreg.kr's header for why alloc() is not used) -- 0x40900000, clear of
+// the image (loaded at 0x40080000) and the stack (top at 0x41000000).
+static uint64 rw_fail = 0
+fn rw_puts(uint64 s) { uint64 i = 0  while load8(s + i) != 0 { pl011_putc(load8(s + i))  i = i + 1 } }
+fn rw_ok(uint64 cond, uint64 label) {
+    if cond != 0 { rw_puts("  ok   ") } else { rw_puts("  FAIL ")  rw_fail = 1 }
+    rw_puts(label)  rw_puts("\n")
+}
+
+static uint64 REC_TEST_BASE = 0x44000000
+
+fn main() -> uint64 {
+    pl011_init()
+    a64_sysreg_init(0x40900000)
+    rw_puts("=== arm64 sysreg witness ===\n")
+
+    // The counter must be non-zero and must advance. Non-zero alone would pass
+    // on a function that returned a constant.
+    uint64 t1 = rdtsc()
+    uint64 t2 = rdtsc()
+    rw_ok(t1 != 0, "cntvct nonzero   ")
+    rw_ok(t2 > t1,  "cntvct advances  ")
+
+    // MEASURED: QEMU virt resets a64 cores with DAIF = 0x3C0 -- D, A, I and F
+    // all masked, no bootloader having run to clear them. A ZERO baseline
+    // (restore_flags(0), an earlier version of this witness) unmasks D, A and
+    // F too and collapses "restore reports/restores the OLD value" into
+    // "restore unmasks everything" -- which a save_flags_cli that returns a
+    // hard-coded 0 (never reading DAIF at all) or a restore_flags that ignores
+    // its argument (`msr daif, xzr`) would also pass. 0x340 -- D, A and F
+    // masked, I clear -- is a baseline distinguishable from both "everything
+    // masked" and "everything clear", so this witness's own D/A/F bits stay
+    // masked throughout (this guest's VBAR_EL1 is 0; unmasking would turn the
+    // first async abort into a branch to address 0).
+    restore_flags(0x340)
+
+    // save_flags_cli must REPORT the old DAIF (not a constant, not merely
+    // "some value") and MASK IRQs; restore_flags must put the reported value
+    // BACK (not merely clear the I bit).
+    uint64 f = save_flags_cli()
+    rw_ok(f == 0x340,                    "save reports old ")
+    rw_ok((a64_read_daif() & 0x80) != 0, "cli masks irq    ")
+    restore_flags(f)
+    rw_ok(a64_read_daif() == 0x340,      "restore unmasks  ")
+
+    // --- the record's own contract, on arm64 ------------------------------
+    //
+    // NOT the primitives' contract -- that is the block above. These rows are
+    // core/record.kr itself running on a second architecture for the first
+    // time, which is the whole point of Task 3: every one of them has passed on
+    // exactly one code generator until now.
+    //
+    // 0x44000000 is inside QEMU virt's RAM and clear of both the image
+    // (0x40080000) and the stack (0x41000000). It is NOT begonia's address --
+    // that one is a property of the handset's boot chain and is set by the
+    // board file, not by a test running under QEMU.
+    // MISALIGNED FIRST, so the guard is exercised before the good path can
+    // mask it. rec_write cleans one cache line per call on the argument that a
+    // 32-byte entry at a 32-byte offset never straddles a 64-byte line -- true
+    // of the offsets, false of the sum unless the base is 64-byte aligned. A
+    // refused base leaves rec_region at 0, so the state reads ABSENT (3) and
+    // every write path returns early.
+    rec_reserve(REC_TEST_BASE + 8)
+    rec_init()
+    rw_ok(rec_state() == 3,               "misaligned absent")
+    rw_ok(rec_base() == 0,                "misaligned unset ")
+
+    rec_reserve(REC_TEST_BASE)
+    rec_init()
+    rw_ok(rec_state() == 0,               "cold on first    ")
+    rw_ok(rec_base() == REC_TEST_BASE,    "base is what set ")
+
+    // An event lands and the sequence advances.
+    uint64 h0 = rec_seq_now()
+    rec_event(1, 0, 0x1234)
+    rw_ok(rec_seq_now() == h0 + 1,        "event moves seq  ")
+
+    // WARM, not COLD, over a live region -- and the ring is still there. The
+    // second row is what makes the first mean something: reporting WARM while
+    // having wiped the ring is the failure mode that matters, and a state check
+    // alone would pass it.
+    rec_init()
+    rw_ok(rec_state() == 1,               "warm on re-init  ")
+    rw_ok(rec_seq_now() == h0 + 1,        "ring survived    ")
+
+    // A clobbered magic must read as CLOBBERED, not as a healthy cold boot --
+    // the distinction the whole subsystem rests on, because COLD silently
+    // memsets and CLOBBERED says a writer was here.
+    store64(REC_TEST_BASE, 0)
+    rec_init()
+    rw_ok(rec_state() == 2,               "clobbered detect ")
+
+    // THE FOOTPRINT IS A CLAIM ABOUT GEOMETRY, so check the geometry rather
+    // than the number. rec_footprint() is what off-x86 callers range-check and
+    // what rec_init zeroes; if the ring's last slot ended anywhere but exactly
+    // there, one of the two would be wrong -- a ring running past the zeroed
+    // span keeps stale entries, and a ring ending short wastes memory a
+    // carveout does not have. rec_size() is x86 arena padding and must stay
+    // larger.
+    uint64 ring_end = rec_entry(rec_slots() - 1) + 32
+    rw_ok(ring_end == rec_base() + rec_footprint(), "ring ends at foot")
+    rw_ok(rec_footprint() < rec_size(),   "footprint < size ")
+
+    if rw_fail == 0 { rw_puts("REC WITNESS OK\n") } else { rw_puts("REC WITNESS FAIL\n") }
+    while 1 == 1 { }
+    return 0
+}

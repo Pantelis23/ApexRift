@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// aes.kr — AES-128, FIPS-197. Encryption only.
+//
+// ENCRYPTION ONLY, WHICH IS RIGHT FOR CCMP AND NOT ENOUGH FOR ALL OF WPA2.
+//
+// CCMP -- WPA2's data cipher -- is AES-CCM: CTR for confidentiality and CBC-MAC
+// for integrity. Both use the FORWARD cipher and nothing else, so the inverse
+// is genuinely unreachable from crypto/ccm.kr.
+//
+// BUT THE FOUR-WAY HANDSHAKE NEEDS THE INVERSE, and an earlier version of this
+// header implied nothing did. Message 3 delivers the GTK wrapped with AES Key
+// Wrap (RFC 3394), and UNWRAPPING is the inverse cipher -- so a supplicant
+// cannot receive broadcast or multicast traffic, ARP replies included, without
+// it. See crypto/keywrap.kr, which adds aes128_decrypt_block beside it.
+//
+// The original reasoning stands for what it covered: a second S-box, a reverse
+// key schedule and an inverse MixColumns are real cost, and they are added
+// because something calls them, not in case something might.
+//
+// AES-128 only, because CCMP is defined with a 128-bit temporal key.
+//
+// THE S-BOX IS COMPUTED, NOT TRANSCRIBED. It is 256 bytes of hex that look
+// alike, and a single wrong nibble gives a cipher that encrypts and decrypts
+// consistently with itself and matches no other implementation on earth. So it
+// is derived from its actual definition -- the multiplicative inverse in
+// GF(2^8) followed by the affine transform -- and three published entries are
+// checked before it is used. Same reasoning as tools/gen_sha512_consts.py,
+// which generates SHA-512's round constants rather than pasting them.
+
+const u64 AES_BLOCK = 16
+const u64 AES128_ROUNDS = 10
+const u64 AES128_EXPKEY = 176        // 11 round keys x 16 bytes
+
+static u8[256] AES_SBOX
+static u8[256] AES_EXP           // 3^i in GF(2^8)
+static u8[256] AES_LOG
+static uint64 aes_tables_ready = 0
+
+// GF(2^8) multiply, the Rijndael field: reduction polynomial 0x11B.
+fn aes_gmul(u64 a, u64 b) -> u64 {
+    u64 p = 0
+    u64 i = 0
+    u64 x = a & 0xFF
+    u64 y = b & 0xFF
+    while i < 8 {
+        if (y & 1) != 0 { p = p ^ x }
+        u64 hi = x & 0x80
+        x = (x << 1) & 0xFF
+        if hi != 0 { x = x ^ 0x1B }
+        y = y >> 1
+        i = i + 1
+    }
+    return p & 0xFF
+}
+
+// Returns 1 if the tables built and self-checked, 0 if they did not.
+fn aes_init() -> uint64 {
+    if aes_tables_ready != 0 { return 1 }
+
+    // exp/log over generator 3, which is a primitive element of this field.
+    u64 x = 1
+    u64 i = 0
+    while i < 256 {
+        store8(AES_EXP + i, x)
+        store8(AES_LOG + x, i)
+        x = aes_gmul(x, 3)
+        i = i + 1
+    }
+
+    // S-box: the multiplicative inverse, then the affine transform. 0 has no
+    // inverse and maps to 0 before the transform, which is why S[0] is 0x63 --
+    // the affine constant alone.
+    store8(AES_SBOX + 0, 0x63)
+    i = 1
+    while i < 256 {
+        u64 inv = load8(AES_EXP + (255 - load8(AES_LOG + i)))
+        u64 s = inv
+        u64 r = 0
+        while r < 4 {
+            inv = ((inv << 1) | (inv >> 7)) & 0xFF
+            s = s ^ inv
+            r = r + 1
+        }
+        store8(AES_SBOX + i, (s ^ 0x63) & 0xFF)
+        i = i + 1
+    }
+
+    // ANCHORED AGAINST THE PUBLISHED TABLE before anything uses it. If the
+    // derivation above is wrong these three catch it here, rather than as a
+    // ciphertext nobody can explain.
+    if load8(AES_SBOX + 0) != 0x63 { return 0 }
+    if load8(AES_SBOX + 1) != 0x7C { return 0 }
+    if load8(AES_SBOX + 255) != 0x16 { return 0 }
+    aes_tables_ready = 1
+    return 1
+}
+
+// 176 bytes of round keys into `ek`.
+fn aes128_expand(u64 key, u64 ek) -> uint64 {
+    if aes_init() == 0 { return 0 }
+    u64 i = 0
+    while i < 16 { store8(ek + i, load8(key + i))  i = i + 1 }
+
+    // The round constant is 2^(i-1) in GF(2^8), which is why it stops being a
+    // simple doubling after 0x80 -- rcon[9] is 0x36, not 0x100.
+    u64 rcon = 1
+    u64 n = 16
+    while n < AES128_EXPKEY {
+        u64 t0 = load8(ek + n - 4)
+        u64 t1 = load8(ek + n - 3)
+        u64 t2 = load8(ek + n - 2)
+        u64 t3 = load8(ek + n - 1)
+        if (n % 16) == 0 {
+            // RotWord, SubWord, then XOR the round constant into byte 0.
+            u64 a = t0
+            t0 = load8(AES_SBOX + t1) ^ rcon
+            t1 = load8(AES_SBOX + t2)
+            t2 = load8(AES_SBOX + t3)
+            t3 = load8(AES_SBOX + a)
+            rcon = aes_gmul(rcon, 2)
+        }
+        store8(ek + n + 0, load8(ek + n - 16) ^ t0)
+        store8(ek + n + 1, load8(ek + n - 15) ^ t1)
+        store8(ek + n + 2, load8(ek + n - 14) ^ t2)
+        store8(ek + n + 3, load8(ek + n - 13) ^ t3)
+        n = n + 4
+    }
+    return 1
+}
+
+static u8[16] AES_ST
+
+// One block. In-place is allowed: `out` may equal `src`.
+//
+// The parameter is `src` rather than `in` because `in` is a KernRift keyword --
+// it names the input operands of an asm block, as in `in(v -> x0)`. Using it
+// here produced four parse errors several lines away from the actual cause.
+fn aes128_encrypt_block(u64 ek, u64 src, u64 out) {
+    u64 i = 0
+    while i < 16 { store8(AES_ST + i, load8(src + i) ^ load8(ek + i))  i = i + 1 }
+
+    u64 round = 1
+    while round <= AES128_ROUNDS {
+        // SubBytes
+        i = 0
+        while i < 16 { store8(AES_ST + i, load8(AES_SBOX + load8(AES_ST + i)))  i = i + 1 }
+
+        // ShiftRows. The state is column-major: byte i is row i%4, column i/4,
+        // so row r shifts left by r means byte (r + 4*c) takes (r + 4*((c+r)%4)).
+        u64 t1 = load8(AES_ST + 1)
+        store8(AES_ST + 1,  load8(AES_ST + 5))
+        store8(AES_ST + 5,  load8(AES_ST + 9))
+        store8(AES_ST + 9,  load8(AES_ST + 13))
+        store8(AES_ST + 13, t1)
+        u64 t2 = load8(AES_ST + 2)
+        u64 t6 = load8(AES_ST + 6)
+        store8(AES_ST + 2,  load8(AES_ST + 10))
+        store8(AES_ST + 6,  load8(AES_ST + 14))
+        store8(AES_ST + 10, t2)
+        store8(AES_ST + 14, t6)
+        u64 t15 = load8(AES_ST + 15)
+        store8(AES_ST + 15, load8(AES_ST + 11))
+        store8(AES_ST + 11, load8(AES_ST + 7))
+        store8(AES_ST + 7,  load8(AES_ST + 3))
+        store8(AES_ST + 3,  t15)
+
+        // MixColumns -- skipped in the LAST round, which is the single most
+        // commonly botched line in an AES implementation. With it left in, the
+        // cipher is self-consistent and wrong.
+        if round != AES128_ROUNDS {
+            u64 c = 0
+            while c < 4 {
+                u64 b = c * 4
+                u64 a0 = load8(AES_ST + b + 0)
+                u64 a1 = load8(AES_ST + b + 1)
+                u64 a2 = load8(AES_ST + b + 2)
+                u64 a3 = load8(AES_ST + b + 3)
+                store8(AES_ST + b + 0, aes_gmul(a0, 2) ^ aes_gmul(a1, 3) ^ a2 ^ a3)
+                store8(AES_ST + b + 1, a0 ^ aes_gmul(a1, 2) ^ aes_gmul(a2, 3) ^ a3)
+                store8(AES_ST + b + 2, a0 ^ a1 ^ aes_gmul(a2, 2) ^ aes_gmul(a3, 3))
+                store8(AES_ST + b + 3, aes_gmul(a0, 3) ^ a1 ^ a2 ^ aes_gmul(a3, 2))
+                c = c + 1
+            }
+        }
+
+        // AddRoundKey
+        i = 0
+        while i < 16 {
+            store8(AES_ST + i, load8(AES_ST + i) ^ load8(ek + round * 16 + i))
+            i = i + 1
+        }
+        round = round + 1
+    }
+
+    i = 0
+    while i < 16 { store8(out + i, load8(AES_ST + i))  i = i + 1 }
+}

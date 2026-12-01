@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+// std/ui_trap_x86.kr -- the x86_64 trap layer of a UI app (SPEC 7.1, plan D12). tools/build-app.sh
+// concatenates it LAST, after std/ui.kr and the font and widget files, so a UI app is one
+// import-free source and "runs unchanged on both" means one source and two containers.
+//
+// THE GATE IS `int 0x80`: rax carries the number and rdi / rsi / rdx the arguments, the shape of
+// tools/svc_prog.kr (SPEC 4.1; core/syscall.kr dispatches 1-12 and Plan B adds 13-16). The result
+// is rax. From ring 3 the services TABLE is a supervisor page, so there is no table here.
+//
+// std/ui_trap_a64.kr is the same file with `svc #0` (x8 / x0 / x1 / x2); everything between the
+// UI-TRAP-SHARED markers is BYTE-IDENTICAL in the two and test.sh (S-TRAP) enforces it.
+fn sys1(uint64 n, uint64 a1) -> uint64 {
+    uint64 r = 0
+    asm { "int 0x80" } in(n -> rax, a1 -> rdi) out(rax -> r) clobbers(rcx)
+    return r
+}
+fn sys2(uint64 n, uint64 a1, uint64 a2) -> uint64 {
+    uint64 r = 0
+    asm { "int 0x80" } in(n -> rax, a1 -> rdi, a2 -> rsi) out(rax -> r) clobbers(rcx)
+    return r
+}
+fn sys3(uint64 n, uint64 a1, uint64 a2, uint64 a3) -> uint64 {
+    uint64 r = 0
+    asm { "int 0x80" } in(n -> rax, a1 -> rdi, a2 -> rsi, a3 -> rdx) out(rax -> r) clobbers(rcx)
+    return r
+}
+
+// UI-TRAP-SHARED-BEGIN -- to UI-TRAP-SHARED-END this is BYTE-IDENTICAL across std/ui_trap_x86.kr and std/ui_trap_a64.kr (test.sh S-TRAP enforces); only the header and the sysN trap layer differ.
+// The service numbers (core/syscall.kr; 13-16 are the UI services of SPEC 4.1).
+static uint64 UI_SVC_CON_WRITE = 1
+static uint64 UI_SVC_F_OPEN = 2
+static uint64 UI_SVC_F_READ = 3
+static uint64 UI_SVC_F_WRITE = 4
+static uint64 UI_SVC_F_CLOSE = 5
+static uint64 UI_SVC_F_SIZE = 6
+static uint64 UI_SVC_MEM_ALLOC = 7
+static uint64 UI_SVC_MEM_FREE = 8
+static uint64 UI_SVC_PROC_EXIT = 9
+static uint64 UI_SVC_CMDLINE = 10
+static uint64 UI_SVC_TIME_NS = 11
+static uint64 UI_SVC_PROGNAME = 12
+static uint64 UI_SVC_SURFACE_INFO = 13
+static uint64 UI_SVC_PRESENT = 14
+static uint64 UI_SVC_EVENT_WAIT = 15
+static uint64 UI_SVC_CLOCK = 16
+
+// The overrides: the builtins an app uses go through the kernel's own services.
+@builtin_override
+fn write(uint64 fd, uint64 buf, uint64 len) -> uint64 {
+    return sys2(UI_SVC_CON_WRITE, buf, len)
+}
+
+// A zero-byte request still gets a distinct block (the kernel answers 0 for n == 0). A
+// refusal is 0 and the toolkit checks it (ui_open_why() == 2).
+@builtin_override
+fn alloc(uint64 n) -> uint64 {
+    uint64 want = n
+    if want == 0 { want = 1 }
+    return sys1(UI_SVC_MEM_ALLOC, want)
+}
+
+@builtin_override
+fn dealloc(uint64 p) {
+    sys1(UI_SVC_MEM_FREE, p)
+}
+
+@builtin_override
+fn exit(uint64 code) {
+    sys1(UI_SVC_PROC_EXIT, code)
+}
+
+@builtin_override
+fn time_ns() -> uint64 {
+    return sys1(UI_SVC_TIME_NS, 0)
+}
+
+// The four UI wrappers std/ui.kr calls (SPEC 4.2-4.5). 1 is success; any other value is a
+// registry code. event_wait answers a count, or (1 << 63) | code.
+fn ui_svc_surface_info(uint64 out, uint64 out_len, uint64 hint) -> uint64 {
+    return sys3(UI_SVC_SURFACE_INFO, out, out_len, hint)
+}
+fn ui_svc_present(uint64 buf, uint64 rect, uint64 flags) -> uint64 {
+    return sys3(UI_SVC_PRESENT, buf, rect, flags)
+}
+fn ui_svc_event_wait(uint64 out, uint64 max, uint64 timeout_ms) -> uint64 {
+    return sys3(UI_SVC_EVENT_WAIT, out, max, timeout_ms)
+}
+fn ui_svc_clock(uint64 out, uint64 out_len) -> uint64 {
+    return sys3(UI_SVC_CLOCK, out, out_len, 0)
+}
+
+// The command line the shell typed (NUL-terminated; the app only reads it).
+fn app_cmdline() -> uint64 {
+    return sys1(UI_SVC_CMDLINE, 0)
+}
+
+// THE ENTRY TAKES NO ARGUMENT, so krc leaves ARX flag bit 1 (WANTS_SERVICES) clear: a UI app
+// traps and has no services table (D12). Apps define app_main(), not main. The exit code is
+// app_main's; exit does not return.
+@export
+fn _start() -> uint64 {
+    exit(app_main())
+}
+// UI-TRAP-SHARED-END

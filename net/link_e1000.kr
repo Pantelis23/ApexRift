@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// net/link_e1000.kr — net/link.kr's contract, answered by the PCI card.
+//
+// A pass-through, deliberately. The alternative was to rename e1000.kr's own
+// functions, which would have put a driver-shaped seam inside a driver and made
+// the diff unreadable; this file is the adapter and e1000.kr stays what it was.
+// It is also where a second PCI card would plug in without net/ noticing.
+fn link_send(uint64 buf, uint64 len) -> uint64 { return e1k_send(buf, len) }
+fn link_recv(uint64 out, uint64 cap) -> uint64 { return e1k_recv(out, cap) }
+fn link_mac_byte(uint64 i) -> uint64 { return e1k_mac_byte(i) }
+fn link_rx_ready() -> uint64 { return e1k_rx_ready() }
+// 65535, and it is the RING that says so, not the wire: 64 RX descriptors take a
+// 45-segment flight with room to spare, and QEMU's slirp, which delivers a whole
+// window at memory speed, overran the old 16-descriptor ring the one time it was
+// offered more than the ring held. See TCP_WIN_CAP in net/tcp.kr.
+fn link_rx_window() -> uint64 { return 65535 }

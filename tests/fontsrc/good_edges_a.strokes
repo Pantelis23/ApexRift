@@ -1,0 +1,32 @@
+# edges A: every accepting edge of the bound checks (validates ok)
+font "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+em 2000
+metrics bottom -500 descender -420 xheight 1000 cap 1400 ascender 1480 top 1920
+pen 40 round round
+const big 4000
+const ccccccccccccccccccccccccccccccc 1
+part p1
+  dot -4000 300
+end
+part p2
+  use p1 dx 100
+end
+part p3
+  use p2
+end
+part p4
+  use p3
+end
+part ppppppppppppppppppppppppppppppp
+  dot 100 100
+end
+glyph U+0041 adv 4000
+  use p4 dx @big
+  use ppppppppppppppppppppppppppppppp
+end
+glyph U+00FFFD adv 600
+  dot 20 0
+  dot 580 0
+  dot 300 -480
+  dot 300 1900
+end

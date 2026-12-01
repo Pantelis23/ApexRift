@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// errno.kr — the ar_errno mechanism, on its own.
+//
+// WHY IT IS NOT IN arfs.kr ANY MORE. This was six lines at the top of the
+// filesystem, which is where the first caller happened to live. It is not a
+// filesystem concept: crypto/aead.kr reports a failed authentication tag
+// through it, and that file has nothing to do with storage. The coupling only
+// became visible when tools/arshcli.kr compiled the crypto for a hosted target
+// and the link failed on `ar_set_err` -- an AEAD client cannot import a block
+// filesystem to get an errno slot, and should not have to.
+//
+// WHAT LIVES HERE IS THE MECHANISM, NOT THE POLICY. Functions keep their
+// existing success/failure signalling; on any failure they ADDITIONALLY set
+// this global to their specific code, and callers read it with ar_errno().
+// docs/ERRORS.md is the source of truth for the codes and their names -- the
+// registry stays there, and each subsystem still declares its own range.
+//
+// `ar_clear_ok` deliberately stayed in arfs.kr: which codes survive a
+// successful call is a filesystem judgement about advisory conditions, and it
+// names codes two other files own.
+
+static uint64 FS_ERR = 0xFFFFFFFFFFFFFFFF
+
+static uint64 ar_errno_v = 0
+fn ar_errno() -> uint64                 { return ar_errno_v }
+fn ar_set_err(uint64 code) -> uint64    { ar_errno_v = code; return 0 }
+fn ar_set_err_sz(uint64 code) -> uint64 { ar_errno_v = code; return FS_ERR }
+fn ar_clear_err()                       { ar_errno_v = 0 }

@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_ramfb_witness.kr — a flat x86_64 image that brings up a ramfb framebuffer
+// and says, in numbers, exactly what it drew.
+//
+// WHAT IT IS FOR. tools/x86emu.kr models QEMU's ramfb device: the guest finds
+// `etc/ramfb` in the fw_cfg directory, writes a big-endian RAMFBCfg over the
+// fw_cfg DMA channel, and QEMU (or the emulator) scans out of ordinary guest
+// RAM. This witness runs the SAME image under both and lets the transcripts be
+// compared byte for byte, the way x86_uart_witness.kr does for arithmetic.
+//
+// SO IT PRINTS RESULTS, NOT PROGRESS. Whether ramfb_init succeeded is the first
+// number and it is load-bearing: on a machine that does not model fw_cfg DMA it
+// comes back 0, and the transcript diverges at line one. The rest is a checksum
+// of the pixels drawn, plus the geometry the device reported back through the
+// std/ramfb accessors -- all of which depend on the DMA write having landed and
+// been parsed correctly.
+//
+// THE FRAMEBUFFER lives at a fixed low address inside the identity-mapped first
+// gigabyte, clear of the image (loaded at 0x400000) and the stack (top 0x3F0000).
+// The pixel checksum below is over that memory, so it is the hash of a blank
+// buffer if no framebuffer was ever configured -- which is how a transcript
+// comparison alone tells a working device from a missing one.
+
+import "../../std/x86.kr"
+import "../../std/ramfb.kr"
+
+fn wr(uint64 c) { outb(0x3F8, c) }
+// ACPI soft-off at 0x604 (SLP_EN|SLP_TYP) -- QEMU exits, the emulator stops
+// cleanly. Better than hlt here: QEMU idles on hlt and only a timeout ends it.
+fn power_off() { outw(0x604, 0x2000) }
+fn wrs(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 { wr(load8(s + i))  i = i + 1 }
+}
+static u8[32] WBUF
+fn wrd(uint64 v) {
+    uint64 i = 32
+    if v == 0 { i = i - 1  store8(WBUF + i, 48) }
+    while v != 0 {
+        i = i - 1
+        store8(WBUF + i, 48 + (v % 10))
+        v = v / 10
+    }
+    while i < 32 { wr(load8(WBUF + i))  i = i + 1 }
+}
+// Lower-case hex, a nibble at a time, wide enough for a 64-bit checksum.
+fn wrhex(uint64 v) {
+    uint64 sh = 60
+    while sh < 64 {
+        uint64 d = (v >> sh) & 15
+        if d < 10 { wr(48 + d) } else { wr(87 + d) }
+        if sh == 0 { sh = 64 } else { sh = sh - 4 }
+    }
+}
+
+static uint64 FBADDR = 0x1000000        // 16 MiB, inside the identity map, clear of image+stack
+static uint64 FBW = 256
+static uint64 FBH = 128
+
+fn main() -> uint64 {
+    uint64 ok = ramfb_init(FBADDR, FBW, FBH)
+    wrs("ramfb=")  wrd(ok)  wr(10)
+    if ok == 0 {
+        // No framebuffer: say so and stop. Under QEMU with -device ramfb this
+        // branch is never taken, so an emulator that lands here diverges.
+        wrs("no framebuffer\n")
+        power_off()
+        return 0
+    }
+
+    // A deterministic pattern: every pixel is a function of its coordinates, so
+    // the whole buffer is reproducible and a single wrong store changes the sum.
+    uint64 y = 0
+    while y < FBH {
+        uint64 x = 0
+        while x < FBW {
+            uint64 px = (((x * 7 + y * 13) & 0xFF) << 16) | (((x ^ y) & 0xFF) << 8) | ((x + y) & 0xFF)
+            ramfb_put_pixel(x, y, px)
+            x = x + 1
+        }
+        y = y + 1
+    }
+
+    // FNV-1a over the framebuffer bytes -- the pixels just drawn, read back from
+    // the same memory the device scans out of.
+    uint64 fnv = 0xcbf29ce484222325
+    uint64 n = FBH * ramfb_get_stride()
+    uint64 i = 0
+    while i < n {
+        fnv = fnv ^ load8(FBADDR + i)
+        fnv = (fnv * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+        i = i + 1
+    }
+    wrs("fbfnv=")  wrhex(fnv)  wr(10)
+    wrs("dims=")   wrd(ramfb_get_width())  wr(120)  wrd(ramfb_get_height())  wr(10)
+    wrs("stride=") wrd(ramfb_get_stride()) wr(10)
+    wrs("done\n")
+    power_off()
+    return 0
+}

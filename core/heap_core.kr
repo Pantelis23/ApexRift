@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// heap_core.kr — the region-parameterised half of ApexRift's free-list heap.
+//
+// SPLIT OUT BECAUSE THERE ARE NOW THREE HEAPS, NOT TWO. kernel.kr already had
+// two -- the kernel's ar_heap and the user arena -- and it already had the
+// lesson written down at heap_fit_in: two copies of the split arithmetic is how
+// an allocator acquires two subtly different splitters and starts corrupting
+// one of them. krcimg.kr is the third caller, and it CANNOT import kernel.kr:
+// that file is x86_64 to the bone (GDT, IDT, PS/2, port I/O, the UEFI thunks)
+// and krcimg has to build for arm64 as well.
+//
+// So the choice was a third copy or a shared file, and the file is 40 lines
+// with no dependencies -- not on statics, not on a UART, not on an
+// architecture. Only the *policy* (which region, what to do when it fails)
+// stays with each caller, because that is the part that genuinely differs:
+// ar_heap halts on exhaustion, the arena returns 0, krcimg reports and parks.
+//
+// Block format, unchanged and shared by all three: [size:u64][used:u64] header
+// followed by `size` payload bytes. A region is initialised by writing one
+// free block spanning it (`store64(base, len - 16); store64(base + 8, 0)`),
+// which each caller still does itself -- it is two stores and it belongs next
+// to the statics it fills.
+
+// FRESH MEMORY IS NOT ZERO, AND SAYING SO IS THE POINT.
+//
+// alloc has never promised zeroed memory -- it is malloc-shaped -- but on every
+// machine this tree was developed against it delivered it anyway, and code grew
+// that depended on the accident. On Linux `alloc` lowers to a lazy mmap, whose
+// pages the kernel guarantees zero; a QEMU machine starts with zeroed RAM. So a
+// caller that read a field it never wrote read 0, and was correct by luck.
+//
+// A REAL HANDSET IS THE ONLY THING THAT DISAGREED, and it cost a long
+// investigation. KernRift's struct_register never initialised a struct entry's
+// total_size; on begonia, whose arena is DRAM the bootloader has already used,
+// that read back nonzero and krc refused a legal 104-byte struct with "struct
+// size overflow (max 65535)". The host compiler, qemu-user and ApexRift under
+// QEMU all compiled the same source clean and always had. Fixed at KernRift
+// 874422d -- but nothing here could have caught it, and that is the defect this
+// poison exists to close.
+//
+// 0xFF IN EVERY BYTE, AND 0xAA WAS TRIED FIRST AND DID NOT WORK. That failure is
+// the reason this paragraph is specific rather than a preference.
+//
+// 0xAA reads as 43690 in a u16. The bug this exists to catch is a struct whose
+// running total_size was never initialised, and 43690 + 104 does not exceed the
+// 65535 the compiler guards against -- so the guard stayed silent, the struct
+// took offsets 43690 upward, and because `struct Telemetry` is declared and
+// never instantiated nothing ever read those offsets back. The poisoned build
+// produced byte-identical output and the campaign passed. A poison that makes a
+// bug plausible instead of loud is worse than none, because it is now evidence.
+//
+// 0xFF is the only byte that fixes that for a size field: 0xFFFF is 65535, so
+// ANY nonzero addition overflows the guard on the first field rather than the
+// hundred-and-eighth. It keeps the properties 0xAA was chosen for --
+// 0xFFFFFFFFFFFFFFFF is a non-canonical pointer on x86_64 and faults on first
+// use rather than addressing something real.
+//
+// ITS ONE WEAKNESS, STATED SO NOBODY REDISCOVERS IT: 0xFFFFFFFF is a common
+// "none" sentinel, krc's own expr_is_struct among them, so poisoned memory read
+// as one of those looks legitimately empty. That is no worse than the zero it
+// replaces, and every other field width is strictly better served.
+//
+// IN heap_fit_in RATHER THAN IN THE THREE CALLERS, for the reason this file
+// exists at all: the header above records that two copies of the split
+// arithmetic is how an allocator acquires two subtly different splitters. Two
+// copies of the poison would be the same mistake, and one of the three would
+// end up without it.
+static uint64 HEAP_POISON_BYTE = 0xFF
+fn heap_poison(uint64 p, uint64 n) {
+    if n == 0 { return }
+    memset(p, HEAP_POISON_BYTE, n)
+}
+
+// One first-fit pass over an arbitrary [base, end) region. Returns the payload
+// address, or 0 if no free block is big enough -- 0 is unambiguous because
+// every heap base in this tree is far above it.
+fn heap_fit_in(uint64 base, uint64 end, uint64 want) -> uint64 {
+    uint64 b = base
+    while b < end {
+        uint64 sz = load64(b)
+        if load64(b + 8) == 0 {
+            if sz >= want {
+                if sz >= want + 32 {                 // split off a free remainder
+                    store64(b, want)
+                    store64(b + 8, 1)
+                    uint64 nb = b + 16 + want
+                    store64(nb, sz - want - 16)
+                    store64(nb + 8, 0)
+                } else {
+                    store64(b + 8, 1)                // take the whole block
+                }
+                // POISON THE PAYLOAD BEFORE HANDING IT OVER. See heap_poison.
+                // load64(b) rather than `want`: when the block was not split the
+                // caller owns the whole of it, and the bytes past its request are
+                // exactly the ones nobody would think to initialise.
+                heap_poison(b + 16, load64(b))
+                return b + 16
+            }
+        }
+        b = b + 16 + sz
+    }
+    return 0
+}
+
+// Merge every run of adjacent free blocks in [base, end) into one.
+fn heap_coalesce_in(uint64 base, uint64 end) {
+    uint64 b = base
+    while b < end {
+        if load64(b + 8) == 0 {
+            uint64 nb = b + 16 + load64(b)
+            while nb < end {
+                if load64(nb + 8) != 0 { break }
+                store64(b, load64(b) + 16 + load64(nb))
+                nb = b + 16 + load64(b)
+            }
+        }
+        b = b + 16 + load64(b)
+    }
+}
+
+// Would the 16-byte rounding in the callers wrap for this request?
+//
+// (n + 15) overflows once n exceeds 2^64-16, landing in [0, 14]; the rounding
+// mask then makes it 0, and a `want == 0 -> 16` guard turns a request for
+// nearly the whole address space into a SIXTEEN BYTE block. The caller writes
+// what it asked for and flattens memory. That is a silent corruption, and the
+// bump provider in std/heap_bump.kr documents having fixed the identical bug in
+// itself -- this allocator, the one the kernel actually uses, still had it.
+//
+// Split out as a predicate so the arithmetic is testable. ar_heap's response to
+// a true result is ar_heap_oom(), which hlt-loops, so the REFUSAL cannot be
+// exercised by any gate that expects the machine to keep running; the boundary
+// logic can be, and is (arxtest).
+//
+// Threshold checked at both edges: 0xFFFFFFFFFFFFFFF0 + 15 is exactly
+// 0xFFFFFFFFFFFFFFFF and does not wrap, so it is NOT an overflow and falls
+// through to a normal (doomed, but honest) out-of-memory.
+fn ar_heap_size_overflows(uint64 n) -> uint64 {
+    if n > 0xFFFFFFFFFFFFFFF0 { return 1 }
+    return 0
+}

@@ -1,0 +1,685 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/btif.kr -- the serial link to the connectivity chip, and the
+// two protocol layers riding on it.
+//
+// THE REGISTER MAP IS MEDIATEK'S OWN, AND IT IS NO LONGER GUESSED. This file
+// used to treat BTIF as a 16550 because its first few offsets read like one,
+// and every conclusion built on that was retracted one register at a time: the
+// divisor latch that "reads 1", the MCR loopback bit that never stuck, the EFR
+// that would not take the enhanced bit, HIGHSPEED/SAMPLE_COUNT/SAMPLE_POINT
+// reading zero after a write. The real map settles all of it, and it comes from
+// the GPL BTIF driver in Xiaomi's own kernel release for this handset --
+// MiCode/Xiaomi_Kernel_OpenSource, branch begonia-r-oss,
+// drivers/misc/mediatek/btif/plat_inc/btif_priv.h -- the same driver that is
+// built into this phone's boot kernel as mtk_btif_probe. docs/RADIO.md said the
+// connectivity power sequence is not in that release, and it is not; BTIF is a
+// different, non-proprietary driver, and it is.
+//
+// WHAT THE REAL MAP SAYS, AND WHY EVERY OLD SYMPTOM FOLLOWS FROM IT:
+//
+//   0x00  RBR/THR      0x14  LSR            0x54  RTOCNT
+//   0x04  IER           0x48  SLEEP_EN      0x60  TRI_LVL
+//   0x08  IIR (rd) / FIFOCTRL (wr)          0x64  WAK
+//   0x0C  FAKELCR       0x4C  DMA_EN        0x68  WAT_TIME
+//                                           0x6C  HANDSHAKE
+//
+// There is NO divisor, NO MCR, NO EFR and NO baud rate: BTIF is a synchronous
+// on-die link, and the register at 0x0C is called FAKELCR by MediaTek
+// themselves -- 0 is normal mode, and nonzero is not. Nothing exists at 0x10 or
+// at 0x24..0x2C, which is why writes there evaporated. The loopback this file
+// spent a session looking for at MCR bit 4 is TRI_LVL bit 7 (BTIF_TRI_LOOP_EN),
+// and the values the probe read at the top of the block -- 0x5a at 0x60, 0x01
+// at 0x64, 0x12 at 0x68, 0x03 at 0x6C -- are TRI_LVL/WAK/WAT_TIME/HANDSHAKE
+// wearing exactly the defaults that driver would leave.
+//
+// THE OLD btif_config WAS WORSE THAN USELESS AND IS GONE. Its "DLL" write went
+// to THR -- a stray byte sent to the chip -- its "DLM" write went to IER, and it
+// left FAKELCR at 3, which is not normal mode. And btif_read_divisor's "lo" read
+// was a read of RBR, which DEQUEUES A RECEIVED BYTE: every `btif` status print
+// was eating anything the chip had said. A receiver that has never been shown to
+// work, drained by its own status command, is the hole docs/RADIO.md predicted.
+//
+// hw_init below is hal_btif_hw_init transcribed: FAKELCR to normal, handshake
+// bit on, both FIFOs cleared, thresholds set, DMA off with auto-reset on, RX
+// interrupt source enabled. Loopback is TRI_LVL bit 7 with a readback.
+//
+// THE TWO LAYERS ABOVE IT WERE READ OUT OF THE VENDOR MODULE, and both are small
+// enough to state exactly. See docs/RADIO.md.
+
+import "../../arch/arm64/a64_el.kr"
+
+static uint64 BTIF_RBR = 0x1100c000
+static uint64 BTIF_THR = 0x1100c000
+static uint64 BTIF_IER = 0x1100c004
+static uint64 BTIF_IIR = 0x1100c008
+static uint64 BTIF_FIFOCTRL = 0x1100c008
+static uint64 BTIF_FAKELCR  = 0x1100c00c
+static uint64 BTIF_LSR = 0x1100c014
+static uint64 BTIF_SLEEP_EN  = 0x1100c048
+static uint64 BTIF_DMA_EN    = 0x1100c04c
+static uint64 BTIF_RTOCNT    = 0x1100c054
+static uint64 BTIF_TRI_LVL   = 0x1100c060
+static uint64 BTIF_WAK       = 0x1100c064
+static uint64 BTIF_WAT_TIME  = 0x1100c068
+static uint64 BTIF_HANDSHAKE = 0x1100c06c
+
+static uint64 IER_RXFEN = 1
+static uint64 IER_TXEEN = 2
+
+static uint64 FIFOCTRL_CLR_RX = 2
+static uint64 FIFOCTRL_CLR_TX = 4
+
+static uint64 LSR_DR   = 1
+static uint64 LSR_THRE = 32
+static uint64 LSR_TEMT = 64
+
+// DMA_EN: bit 0 routes RX to APDMA, bit 1 routes TX to APDMA, bit 2 is
+// auto-reset. Both DMA bits must be CLEAR for PIO -- with RX DMA set, received
+// bytes go to the DMA engine and RBR never shows them, which would make a
+// working receiver look dead at exactly the register this file polls.
+static uint64 DMA_EN_RX      = 1
+static uint64 DMA_EN_TX      = 2
+static uint64 DMA_EN_AUTORST = 4
+
+// TRI_LVL: TX threshold in bits 3:0, RX threshold in bits 6:4, loopback in
+// bit 7. The vendor uses TX 8 (half the 16-byte FIFO) and RX 1.
+static uint64 TRI_LOOP_EN = 0x80
+
+// hal_btif_hw_init, transcribed. Each write that matters is read back into a
+// static the shell prints, because this block has already demonstrated that it
+// ignores writes to registers that do not exist -- a configuration that is only
+// claimed is worth nothing here.
+static uint64 btif_init_fakelcr = 0xffff
+static uint64 btif_init_trilvl  = 0xffff
+static uint64 btif_init_dmaen   = 0xffff
+static uint64 btif_init_ier     = 0xffff
+fn btif_init_fakelcr_v() -> uint64 { return btif_init_fakelcr }
+fn btif_init_trilvl_v()  -> uint64 { return btif_init_trilvl }
+fn btif_init_dmaen_v()   -> uint64 { return btif_init_dmaen }
+fn btif_init_ier_v()     -> uint64 { return btif_init_ier }
+
+fn btif_hw_init() {
+    // Normal mode. The old code left this at 3, which is exactly the kind of
+    // state "the receive path has never been shown to work" was written about.
+    store32(BTIF_FAKELCR, 0)
+    // New handshake mode, bit 0.
+    store32(BTIF_HANDSHAKE, load32(BTIF_HANDSHAKE) | 1)
+    // Clear both FIFOs, each bit pulsed set-then-clear as the vendor does.
+    store32(BTIF_FIFOCTRL, load32(BTIF_FIFOCTRL) | FIFOCTRL_CLR_RX)
+    store32(BTIF_FIFOCTRL, load32(BTIF_FIFOCTRL) & 0xFFFFFFFD)
+    store32(BTIF_FIFOCTRL, load32(BTIF_FIFOCTRL) | FIFOCTRL_CLR_TX)
+    store32(BTIF_FIFOCTRL, load32(BTIF_FIFOCTRL) & 0xFFFFFFFB)
+    // Thresholds: TX 8, RX 1, loopback off.
+    store32(BTIF_TRI_LVL, 0x18)
+    // PIO both directions, auto-reset on.
+    store32(BTIF_DMA_EN, (load32(BTIF_DMA_EN) & 0xFFFFFFFC) | DMA_EN_AUTORST)
+    // RX interrupt source on, TX off. Polled here, but the DR path is the same.
+    store32(BTIF_IER, (load32(BTIF_IER) & 0xFFFFFFFD) | IER_RXFEN)
+
+    btif_init_fakelcr = load32(BTIF_FAKELCR)
+    btif_init_trilvl  = load32(BTIF_TRI_LVL)
+    btif_init_dmaen   = load32(BTIF_DMA_EN)
+    btif_init_ier     = load32(BTIF_IER)
+}
+
+// Raise the wakeup signal to the connectivity side: pull ap_wakeup_consys low
+// for longer than one 32 kHz period, then high. Transcribed from
+// hal_btif_raise_wak_sig, delay included (the vendor sleeps 128..160 us).
+fn btif_wake() {
+    store32(BTIF_WAK, load32(BTIF_WAK) & 0xFFFFFFFE)
+    a64_delay_us(130)
+    store32(BTIF_WAK, load32(BTIF_WAK) | 1)
+}
+
+// Send one byte and report whether the shift register ever empties. THIS IS THE
+// WHOLE EXPERIMENT: with the far end unpowered, TEMT stays clear forever after a
+// character is written, so a configuration that makes it come back is a
+// transmitter that is actually running. Returns microseconds waited, or 0 if it
+// never finished.
+fn btif_shift_test(uint64 c) -> uint64 {
+    store32(BTIF_THR, c & 0xFF)
+    uint64 us = 0
+    while us < 200000 {
+        if (load32(BTIF_LSR) & LSR_TEMT) != 0 { return us + 1 }
+        a64_delay_us(10)
+        us = us + 10
+    }
+    return 0
+}
+
+// Error codes 270, 271 and 273-277. See docs/ERRORS.md.
+static uint64 E_BTIF_TX_TIMEOUT = 270
+static uint64 E_BTIF_FRAME_LONG = 271
+static uint64 E_STP_RX_SILENT   = 273
+static uint64 E_STP_RX_PARTIAL  = 274
+static uint64 E_STP_RX_SYNC     = 275
+static uint64 E_STP_RX_CRC      = 276
+static uint64 E_WMT_CMD_LEN     = 277
+fn e_wmt_cmd_len() -> uint64 { return E_WMT_CMD_LEN }
+
+// A megabyte-per-second link would drain a byte in microseconds; ten
+// milliseconds is not a tuned number, it is one large enough that a timeout
+// means the transmitter is not running rather than that it was busy.
+fn btif_putc(uint64 c) -> uint64 {
+    uint64 spins = 0
+    while (load32(BTIF_LSR) & LSR_THRE) == 0 {
+        if spins >= 1000 { return ar_set_err(E_BTIF_TX_TIMEOUT) }
+        a64_delay_us(10)
+        spins = spins + 1
+    }
+    store32(BTIF_THR, c & 0xFF)
+    return 1
+}
+
+fn btif_rx_ready() -> uint64 { return load32(BTIF_LSR) & LSR_DR }
+fn btif_getc() -> uint64 { return load32(BTIF_RBR) & 0xFF }
+
+// --- STP framing --------------------------------------------------------------
+//
+// Read straight out of stp_send_data_no_ps, which builds the header a byte at a
+// time and is unambiguous about it:
+//
+//     hdr[0] = 0x80
+//     hdr[1] = (len >> 8) | (type << 4)
+//     hdr[2] = len & 0xFF
+//     hdr[3] = 0                        the header checksum, unused
+//     payload[len]
+//     two zero bytes                    the packet CRC, unused
+//
+// So a frame is len + 6 bytes. The length field is twelve bits, which is where
+// error 271 comes from -- a longer payload would silently wrap into the type
+// nibble and be delivered as some other kind of packet entirely.
+// THE TYPE NIBBLE, from stp_exp.h's *_TASK_INDX defines. Not guessed: WMT = 4
+// is the value this file already proved on the handset, which is what says the
+// rest of that enum is the right one.
+//
+//     BT 0    FM 1    GPS 2    WIFI 3    WMT 4    STP 5    ANT 7    COEX 8
+//
+// BLUETOOTH IS TYPE 0. This tree's own plan note said "STP type 2 carrying
+// HCI", which is GPS -- written down here because 0 is the value that looks
+// least like a real channel and is the one an implementer will second-guess.
+static uint64 STP_TYPE_BT   = 0
+static uint64 STP_TYPE_WMT  = 4
+
+// CRC-16/ARC: polynomial 0x8005 reflected to 0xA001, initial value zero, no
+// final xor. Not assumed -- the vendor's osal_crc16 is table-driven, the table
+// was extracted, and it reproduces bit for bit from that polynomial; the
+// standard check value over "123456789" is 0xBB3D and this produces 0xBB3D.
+// Written bitwise rather than as a 512-byte table because a frame is a few
+// hundred bytes at most and a table would cost a static slot to save nothing.
+fn stp_crc16(uint64 buf, uint64 len) -> uint64 {
+    uint64 c = 0
+    uint64 i = 0
+    while i < len {
+        c = c ^ load8(buf + i)
+        uint64 k = 0
+        while k < 8 {
+            if (c & 1) != 0 { c = (c >> 1) ^ 0xA001 } else { c = c >> 1 }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return c & 0xFFFF
+}
+
+// TWO FRAMINGS, BECAUSE THE VENDOR HAS TWO AND THIS END CANNOT YET TELL WHICH
+// THE CHIP WANTS.
+//
+//   mode 0, from stp_send_data_no_ps: hdr[0] = 0x80, hdr[3] = 0, trailer = 0000.
+//   mode 1, from mtk_wcn_stp_send_data: hdr[0] = 0x80 | (seq << 3) | ack,
+//           hdr[3] = (hdr[0] + hdr[1] + len) & 0xFF, trailer = CRC-16 over the
+//           payload, little-endian.
+//
+// Both are in the module and the difference is a runtime mode, negotiated with a
+// chip that has not been brought up yet. So this sends either on request rather
+// than picking one and calling a silent link a protocol error -- the handset can
+// answer a question the disassembly cannot.
+//
+// seq and ack are zero here: this is the first frame after reset, which is the
+// one case where both are known without tracking the session.
+//
+// MODE 2 IS NO FRAMING AT ALL, and it is the one the chip actually speaks
+// first. mtk_wcn_stp_send_data_raw writes the WMT bytes through the btif tx
+// pointer with no header and no trailer, and wmt_ctrl_tx_ex routes every
+// command through it while STP is not yet "ready" -- which is exactly the
+// state a freshly booted firmware is in. The framed modes below only become
+// current after the init script has configured STP on both sides.
+fn stp_send(uint64 stype, uint64 buf, uint64 len, uint64 mode) -> uint64 {
+    if len > 0xFFF { return ar_set_err(E_BTIF_FRAME_LONG) }
+    if mode == 2 {
+        uint64 j = 0
+        while j < len {
+            if btif_putc(load8(buf + j)) == 0 { return 0 }
+            j = j + 1
+        }
+        return 1
+    }
+    uint64 h0 = 0x80
+    uint64 h1 = ((len >> 8) & 0xF) | ((stype & 0xF) << 4)
+    uint64 h2 = len & 0xFF
+    uint64 h3 = 0
+    uint64 crc = 0
+    if mode != 0 {
+        h3 = (h0 + h1 + len) & 0xFF
+        crc = stp_crc16(buf, len)
+    }
+    if btif_putc(h0) == 0 { return 0 }
+    if btif_putc(h1) == 0 { return 0 }
+    if btif_putc(h2) == 0 { return 0 }
+    if btif_putc(h3) == 0 { return 0 }
+    uint64 i = 0
+    while i < len {
+        if btif_putc(load8(buf + i)) == 0 { return 0 }
+        i = i + 1
+    }
+    if btif_putc(crc & 0xFF) == 0 { return 0 }
+    if btif_putc((crc >> 8) & 0xFF) == 0 { return 0 }
+    return 1
+}
+
+// --- WMT commands -------------------------------------------------------------
+//
+// From wmt_core_func_ctrl_cmd, which stores the constant 0x00020601 and then two
+// bytes after it, giving the six-byte command
+//
+//     01 06 02 00 <function> <on>
+//
+// which is the documented MediaTek shape: 0x01 for a command, the opcode, a
+// 16-bit little-endian parameter length, then the parameters. 0x06 is FUNC_CTRL
+// and its two parameters are the function and whether to turn it on.
+static uint64 WMT_OP_FUNC_CTRL = 6
+
+// 256 bytes, and the cap is EXPOSED because the length is passed in separately
+// from the bytes and nothing else can check the two agree. Four call sites in
+// begonia.kr passed a millisecond timeout in the length slot -- `stp_send(4,
+// WMT_CMD, 800, 0)` -- which declared 800 bytes in the STP header and then
+// transmitted 544 bytes of whatever static follows this one. The byte-counting
+// receive path reported a plausible answer anyway; only reading real frames
+// exposed it. See error 277.
+static uint64 WMT_CMD_CAP = 256
+static u8[256] WMT_CMD
+fn wmt_cmd_cap() -> uint64 { return WMT_CMD_CAP }
+
+fn wmt_func_ctrl(uint64 func, uint64 on, uint64 mode) -> uint64 {
+    store8(WMT_CMD + 0, 1)
+    store8(WMT_CMD + 1, WMT_OP_FUNC_CTRL)
+    store8(WMT_CMD + 2, 2)
+    store8(WMT_CMD + 3, 0)
+    store8(WMT_CMD + 4, func)
+    store8(WMT_CMD + 5, on)
+    return stp_send(STP_TYPE_WMT, WMT_CMD, 6, mode)
+}
+
+// --- WMT register access, the vendor's FIRST command to a booted firmware ------
+//
+// wmt_core_hw_check and mtk_wcn_soc_ver_check open the whole init flow by
+// READING three registers over WMT before a single patch is downloaded:
+//
+//     GEN_HCR = 0x80000008   chip id / hw code   (mask 0xFFFF)
+//     GEN_HVR = 0x80000000   hw version          (mask 0xFFFF) -> 0x8A00 expected
+//     GEN_FVR = 0x80000004   fw (rom) version    (mask 0xFFFF)
+//
+// wmt_core_reg_rw_raw builds this 20-byte command (WMT_SET_REG_CMD) and sends it
+// through wmt_core_tx, which -- once STP is enabled, which it is by the time
+// hw_check runs -- frames it in BTIF MAND mode. MAND mode is byte-for-byte this
+// tree's mode 0 (0x80 sync, hdr3 = 0, zero trailer). So the register read is a
+// mode-0 STP frame, NOT the un-framed byte stream the 0xFF wake uses.
+//
+// AND THE FRAMING IS WHY IT MATTERS. Sent un-framed, the payload's mask bytes
+// (0xFF 0xFF ...) are scanned by the chip's power-on RX as WMT_WAKEUP_CMD and
+// draw back only the wake event -- which is exactly what an un-framed reg read
+// produced on the handset (12 bytes, the WAKEUP_EVT, not a read answer).
+// Wrapped in a mode-0 frame, those bytes are inside the declared length and are
+// consumed as data, so the read can actually be parsed.
+//
+// GEN_HCR shape, filled: 01 08 10 00 02 01 00 01 <addr LE> <val LE> <mask LE>
+//   [4] = 0x02 read / 0x01 write   [5] = 0x01 type reg   [7] = 0x01 one register
+static uint64 WMT_OP_REG = 8
+static uint64 GEN_HCR = 0x80000008
+static uint64 GEN_HVR = 0x80000000
+static uint64 GEN_FVR = 0x80000004
+
+fn wmt_reg_build(uint64 is_write, uint64 addr, uint64 val, uint64 mask) {
+    store8(WMT_CMD + 0, 1)
+    store8(WMT_CMD + 1, WMT_OP_REG)
+    store8(WMT_CMD + 2, 0x10)
+    store8(WMT_CMD + 3, 0)
+    if is_write != 0 { store8(WMT_CMD + 4, 1) } else { store8(WMT_CMD + 4, 2) }
+    store8(WMT_CMD + 5, 1)
+    store8(WMT_CMD + 6, 0)
+    store8(WMT_CMD + 7, 1)
+    store8(WMT_CMD + 8,  addr & 0xFF)
+    store8(WMT_CMD + 9,  (addr >> 8) & 0xFF)
+    store8(WMT_CMD + 10, (addr >> 16) & 0xFF)
+    store8(WMT_CMD + 11, (addr >> 24) & 0xFF)
+    store8(WMT_CMD + 12, val & 0xFF)
+    store8(WMT_CMD + 13, (val >> 8) & 0xFF)
+    store8(WMT_CMD + 14, (val >> 16) & 0xFF)
+    store8(WMT_CMD + 15, (val >> 24) & 0xFF)
+    store8(WMT_CMD + 16, mask & 0xFF)
+    store8(WMT_CMD + 17, (mask >> 8) & 0xFF)
+    store8(WMT_CMD + 18, (mask >> 16) & 0xFF)
+    store8(WMT_CMD + 19, (mask >> 24) & 0xFF)
+}
+
+// --- HCI over STP type 0 --------------------------------------------------------
+//
+// THERE IS NO LAYER BETWEEN HCI AND STP. The vendor's BT character device writes
+// whatever the Bluetooth stack hands it straight into STP with the BT task
+// index -- `mtk_wcn_stp_send_data(buffer, count, BT_TASK_INDX)` in
+// stp_chrdev_bt.c, one line, no reframing. So an HCI packet in H4 form IS the
+// STP payload, and the only thing this end has to get right is the type nibble.
+//
+// H4 FORM, which is what /dev/stpbt carries: one indicator byte, then the
+// packet. 0x01 command, 0x02 ACL, 0x04 event. So HCI Reset -- opcode 0x0C03,
+// no parameters -- is four bytes on the wire:
+//
+//     01 03 0C 00
+//     |  |     |
+//     |  |     +-- parameter length 0
+//     |  +-------- opcode, little-endian
+//     +----------- H4 command indicator
+//
+// and a controller that is alive answers Command Complete:
+//
+//     04 0E 04 01 03 0C 00
+//     |  |  |  |  |     +-- status 0 = success
+//     |  |  |  |  +-------- the opcode being completed
+//     |  |  |  +----------- how many command slots are free again
+//     |  |  +-------------- parameter length
+//     |  +----------------- event code 0x0E, Command Complete
+//     +-------------------- H4 event indicator
+//
+// PARAMETERS ARE THE CALLER'S, written at HCI_CMD + 4 before the call, the same
+// arrangement WMT_CMD uses -- and with the same trap, which is why the cap is
+// exposed: the length is passed separately from the bytes, so nothing but a
+// check can tell that the two agree. See error 277 for what that cost once.
+// 260, NOT 64. HCI_Write_Local_Name carries exactly 248 bytes of name -- the
+// field is fixed, not counted -- so the command is 4 + 248 = 252, and a
+// 64-byte buffer meant bt_set_name wrote 188 bytes past the end of it, straight
+// into HCI_ACL declared below. The length guard refused the send and raised
+// error 277 rather than letting the overrun go unnoticed, which is the entire
+// reason that check is in front of every command; without it the symptom was a
+// later, unrelated ACL send failing for no visible reason.
+static uint64 HCI_CMD_CAP = 260
+static u8[260] HCI_CMD
+fn hci_cmd_cap() -> uint64 { return HCI_CMD_CAP }
+fn hci_cmd_put(uint64 i, uint64 v) { store8(HCI_CMD + 4 + i, v) }
+
+fn hci_send_cmd(uint64 opcode, uint64 plen, uint64 mode) -> uint64 {
+    if 4 + plen > HCI_CMD_CAP { return ar_set_err(E_WMT_CMD_LEN) }
+    store8(HCI_CMD + 0, 1)
+    store8(HCI_CMD + 1, opcode & 0xFF)
+    store8(HCI_CMD + 2, (opcode >> 8) & 0xFF)
+    store8(HCI_CMD + 3, plen)
+    return stp_send(STP_TYPE_BT, HCI_CMD, 4 + plen, mode)
+}
+
+// --- ACL data, which is a different H4 packet type -----------------------------
+//
+// Commands are H4 type 0x01 and events 0x04; DATA is 0x02, and everything above
+// the link runs on it. The header is
+//
+//     02  handle|flags:16 LE  data length:16 LE  payload
+//
+// where the top four bits of the handle word are flags, NOT part of the handle:
+// bits 12..13 are the packet-boundary flag and 14..15 the broadcast flag. A
+// first, non-fragmented packet is PB = 0b10, so the word is `handle | 0x2000`.
+// Sending the bare handle means PB = 0b00, "continuation of an earlier packet",
+// and the far end tries to append it to a fragment that does not exist.
+static uint64 HCI_ACL_CAP = 256
+static u8[256] HCI_ACL
+fn hci_acl_cap() -> uint64 { return HCI_ACL_CAP }
+fn hci_acl_put(uint64 i, uint64 v) { store8(HCI_ACL + 5 + i, v) }
+
+fn hci_send_acl(uint64 handle, uint64 dlen, uint64 mode) -> uint64 {
+    if 5 + dlen > HCI_ACL_CAP { return ar_set_err(E_WMT_CMD_LEN) }
+    uint64 hw = handle | 0x2000
+    store8(HCI_ACL + 0, 2)
+    store8(HCI_ACL + 1, hw & 0xFF)
+    store8(HCI_ACL + 2, (hw >> 8) & 0xFF)
+    store8(HCI_ACL + 3, dlen & 0xFF)
+    store8(HCI_ACL + 4, (dlen >> 8) & 0xFF)
+    return stp_send(STP_TYPE_BT, HCI_ACL, 5 + dlen, mode)
+}
+
+// --- SDP requests, built once and reused ---------------------------------------
+//
+// Sixteen record handles from one ServiceSearchResponse, then one
+// ServiceAttributeRequest per handle. The handles are kept here rather than in a
+// local because the loop that consumes them runs across many received frames,
+// and a 64-byte local array is exactly the size at which KernRift quietly moves
+// storage to the heap.
+static u8[64] SDP_HND
+static uint64 sdp_nrec = 0
+fn sdp_hnd(uint64 i) -> uint64 {
+    return (load8(SDP_HND + i * 4) << 24) | (load8(SDP_HND + i * 4 + 1) << 16) | (load8(SDP_HND + i * 4 + 2) << 8) | load8(SDP_HND + i * 4 + 3)
+}
+fn sdp_hnd_put(uint64 i, uint64 b0, uint64 b1, uint64 b2, uint64 b3) {
+    store8(SDP_HND + i * 4 + 0, b0)
+    store8(SDP_HND + i * 4 + 1, b1)
+    store8(SDP_HND + i * 4 + 2, b2)
+    store8(SDP_HND + i * 4 + 3, b3)
+}
+fn sdp_nrec_v() -> uint64 { return sdp_nrec }
+fn sdp_nrec_set(uint64 n) { sdp_nrec = n }
+
+// ServiceAttributeRequest for one record, attributes 0x0000..0xFFFF.
+//
+// THE LENGTHS ARE COUNTED, NOT GUESSED: parameters are handle(4) + maxbytes(2)
+// + DES header(2) + uint32 type(1) + range(4) + continuation(1) = 14, so the
+// PDU is 5 + 14 = 19. Declaring 13 and 18 earned an SDP Error Response with
+// code 0x0004, "invalid request syntax" -- which is a far better failure than
+// silence, and is why this is written down.
+fn sdp_send_attr(uint64 handle, uint64 dcid, uint64 h0, uint64 tid) -> uint64 {
+    hci_acl_put(0, 19)  hci_acl_put(1, 0)
+    hci_acl_put(2, dcid & 0xFF)
+    hci_acl_put(3, (dcid >> 8) & 0xFF)
+    hci_acl_put(4, 0x04)
+    hci_acl_put(5, (tid >> 8) & 0xFF)
+    hci_acl_put(6, tid & 0xFF)
+    hci_acl_put(7, 0x00)  hci_acl_put(8, 0x0E)
+    hci_acl_put(9,  (h0 >> 24) & 0xFF)
+    hci_acl_put(10, (h0 >> 16) & 0xFF)
+    hci_acl_put(11, (h0 >> 8) & 0xFF)
+    hci_acl_put(12, h0 & 0xFF)
+    hci_acl_put(13, 0x00) hci_acl_put(14, 0xC8)
+    hci_acl_put(15, 0x35) hci_acl_put(16, 0x05)
+    hci_acl_put(17, 0x0A)
+    hci_acl_put(18, 0x00) hci_acl_put(19, 0x00)
+    hci_acl_put(20, 0xFF) hci_acl_put(21, 0xFF)
+    hci_acl_put(22, 0x00)
+    return hci_send_acl(handle, 23, 0)
+}
+
+// Send the un-framed 0xFF wake and collect whatever the chip answers. The wake
+// is WMT_SET_WAKEUP_WAKE_CMD_RAW = { 0xFF } sent through mtk_wcn_stp_send_data_raw
+// -- no header, no trailer -- and a freshly booted firmware answers it with the
+// mode-0 WAKEUP_EVT (80 40 06 00 02 03 02 00 00 03 00 00). Returns the byte
+// count; the caller decides what to make of it.
+fn wmt_wake() -> uint64 {
+    if btif_putc(0xFF) == 0 { return 0 }
+    return btif_collect(60)
+}
+
+// Collect whatever arrives inside a window. Returns the count; the caller prints
+// it. A window rather than a frame parser on purpose: nothing here yet knows
+// what a well-formed reply looks like on this link, and the first question is
+// whether ANY byte comes back at all.
+static u8[256] BTIF_RXBUF
+static uint64 btif_rx_n = 0
+
+fn btif_collect(uint64 ms) -> uint64 {
+    btif_rx_n = 0
+    uint64 waited = 0
+    while waited < ms {
+        while btif_rx_ready() != 0 {
+            if btif_rx_n < 256 {
+                store8(BTIF_RXBUF + btif_rx_n, btif_getc())
+                btif_rx_n = btif_rx_n + 1
+            } else {
+                return btif_rx_n
+            }
+        }
+        a64_delay_us(1000)
+        waited = waited + 1
+    }
+    return btif_rx_n
+}
+
+// --- reading ONE STP FRAME, instead of draining bytes ---------------------------
+//
+// WHY btif_collect IS NOT ENOUGH, AND WHAT IT COST. btif_collect drains whatever
+// is readable into a 256-byte buffer for a fixed time. It cannot tell one frame
+// from two, a complete frame from a truncated one, or a frame from noise -- and
+// on 2026-09-02 that turned a working measurement into a wrong conclusion.
+//
+// The RF calibration reply is ONE frame of 460 bytes. Its header is
+// `80 41 c6 00`, and the length field is TWELVE BITS SPLIT ACROSS TWO BYTES --
+// the low nibble of hdr[1] is the high nibble of the length:
+//
+//     len = ((hdr[1] & 0x0F) << 8) | hdr[2] = (1 << 8) | 0xC6 = 0x1C6 = 454
+//     frame = 4 header + 454 payload + 2 trailer = 460
+//
+// btif_collect returned exactly 256 -- the buffer, not the frame. The next
+// command's collect then returned 204, and 256 + 204 = 460: those 204 bytes were
+// the TAIL OF THE CALIBRATION FRAME, and they were read as `FUNC_CTRL`'s reply.
+// FUNC_CTRL's actual answer was never read at all. A byte count of 204 looks
+// like a healthy response, which is exactly why it was believed.
+//
+// So the length field is the only thing that says where a frame ends, and a
+// reader that does not use it is guessing. This one reads the header, takes
+// exactly `len` bytes, takes the trailer, and checks it.
+//
+// SIZED FROM THE PROTOCOL, NOT FROM WHAT HAS BEEN SEEN. Twelve bits of length
+// means a payload up to 4095 bytes, so anything smaller than 4095 here is a
+// truncation waiting for a bigger reply. 256 was that bug.
+static u8[4096] STP_RXBUF
+static uint64 stp_rx_len     = 0
+static uint64 stp_rx_type    = 0
+static uint64 stp_rx_seq     = 0
+static uint64 stp_rx_ack     = 0
+static uint64 stp_rx_skipped = 0
+static uint64 stp_rx_trailer = 0
+fn stp_rx_len_v()     -> uint64 { return stp_rx_len }
+fn stp_rx_type_v()    -> uint64 { return stp_rx_type }
+fn stp_rx_seq_v()     -> uint64 { return stp_rx_seq }
+fn stp_rx_ack_v()     -> uint64 { return stp_rx_ack }
+fn stp_rx_skipped_v() -> uint64 { return stp_rx_skipped }
+fn stp_rx_trailer_v() -> uint64 { return stp_rx_trailer }
+fn stp_rx_byte(uint64 i) -> uint64 { return load8(STP_RXBUF + i) }
+
+// One byte, or 0x100 for "nothing arrived in time". 0x100 rather than a
+// sentinel inside the byte range, because every value 0x00..0xFF is legal
+// payload and a reader that cannot distinguish "zero byte" from "no byte"
+// is the same class of defect as the one above.
+fn btif_getc_to(uint64 ms) -> uint64 {
+    uint64 waited = 0
+    while waited < ms {
+        if btif_rx_ready() != 0 { return btif_getc() }
+        a64_delay_us(1000)
+        waited = waited + 1
+    }
+    return 256
+}
+
+// FOUR DISTINCT FAILURES, FOUR CODES, because they send you to four different
+// places: nothing came (the chip is not answering -- check the command, the
+// wake, the power), a frame started and stopped (the link lost bytes, or the
+// mid-frame budget is too short), the stream is not on a frame boundary (a
+// previous read left bytes behind -- the calibration bug's signature), and the
+// frame arrived whole with a trailer that does not match (real corruption).
+//
+// `ms` is the budget for the FIRST byte only. Once a header is in hand the
+// frame is already on the wire, so the rest uses a short fixed budget: a gap of
+// 50 ms inside a frame on an on-die link is a lost byte, not a slow one.
+fn stp_recv(uint64 ms) -> uint64 {
+    stp_rx_len = 0
+    stp_rx_type = 0
+    stp_rx_seq = 0
+    stp_rx_ack = 0
+    stp_rx_skipped = 0
+    stp_rx_trailer = 0
+    uint64 b = btif_getc_to(ms)
+    if b == 256 { return ar_set_err(E_STP_RX_SILENT) }
+    // Resync, but COUNTED and REPORTED. Skipping quietly is how a desynced
+    // stream reads as a healthy one; the count is exposed so a caller can print
+    // it, and a caller that ignores it still gets its own error at 64.
+    while (b & 0x80) == 0 {
+        stp_rx_skipped = stp_rx_skipped + 1
+        if stp_rx_skipped >= 64 { return ar_set_err(E_STP_RX_SYNC) }
+        b = btif_getc_to(ms)
+        if b == 256 { return ar_set_err(E_STP_RX_SILENT) }
+    }
+    uint64 h1 = btif_getc_to(50)
+    if h1 == 256 { return ar_set_err(E_STP_RX_PARTIAL) }
+    uint64 h2 = btif_getc_to(50)
+    if h2 == 256 { return ar_set_err(E_STP_RX_PARTIAL) }
+    uint64 h3 = btif_getc_to(50)
+    if h3 == 256 { return ar_set_err(E_STP_RX_PARTIAL) }
+    stp_rx_seq = (b >> 3) & 0x0F
+    stp_rx_ack = b & 0x07
+    stp_rx_type = (h1 >> 4) & 0x0F
+    uint64 ln = ((h1 & 0x0F) << 8) | h2
+    uint64 i = 0
+    while i < ln {
+        uint64 p = btif_getc_to(50)
+        if p == 256 {
+            stp_rx_len = i                  // how far it got, for the report
+            return ar_set_err(E_STP_RX_PARTIAL)
+        }
+        store8(STP_RXBUF + i, p)
+        i = i + 1
+    }
+    uint64 t0 = btif_getc_to(50)
+    if t0 == 256 { stp_rx_len = ln  return ar_set_err(E_STP_RX_PARTIAL) }
+    uint64 t1 = btif_getc_to(50)
+    if t1 == 256 { stp_rx_len = ln  return ar_set_err(E_STP_RX_PARTIAL) }
+    stp_rx_len = ln
+    stp_rx_trailer = t0 | (t1 << 8)
+    // A zero trailer is mode 0, which carries no CRC -- that is the framing the
+    // chip speaks before STP is configured, and every frame seen so far. A
+    // non-zero trailer is mode 1 and must verify.
+    if stp_rx_trailer == 0 { return 1 }
+    if stp_rx_trailer == stp_crc16(STP_RXBUF, ln) { return 1 }
+    return ar_set_err(E_STP_RX_CRC)
+}
+
+// --- loopback: testing the instrument before blaming the chip -------------------
+//
+// EVERY SILENCE SO FAR HAS BEEN AMBIGUOUS. A WMT command that gets no reply is
+// consistent with a chip that is not running, a framing the chip rejects, and a
+// receive path in this file that does not work at all -- and nothing measured
+// so far separates the last of those from the other two. It is the one that can
+// be settled without the radio.
+//
+// BTIF's loopback is TRI_LVL bit 7 -- hal_btif_loopback_ctrl in the GPL driver,
+// not the 16550 MCR bit this file used to chase. With it set, a byte written to
+// THR must come back readable at RBR with LSR.DR raised. The bit is read back
+// before the result is believed, and it is cleared afterwards, because leaving
+// the port looped would make every later send appear to succeed.
+static uint64 btif_loop_tri = 0
+static uint64 btif_loop_lsr = 0
+fn btif_loop_tri_v() -> uint64 { return btif_loop_tri }
+fn btif_loop_lsr_v() -> uint64 { return btif_loop_lsr }
+
+fn btif_loopback_test(uint64 c) -> uint64 {
+    uint64 saved = load32(BTIF_TRI_LVL)
+    store32(BTIF_TRI_LVL, saved | TRI_LOOP_EN)
+    btif_loop_tri = load32(BTIF_TRI_LVL)
+    a64_delay_us(100)
+    // Drain anything already sitting in the receiver, so a stale byte cannot be
+    // mistaken for the one this test sends.
+    while btif_rx_ready() != 0 { btif_getc() }
+    store32(BTIF_THR, c & 0xFF)
+    uint64 waited = 0
+    uint64 got = 0x100
+    while waited < 100000 {
+        if btif_rx_ready() != 0 { got = btif_getc()  break }
+        a64_delay_us(10)
+        waited = waited + 10
+    }
+    btif_loop_lsr = load32(BTIF_LSR)
+    store32(BTIF_TRI_LVL, saved & 0xFFFFFF7F)
+    return got
+}

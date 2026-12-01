@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: Apache-2.0
+// tools/fontgen_emit.kr -- the ARF1 serialiser (E460) and the .kr writer (E444).
+//
+// ARF1 LAYOUT, little-endian (plan D7):
+//   header, exactly 16 bytes, no reserved byte:
+//     "ARF1", u16 px, u16 ascent, u16 descent, u16 line_h, u16 count, u16 tofu_index
+//   glyph table, 12 bytes a record, sorted by codepoint, tofu LAST:
+//     u32 cp, u16 advance, i8 left bearing, i8 top, u8 w, u8 h, u16 offset / 4
+//     tofu has cp = 0xFFFFFFFF, so tofu_index = count - 1
+//   bitmaps: 2 bits a pixel, PIXEL 0 IN BITS 7:6, rows padded to a byte, every
+//   bitmap zero-padded to a multiple of 4. Offsets are relative to the bitmap area.
+//   AN ALIAS SHARES ITS TARGET'S OFFSET (row H5.5 compares every field but cp).
+//   An empty glyph (w = h = 0) has offset 0 and no bytes.
+//
+// Only the OFFSET arm of E460 is reachable: the box is at most 2 em on each axis
+// (449, 456), so at 32 px w and h are at most 64 + 8 and the bearings a few pixels,
+// well inside u8 and i8. The offset is bitmaps' running size / 4 and passes u16 when
+// the bitmaps pass 256 KiB.
+//
+// THE THREE BLOBS ARE BUILT BEFORE ANY FILE IS WRITTEN, so a 460 at 32 px leaves
+// the output directory exactly as it was.
+
+static uint64 fe_buf = 0
+static uint64 fe_pos = 0
+
+fn fe_put(uint64 c) {
+    store8(fe_buf + fe_pos, c)
+    fe_pos = fe_pos + 1
+}
+
+fn fe_put_str(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 {
+        fe_put(load8(s + i))
+        i = i + 1
+    }
+}
+
+fn fe_put_dec(uint64 v) {
+    uint64 n = fg_dec_into(fg_nbuf, v)
+    uint64 i = 0
+    while i < n {
+        fe_put(load8(fg_nbuf + i))
+        i = i + 1
+    }
+}
+
+// lower-case hex digit of the low nibble
+fn fe_hexd(uint64 d) -> uint64 {
+    if d < 10 { return 48 + d }
+    return 87 + d
+}
+
+fn fe_put_hex64(uint64 v) {
+    uint64 k = 16
+    while k > 0 {
+        k = k - 1
+        fe_put(fe_hexd((v >> (k * 4)) & 15))
+    }
+}
+
+fn fe_u16(uint64 p, uint64 v) {
+    store8(p, v & 255)
+    store8(p + 1, (v >> 8) & 255)
+}
+
+fn fe_u32(uint64 p, uint64 v) {
+    fe_u16(p, v & 0xFFFF)
+    fe_u16(p + 2, (v >> 16) & 0xFFFF)
+}
+
+fn fe_fnv(uint64 p, uint64 n) -> uint64 {
+    uint64 h = 0xCBF29CE484222325
+    uint64 i = 0
+    while i < n {
+        h = (h ^ load8(p + i)) * 0x100000001B3
+        i = i + 1
+    }
+    return h
+}
+
+// the byte size of a bitmap: rows padded to a byte, the whole padded to 4
+fn fe_bm_bytes(uint64 w, uint64 h) -> uint64 {
+    if w == 0 || h == 0 { return 0 }
+    uint64 stride = (w + 3) / 4
+    return ((stride * h + 3) / 4) * 4
+}
+
+// E460: the glyph's bitmap offset / 4 does not fit u16
+fn fe_e460(uint64 cp, uint64 size, uint64 off) {
+    fg_m_reset()
+    fg_m_str("the bitmap offset of ")
+    if cp == 0xFFFFFFFF {
+        fg_m_str("tofu")
+    } else {
+        fg_m_cp(cp)
+    }
+    fg_m_str(" at ")
+    fg_m_dec(size)
+    fg_m_str(" px is ")
+    fg_m_dec(off)
+    fg_m_str(" bytes (/4 = ")
+    fg_m_dec(off / 4)
+    fg_m_str("), above u16")
+    fg_fail(E_FONT_RECORD, "E_FONT_RECORD", fg_mbuf, fg_file, 0, 1)
+}
+
+// Build the ARF1 blob for one size. Returns the blob; its length is stored at
+// lenp. Sets nothing else.
+fn fe_blob(uint64 font, uint64 size, uint64 lenp) -> uint64 {
+    uint64 n = fp_count(font)
+    uint64 count = n + 1
+    // one bm per record; an alias is filled in afterwards from its target
+    uint64 bms = fg_alloc(count * 8)
+    uint64 offs = fg_alloc(count * 8)
+    uint64 i = 0
+    uint64 run = 0
+    while i < count {
+        store64(bms + i * 8, 0)
+        store64(offs + i * 8, 0)
+        i = i + 1
+    }
+    i = 0
+    while i < count {
+        uint64 bm = 0
+        uint64 cp = 0xFFFFFFFF
+        uint64 isalias = 0
+        if i == n {
+            bm = fr_tofu(font, size)
+        } else {
+            cp = fp_cp(font, i)
+            if fp_alias_of(font, i) != FP_NONE { isalias = 1 }
+            if isalias == 0 { bm = fr_glyph(font, i, size) }
+        }
+        if isalias == 0 {
+            store64(bms + i * 8, bm)
+            uint64 bytes = fe_bm_bytes(load64(bm + BM_W), load64(bm + BM_H))
+            if bytes != 0 {
+                if run / 4 > 0xFFFF { fe_e460(cp, size, run) }
+                store64(offs + i * 8, run)
+                run = run + bytes
+            }
+        }
+        i = i + 1
+    }
+    uint64 total = 16 + 12 * count + run
+    uint64 blob = fg_alloc(total)
+    uint64 z = 0
+    while z < total {
+        store8(blob + z, 0)
+        z = z + 1
+    }
+    uint64 hd = fg_alloc(24)
+    fr_header(font, size, hd)
+    store8(blob, 0x41)
+    store8(blob + 1, 0x52)
+    store8(blob + 2, 0x46)
+    store8(blob + 3, 0x31)
+    fe_u16(blob + 4, size)
+    fe_u16(blob + 6, load64(hd))
+    fe_u16(blob + 8, load64(hd + 8))
+    fe_u16(blob + 10, load64(hd + 16))
+    fe_u16(blob + 12, count)
+    fe_u16(blob + 14, count - 1)
+    uint64 area = blob + 16 + 12 * count
+    i = 0
+    while i < count {
+        uint64 src = i
+        uint64 cpi = 0xFFFFFFFF
+        if i < n {
+            cpi = fp_cp(font, i)
+            uint64 t = fp_alias_of(font, i)
+            if t != FP_NONE { src = t }
+        }
+        uint64 b = load64(bms + src * 8)
+        uint64 off = load64(offs + src * 8)
+        uint64 w = load64(b + BM_W)
+        uint64 h = load64(b + BM_H)
+        uint64 rec = blob + 16 + 12 * i
+        fe_u32(rec, cpi)
+        fe_u16(rec + 4, load64(b + BM_ADV))
+        store8(rec + 6, load64(b + BM_LSB) & 255)
+        store8(rec + 7, load64(b + BM_TOP) & 255)
+        store8(rec + 8, w)
+        store8(rec + 9, h)
+        fe_u16(rec + 10, off / 4)
+        // the pixels, once per distinct bitmap (an alias shares its target's)
+        if src == i && w != 0 {
+            uint64 stride = (w + 3) / 4
+            uint64 lev = load64(b + BM_LEV)
+            uint64 r = 0
+            while r < h {
+                uint64 c = 0
+                while c < w {
+                    uint64 cell = area + off + r * stride + c / 4
+                    uint64 sh = 6 - 2 * (c & 3)
+                    store8(cell, load8(cell) | (load8(lev + r * w + c) << sh))
+                    c = c + 1
+                }
+                r = r + 1
+            }
+        }
+        i = i + 1
+    }
+    store64(lenp, total)
+    return blob
+}
+
+// The basename of a path: what follows the last `/`.
+fn fe_base(uint64 path) -> uint64 {
+    uint64 p = path
+    uint64 i = 0
+    while load8(path + i) != 0 {
+        if load8(path + i) == 47 { p = path + i + 1 }
+        i = i + 1
+    }
+    return p
+}
+
+// The text of font_data_NN.kr. Returns its length through lenp.
+fn fe_text(uint64 size, uint64 blob, uint64 len, uint64 srcname, uint64 srcfnv, uint64 lenp) -> uint64 {
+    uint64 cap = 600 + len * 4 + 64
+    fe_buf = fg_alloc(cap)
+    fe_pos = 0
+    uint64 fnv = fe_fnv(blob, len)
+    fe_put_str("// GENERATED by tools/fontgen.kr from ")
+    fe_put_str(srcname)
+    fe_put_str(" (source FNV-1a 64 ")
+    fe_put_hex64(srcfnv)
+    fe_put_str(") -- do not edit\n")
+    fe_put_str("static uint64 FD")
+    fe_put_dec(size)
+    fe_put_str("_LEN = ")
+    fe_put_dec(len)
+    fe_put_str("\nstatic uint64 FD")
+    fe_put_dec(size)
+    fe_put_str("_FNV = 0x")
+    fe_put_hex64(fnv)
+    fe_put_str("\n\nfn fd")
+    fe_put_dec(size)
+    fe_put_str("_blob() -> uint64 {\n    return \"")
+    uint64 i = 0
+    while i < len {
+        uint64 b = load8(blob + i)
+        fe_put(92)
+        fe_put(120)
+        fe_put(fe_hexd(b >> 4))
+        fe_put(fe_hexd(b & 15))
+        i = i + 1
+    }
+    fe_put_str("\"\n}\n")
+    store64(lenp, fe_pos)
+    return fe_buf
+}
+
+// E444: refuse an output that cannot be made or written whole
+fn fe_e444(uint64 path, uint64 why) {
+    fg_m_reset()
+    fg_m_str(why)
+    fg_fail(E_FONT_OUT_WRITE, "E_FONT_OUT_WRITE", fg_mbuf, path, 0, 1)
+}
+
+// outdir + "/font_data_" + size + ".kr", in a fresh buffer
+fn fe_path(uint64 outdir, uint64 size) -> uint64 {
+    uint64 n = fp_cstr_len(outdir)
+    uint64 p = fg_alloc(n + 24)
+    uint64 i = 0
+    while i < n {
+        store8(p + i, load8(outdir + i))
+        i = i + 1
+    }
+    store8(p + n, 47)
+    uint64 k = n + 1
+    uint64 j = 0
+    uint64 name = "font_data_"
+    while load8(name + j) != 0 {
+        store8(p + k, load8(name + j))
+        k = k + 1
+        j = j + 1
+    }
+    store8(p + k, 48 + size / 10)
+    store8(p + k + 1, 48 + size % 10)
+    store8(p + k + 2, 46)
+    store8(p + k + 3, 107)
+    store8(p + k + 4, 114)
+    store8(p + k + 5, 0)
+    return p
+}
+
+// fontgen <src> <outdir>: rasterise the three sizes, then write the three files.
+fn fe_generate(uint64 font, uint64 outdir, uint64 srcpath) {
+    uint64 srcname = fe_base(srcpath)
+    uint64 srcfnv = fp_src_fnv(font)
+    uint64 texts = fg_alloc(48)
+    uint64 lens = fg_alloc(24)
+    uint64 s = 0
+    while s < 3 {
+        uint64 size = 16 + 8 * s
+        uint64 bl = fg_alloc(8)
+        uint64 blob = fe_blob(font, size, bl)
+        uint64 tl = fg_alloc(8)
+        uint64 txt = fe_text(size, blob, load64(bl), srcname, srcfnv, tl)
+        store64(texts + s * 8, txt)
+        store64(lens + s * 8, load64(tl))
+        s = s + 1
+    }
+    s = 0
+    while s < 3 {
+        uint64 sz = 16 + 8 * s
+        uint64 path = fe_path(outdir, sz)
+        uint64 fd = file_open(path, 1)
+        if fg_is_err(fd) != 0 { fe_e444(path, "cannot create the output file") }
+        uint64 want = load64(lens + s * 8)
+        uint64 got = fg_write_all(fd, load64(texts + s * 8), want)
+        file_close(fd)
+        if got != want { fe_e444(path, "short write") }
+        s = s + 1
+    }
+}

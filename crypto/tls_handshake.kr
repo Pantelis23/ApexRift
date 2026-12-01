@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tls_handshake.kr — the TLS 1.3 hello messages, RFC 8446 s4.1.2 and s4.1.3.
+//
+// The ClientHello is the only message a TLS 1.3 client sends in the clear, and the
+// ServerHello is the only one it receives in the clear. Everything after them is inside
+// the record layer's encryption, so these two are where a wire-format mistake is still
+// visible -- and where a missing CHECK is a security hole rather than a bug.
+//
+// FOUR OF THE CHECKS HERE ARE THE PROTOCOL'S DEFENCES, not tidiness:
+//
+//   1. THE SESSION ID MUST BE ECHOED EXACTLY. It carries no secret; its entire purpose
+//      is that a client which sent 32 bytes and got 32 different bytes back knows
+//      something in the path is rewriting the handshake.
+//
+//   2. THE DOWNGRADE SENTINEL. A TLS 1.3 server that ends up negotiating 1.2 or below
+//      is required to put "DOWNGRD\x01" in the last eight bytes of ServerHello.random.
+//      A client that offered 1.3 and sees it is looking at an attacker who stripped the
+//      offer, and must abort. Checked BEFORE supported_versions, because the whole
+//      scenario is one where there is no supported_versions to read.
+//
+//   3. A HELLORETRYREQUEST IS NOT A SERVERHELLO. They share message type 2 and are
+//      told apart only by random being SHA-256("HelloRetryRequest") exactly. A HRR's
+//      key_share holds a bare group id rather than a key, so a parser that misses this
+//      reads two bytes of group as the start of a peer public key and derives a shared
+//      secret out of nothing.
+//
+//   4. THE SELECTED CIPHER SUITE AND GROUP MUST BE ONES WE OFFERED. A server naming
+//      something else is either broken or steering; either way the answer is to stop.
+//
+// EVERY REFUSAL RETURNS THE ALERT RFC 8446 s6.2 REQUIRES, in the result's alert field,
+// rather than a bare zero. That is not politeness to the peer -- it is what lets a test
+// prove a rejection happened for the RIGHT REASON. This tree has now three times
+// written a rejection row that passed while testing nothing, because the code refused
+// the input for some unrelated reason; an expected alert code makes that visible.
+//
+// Anchored on RFC 8448, whose published ServerHello, HelloRetryRequest and post-retry
+// ServerHello are parsed by tools/rfc8448_extract.py straight out of the RFC text --
+// bytes from an implementation that is not this one. The ENCODER cannot be anchored
+// that way, since our ClientHello is nobody else's, so it is judged by OpenSSL:
+// tools/tls_hs_interop.py feeds it to `openssl s_server` and requires a ServerHello
+// back rather than an alert.
+
+static uint64 TLS_HS_CLIENT_HELLO         = 1
+static uint64 TLS_HS_SERVER_HELLO         = 2
+static uint64 TLS_HS_ENCRYPTED_EXTENSIONS = 8
+static uint64 TLS_HS_CERTIFICATE          = 11
+static uint64 TLS_HS_CERTIFICATE_VERIFY   = 15
+static uint64 TLS_HS_FINISHED             = 20
+
+static uint64 TLS_SUITE_AES128_GCM_SHA256 = 0x1301
+static uint64 TLS_SUITE_CHACHA20_SHA256   = 0x1303
+
+static uint64 TLS_GROUP_X25519 = 0x001D
+
+static uint64 TLS_EXT_SERVER_NAME          = 0
+static uint64 TLS_EXT_SUPPORTED_GROUPS     = 10
+static uint64 TLS_EXT_SIGNATURE_ALGORITHMS = 13
+static uint64 TLS_EXT_SUPPORTED_VERSIONS   = 43
+static uint64 TLS_EXT_KEY_SHARE            = 51
+
+static uint64 TLS_SIG_ED25519              = 0x0807
+static uint64 TLS_SIG_ECDSA_P256_SHA256    = 0x0403
+static uint64 TLS_SIG_RSA_PSS_RSAE_SHA256  = 0x0804
+
+// RFC 8446 s6.2.
+static uint64 TLS_ALERT_HANDSHAKE_FAILURE = 40
+static uint64 TLS_ALERT_ILLEGAL_PARAMETER = 47
+static uint64 TLS_ALERT_DECODE_ERROR      = 50
+static uint64 TLS_ALERT_PROTOCOL_VERSION  = 70
+
+// The ServerHello parse result. A flat block with named offsets rather than separate
+// out-parameters, because a parser with eight out-parameters is a parser whose callers
+// pass them in the wrong order.
+const u64 TLS_SH_SUITE    = 0
+const u64 TLS_SH_GROUP    = 8
+const u64 TLS_SH_SHARE    = 16      // a pointer INTO the message, not a copy
+const u64 TLS_SH_SHARELEN = 24
+const u64 TLS_SH_HRR      = 32
+const u64 TLS_SH_ALERT    = 40
+static uint64 TLS_SH_SIZE = 48
+
+fn tls_put16(uint64 out, uint64 v) {
+    store8(out, (v >> 8) & 0xFF)
+    store8(out + 1, v & 0xFF)
+}
+
+fn tls_get16(uint64 p) -> uint64 {
+    return (load8(p) << 8) | load8(p + 1)
+}
+
+// A handshake message header: one type byte and a 24-bit big-endian body length.
+fn tls_hs_write_header(uint64 out, uint64 t, uint64 blen) {
+    store8(out, t)
+    store8(out + 1, (blen >> 16) & 0xFF)
+    store8(out + 2, (blen >> 8) & 0xFF)
+    store8(out + 3, blen & 0xFF)
+}
+
+fn tls_hs_type(uint64 msg) -> uint64 { return load8(msg) }
+
+fn tls_hs_body_len(uint64 msg) -> uint64 {
+    return (load8(msg + 1) << 16) | (load8(msg + 2) << 8) | load8(msg + 3)
+}
+
+// Is this buffer exactly one handshake message? Not "at least" -- a message whose
+// declared length is shorter than the buffer means the caller is holding two messages
+// and has not framed them, which is a different bug from a short read.
+fn tls_hs_ok(uint64 msg, uint64 mlen) -> uint64 {
+    if mlen < 4 { return 0 }
+    if (tls_hs_body_len(msg) + 4) != mlen { return 0 }
+    return 1
+}
+
+// --- the ClientHello -------------------------------------------------------------
+
+// Total length of the ClientHello this tree builds, given a session id and an SNI
+// length. Computed up front so the capacity check happens ONCE, before any byte is
+// written -- a builder that checks as it goes has already scribbled on the caller's
+// buffer by the time it discovers the buffer was too small.
+fn tls_ch_len(uint64 sidlen, uint64 snilen) -> uint64 {
+    uint64 exts = 8 + 12 + 7 + 42          // groups, sigalgs, versions, key_share
+    if snilen > 0 { exts = exts + 9 + snilen }
+    return 4 + 2 + 32 + 1 + sidlen + 4 + 2 + 2 + exts
+}
+
+// Build a ClientHello offering exactly what this tree can actually do:
+// TLS_CHACHA20_POLY1305_SHA256 over x25519, with ed25519 first among the signature
+// algorithms. OFFERING WHAT WE CANNOT DO IS NOT A HARMLESS COURTESY -- the server picks
+// it and the handshake dies several messages later, somewhere much harder to read.
+//
+// That rule was broken here for a while, by this file: ecdsa_secp256r1_sha256 was offered
+// before std/p256.kr existed, so a server holding both an RSA and an ECDSA certificate
+// could take the offer and fail a handshake that had a working path. All three schemes
+// below are now backed by a verifier -- ed25519, ecdsa_secp256r1_sha256 and
+// rsa_pss_rsae_sha256 -- and adding a fourth means writing its verifier first.
+//
+// Returns the message length, or 0 if it would not fit.
+fn tls_ch_build(uint64 out, uint64 outcap, uint64 random32,
+                uint64 sid, uint64 sidlen, uint64 pub32,
+                uint64 sni, uint64 snilen) -> uint64 {
+    if sidlen > 32 { return 0 }
+    // 65535 because the SNI length is a 16-BIT field and a longer name cannot be
+    // expressed, not because of any buffer here -- outcap below is what protects the
+    // caller's memory. The bound exists so the arithmetic in tls_ch_len cannot wrap: a
+    // snilen near 2^64 would produce a small total, pass the capacity check, and then
+    // copy for a very long time. A limit of 255 would have been wrong in the other
+    // direction, refusing host names RFC 6066 allows.
+    if snilen > 65535 { return 0 }
+    uint64 total = tls_ch_len(sidlen, snilen)
+    if total > outcap { return 0 }
+
+    uint64 i = 0
+    uint64 p = out + 4                     // the header is written last: it needs the length
+    tls_put16(p, 0x0303)                   // legacy_version, frozen at TLS 1.2
+    p = p + 2
+    i = 0
+    while i < 32 { store8(p + i, load8(random32 + i)); i = i + 1 }
+    p = p + 32
+    store8(p, sidlen)
+    p = p + 1
+    i = 0
+    while i < sidlen { store8(p + i, load8(sid + i)); i = i + 1 }
+    p = p + sidlen
+
+    tls_put16(p, 2)                        // cipher_suites, two bytes of it
+    tls_put16(p + 2, TLS_SUITE_CHACHA20_SHA256)
+    p = p + 4
+    store8(p, 1)                           // legacy_compression_methods: null only
+    store8(p + 1, 0)
+    p = p + 2
+
+    uint64 elen_at = p                     // extensions length, filled in below
+    p = p + 2
+    uint64 ext_start = p
+
+    if snilen > 0 {
+        // server_name is a LIST of named entries: an outer 16-bit list length, then a
+        // type byte, then a 16-bit name length. Two nested lengths around one name.
+        tls_put16(p, TLS_EXT_SERVER_NAME)
+        tls_put16(p + 2, 5 + snilen)
+        tls_put16(p + 4, 3 + snilen)       // ServerNameList length
+        store8(p + 6, 0)                   // name_type: host_name
+        tls_put16(p + 7, snilen)
+        p = p + 9
+        i = 0
+        while i < snilen { store8(p + i, load8(sni + i)); i = i + 1 }
+        p = p + snilen
+    }
+
+    tls_put16(p, TLS_EXT_SUPPORTED_GROUPS)
+    tls_put16(p + 2, 4)
+    tls_put16(p + 4, 2)                    // NamedGroupList length
+    tls_put16(p + 6, TLS_GROUP_X25519)
+    p = p + 8
+
+    tls_put16(p, TLS_EXT_SIGNATURE_ALGORITHMS)
+    tls_put16(p + 2, 8)
+    tls_put16(p + 4, 6)                    // SignatureSchemeList length
+    tls_put16(p + 6, TLS_SIG_ED25519)
+    tls_put16(p + 8, TLS_SIG_ECDSA_P256_SHA256)
+    tls_put16(p + 10, TLS_SIG_RSA_PSS_RSAE_SHA256)
+    p = p + 12
+
+    // supported_versions carries an 8-BIT list length, not 16. It is the only extension
+    // in a ClientHello shaped that way, and getting it wrong shifts everything after it.
+    tls_put16(p, TLS_EXT_SUPPORTED_VERSIONS)
+    tls_put16(p + 2, 3)
+    store8(p + 4, 2)
+    tls_put16(p + 5, 0x0304)               // TLS 1.3, the real version
+    p = p + 7
+
+    tls_put16(p, TLS_EXT_KEY_SHARE)
+    tls_put16(p + 2, 38)
+    tls_put16(p + 4, 36)                   // client_shares list length
+    tls_put16(p + 6, TLS_GROUP_X25519)
+    tls_put16(p + 8, 32)                   // key_exchange length
+    p = p + 10
+    i = 0
+    while i < 32 { store8(p + i, load8(pub32 + i)); i = i + 1 }
+    p = p + 32
+
+    tls_put16(elen_at, p - ext_start)
+    tls_hs_write_header(out, TLS_HS_CLIENT_HELLO, (p - out) - 4)
+    // The length computed up front and the length actually written must agree. They are
+    // derived two different ways -- a sum of field sizes and a walked pointer -- so a
+    // field whose size changes without its arithmetic being updated fails here rather
+    // than producing a hello that is subtly the wrong length.
+    if (p - out) != total { return 0 }
+    return total
+}
+
+// --- extensions ------------------------------------------------------------------
+
+// Is this extension block well formed? Walked to the end, so a block whose last
+// extension overruns is refused even though everything before it parsed.
+fn tls_ext_valid(uint64 exts, uint64 elen) -> uint64 {
+    uint64 i = 0
+    while i < elen {
+        if (i + 4) > elen { return 0 }
+        uint64 n = tls_get16(exts + i + 2)
+        if (i + 4 + n) > elen { return 0 }
+        i = i + 4 + n
+    }
+    // Exactly consumed. `i > elen` cannot happen given the check above, but a walk that
+    // ends anywhere other than the end means the arithmetic is wrong.
+    if i != elen { return 0 }
+    return 1
+}
+
+// Find one extension. Returns 1 and writes a pointer and length, or 0 if absent.
+// Assumes tls_ext_valid has already passed -- UNKNOWN EXTENSIONS ARE SKIPPED, which is
+// required rather than lenient: servers send extensions this tree has never heard of,
+// and a parser that refuses them cannot talk to the internet.
+fn tls_ext_find(uint64 exts, uint64 elen, uint64 kind,
+                uint64 out_ptr, uint64 out_len) -> uint64 {
+    uint64 i = 0
+    while i < elen {
+        uint64 k = tls_get16(exts + i)
+        uint64 n = tls_get16(exts + i + 2)
+        if k == kind {
+            store64(out_ptr, exts + i + 4)
+            store64(out_len, n)
+            return 1
+        }
+        i = i + 4 + n
+    }
+    return 0
+}
+
+// --- the ServerHello -------------------------------------------------------------
+
+// SHA-256("HelloRetryRequest"), RFC 8446 s4.1.3. The single value that separates a
+// retry request from a real ServerHello.
+fn tls_hrr_random() -> uint64 {
+    uint64 S = "\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"
+    return S
+}
+
+fn tls_bytes_eq(uint64 a, uint64 b, uint64 n) -> uint64 {
+    uint64 i = 0
+    while i < n {
+        if load8(a + i) != load8(b + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn tls_sh_fail(uint64 res, uint64 alert) -> uint64 {
+    store64(res + TLS_SH_ALERT, alert)
+    return 0
+}
+
+// Is the last eight bytes of a 32-byte random one of RFC 8446 s4.1.3's downgrade
+// sentinels? "DOWNGRD" then 0x01 for a 1.2 negotiation, 0x00 for 1.1 or below.
+fn tls_is_downgrade(uint64 random32) -> uint64 {
+    uint64 D = "DOWNGRD"
+    if tls_bytes_eq(random32 + 24, D, 7) == 0 { return 0 }
+    uint64 last = load8(random32 + 31)
+    if last == 0x01 { return 1 }
+    if last == 0x00 { return 1 }
+    return 0
+}
+
+// Parse a ServerHello. Returns 1 on success, or 0 with the required alert in
+// res + TLS_SH_ALERT.
+//
+// `want_sid` is what we put in our ClientHello, and `offered` is an array of `noffered`
+// 16-bit cipher suites we actually asked for -- both passed in rather than assumed,
+// because a parser that hardcodes them cannot be tested against RFC 8448's traces,
+// which offer a different suite than this tree does.
+fn tls_sh_parse(uint64 msg, uint64 mlen, uint64 want_sid, uint64 want_sidlen,
+                uint64 offered, uint64 noffered, uint64 res) -> uint64 {
+    store64(res + TLS_SH_SUITE, 0)
+    store64(res + TLS_SH_GROUP, 0)
+    store64(res + TLS_SH_SHARE, 0)
+    store64(res + TLS_SH_SHARELEN, 0)
+    store64(res + TLS_SH_HRR, 0)
+    store64(res + TLS_SH_ALERT, 0)
+
+    if mlen < 4 { return tls_sh_fail(res, TLS_ALERT_DECODE_ERROR) }
+    if tls_hs_type(msg) != TLS_HS_SERVER_HELLO {
+        return tls_sh_fail(res, TLS_ALERT_ILLEGAL_PARAMETER)
+    }
+    if tls_hs_ok(msg, mlen) == 0 { return tls_sh_fail(res, TLS_ALERT_DECODE_ERROR) }
+
+    uint64 b = msg + 4
+    uint64 blen = mlen - 4
+    if blen < 35 { return tls_sh_fail(res, TLS_ALERT_DECODE_ERROR) }
+
+    // legacy_version stays 0x0303 in TLS 1.3; the real version is in an extension. A
+    // server writing 0x0304 here is not speaking RFC 8446.
+    if tls_get16(b) != 0x0303 { return tls_sh_fail(res, TLS_ALERT_ILLEGAL_PARAMETER) }
+
+    uint64 random = b + 2
+    uint64 i = 34
+    uint64 sidlen = load8(b + i)
+    i = i + 1
+    if sidlen > 32 { return tls_sh_fail(res, TLS_ALERT_DECODE_ERROR) }
+    if (i + sidlen) > blen { return tls_sh_fail(res, TLS_ALERT_DECODE_ERROR) }
+    if sidlen != want_sidlen { return tls_sh_fail(res, TLS_ALERT_ILLEGAL_PARAMETER) }
+    if tls_bytes_eq(b + i, want_sid, sidlen) == 0 {
+        return tls_sh_fail(res, TLS_ALERT_ILLEGAL_PARAMETER)
+    }
+    i = i + sidlen
+
+    if (i + 3) > blen { return tls_sh_fail(res, TLS_ALERT_DECODE_ERROR) }
+    uint64 suite = tls_get16(b + i)
+    i = i + 2
+    uint64 j = 0
+    uint64 found = 0
+    while j < noffered {
+        if tls_get16(offered + j + j) == suite { found = 1 }
+        j = j + 1
+    }
+    if found == 0 { return tls_sh_fail(res, TLS_ALERT_ILLEGAL_PARAMETER) }
+    if load8(b + i) != 0 { return tls_sh_fail(res, TLS_ALERT_ILLEGAL_PARAMETER) }
+    i = i + 1
+
+    if (i + 2) > blen { return tls_sh_fail(res, TLS_ALERT_DECODE_ERROR) }
+    uint64 elen = tls_get16(b + i)
+    i = i + 2
+    if (i + elen) != blen { return tls_sh_fail(res, TLS_ALERT_DECODE_ERROR) }
+    uint64 exts = b + i
+    if tls_ext_valid(exts, elen) == 0 { return tls_sh_fail(res, TLS_ALERT_DECODE_ERROR) }
+
+    // Before anything else in the extensions: the downgrade sentinel. Its entire
+    // scenario is a peer pretending 1.3 was never on the table, so there is nothing
+    // useful in the extensions to consult first.
+    if tls_is_downgrade(random) == 1 {
+        return tls_sh_fail(res, TLS_ALERT_ILLEGAL_PARAMETER)
+    }
+
+    u64[1] ptr
+    u64[1] plen
+    uint64 pp = ptr
+    uint64 pl = plen
+    if tls_ext_find(exts, elen, TLS_EXT_SUPPORTED_VERSIONS, pp, pl) == 0 {
+        return tls_sh_fail(res, TLS_ALERT_PROTOCOL_VERSION)
+    }
+    if load64(pl) != 2 { return tls_sh_fail(res, TLS_ALERT_DECODE_ERROR) }
+    if tls_get16(load64(pp)) != 0x0304 {
+        return tls_sh_fail(res, TLS_ALERT_PROTOCOL_VERSION)
+    }
+
+    uint64 hrr = tls_bytes_eq(random, tls_hrr_random(), 32)
+    store64(res + TLS_SH_HRR, hrr)
+    store64(res + TLS_SH_SUITE, suite)
+
+    if tls_ext_find(exts, elen, TLS_EXT_KEY_SHARE, pp, pl) == 0 {
+        // A ServerHello with no key share leaves nothing to agree on. A HRR without one
+        // is legal -- it may be retrying for a cookie rather than for a group.
+        if hrr == 1 { return 1 }
+        return tls_sh_fail(res, TLS_ALERT_HANDSHAKE_FAILURE)
+    }
+    uint64 ks = load64(pp)
+    uint64 kslen = load64(pl)
+
+    if hrr == 1 {
+        // In a HelloRetryRequest key_share is a BARE GROUP ID: the server naming the
+        // group it wants, with no key at all. Reading it as a share turns two bytes of
+        // group into the head of a peer public key.
+        if kslen != 2 { return tls_sh_fail(res, TLS_ALERT_DECODE_ERROR) }
+        store64(res + TLS_SH_GROUP, tls_get16(ks))
+        return 1
+    }
+
+    if kslen < 4 { return tls_sh_fail(res, TLS_ALERT_DECODE_ERROR) }
+    uint64 group = tls_get16(ks)
+    uint64 klen = tls_get16(ks + 2)
+    if (4 + klen) != kslen { return tls_sh_fail(res, TLS_ALERT_DECODE_ERROR) }
+    if group != TLS_GROUP_X25519 { return tls_sh_fail(res, TLS_ALERT_ILLEGAL_PARAMETER) }
+    if klen != 32 { return tls_sh_fail(res, TLS_ALERT_ILLEGAL_PARAMETER) }
+    store64(res + TLS_SH_GROUP, group)
+    store64(res + TLS_SH_SHARE, ks + 4)
+    store64(res + TLS_SH_SHARELEN, klen)
+    return 1
+}

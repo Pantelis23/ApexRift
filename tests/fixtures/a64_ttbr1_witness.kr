@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_ttbr1_witness.kr — the upper half of the address space, which nothing
+// in this tree has ever used.
+//
+// WHY IT EXISTS. tools/a64emu.kr grew TTBR1 support, and TTBR1 is written
+// nowhere in ApexRift: `mmu_tcr_value()` sets EPD1 -- bit 23, "never walk
+// TTBR1" -- on every image, so the upper half is unmapped by construction.
+// Modelling a table nothing programs would be exactly the dead code that
+// emulator's own header argues against, and an untested emulator feature is
+// worse than an absent one because it looks like coverage.
+//
+// So this fixture programs it: T1SZ, TTBR1_EL1, and EPD1 CLEARED, with tables
+// built by hand.
+//
+// THE MEASUREMENT IS AN ALIAS, AND THE MAPPING IS DELIBERATELY NOT IDENTITY.
+// One physical page is reached two ways -- directly at 0x40C00000 through
+// TTBR0's identity map, and through 0xFFFFFFC040E00000 via TTBR1 -- and a write
+// through one must be visible through the other.
+//
+// The high address's low bits say 0x40E00000, which is a DIFFERENT page. That
+// is the point: an emulator that walked the upper half through TTBR0 would
+// reach 0x40E00000 and the alias would fail. The first version of this fixture
+// mapped the high VA to the page its own low bits named, so TTBR0 and TTBR1
+// gave the same answer and that mutation survived.
+//
+// T1SZ ALSO DIFFERS FROM T0SZ, FOR THE SAME REASON. With both at 25 an
+// emulator reading T1SZ out of the T0SZ field gets the right number by
+// accident. T1SZ 26 makes the high half 38-bit, which additionally makes the
+// top-level index PARTIAL -- and that caught a real bug: extracting nine index
+// bits from the unmasked VA pulls the ones-prefix in and reads descriptor 257
+// instead of 1.
+//
+//     T0SZ 25   the low half is 39-bit
+//     T1SZ 26   the high half is 38-bit, top 26 bits all ones
+//     0xFFFFFFC040E00000 -> L1 index 1, L2 index 7 -> a 2 MiB block at 0x40C00000
+//
+// AND THE FAULT CASE IS TESTED TOO, in the other order: before EPD1 is cleared,
+// the same address must fault. Without that row, an emulator that ignored EPD1
+// entirely would pass the alias row and look correct -- EPD1 is the only thing
+// standing between every current image and a silently walked upper half.
+
+import "../../std/uart_pl011.kr"
+import "../../std/cstr.kr"
+import "../../arch/arm64/a64_vectors.kr"
+import "../../arch/arm64/mmu_arm64.kr"
+
+static u8[32] NB
+static u8[32] HB
+static u8[8] ONEC
+fn putc(uint64 c) { store8(ONEC, c)  write(1, ONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+fn dec(uint64 v) { uint64 n = fmt_uint(NB, v)  write(1, NB, n) }
+fn put_hex(uint64 v) { cstr_u64_hex0x(HB, 32, v, 8)  puts(HB) }
+@builtin_override
+fn print(uint64 v) -> uint64 { dec(v)  return 0 }
+
+// THE FAULT IS EXPECTED HERE, ONCE, AND IT IS A RESULT RATHER THAN A CRASH.
+// The EPD1 row below deliberately touches an address that must fault, so the
+// reporter parks and the run ends there. Everything that must be observed is
+// printed before it.
+fn a64_fault_after_report() {
+    putsn("TTBR1 DONE")
+    while 1 { }
+}
+
+static uint64 fails = 0
+fn row(uint64 name, uint64 ok) {
+    if ok != 0 { puts("PASS ") } else { puts("FAIL ")  fails = fails + 1 }
+    putsn(name)
+}
+
+fn set_ttbr1(uint64 v) { asm { "msr ttbr1_el1, x0" } in(v -> x0) }
+fn get_ttbr1() -> uint64 {
+    uint64 r = 0
+    asm { "mrs x0, ttbr1_el1" } out(x0 -> r)
+    return r
+}
+fn get_tcr() -> uint64 {
+    uint64 r = 0
+    asm { "mrs x0, tcr_el1" } out(x0 -> r)
+    return r
+}
+
+// Two 4 KiB tables of our own, page-aligned by hand. A table whose base is not
+// page-aligned makes the walker read the low bits as descriptor flags.
+static u8[8192] T1_L1
+static u8[8192] T1_L2
+
+static uint64 PHYS   = 0x40C00000
+static uint64 VA_HI  = 0xFFFFFFC040E00000
+
+fn main() -> uint64 {
+    pl011_init()
+    putsn("=== arm64 TTBR1, the upper half ===")
+    row("vectors-installed", a64_vectors_init() != 0)
+    row("running at EL1", a64_current_el() == 1)
+
+    // Build the TTBR1 tables BEFORE translation is on, while every address is
+    // still physical and writing them is unambiguous.
+    uint64 l1 = (T1_L1 + 4095) & 0xFFFFFFFFFFFFF000
+    uint64 l2 = (T1_L2 + 4095) & 0xFFFFFFFFFFFFF000
+    uint64 i = 0
+    while i < 512 { store64(l1 + i * 8, 0)  store64(l2 + i * 8, 0)  i = i + 1 }
+    // L1[1] -> the L2 table; L2[7] -> a 2 MiB Normal block at PHYS. Index 7
+    // because the high VA's low bits are 0x40E00000, while the block it points
+    // at is 0x40C00000 -- the mapping is not identity, which is what makes the
+    // alias below prove TTBR1 was used.
+    store64(l1 + 1 * 8, l2 | 3)
+    store64(l2 + 7 * 8, PHYS | 1797 | mmu_ap_fix())
+    set_ttbr1(l1)
+
+    // A known value at the physical page, written before the MMU is on.
+    store64(PHYS, 0x7BB17BB17BB17BB1)
+
+    mmu_program()
+
+    // THE REGIME IS PROGRAMMED BEFORE TRANSLATION IS ENABLED, NOT AFTER.
+    // Changing a live regime's parameters is a break-before-make violation: the
+    // architecture does not promise the new T1SZ takes effect, and a TLB
+    // invalidate does not make it one. QEMU tolerates the late write -- it was
+    // measured, and the fixture passes either way -- so this ordering is
+    // correctness rather than a workaround, and real hardware need not be as
+    // forgiving.
+    //
+    // IT IS NOT, HOWEVER, WHAT FIXED ANYTHING. It was changed while chasing a
+    // level-1 fault that turned out to be a stale emulator binary: the index
+    // masking had been fixed in a64emu's source and not rebuilt, so a direct
+    // run used the old one while emu-vs-qemu.sh, which recompiles every time,
+    // was already passing. Two confident causal claims were written into this
+    // file on the strength of that and both were false. Recorded because the
+    // instrument being stale looks exactly like the subject being broken.
+    //
+    // T1SZ is bits 21:16. 26 makes the high half 38-bit -- deliberately NOT the
+    // same as T0SZ, so an emulator reading T1SZ from the wrong field is caught.
+    uint64 tcr = mmu_tcr_value()
+    tcr = tcr - (tcr & 8388608)             // clear EPD1
+    tcr = tcr | (26 << 16)                  // T1SZ = 26
+    // TG1 IS NOT TG0, AND ITS ENCODING IS DIFFERENT. Bits 31:30 select the
+    // granule for TTBR1, and where TG0's 00 means 4 KiB, TG1's 00 is RESERVED
+    // -- 4 KiB is 10. mmu_tcr_value() leaves those bits zero because nothing in
+    // this tree has ever used TTBR1, so the shipped TCR names a reserved
+    // granule for a table it never walks. Set here because a reserved encoding
+    // is not something to leave in a register that is now being used.
+    //
+    // MEASURED, NOT ASSUMED: QEMU accepts TG1 = 00 and walks 4 KiB anyway, and
+    // the fixture passes without this line. It is hygiene, not a fix -- an
+    // earlier version of this comment claimed it repaired a fault, and that was
+    // wrong.
+    tcr = tcr | (2 << 30)                   // TG1 = 4 KiB
+    mmu_msr_tcr(tcr)
+
+    mmu_activate()
+    putsn("  translation is on, with TTBR1 enabled")
+    row("mmu-on (SCTLR.M)", (a64_sctlr() & 1) != 0)
+    row("the identity view reads the value", load64(PHYS) == 0x7BB17BB17BB17BB1)
+
+    // A fact about what this tree SHIPS, independent of what this fixture then
+    // programs: every other image has EPD1 set, which is why the upper half is
+    // unreachable in all of them.
+    puts("  shipped TCR ")  put_hex(mmu_tcr_value())  nl()
+    row("EPD1 is set in the TCR this tree ships", (mmu_tcr_value() & 8388608) != 0)
+    row("this fixture cleared it", (get_tcr() & 8388608) == 0)
+
+    // THE ALIAS. This address is not in the identity map and is not a valid
+    // TTBR0 address at all -- reaching the page through it means the upper-half
+    // walk happened.
+    puts("  high VA ")  put_hex(VA_HI)  nl()
+    puts("  ttbr1 readback ")  put_hex(get_ttbr1())  nl()
+    puts("  tcr readback   ")  put_hex(get_tcr())  nl()
+    puts("  l1 at ")  put_hex(l1)  puts("  l1[1] = ")  put_hex(load64(l1 + 8))  nl()
+    puts("  l2 at ")  put_hex(l2)  puts("  l2[7] = ")  put_hex(load64(l2 + 56))  nl()
+    row("the high address reads the same page", load64(VA_HI) == 0x7BB17BB17BB17BB1)
+    // Its own low bits name a DIFFERENT page, and that page is untouched. This
+    // is the row that separates "TTBR1 was walked" from "the upper half was
+    // walked through TTBR0's identity map".
+    row("the page its low bits name is untouched", load64(0x40E00000) != 0x7BB17BB17BB17BB1)
+
+    // And a write through the high address must be visible through the low one,
+    // which a read alone cannot prove -- a walker that returned the identity
+    // for anything it could not translate would pass the read.
+    store64(VA_HI, 0x5AFE5AFE5AFE5AFE)
+    row("a write through it lands in the page", load64(PHYS) == 0x5AFE5AFE5AFE5AFE)
+
+    // An offset inside the block, so the block's low bits are carried through
+    // and not dropped.
+    store64(VA_HI + 0x1234, 0xC0FFEEC0FFEEC0FF)
+    row("an offset inside the block survives", load64(PHYS + 0x1234) == 0xC0FFEEC0FFEEC0FF)
+
+    puts("fails: ")  dec(fails)  nl()
+    if fails == 0 { putsn("TTBR1 OK") }
+
+    // Last, because the reporter parks: put EPD1 back and touch the high
+    // address again. It must fault now, which is what every image in this tree
+    // relies on.
+    tcr = tcr | 8388608
+    mmu_msr_tcr(tcr)
+    mmu_tlbi_all()
+    putsn("  EPD1 restored -- the next touch must fault:")
+    uint64 dead = load64(VA_HI)
+    puts("  NO FAULT -- EPD1 was ignored, read ")  put_hex(dead)  nl()
+    putsn("TTBR1 DONE")
+    while 1 { }
+    return 0
+}

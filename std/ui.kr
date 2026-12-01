@@ -1,0 +1,1442 @@
+// SPDX-License-Identifier: Apache-2.0
+// std/ui.kr -- the per-app UI toolkit (SPEC 7, plan Plan A Task T1).
+//
+// NO IMPORTS. tools/build-app.sh concatenates, in a fixed order,
+//     apps/<name>.kr  std/ui.kr  std/font_aa.kr  std/font_data_{16,24,32}.kr  std/fb.kr
+//     std/color.kr  std/font.kr  std/widget.kr  std/ui_trap_<arch>.kr
+// and tools/ui_check.kr imports the same files plus tools/ui_trap_fake.kr. This file reaches
+// the kernel ONLY through four wrappers that every trap file defines:
+//     ui_svc_surface_info(out, out_len, hint) -> 1 | code
+//     ui_svc_present(buf, rect, flags)        -> 1 | code
+//     ui_svc_event_wait(out, max, timeout_ms) -> count | (1<<63)|code
+//     ui_svc_clock(out, out_len)              -> 1 | code
+//     app_cmdline()                           -> ptr
+// (1 is success and any other value is a registry code: SPEC 4.1.) Handles are u64 and 0
+// means failure. Text is NUL-terminated UTF-8.
+//
+// ON std/widget.kr (SPEC 7.2). A button keeps a widget.kr button descriptor (button_new's
+// 72-byte layout, FILLED IN PLACE inside its node: widget.kr's own constructors allocate
+// unchecked, and a refused allocation must return 0 here) and asks `button_contains` for its
+// hit test, but draws through ui_text, never `fb_text`: that is ASCII, 8x16 and unclipped.
+// The fb descriptor (fb_init's layout) lives inside the ctx for the same reason.
+//
+// LAYOUT NEVER MEASURES TEXT (plan D11), so a font change cannot move a pinned rect:
+//   - THE ROOT's pad defaults to the unit (body / 2) and every other container's to 0, so a
+//     nested row or column lines up with its siblings; gap defaults to the unit everywhere;
+//   - a column stacks its children at x + pad, each as wide as the content area, `gap` apart;
+//     its height is 2 * pad + the children + the gaps;
+//   - a row's pad insets it left and right only, and its height is the tallest child's;
+//     its children share the width left after the gaps: a field takes `width_em * body`,
+//     the others split the rest equally and the last of them without a fixed width takes
+//     the remainder of the division;
+//   - label h = its size's px + unit; button and field h = body + 2 * unit; list h =
+//     rows * (body + unit).
+//
+// FIELD, LIST AND FOCUS (Task T2). Focusable widgets are buttons, fields and lists; TAB walks
+// them in creation order (a preorder walk of the tree), wrapping, and a press focuses the
+// widget it hits. The focused widget is ringed in UI_C_FOCUS, and a focused field also shows
+// a caret and sets UI_PF_TEXT on every present. Event x / y / wheel counts are i32 and are
+// sign-extended before any arithmetic (ui_sx). A field's text is UTF-8 that may be invalid:
+// every step over it is utf8_next's, so an invalid byte is one byte and a valid sequence is
+// never split. A press on a list takes drag; a press and release in one row with less than a
+// unit of movement is a click (select + activate).
+// The root is a column laid into the VISIBLE rows (`ui_visible_h`), and every fill, every
+// text and the dirty rect are clipped to them, so nothing is ever drawn under the keyboard.
+//
+// THE FILL RULE. font_draw never writes a level-0 pixel and never reads its target, and a
+// glyph's bitmap covers only its ink box, so old text would show through. EVERY text draw
+// therefore fills its rect with the background first: ui_text fills the advance by the line
+// height, and ui_draw paints the background over the whole dirty rect before any widget, so
+// a label's shorter text leaves nothing behind. docs/UI.md states the same rule for apps.
+
+// ---- theme (SPEC 7.3; the NORD_* values of kernel.kr) -----------------------------------
+const u64 UI_PX_BODY = 1
+const u64 UI_PX_SMALL = 2
+const u64 UI_PX_TITLE = 3
+const u64 UI_PX_UNIT = 4
+
+const u64 UI_C_BG = 0xFF2E3440
+const u64 UI_C_VIEW = 0xFF3B4252
+const u64 UI_C_BUTTON = 0xFF3C4454
+const u64 UI_C_SEL = 0xFF4C566A
+const u64 UI_C_FG = 0xFFD8DEE9
+const u64 UI_C_DIM = 0xFF666A73
+const u64 UI_C_FOCUS = 0xFF3DAEE9
+
+// event kinds (SPEC 4.4)
+const u64 UI_EV_TOUCH_DOWN = 1
+const u64 UI_EV_TOUCH_MOVE = 2
+const u64 UI_EV_TOUCH_UP = 3
+const u64 UI_EV_POINTER_MOVE = 4
+const u64 UI_EV_POINTER_BUTTON = 5
+const u64 UI_EV_WHEEL = 6
+const u64 UI_EV_KEY = 7
+const u64 UI_EV_TEXT = 8
+const u64 UI_EV_RESIZE = 9
+const u64 UI_EV_QUIT = 11
+
+// canonical key codes (SPEC 4.4)
+const u64 UI_KEY_BS = 8
+const u64 UI_KEY_TAB = 9
+const u64 UI_KEY_ENTER = 13
+const u64 UI_KEY_UP = 0x100
+const u64 UI_KEY_DOWN = 0x101
+const u64 UI_KEY_LEFT = 0x102
+const u64 UI_KEY_RIGHT = 0x103
+const u64 UI_KEY_HOME = 0x104
+const u64 UI_KEY_END = 0x105
+const u64 UI_KEY_DEL = 0x106
+
+// "no item selected"
+const u64 UI_NONE = 0xFFFFFFFFFFFFFFFF
+
+// widget kinds
+const u64 UI_K_COL = 1
+const u64 UI_K_ROW = 2
+const u64 UI_K_LABEL = 3
+const u64 UI_K_BUTTON = 4
+const u64 UI_K_FIELD = 5
+const u64 UI_K_LIST = 6
+
+// ctx layout (u64 slots)
+const u64 UC_BUF = 0
+const u64 UC_W = 8
+const u64 UC_H = 16
+const u64 UC_VIS = 24
+const u64 UC_CLASS = 32
+const u64 UC_PPI = 40
+const u64 UC_INPUT = 48
+const u64 UC_FB = 56
+const u64 UC_ROOT = 64
+const u64 UC_DX0 = 72
+const u64 UC_DY0 = 80
+const u64 UC_DX1 = 88
+const u64 UC_DY1 = 96
+const u64 UC_DIRTY = 104
+const u64 UC_QUIT = 112
+const u64 UC_BODY = 120
+const u64 UC_SMALL = 128
+const u64 UC_TITLE = 136
+const u64 UC_UNIT = 144
+const u64 UC_FOCUS = 152
+const u64 UC_PRESS = 160
+const u64 UC_EV = 168
+const u64 UC_EVN = 176
+const u64 UC_EVI = 184
+const u64 UC_CLIP = 192
+const u64 UC_SCR = 224      // scratch for utf8_next's codepoint
+const u64 UC_SCAN_N = 232   // focus walk: focusables counted
+const u64 UC_SCAN_CUR = 240 // focus walk: index + 1 of the focused one (0 = none)
+const u64 UC_SCAN_PICK = 248 // focus walk: the widget at the wanted index
+const u64 UC_STALE = 296    // 1 while the dirty rect has not been painted (ui_mark sets, ui_draw clears)
+const u64 UC_FBD = 256      // the fb descriptor [addr, w, h, stride, bpp], 40 bytes
+const u64 UC_SIZE = 320
+
+// widget layout (u64 slots)
+const u64 UW_KIND = 0
+const u64 UW_PARENT = 8
+const u64 UW_FIRST = 16
+const u64 UW_LAST = 24
+const u64 UW_NEXT = 32
+const u64 UW_X = 40
+const u64 UW_Y = 48
+const u64 UW_W = 56
+const u64 UW_H = 64
+const u64 UW_PAD = 72
+const u64 UW_GAP = 80
+const u64 UW_TEXT = 88
+const u64 UW_SIZE = 96
+const u64 UW_CTX = 104
+const u64 UW_DESC = 112
+const u64 UW_BD = 160       // a button's widget.kr descriptor, 72 bytes, in place
+// a FIELD (kind 5) and a LIST (kind 6) share the slots after the descriptor
+const u64 UW_FLEN = 240     // field: text length in bytes (UW_TEXT is the buffer)
+const u64 UW_FCAP = 248     // field: buffer capacity, NUL included
+const u64 UW_FCUR = 256     // field: cursor, a byte offset
+const u64 UW_FANC = 264     // field: selection anchor (the selection is anchor..cursor)
+const u64 UW_FEM = 272      // field: width in ems of the body size
+const u64 UW_FSCR = 280     // field: horizontal scroll in px
+const u64 UW_LN = 240       // list: items
+const u64 UW_LCAP = 248     // list: capacity of the item array
+const u64 UW_LSEL = 256     // list: selected index or UI_NONE
+const u64 UW_LOFF = 264     // list: first visible row
+const u64 UW_LROWS = 272    // list: visible rows
+const u64 UW_LITEMS = 280   // list: array of item text pointers
+const u64 UW_PX = 288       // field/list: x of the press that holds the widget
+const u64 UW_PY = 296       // field/list: y of that press
+const u64 UW_POFF = 304     // list: the offset at that press
+const u64 UW_PMOV = 312     // list: 1 once the held press has moved a unit or more
+const u64 UW_SIZEOF = 320
+
+static uint64 ui_why = 0
+static uint64 ui_code = 0
+
+// ---- small helpers ---------------------------------------------------------------------
+
+fn ui_strlen(uint64 p) -> uint64 {
+    uint64 n = 0
+    while load8(p + n) != 0 { n = n + 1 }
+    return n
+}
+
+// a heap copy of a NUL-terminated string; 0 when the allocation is refused
+fn ui_dup(uint64 p) -> uint64 {
+    uint64 n = ui_strlen(p)
+    uint64 q = alloc(n + 1)
+    if q == 0 { return 0 }
+    memcpy(q, p, n)
+    store8(q + n, 0)
+    return q
+}
+
+fn ui_open_why() -> uint64 { return ui_why }
+fn ui_last_code() -> uint64 { return ui_code }
+
+// ---- lifecycle ---------------------------------------------------------------------------
+
+fn ui_node(uint64 ctx, uint64 kind, uint64 parent) -> uint64 {
+    uint64 w = alloc(UW_SIZEOF)
+    if w == 0 { return 0 }
+    memset(w, 0, UW_SIZEOF)
+    store64(w + UW_KIND, kind)
+    store64(w + UW_CTX, ctx)
+    store64(w + UW_SIZE, UI_PX_BODY)
+    if parent == 0 { store64(w + UW_PAD, load64(ctx + UC_UNIT)) }
+    store64(w + UW_GAP, load64(ctx + UC_UNIT))
+    if parent != 0 {
+        store64(w + UW_PARENT, parent)
+        uint64 last = load64(parent + UW_LAST)
+        if last == 0 {
+            store64(parent + UW_FIRST, w)
+        } else {
+            store64(last + UW_NEXT, w)
+        }
+        store64(parent + UW_LAST, w)
+    }
+    return w
+}
+
+// Free what ui_open had allocated when it gives up (every pointer may be 0).
+fn ui_open_undo(uint64 info, uint64 ctx) {
+    if info != 0 { dealloc(info) }
+    if ctx == 0 { return }
+    if load64(ctx + UC_BUF) != 0 { dealloc(load64(ctx + UC_BUF)) }
+    if load64(ctx + UC_EV) != 0 { dealloc(load64(ctx + UC_EV)) }
+    dealloc(ctx)
+}
+
+// ui_open(hint): surface_info, allocate and CLEAR the buffer, pick the theme. Returns 0 on
+// failure, with everything already allocated freed: ui_open_why() is 1 when surface_info was
+// refused (ui_last_code() is its code) and 2 when an ALLOCATION was refused (the buffer or
+// one of the toolkit's own blocks).
+fn ui_open(uint64 hint) -> uint64 {
+    ui_why = 0
+    ui_code = 0
+    font_register(16, fd16_blob(), FD16_LEN)
+    font_register(24, fd24_blob(), FD24_LEN)
+    font_register(32, fd32_blob(), FD32_LEN)
+    uint64 info = alloc(48)
+    if info == 0 {
+        ui_why = 2
+        return 0
+    }
+    uint64 rc = ui_svc_surface_info(info, 48, hint)
+    if rc != 1 {
+        ui_why = 1
+        ui_code = rc
+        dealloc(info)
+        return 0
+    }
+    uint64 w = load32(info + 8)
+    uint64 h = load32(info + 12)
+    uint64 stride = load32(info + 16)
+    uint64 vis = load32(info + 24)
+    uint64 cls = load32(info + 28)
+    uint64 ppi = load32(info + 32)
+    uint64 inp = load32(info + 36)
+    dealloc(info)
+    // visible_h is never above the height: the clip would reach past the buffer
+    if vis > h { vis = h }
+    uint64 ctx = alloc(UC_SIZE)
+    if ctx == 0 {
+        ui_why = 2
+        return 0
+    }
+    memset(ctx, 0, UC_SIZE)
+    uint64 buf = alloc(stride * h)
+    if buf == 0 {
+        ui_why = 2
+        ui_open_undo(0, ctx)
+        return 0
+    }
+    store64(ctx + UC_BUF, buf)
+    uint64 evb = alloc(2048)
+    if evb == 0 {
+        ui_why = 2
+        ui_open_undo(0, ctx)
+        return 0
+    }
+    store64(ctx + UC_EV, evb)
+    // CLEAR IT: the heap is not zeroed on the handset (memory zeroed-memory-hides-bugs)
+    uint64 px = stride / 4 * h
+    uint64 i = 0
+    while i < px {
+        store32(buf + i * 4, UI_C_BG)
+        i = i + 1
+    }
+    uint64 fb = ctx + UC_FBD
+    store64(fb, buf)
+    store64(fb + 8, w)
+    store64(fb + 16, h)
+    store64(fb + 24, stride)
+    store64(fb + 32, 32)
+    store64(ctx + UC_W, w)
+    store64(ctx + UC_H, h)
+    store64(ctx + UC_VIS, vis)
+    store64(ctx + UC_CLASS, cls)
+    store64(ctx + UC_PPI, ppi)
+    store64(ctx + UC_INPUT, inp)
+    store64(ctx + UC_FB, fb)
+    if cls >= 2 {
+        store64(ctx + UC_BODY, 32)
+        store64(ctx + UC_SMALL, 24)
+        store64(ctx + UC_TITLE, 32)
+    } else {
+        store64(ctx + UC_BODY, 16)
+        store64(ctx + UC_SMALL, 16)
+        store64(ctx + UC_TITLE, 24)
+    }
+    store64(ctx + UC_UNIT, load64(ctx + UC_BODY) / 2)
+    uint64 root = ui_node(ctx, UI_K_COL, 0)
+    if root == 0 {
+        ui_why = 2
+        ui_open_undo(0, ctx)
+        return 0
+    }
+    store64(ctx + UC_ROOT, root)
+    ui_clip_reset(ctx)
+    // the first present sends everything
+    ui_mark(ctx, 0, 0, w, vis)
+    return ctx
+}
+
+fn ui_free_tree(uint64 w) {
+    uint64 c = load64(w + UW_FIRST)
+    while c != 0 {
+        uint64 nx = load64(c + UW_NEXT)
+        ui_free_tree(c)
+        c = nx
+    }
+    if load64(w + UW_TEXT) != 0 { dealloc(load64(w + UW_TEXT)) }
+    if load64(w + UW_KIND) == UI_K_LIST {
+        uint64 items = load64(w + UW_LITEMS)
+        uint64 i = 0
+        while i < load64(w + UW_LN) {
+            dealloc(load64(items + i * 8))
+            i = i + 1
+        }
+        if items != 0 { dealloc(items) }
+    }
+    dealloc(w)
+}
+
+fn ui_close(uint64 ctx) {
+    ui_free_tree(load64(ctx + UC_ROOT))
+    dealloc(load64(ctx + UC_EV))
+    dealloc(load64(ctx + UC_BUF))
+    dealloc(ctx)
+}
+
+fn ui_root(uint64 ctx) -> uint64 { return load64(ctx + UC_ROOT) }
+
+// ---- theme --------------------------------------------------------------------------------
+
+fn ui_theme_px(uint64 ctx, uint64 which) -> uint64 {
+    if which == UI_PX_BODY { return load64(ctx + UC_BODY) }
+    if which == UI_PX_SMALL { return load64(ctx + UC_SMALL) }
+    if which == UI_PX_TITLE { return load64(ctx + UC_TITLE) }
+    if which == UI_PX_UNIT { return load64(ctx + UC_UNIT) }
+    return 0
+}
+
+// the rows the app may draw in: surface_info's visible_h, kept current by EV_RESIZE
+fn ui_visible_h(uint64 ctx) -> uint64 { return load64(ctx + UC_VIS) }
+
+// ---- drawing -----------------------------------------------------------------------------
+
+// the draw clip is {x0, y0, x1, y1} (exclusive). Its callers keep it inside the visible rows:
+// ui_clip_reset passes the visible area, and ui_draw the dirty rect, which ui_mark clips
+fn ui_clip_set(uint64 ctx, uint64 x0, uint64 y0, uint64 x1, uint64 y1) {
+    uint64 c = ctx + UC_CLIP
+    store64(c, x0)
+    store64(c + 8, y0)
+    store64(c + 16, x1)
+    store64(c + 24, y1)
+}
+
+fn ui_clip_reset(uint64 ctx) {
+    ui_clip_set(ctx, 0, 0, load64(ctx + UC_W), load64(ctx + UC_VIS))
+}
+
+// fill (x, y, w, h) with colour c, clipped to the draw clip. SIGNED, like font_draw: a rect
+// may start left of or above the surface (a field's text scrolled out, a list item half
+// above the top), and a negative origin is not a huge unsigned one.
+fn ui_fill(uint64 ctx, uint64 x, uint64 y, uint64 w, uint64 h, uint64 c) {
+    uint64 q = ctx + UC_CLIP
+    uint64 x0 = x
+    uint64 y0 = y
+    uint64 x1 = x + w
+    uint64 y1 = y + h
+    if signed_lt(x0, load64(q)) { x0 = load64(q) }
+    if signed_lt(y0, load64(q + 8)) { y0 = load64(q + 8) }
+    if signed_gt(x1, load64(q + 16)) { x1 = load64(q + 16) }
+    if signed_gt(y1, load64(q + 24)) { y1 = load64(q + 24) }
+    if signed_le(x1, x0) || signed_le(y1, y0) { return }
+    fb_rect(load64(ctx + UC_FB), x0, y0, x1 - x0, y1 - y0, c)
+}
+
+// the rows a text of this size occupies: the line height, or the glyph rows plus the one
+// row of ink SPEC 6.3 lets a round descender take below `descent`, whichever is more
+fn ui_text_h(uint64 size) -> uint64 {
+    uint64 a = font_ascent(size) + font_descent(size) + 1
+    uint64 l = font_line_h(size)
+    if a > l { return a }
+    return l
+}
+
+// Draw UTF-8 text with its line box's top-left at (x, y). The advance-by-line-height rect is
+// FILLED with bg first (the fill rule, top of this file), then the glyphs go over it, clipped
+// to the draw clip. Returns the advance in px.
+fn ui_text(uint64 ctx, uint64 x, uint64 y, uint64 size, uint64 utf8, uint64 fg, uint64 bg) -> uint64 {
+    return ui_text_n(ctx, x, y, size, utf8, ui_strlen(utf8), fg, bg)
+}
+
+// ui_text for the first `len` bytes of utf8 (which need no NUL there): a field draws its
+// text in up to three runs, one per background
+fn ui_text_n(uint64 ctx, uint64 x, uint64 y, uint64 size, uint64 utf8, uint64 len, uint64 fg, uint64 bg) -> uint64 {
+    uint64 asc = font_ascent(size)
+    if asc == 0 { return 0 }
+    uint64 adv = font_text_width(size, utf8, len)
+    ui_fill(ctx, x, y, adv, ui_text_h(size), bg)
+    // ascent counts the baseline row itself (SPEC 6.3), so the baseline row is asc - 1 below the top
+    font_draw(load64(ctx + UC_FB), size, x, y + asc - 1, utf8, len, fg, bg, ctx + UC_CLIP)
+    return adv
+}
+
+// ---- dirty rect --------------------------------------------------------------------------
+
+// grow the one dirty rect by (x, y, w, h), clipped to the visible rows
+fn ui_mark(uint64 ctx, uint64 x, uint64 y, uint64 w, uint64 h) {
+    uint64 vis = load64(ctx + UC_VIS)
+    uint64 sw = load64(ctx + UC_W)
+    uint64 x0 = x
+    uint64 y0 = y
+    uint64 x1 = x + w
+    uint64 y1 = y + h
+    // signed, like ui_fill: a widget scrolled partly out at the left or top is marked where it shows
+    if signed_lt(x0, 0) { x0 = 0 }
+    if signed_lt(y0, 0) { y0 = 0 }
+    if signed_gt(x1, sw) { x1 = sw }
+    if signed_gt(y1, vis) { y1 = vis }
+    if signed_le(x1, x0) || signed_le(y1, y0) { return }
+    store64(ctx + UC_STALE, 1)
+    if load64(ctx + UC_DIRTY) == 0 {
+        store64(ctx + UC_DX0, x0)
+        store64(ctx + UC_DY0, y0)
+        store64(ctx + UC_DX1, x1)
+        store64(ctx + UC_DY1, y1)
+        store64(ctx + UC_DIRTY, 1)
+        return
+    }
+    if x0 < load64(ctx + UC_DX0) { store64(ctx + UC_DX0, x0) }
+    if y0 < load64(ctx + UC_DY0) { store64(ctx + UC_DY0, y0) }
+    if x1 > load64(ctx + UC_DX1) { store64(ctx + UC_DX1, x1) }
+    if y1 > load64(ctx + UC_DY1) { store64(ctx + UC_DY1, y1) }
+}
+
+fn ui_invalidate(uint64 w) {
+    uint64 ctx = load64(w + UW_CTX)
+    ui_mark(ctx, load64(w + UW_X), load64(w + UW_Y), load64(w + UW_W), load64(w + UW_H))
+}
+
+// ---- containers and widgets --------------------------------------------------------------
+
+fn ui_col(uint64 parent) -> uint64 {
+    return ui_node(load64(parent + UW_CTX), UI_K_COL, parent)
+}
+
+fn ui_row(uint64 parent) -> uint64 {
+    return ui_node(load64(parent + UW_CTX), UI_K_ROW, parent)
+}
+
+fn ui_set_pad(uint64 w, uint64 px) { store64(w + UW_PAD, px) }
+fn ui_set_gap(uint64 w, uint64 px) { store64(w + UW_GAP, px) }
+
+// 0 when an allocation is refused (nothing is left linked into the tree)
+fn ui_label(uint64 parent, uint64 utf8) -> uint64 {
+    uint64 t = ui_dup(utf8)
+    if t == 0 { return 0 }
+    uint64 w = ui_node(load64(parent + UW_CTX), UI_K_LABEL, parent)
+    if w == 0 {
+        dealloc(t)
+        return 0
+    }
+    store64(w + UW_TEXT, t)
+    return w
+}
+
+// replace a label's (or button's) text and mark it for repaint
+fn ui_label_set(uint64 w, uint64 utf8) {
+    if load64(w + UW_KIND) != UI_K_LABEL && load64(w + UW_KIND) != UI_K_BUTTON { return }
+    uint64 q = ui_dup(utf8)
+    if q == 0 { return }
+    if load64(w + UW_TEXT) != 0 { dealloc(load64(w + UW_TEXT)) }
+    store64(w + UW_TEXT, q)
+    if load64(w + UW_DESC) != 0 { store64(load64(w + UW_DESC) + 40, q) }
+    ui_invalidate(w)
+}
+
+// which is UI_PX_BODY, UI_PX_SMALL or UI_PX_TITLE
+fn ui_label_size(uint64 w, uint64 which) {
+    store64(w + UW_SIZE, which)
+}
+
+fn ui_button(uint64 parent, uint64 utf8) -> uint64 {
+    uint64 ctx = load64(parent + UW_CTX)
+    uint64 t = ui_dup(utf8)
+    if t == 0 { return 0 }
+    uint64 w = ui_node(ctx, UI_K_BUTTON, parent)
+    if w == 0 {
+        dealloc(t)
+        return 0
+    }
+    store64(w + UW_TEXT, t)
+    // widget.kr's button descriptor, filled in place (button_new's layout)
+    uint64 d = w + UW_BD
+    store64(d, load64(ctx + UC_FB))
+    store64(d + 40, t)
+    store64(d + 48, UI_C_FG)
+    store64(d + 56, UI_C_BUTTON)
+    store64(w + UW_DESC, d)
+    return w
+}
+
+fn ui_rect(uint64 w, uint64 out4) {
+    store64(out4, load64(w + UW_X))
+    store64(out4 + 8, load64(w + UW_Y))
+    store64(out4 + 16, load64(w + UW_W))
+    store64(out4 + 24, load64(w + UW_H))
+}
+
+// ---- field and list ------------------------------------------------------------------------
+
+// an event's i32 x / y / a, sign-extended: load32 zero-extends, and a pointer dragged above
+// or left of the surface reports a negative coordinate
+fn ui_sx(uint64 v) -> uint64 {
+    if (v & 0x80000000) != 0 { return v | 0xFFFFFFFF00000000 }
+    return v
+}
+
+// |a - b| for two signed values
+fn ui_sdist(uint64 a, uint64 b) -> uint64 {
+    uint64 d = a - b
+    if signed_lt(d, 0) { return 0 - d }
+    return d
+}
+
+// a / b for a signed a and b > 0, truncating toward zero
+fn ui_sdiv(uint64 a, uint64 b) -> uint64 {
+    if signed_lt(a, 0) { return 0 - ((0 - a) / b) }
+    return a / b
+}
+
+fn ui_in(uint64 w, uint64 x, uint64 y) -> uint64 {
+    uint64 wx = load64(w + UW_X)
+    uint64 wy = load64(w + UW_Y)
+    if x >= wx && x < wx + load64(w + UW_W) && y >= wy && y < wy + load64(w + UW_H) { return 1 }
+    return 0
+}
+
+// overlap-safe byte copy (std/mem.kr is not imported here)
+fn ui_mmove(uint64 dst, uint64 src, uint64 n) {
+    if dst == src || n == 0 { return }
+    uint64 i = 0
+    if dst < src {
+        while i < n {
+            store8(dst + i, load8(src + i))
+            i = i + 1
+        }
+        return
+    }
+    i = n
+    while i > 0 {
+        i = i - 1
+        store8(dst + i, load8(src + i))
+    }
+}
+
+// 0 when an allocation is refused (nothing is left linked into the tree)
+fn ui_field(uint64 parent, uint64 width_em) -> uint64 {
+    uint64 buf = alloc(16)
+    if buf == 0 { return 0 }
+    uint64 w = ui_node(load64(parent + UW_CTX), UI_K_FIELD, parent)
+    if w == 0 {
+        dealloc(buf)
+        return 0
+    }
+    store8(buf, 0)
+    store64(w + UW_TEXT, buf)
+    store64(w + UW_FCAP, 16)
+    store64(w + UW_FEM, width_em)
+    return w
+}
+
+// NUL-terminated, owned by the field; the pointer changes when the buffer grows
+fn ui_field_text(uint64 f) -> uint64 {
+    if load64(f + UW_KIND) != UI_K_FIELD { return 0 }
+    return load64(f + UW_TEXT)
+}
+
+fn ui_field_cursor(uint64 f) -> uint64 {
+    if load64(f + UW_KIND) != UI_K_FIELD { return 0 }
+    return load64(f + UW_FCUR)
+}
+
+// the selection is anchor..cursor, in either order
+fn ui_f_lo(uint64 f) -> uint64 {
+    uint64 c = load64(f + UW_FCUR)
+    uint64 a = load64(f + UW_FANC)
+    if a < c { return a }
+    return c
+}
+
+fn ui_f_hi(uint64 f) -> uint64 {
+    uint64 c = load64(f + UW_FCUR)
+    uint64 a = load64(f + UW_FANC)
+    if a > c { return a }
+    return c
+}
+
+// out2 = [start, end] of the selection (start <= end); returns its length in bytes
+fn ui_field_sel(uint64 f, uint64 out2) -> uint64 {
+    if load64(f + UW_KIND) != UI_K_FIELD {
+        store64(out2, 0)
+        store64(out2 + 8, 0)
+        return 0
+    }
+    store64(out2, ui_f_lo(f))
+    store64(out2 + 8, ui_f_hi(f))
+    return ui_f_hi(f) - ui_f_lo(f)
+}
+
+// bytes of the codepoint at pos in the field's text (0 at the end). An invalid byte is one
+// byte: utf8_next's rule, so stepping never splits a valid sequence and never reads past len.
+fn ui_f_step(uint64 f, uint64 pos) -> uint64 {
+    uint64 len = load64(f + UW_FLEN)
+    if pos >= len { return 0 }
+    return utf8_next(load64(f + UW_TEXT) + pos, len - pos, load64(f + UW_CTX) + UC_SCR)
+}
+
+// the start of the codepoint that ends at pos: decode FORWARD from 0, so it is always the
+// boundary the forward step would have found (a lone continuation byte is one byte)
+fn ui_f_prev(uint64 f, uint64 pos) -> uint64 {
+    uint64 q = 0
+    uint64 last = 0
+    while q < pos {
+        last = q
+        q = q + ui_f_step(f, q)
+    }
+    return last
+}
+
+// replace bytes [s, e) of the text with n bytes at src (src may point into the buffer: the
+// copies are overlap-safe, and the old buffer is freed last). The buffer grows by doubling;
+// 0 when the growth is refused (nothing has changed).
+fn ui_f_splice(uint64 f, uint64 s, uint64 e, uint64 src, uint64 n) -> uint64 {
+    uint64 len = load64(f + UW_FLEN)
+    uint64 cap = load64(f + UW_FCAP)
+    uint64 buf = load64(f + UW_TEXT)
+    uint64 newlen = len - (e - s) + n
+    // a widget that is not a field has cap 0: never loop on it
+    if cap == 0 { return 0 }
+    if newlen + 1 > cap {
+        uint64 nc = cap
+        while newlen + 1 > nc { nc = nc * 2 }
+        uint64 nb = alloc(nc)
+        if nb == 0 { return 0 }
+        memcpy(nb, buf, s)
+        memcpy(nb + s, src, n)
+        memcpy(nb + s + n, buf + e, len - e)
+        store8(nb + newlen, 0)
+        dealloc(buf)
+        store64(f + UW_TEXT, nb)
+        store64(f + UW_FCAP, nc)
+    } else {
+        ui_mmove(buf + s + n, buf + e, len - e)
+        ui_mmove(buf + s, src, n)
+        store8(buf + newlen, 0)
+    }
+    store64(f + UW_FLEN, newlen)
+    return 1
+}
+
+// put the cursor (and, unless extending, the anchor) at `to`
+fn ui_f_move(uint64 f, uint64 to, uint64 extend) {
+    store64(f + UW_FCUR, to)
+    if extend == 0 { store64(f + UW_FANC, to) }
+    ui_invalidate(f)
+}
+
+// insert n bytes at the cursor, replacing the selection
+fn ui_f_edit(uint64 f, uint64 src, uint64 n) {
+    uint64 s = ui_f_lo(f)
+    if ui_f_splice(f, s, ui_f_hi(f), src, n) == 0 { return }
+    ui_f_move(f, s + n, 0)
+}
+
+// delete the selection, else the codepoint before (fwd 0) or after (fwd 1) the cursor
+fn ui_f_delete(uint64 f, uint64 fwd) {
+    uint64 s = ui_f_lo(f)
+    uint64 e = ui_f_hi(f)
+    if s == e {
+        if fwd != 0 {
+            e = s + ui_f_step(f, s)
+        } else {
+            s = ui_f_prev(f, s)
+        }
+    }
+    if s == e { return }
+    ui_f_splice(f, s, e, load64(f + UW_TEXT), 0)
+    ui_f_move(f, s, 0)
+}
+
+// replace the whole text; the cursor goes to its end. A refused growth leaves the field alone.
+fn ui_field_set(uint64 f, uint64 utf8) {
+    if load64(f + UW_KIND) != UI_K_FIELD { return }
+    uint64 n = ui_strlen(utf8)
+    if ui_f_splice(f, 0, load64(f + UW_FLEN), utf8, n) != 0 {
+        store64(f + UW_FSCR, 0)
+        ui_f_move(f, n, 0)
+    }
+}
+
+// the byte offset a tap at x lands on: the nearest codepoint boundary; left of the text
+// is 0 and right of it is the length
+fn ui_f_at(uint64 f, uint64 x) -> uint64 {
+    uint64 ctx = load64(f + UW_CTX)
+    uint64 body = load64(ctx + UC_BODY)
+    uint64 rel = x + load64(f + UW_FSCR) - (load64(f + UW_X) + load64(ctx + UC_UNIT))
+    if signed_le(rel, 0) { return 0 }
+    uint64 len = load64(f + UW_FLEN)
+    uint64 text = load64(f + UW_TEXT)
+    uint64 b = 0
+    uint64 w = 0
+    while b < len {
+        uint64 n = ui_f_step(f, b)
+        uint64 w2 = font_text_width(body, text, b + n)
+        if 2 * rel < w + w2 { return b }
+        b = b + n
+        w = w2
+    }
+    return len
+}
+
+// keep the cursor inside the field: scroll so that the caret (ui_thick columns) is visible, and never
+// scroll past the end of the text
+fn ui_f_scroll(uint64 f) {
+    uint64 ctx = load64(f + UW_CTX)
+    uint64 body = load64(ctx + UC_BODY)
+    uint64 wd = load64(f + UW_W)
+    uint64 avail = 0
+    if wd > 2 * load64(ctx + UC_UNIT) { avail = wd - 2 * load64(ctx + UC_UNIT) }
+    uint64 text = load64(f + UW_TEXT)
+    uint64 t = ui_thick(ctx)
+    uint64 cpx = font_text_width(body, text, load64(f + UW_FCUR))
+    uint64 scr = load64(f + UW_FSCR)
+    if cpx < scr { scr = cpx }
+    if cpx + t > scr + avail { scr = cpx + t - avail }
+    uint64 tw = font_text_width(body, text, load64(f + UW_FLEN))
+    uint64 maxs = 0
+    if tw + t > avail { maxs = tw + t - avail }
+    if scr > maxs { scr = maxs }
+    store64(f + UW_FSCR, scr)
+}
+
+// 0 when an allocation is refused
+fn ui_list(uint64 parent, uint64 rows) -> uint64 {
+    uint64 w = ui_node(load64(parent + UW_CTX), UI_K_LIST, parent)
+    if w == 0 { return 0 }
+    store64(w + UW_LROWS, rows)
+    store64(w + UW_LSEL, UI_NONE)
+    return w
+}
+
+// append a copy of utf8; 1, or 0 when an allocation is refused (the list is unchanged)
+fn ui_list_add(uint64 l, uint64 utf8) -> uint64 {
+    if load64(l + UW_KIND) != UI_K_LIST { return 0 }
+    uint64 q = ui_dup(utf8)
+    if q == 0 { return 0 }
+    uint64 n = load64(l + UW_LN)
+    uint64 arr = load64(l + UW_LITEMS)
+    if n >= load64(l + UW_LCAP) {
+        uint64 nc = 8
+        if load64(l + UW_LCAP) != 0 { nc = load64(l + UW_LCAP) * 2 }
+        uint64 na = alloc(nc * 8)
+        if na == 0 {
+            dealloc(q)
+            return 0
+        }
+        if n != 0 { memcpy(na, arr, n * 8) }
+        if arr != 0 { dealloc(arr) }
+        arr = na
+        store64(l + UW_LITEMS, na)
+        store64(l + UW_LCAP, nc)
+    }
+    store64(arr + n * 8, q)
+    store64(l + UW_LN, n + 1)
+    ui_invalidate(l)
+    return 1
+}
+
+fn ui_list_sel(uint64 l) -> uint64 {
+    if load64(l + UW_KIND) != UI_K_LIST { return UI_NONE }
+    return load64(l + UW_LSEL)
+}
+
+fn ui_list_offset(uint64 l) -> uint64 {
+    if load64(l + UW_KIND) != UI_K_LIST { return 0 }
+    return load64(l + UW_LOFF)
+}
+
+fn ui_l_rowh(uint64 l) -> uint64 {
+    uint64 ctx = load64(l + UW_CTX)
+    return load64(ctx + UC_BODY) + load64(ctx + UC_UNIT)
+}
+
+// the largest first-visible row: items - rows, or 0 when the items do not fill the list
+fn ui_l_max(uint64 l) -> uint64 {
+    uint64 n = load64(l + UW_LN)
+    uint64 rows = load64(l + UW_LROWS)
+    if n > rows { return n - rows }
+    return 0
+}
+
+// scroll so that row `want` (signed) is first, clamped to [0, ui_l_max]
+fn ui_l_scroll_to(uint64 l, uint64 want) {
+    uint64 o = want
+    if signed_lt(o, 0) { o = 0 }
+    if o > ui_l_max(l) { o = ui_l_max(l) }
+    if o != load64(l + UW_LOFF) {
+        store64(l + UW_LOFF, o)
+        ui_invalidate(l)
+    }
+}
+
+// select row i (clamped by the caller) and scroll so that it is visible
+fn ui_l_select(uint64 l, uint64 i) {
+    store64(l + UW_LSEL, i)
+    if i < load64(l + UW_LOFF) { ui_l_scroll_to(l, i) }
+    if i >= load64(l + UW_LOFF) + load64(l + UW_LROWS) { ui_l_scroll_to(l, i + 1 - load64(l + UW_LROWS)) }
+    ui_invalidate(l)
+}
+
+// UP / DOWN move the selection (from none, DOWN picks row 0 and UP does nothing); ENTER
+// activates the list when something is selected
+fn ui_l_key(uint64 l, uint64 key) -> uint64 {
+    uint64 n = load64(l + UW_LN)
+    uint64 sel = load64(l + UW_LSEL)
+    if n == 0 { return 0 }
+    if key == UI_KEY_DOWN {
+        if sel == UI_NONE {
+            ui_l_select(l, 0)
+        } else {
+            if sel + 1 < n { ui_l_select(l, sel + 1) }
+        }
+    }
+    if key == UI_KEY_UP {
+        if sel != UI_NONE && sel > 0 { ui_l_select(l, sel - 1) }
+    }
+    if key == UI_KEY_ENTER && sel != UI_NONE { return l }
+    return 0
+}
+
+// a pointer held on a list at y: the content follows it, whole rows at a time, from the
+// offset the press found
+fn ui_l_drag(uint64 l, uint64 y) {
+    uint64 d = load64(l + UW_PY) - y
+    ui_l_scroll_to(l, load64(l + UW_POFF) + ui_sdiv(d, ui_l_rowh(l)))
+}
+
+// a release over a list: a press and release in one row, with less than a unit of movement,
+// selects that row and activates the list; anything else is a drag (or a miss) and does not
+fn ui_l_release(uint64 l, uint64 x, uint64 y) -> uint64 {
+    uint64 unit = load64(load64(l + UW_CTX) + UC_UNIT)
+    if load64(l + UW_PMOV) != 0 { return 0 }
+    if ui_sdist(x, load64(l + UW_PX)) >= unit || ui_sdist(y, load64(l + UW_PY)) >= unit { return 0 }
+    uint64 ly = load64(l + UW_Y)
+    uint64 rh = ui_l_rowh(l)
+    uint64 row = (y - ly) / rh
+    if (load64(l + UW_PY) - ly) / rh != row { return 0 }
+    uint64 idx = load64(l + UW_LOFF) + row
+    if idx >= load64(l + UW_LN) { return 0 }
+    store64(l + UW_LSEL, idx)
+    ui_invalidate(l)
+    return l
+}
+
+// ---- layout ------------------------------------------------------------------------------
+
+fn ui_size_px(uint64 w) -> uint64 {
+    return ui_theme_px(load64(w + UW_CTX), load64(w + UW_SIZE))
+}
+
+// a widget's own height, from the theme alone (D11): text is never measured
+fn ui_hint_h(uint64 w) -> uint64 {
+    uint64 ctx = load64(w + UW_CTX)
+    uint64 kind = load64(w + UW_KIND)
+    uint64 unit = load64(ctx + UC_UNIT)
+    uint64 body = load64(ctx + UC_BODY)
+    if kind == UI_K_LABEL { return ui_size_px(w) + unit }
+    if kind == UI_K_BUTTON || kind == UI_K_FIELD { return body + 2 * unit }
+    if kind == UI_K_LIST { return load64(w + UW_LROWS) * (body + unit) }
+    if kind == UI_K_COL {
+        uint64 sum = 2 * load64(w + UW_PAD)
+        uint64 n = 0
+        uint64 c = load64(w + UW_FIRST)
+        while c != 0 {
+            sum = sum + ui_hint_h(c)
+            n = n + 1
+            c = load64(c + UW_NEXT)
+        }
+        if n > 1 { sum = sum + (n - 1) * load64(w + UW_GAP) }
+        return sum
+    }
+    if kind == UI_K_ROW {
+        uint64 mx = 0
+        uint64 rc = load64(w + UW_FIRST)
+        while rc != 0 {
+            uint64 hh = ui_hint_h(rc)
+            if hh > mx { mx = hh }
+            rc = load64(rc + UW_NEXT)
+        }
+        return mx
+    }
+    return 0
+}
+
+// a row child's fixed width, or 0 when it shares the remainder: a field takes width_em * body
+fn ui_fixed_w(uint64 w) -> uint64 {
+    if load64(w + UW_KIND) == UI_K_FIELD {
+        return load64(w + UW_FEM) * load64(load64(w + UW_CTX) + UC_BODY)
+    }
+    return 0
+}
+
+fn ui_place(uint64 w, uint64 x, uint64 y, uint64 wd, uint64 ht) {
+    store64(w + UW_X, x)
+    store64(w + UW_Y, y)
+    store64(w + UW_W, wd)
+    store64(w + UW_H, ht)
+    uint64 d = load64(w + UW_DESC)
+    if d != 0 {
+        store64(d + 8, x)
+        store64(d + 16, y)
+        store64(d + 24, wd)
+        store64(d + 32, ht)
+    }
+    uint64 kind = load64(w + UW_KIND)
+    uint64 pad = load64(w + UW_PAD)
+    uint64 gap = load64(w + UW_GAP)
+    if kind == UI_K_COL {
+        uint64 cw = 0
+        if wd > 2 * pad { cw = wd - 2 * pad }
+        uint64 cy = y + pad
+        uint64 c = load64(w + UW_FIRST)
+        while c != 0 {
+            uint64 ch = ui_hint_h(c)
+            ui_place(c, x + pad, cy, cw, ch)
+            cy = cy + ch + gap
+            c = load64(c + UW_NEXT)
+        }
+    }
+    if kind == UI_K_ROW {
+        uint64 avail = 0
+        if wd > 2 * pad { avail = wd - 2 * pad }
+        uint64 n = 0
+        uint64 nfree = 0
+        uint64 fixed = 0
+        uint64 r = load64(w + UW_FIRST)
+        while r != 0 {
+            n = n + 1
+            uint64 fw = ui_fixed_w(r)
+            if fw == 0 { nfree = nfree + 1 } else { fixed = fixed + fw }
+            r = load64(r + UW_NEXT)
+        }
+        uint64 used = fixed
+        if n > 1 { used = used + (n - 1) * gap }
+        uint64 rem = 0
+        if avail > used { rem = avail - used }
+        uint64 share = 0
+        uint64 extra = 0
+        if nfree != 0 {
+            share = rem / nfree
+            extra = rem - share * nfree
+        }
+        uint64 cx = x + pad
+        uint64 seen = 0
+        uint64 k = load64(w + UW_FIRST)
+        while k != 0 {
+            uint64 kw = ui_fixed_w(k)
+            if kw == 0 {
+                kw = share
+                seen = seen + 1
+                if seen == nfree { kw = kw + extra }
+            }
+            ui_place(k, cx, y, kw, ui_hint_h(k))
+            cx = cx + kw + gap
+            k = load64(k + UW_NEXT)
+        }
+    }
+}
+
+// lay the tree into the visible rows: the root column is the whole visible area
+fn ui_layout(uint64 ctx) {
+    ui_place(load64(ctx + UC_ROOT), 0, 0, load64(ctx + UC_W), load64(ctx + UC_VIS))
+}
+
+// ---- painting ----------------------------------------------------------------------------
+
+fn ui_centre_y(uint64 y, uint64 h, uint64 size) -> uint64 {
+    uint64 th = font_line_h(size)
+    if h > th { return y + (h - th) / 2 }
+    return y
+}
+
+// the focus ring and the caret: 1 px at body 16 and 2 px at body 32 (the phone's 395 ppi)
+fn ui_thick(uint64 ctx) -> uint64 {
+    uint64 t = load64(ctx + UC_BODY) / 16
+    if t == 0 { return 1 }
+    return t
+}
+
+// an outline in the focus colour just inside (x, y, w, h)
+fn ui_ring(uint64 ctx, uint64 x, uint64 y, uint64 w, uint64 h) {
+    uint64 t = ui_thick(ctx)
+    ui_fill(ctx, x, y, w, t, UI_C_FOCUS)
+    ui_fill(ctx, x, y + h - t, w, t, UI_C_FOCUS)
+    ui_fill(ctx, x, y, t, h, UI_C_FOCUS)
+    ui_fill(ctx, x + w - t, y, t, h, UI_C_FOCUS)
+}
+
+// the field: its background, the text in up to three runs (before the selection, the
+// selection, after it), and the caret while it has focus. Called with the clip set.
+fn ui_draw_field(uint64 ctx, uint64 f) {
+    uint64 x = load64(f + UW_X)
+    uint64 y = load64(f + UW_Y)
+    ui_fill(ctx, x, y, load64(f + UW_W), load64(f + UW_H), UI_C_VIEW)
+    ui_f_scroll(f)
+    uint64 body = load64(ctx + UC_BODY)
+    uint64 text = load64(f + UW_TEXT)
+    uint64 len = load64(f + UW_FLEN)
+    uint64 s = ui_f_lo(f)
+    uint64 e = ui_f_hi(f)
+    uint64 tx = x + load64(ctx + UC_UNIT) - load64(f + UW_FSCR)
+    uint64 ty = ui_centre_y(y, load64(f + UW_H), body)
+    // the text lives in the content box [x + unit, x + w - unit): scrolled glyphs do not reach the pad
+    uint64 s0 = load64(ctx + UC_CLIP)
+    uint64 s1 = load64(ctx + UC_CLIP + 8)
+    uint64 s2 = load64(ctx + UC_CLIP + 16)
+    uint64 s3 = load64(ctx + UC_CLIP + 24)
+    uint64 nx0 = x + load64(ctx + UC_UNIT)
+    uint64 nx1 = x + load64(f + UW_W) - load64(ctx + UC_UNIT)
+    if signed_lt(nx0, s0) { nx0 = s0 }
+    if signed_gt(nx1, s2) { nx1 = s2 }
+    ui_clip_set(ctx, nx0, s1, nx1, s3)
+    uint64 cx = tx
+    cx = cx + ui_text_n(ctx, cx, ty, body, text, s, UI_C_FG, UI_C_VIEW)
+    if e > s { cx = cx + ui_text_n(ctx, cx, ty, body, text + s, e - s, UI_C_FG, UI_C_SEL) }
+    ui_text_n(ctx, cx, ty, body, text + e, len - e, UI_C_FG, UI_C_VIEW)
+    if load64(ctx + UC_FOCUS) == f {
+        ui_fill(ctx, tx + font_text_width(body, text, load64(f + UW_FCUR)), ty, ui_thick(ctx), ui_text_h(body), UI_C_FG)
+    }
+    ui_clip_set(ctx, s0, s1, s2, s3)
+}
+
+// the list: its background and the visible rows, the selected one highlighted
+fn ui_draw_list(uint64 ctx, uint64 l) {
+    uint64 x = load64(l + UW_X)
+    uint64 y = load64(l + UW_Y)
+    uint64 wd = load64(l + UW_W)
+    ui_fill(ctx, x, y, wd, load64(l + UW_H), UI_C_VIEW)
+    uint64 body = load64(ctx + UC_BODY)
+    uint64 rh = ui_l_rowh(l)
+    uint64 off = load64(l + UW_LOFF)
+    uint64 items = load64(l + UW_LITEMS)
+    uint64 i = 0
+    while i < load64(l + UW_LROWS) && off + i < load64(l + UW_LN) {
+        uint64 ry = y + i * rh
+        uint64 bg = UI_C_VIEW
+        if off + i == load64(l + UW_LSEL) {
+            bg = UI_C_SEL
+            ui_fill(ctx, x, ry, wd, rh, bg)
+        }
+        ui_text(ctx, x + load64(ctx + UC_UNIT), ui_centre_y(ry, rh, body), body, load64(items + (off + i) * 8), UI_C_FG, bg)
+        i = i + 1
+    }
+}
+
+fn ui_draw_widget(uint64 ctx, uint64 w) {
+    uint64 x = load64(w + UW_X)
+    uint64 y = load64(w + UW_Y)
+    uint64 wd = load64(w + UW_W)
+    uint64 ht = load64(w + UW_H)
+    uint64 kind = load64(w + UW_KIND)
+    uint64 qx0 = load64(ctx + UC_DX0)
+    uint64 qy0 = load64(ctx + UC_DY0)
+    uint64 qx1 = load64(ctx + UC_DX1)
+    uint64 qy1 = load64(ctx + UC_DY1)
+    // the widget's rect inside the dirty rect: nothing else may change
+    uint64 cx0 = x
+    uint64 cy0 = y
+    uint64 cx1 = x + wd
+    uint64 cy1 = y + ht
+    // SIGNED, like ui_fill: a widget scrolled partly above or left of the surface keeps its
+    // visible part
+    if signed_lt(cx0, qx0) { cx0 = qx0 }
+    if signed_lt(cy0, qy0) { cy0 = qy0 }
+    if signed_gt(cx1, qx1) { cx1 = qx1 }
+    if signed_gt(cy1, qy1) { cy1 = qy1 }
+    if kind == UI_K_LABEL || kind == UI_K_BUTTON || kind == UI_K_FIELD || kind == UI_K_LIST {
+        if signed_lt(cx0, cx1) && signed_lt(cy0, cy1) {
+            ui_clip_set(ctx, cx0, cy0, cx1, cy1)
+            uint64 size = load64(w + UW_SIZE)
+            uint64 text = load64(w + UW_TEXT)
+            if kind == UI_K_FIELD { ui_draw_field(ctx, w) }
+            if kind == UI_K_LIST { ui_draw_list(ctx, w) }
+            if kind == UI_K_LABEL {
+                // ui_draw has already painted the background over the whole dirty rect, so a
+                // shorter text leaves nothing of the old one behind (the fill rule)
+                if text != 0 {
+                    uint64 px = ui_theme_px(ctx, size)
+                    ui_text(ctx, x, ui_centre_y(y, ht, px), px, text, UI_C_FG, UI_C_BG)
+                }
+            }
+            if kind == UI_K_BUTTON {
+                uint64 d = load64(w + UW_DESC)
+                uint64 fillc = UI_C_BUTTON
+                if load64(d + 64) != 0 { fillc = UI_C_SEL }
+                ui_fill(ctx, x, y, wd, ht, fillc)
+                uint64 body = load64(ctx + UC_BODY)
+                if text != 0 {
+                    uint64 tw = font_text_width(body, text, ui_strlen(text))
+                    uint64 tx = x
+                    if wd > tw { tx = x + (wd - tw) / 2 }
+                    ui_text(ctx, tx, ui_centre_y(y, ht, body), body, text, UI_C_FG, fillc)
+                }
+            }
+            if load64(ctx + UC_FOCUS) == w && kind != UI_K_LABEL { ui_ring(ctx, x, y, wd, ht) }
+            ui_clip_reset(ctx)
+        }
+    }
+    uint64 c = load64(w + UW_FIRST)
+    while c != 0 {
+        ui_draw_widget(ctx, c)
+        c = load64(c + UW_NEXT)
+    }
+}
+
+// repaint the dirty rect: the background first, then every widget over it, each clipped to it
+fn ui_draw(uint64 ctx) {
+    if load64(ctx + UC_DIRTY) == 0 { return }
+    ui_clip_set(ctx, load64(ctx + UC_DX0), load64(ctx + UC_DY0), load64(ctx + UC_DX1), load64(ctx + UC_DY1))
+    ui_fill(ctx, 0, 0, load64(ctx + UC_W), load64(ctx + UC_VIS), UI_C_BG)
+    ui_clip_reset(ctx)
+    ui_draw_widget(ctx, load64(ctx + UC_ROOT))
+    store64(ctx + UC_STALE, 0)
+}
+
+// present the dirty rect (x | y << 16 | w << 32 | h << 48), flag bit 0 while a field has
+// focus; with nothing dirty a flags-only present (w = 0). Returns 1, or the code refused.
+fn ui_flush(uint64 ctx) -> uint64 {
+    // a change nobody painted is painted first; an app's own drawing after ui_draw is kept
+    if load64(ctx + UC_STALE) != 0 { ui_draw(ctx) }
+    uint64 flags = 0
+    uint64 f = load64(ctx + UC_FOCUS)
+    if f != 0 && load64(f + UW_KIND) == UI_K_FIELD { flags = 1 }
+    uint64 rect = 0
+    if load64(ctx + UC_DIRTY) != 0 {
+        uint64 x = load64(ctx + UC_DX0)
+        uint64 y = load64(ctx + UC_DY0)
+        rect = x | (y << 16) | ((load64(ctx + UC_DX1) - x) << 32) | ((load64(ctx + UC_DY1) - y) << 48)
+    }
+    uint64 rc = ui_svc_present(load64(ctx + UC_BUF), rect, flags)
+    if rc != 1 {
+        ui_code = rc
+        return rc
+    }
+    store64(ctx + UC_DIRTY, 0)
+    return 1
+}
+
+// ---- events ------------------------------------------------------------------------------
+
+// the deepest focusable widget (button, field, list) whose rect holds (x, y), or 0
+fn ui_hit(uint64 w, uint64 x, uint64 y) -> uint64 {
+    // children paint in order, so the LAST one that holds the point is on top
+    uint64 found = 0
+    uint64 c = load64(w + UW_FIRST)
+    while c != 0 {
+        uint64 h = ui_hit(c, x, y)
+        if h != 0 { found = h }
+        c = load64(c + UW_NEXT)
+    }
+    if found != 0 { return found }
+    if load64(w + UW_KIND) == UI_K_BUTTON {
+        if button_contains(load64(w + UW_DESC), x, y) == 1 { return w }
+    }
+    if load64(w + UW_KIND) == UI_K_FIELD || load64(w + UW_KIND) == UI_K_LIST {
+        if ui_in(w, x, y) == 1 { return w }
+    }
+    return 0
+}
+
+fn ui_focusable(uint64 w) -> uint64 {
+    uint64 k = load64(w + UW_KIND)
+    if k == UI_K_BUTTON || k == UI_K_FIELD || k == UI_K_LIST { return 1 }
+    return 0
+}
+
+// move the focus (0 = none); the old and the new widget repaint (the ring, the caret)
+fn ui_focus_set(uint64 ctx, uint64 w) {
+    uint64 old = load64(ctx + UC_FOCUS)
+    if old == w { return }
+    store64(ctx + UC_FOCUS, w)
+    if old != 0 { ui_invalidate(old) }
+    if w != 0 { ui_invalidate(w) }
+}
+
+// preorder walk of the focusables: counts them, notes where the focus is (1-based), and
+// notes the widget whose 1-based index is `pick`
+fn ui_fscan(uint64 ctx, uint64 w, uint64 pick) {
+    if ui_focusable(w) != 0 {
+        uint64 n = load64(ctx + UC_SCAN_N) + 1
+        store64(ctx + UC_SCAN_N, n)
+        if w == load64(ctx + UC_FOCUS) { store64(ctx + UC_SCAN_CUR, n) }
+        if n == pick { store64(ctx + UC_SCAN_PICK, w) }
+    }
+    uint64 c = load64(w + UW_FIRST)
+    while c != 0 {
+        ui_fscan(ctx, c, pick)
+        c = load64(c + UW_NEXT)
+    }
+}
+
+// TAB: the next focusable in tree order (depth-first, children in insertion order), wrapping;
+// from no focus, the first. Shift+TAB (back): the previous one
+fn ui_focus_move(uint64 ctx, uint64 back) {
+    store64(ctx + UC_SCAN_N, 0)
+    store64(ctx + UC_SCAN_CUR, 0)
+    ui_fscan(ctx, load64(ctx + UC_ROOT), 0)
+    uint64 total = load64(ctx + UC_SCAN_N)
+    if total == 0 { return }
+    uint64 want = load64(ctx + UC_SCAN_CUR) + 1
+    if want > total { want = 1 }
+    if back != 0 {
+        // the previous one, wrapping; from no focus, the last
+        want = load64(ctx + UC_SCAN_CUR) - 1
+        if load64(ctx + UC_SCAN_CUR) <= 1 { want = total }
+    }
+    store64(ctx + UC_SCAN_N, 0)
+    store64(ctx + UC_SCAN_PICK, 0)
+    ui_fscan(ctx, load64(ctx + UC_ROOT), want)
+    ui_focus_set(ctx, load64(ctx + UC_SCAN_PICK))
+}
+
+fn ui_set_pressed(uint64 w, uint64 v) {
+    store64(load64(w + UW_DESC) + 64, v)
+    ui_invalidate(w)
+}
+
+// One pointer/touch press or release at (x, y). A press holds the widget under it; a release
+// activates it only if it is still under the pointer, and a release with no press held (the
+// down was dropped from a full queue: SPEC 4.4) is nothing.
+fn ui_press(uint64 ctx, uint64 x, uint64 y, uint64 down) -> uint64 {
+    if down != 0 {
+        uint64 h = ui_hit(load64(ctx + UC_ROOT), x, y)
+        if h != 0 {
+            ui_focus_set(ctx, h)
+            store64(ctx + UC_PRESS, h)
+            uint64 hk = load64(h + UW_KIND)
+            if hk == UI_K_BUTTON { ui_set_pressed(h, 1) }
+            if hk == UI_K_FIELD { ui_f_move(h, ui_f_at(h, x), 0) }
+            if hk == UI_K_LIST {
+                store64(h + UW_PX, x)
+                store64(h + UW_PY, y)
+                store64(h + UW_POFF, load64(h + UW_LOFF))
+                store64(h + UW_PMOV, 0)
+            }
+        }
+        return 0
+    }
+    uint64 p = load64(ctx + UC_PRESS)
+    if p == 0 { return 0 }
+    store64(ctx + UC_PRESS, 0)
+    uint64 pk = load64(p + UW_KIND)
+    if pk == UI_K_LIST { return ui_l_release(p, x, y) }
+    if pk != UI_K_BUTTON { return 0 }
+    ui_set_pressed(p, 0)
+    if button_contains(load64(p + UW_DESC), x, y) == 1 { return p }
+    return 0
+}
+
+// The pointer moved with the press held: a list follows it, a field drags its selection
+// (the anchor stays where the press put it).
+fn ui_motion(uint64 ctx, uint64 x, uint64 y) {
+    uint64 p = load64(ctx + UC_PRESS)
+    if p == 0 { return }
+    uint64 pk = load64(p + UW_KIND)
+    if pk == UI_K_LIST {
+        uint64 u = load64(ctx + UC_UNIT)
+        if ui_sdist(x, load64(p + UW_PX)) >= u || ui_sdist(y, load64(p + UW_PY)) >= u { store64(p + UW_PMOV, 1) }
+        ui_l_drag(p, y)
+    }
+    if pk == UI_K_FIELD { ui_f_move(p, ui_f_at(p, x), 1) }
+}
+
+// one key. TAB / Shift+TAB move the focus. ENTER presses a focused button; a focused list takes
+// UP / DOWN / ENTER; a focused field takes the editing keys, and ENTER there is its activation.
+// Returns the widget the key activated, or 0.
+fn ui_key(uint64 ctx, uint64 key, uint64 mods) -> uint64 {
+    if key == UI_KEY_TAB {
+        ui_focus_move(ctx, mods & 1)
+        return 0
+    }
+    uint64 f = load64(ctx + UC_FOCUS)
+    if f == 0 { return 0 }
+    uint64 fk = load64(f + UW_KIND)
+    if fk == UI_K_BUTTON {
+        if key == UI_KEY_ENTER { return f }
+        return 0
+    }
+    if fk == UI_K_LIST { return ui_l_key(f, key) }
+    if fk != UI_K_FIELD { return 0 }
+    uint64 cur = load64(f + UW_FCUR)
+    uint64 lo = ui_f_lo(f)
+    uint64 hi = ui_f_hi(f)
+    uint64 ext = mods & 1
+    if key == UI_KEY_BS { ui_f_delete(f, 0) }
+    if key == UI_KEY_DEL { ui_f_delete(f, 1) }
+    // a plain arrow over a selection collapses it to its near edge
+    if key == UI_KEY_LEFT {
+        if ext == 0 && lo != hi {
+            ui_f_move(f, lo, 0)
+        } else {
+            ui_f_move(f, ui_f_prev(f, cur), ext)
+        }
+    }
+    if key == UI_KEY_RIGHT {
+        if ext == 0 && lo != hi {
+            ui_f_move(f, hi, 0)
+        } else {
+            ui_f_move(f, cur + ui_f_step(f, cur), ext)
+        }
+    }
+    if key == UI_KEY_HOME { ui_f_move(f, 0, ext) }
+    if key == UI_KEY_END { ui_f_move(f, load64(f + UW_FLEN), ext) }
+    if key == UI_KEY_ENTER { return f }
+    return 0
+}
+
+// Handle one event record; returns the widget it activated, or 0.
+fn ui_dispatch(uint64 ctx, uint64 ev) -> uint64 {
+    uint64 kind = load16(ev)
+    uint64 x = ui_sx(load32(ev + 8))
+    uint64 y = ui_sx(load32(ev + 12))
+    uint64 a = load32(ev + 16)
+    uint64 b = load32(ev + 20)
+    if kind == UI_EV_POINTER_BUTTON {
+        // the left button only
+        if a == 1 { return ui_press(ctx, x, y, b) }
+        return 0
+    }
+    if kind == UI_EV_TOUCH_DOWN { return ui_press(ctx, x, y, 1) }
+    if kind == UI_EV_TOUCH_UP { return ui_press(ctx, x, y, 0) }
+    if kind == UI_EV_TOUCH_MOVE {
+        ui_motion(ctx, x, y)
+        return 0
+    }
+    if kind == UI_EV_POINTER_MOVE {
+        // a = the buttons held: only the left one drags
+        if (a & 1) != 0 { ui_motion(ctx, x, y) }
+        return 0
+    }
+    if kind == UI_EV_WHEEL {
+        // a = i32 notches, + = down: the list under the pointer scrolls that many rows
+        uint64 wl = ui_hit(load64(ctx + UC_ROOT), x, y)
+        if wl != 0 && load64(wl + UW_KIND) == UI_K_LIST {
+            ui_l_scroll_to(wl, load64(wl + UW_LOFF) + ui_sx(a))
+        }
+        return 0
+    }
+    if kind == UI_EV_KEY { return ui_key(ctx, a, load16(ev + 2)) }
+    if kind == UI_EV_TEXT {
+        uint64 tf = load64(ctx + UC_FOCUS)
+        if tf != 0 && load64(tf + UW_KIND) == UI_K_FIELD && a >= 1 && a <= 4 { ui_f_edit(tf, ev + 24, a) }
+        // SPACE arrives as text (SPEC 4.4): on a focused button it presses it
+        if tf != 0 && load64(tf + UW_KIND) == UI_K_BUTTON && a == 1 && load8(ev + 24) == 32 { return tf }
+        return 0
+    }
+    if kind == UI_EV_RESIZE {
+        // b is visible_h; the width and the stride of the buffer never change
+        uint64 vis = b
+        if vis > load64(ctx + UC_H) { vis = load64(ctx + UC_H) }
+        store64(ctx + UC_VIS, vis)
+        ui_clip_reset(ctx)
+        // everything the keyboard uncovered, or the whole smaller area, is repainted
+        store64(ctx + UC_DIRTY, 0)
+        ui_mark(ctx, 0, 0, load64(ctx + UC_W), vis)
+        return 0
+    }
+    if kind == UI_EV_QUIT {
+        store64(ctx + UC_QUIT, 1)
+        return 0
+    }
+    return 0
+}
+
+// Pump event_wait once if nothing is buffered, then dispatch buffered events in order until
+// one activates a widget (returned; the rest stay buffered for the next call) or the batch is
+// spent (0). A refused event_wait leaves its code in ui_last_code().
+fn ui_next(uint64 ctx, uint64 timeout_ms) -> uint64 {
+    if load64(ctx + UC_EVI) >= load64(ctx + UC_EVN) {
+        uint64 r = ui_svc_event_wait(load64(ctx + UC_EV), 64, timeout_ms)
+        if (r >> 63) != 0 {
+            ui_code = r & 0x7FFFFFFFFFFFFFFF
+            return 0
+        }
+        store64(ctx + UC_EVN, r)
+        store64(ctx + UC_EVI, 0)
+    }
+    while load64(ctx + UC_EVI) < load64(ctx + UC_EVN) {
+        uint64 i = load64(ctx + UC_EVI)
+        store64(ctx + UC_EVI, i + 1)
+        uint64 act = ui_dispatch(ctx, load64(ctx + UC_EV) + i * 32)
+        if act != 0 { return act }
+    }
+    return 0
+}
+
+fn ui_quit_requested(uint64 ctx) -> uint64 { return load64(ctx + UC_QUIT) }
+
+// the toolkit's own selftest for the host harness: the pure helpers. Everything with a
+// surface is checked by tools/ui_check.kr. Returns the number of failures.
+fn ui_selftest() -> uint64 {
+    uint64 bad = 0
+    if ui_strlen("") != 0 { bad = bad + 1 }
+    if ui_strlen("abc") != 3 { bad = bad + 1 }
+    uint64 d = ui_dup("hi")
+    if d == 0 { return bad + 1 }
+    if load8(d) != 104 || load8(d + 1) != 105 || load8(d + 2) != 0 { bad = bad + 1 }
+    dealloc(d)
+    return bad
+}

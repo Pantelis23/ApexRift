@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tests/fixtures/a64_el0_witness.kr -- does a program at EL0 reach the kernel?
+//
+// WHY THIS EXISTS. a64emu grew exception-level support -- banked stack
+// pointers, SP_EL0, CurrentEL, SVC decoding, and the level restore in `eret` --
+// and NOTHING EXERCISED ANY OF IT. The test that was supposed to
+// (tests/arm64_preempt.kr) produced byte-identical output before and after the
+// change, because it hangs in an EL0 spin loop long before it reaches a
+// syscall. Code with no witness is not evidence of anything, and an emulator
+// whose privilege model is unmeasured is worse than one that admits it has
+// none.
+//
+// So this is the smallest thing that cannot pass by accident:
+//
+//   1. drop to EL0 with `eret`, having set SP_EL0, ELR_EL1 and SPSR_EL1 = 0;
+//   2. execute one instruction there;
+//   3. `svc #0x2A`, which is the only way back;
+//   4. land on the vector table's entry 8 -- SYNCHRONOUS FROM A LOWER EL, not
+//      entry 4 which is the same-EL entry a kernel faults through.
+//
+// FOUR THINGS HAVE TO BE RIGHT AT ONCE and each one fails differently:
+//
+//   * `eret` must switch level. If it does not, the "EL0" code runs at EL1 and
+//     the svc lands on entry 4 instead of 8 -- the report names the entry, so
+//     this is visible rather than inferred.
+//   * SPSR_EL1 must record EL0t. The report prints SPSR, and 0x00000000 in the
+//     mode field is the only value that says "came from EL0".
+//   * ESR must carry EC 0x15, "SVC instruction execution in AArch64 state",
+//     with the immediate in its ISS. EC 0x11 is the AArch32 form.
+//   * ELR must be the instruction AFTER the svc. Pointing at the svc itself is
+//     an infinite loop that looks like a hung program.
+//
+// Under an emulator that does not decode SVC at all, step 3 is an undefined
+// instruction and the transcript ends there -- which is exactly what this
+// fixture is for.
+
+import "../../std/uart_pl011.kr"
+import "../../std/cstr.kr"
+import "../../arch/arm64/a64_vectors.kr"
+
+fn puts(uint64 p) { write(1, p, str_len(p)) }
+fn nl() { pl011_putc(10) }
+
+static u8[40] WH
+fn put_hex(uint64 v) {
+    puts("0x")
+    uint64 i = 0
+    while i < 16 {
+        uint64 nyb = (v >> (60 - i * 4)) & 15
+        if nyb < 10 { pl011_putc(48 + nyb) } else { pl011_putc(87 + nyb) }
+        i = i + 1
+    }
+}
+
+fn a64_fault_after_report() { }
+
+static uint64 w_pass = 0
+static uint64 w_fail = 0
+fn row(uint64 ok, uint64 label) {
+    if ok != 0 { puts("  PASS: ")  w_pass = w_pass + 1 }
+    else { puts("  FAIL: ")  w_fail = w_fail + 1 }
+    puts(label)  nl()
+}
+fn row_hex(uint64 ok, uint64 label, uint64 v) {
+    if ok != 0 { puts("  PASS: ")  w_pass = w_pass + 1 }
+    else { puts("  FAIL: ")  w_fail = w_fail + 1 }
+    puts(label)  puts(" (")  put_hex(v)  puts(")")  nl()
+}
+
+// The EL0 program, assembled by hand:
+//
+//   movz x0, #0x55        0xD2800AA0   something to see in the report
+//   svc  #0x2A            0xD4000541   imm16 0x2A -> ESR ISS
+//   b    .                0x14000000   never reached if the svc is taken
+//
+// A STACK IT CAN USE BUT WILL NOT: the program touches no memory, so a wrong
+// SP_EL0 cannot be blamed for a failure here. SP_EL0 is set anyway because
+// entering EL0 without one is not a state any real kernel creates.
+static u8[64] EL0_CODE
+static u8[256] EL0_STACK
+
+fn el0_build() -> uint64 {
+    uint64 p = (EL0_CODE + 3) & 0xFFFFFFFFFFFFFFFC
+    store32(p + 0, 0xD2800AA0)
+    store32(p + 4, 0xD4000541)
+    store32(p + 8, 0x14000000)
+    a64_vec_sync_icache(p, 12)
+    return p
+}
+
+// entry arrives in x0, the stack top in x1.
+//
+// SPSR_EL1 = 0 IS THE WHOLE INSTRUCTION. Mode field 0b0000 is EL0t: `eret`
+// reads it and drops. Any other value returns to EL1 and the program runs with
+// kernel privilege -- which is the failure this fixture is built to catch, and
+// it is one register away at all times.
+// @naked: this function never returns, so it must not build a frame it will
+// never tear down. The attribute binds to the NEXT function declared -- nothing
+// may be inserted between it and el0_enter, or it silently moves.
+@naked
+fn el0_enter(uint64 entry, uint64 sp) {
+    asm { "msr sp_el0, x1" }
+    asm { "msr elr_el1, x0" }
+    asm { "movz x9, #0" }
+    asm { "msr spsr_el1, x9" }
+    asm { "eret" }
+}
+
+fn main() {
+    puts("=== a64 EL0 witness ===")  nl()
+
+    uint64 base = a64_vectors_init()
+    row_hex(base != 0, "vector table installed", base)
+    row(a64_fault_seen() == 0, "no exception taken yet")
+
+    uint64 entry = el0_build()
+    row_hex(load32(entry + 4) == 0xD4000541, "the EL0 stub's second word is svc #0x2A",
+            load32(entry + 4))
+
+    puts("  ---- dropping to EL0 ----")  nl()
+    el0_enter(entry, EL0_STACK + 256)
+
+    // Only reached if `eret` did not go where it was told.
+    puts("=== eret RETURNED -- it did not drop to EL0 ===")  nl()
+    puts("    that is a failure, not a pass")  nl()
+    while 1 { }
+}

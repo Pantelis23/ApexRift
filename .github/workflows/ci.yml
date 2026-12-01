@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: CI
+
+on:
+  push:
+    branches: [ main, develop, claude/* ]
+  pull_request:
+    branches: [ main, develop ]
+
+# A newer push makes an in-flight run obsolete; the KernRift jobs boot QEMU
+# many times, so letting superseded runs finish wastes real minutes.
+# Read-only and secret-free: CI builds and boots, it never publishes, so it
+# needs no token beyond reading this repository. Forks' pull requests get the
+# same view.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ===========================================================================
+  # The gate: the pure-KernRift artifact, built and booted in QEMU. It is now
+  # the whole of CI.
+  #
+  # For a long time CI tested only the Rust tree under crates/ and never touched
+  # the KernRift tree -- the thing that actually ships -- while being red on every
+  # run since March 2026 from clippy/rustfmt on that same Rust tree, so nothing
+  # it reported could be told apart from the standing failure. The Rust tree has
+  # since moved out of this repository entirely, and the rewrite it existed to
+  # seed was promoted from apex-kr/ to the root -- so these paths are bare now.
+  # See README.md.
+  # ===========================================================================
+  kernrift-gate:
+    name: KernRift gate (boot + full assertion suite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -qq
+          # llvm supplies llvm-mc, which tools/check_mmu_abi.py disassembles
+          # the arm64 witness with. Without it that script raised
+          # FileNotFoundError and test-arm64.sh reported a bare `exit 1` -- the
+          # arm64 gate read as broken for eleven days over a missing package.
+          # The rest is what a fresh public clone needs for the rows that
+          # would otherwise skip or fail on the runner image's defaults:
+          # qemu-system-arm (qemu-system-aarch64: test.sh delegates the
+          # whole arm64 gate, which without it shrinks to its compiles),
+          # qemu-user (arm64 Linux binaries), qemu-utils (qemu-img), the
+          # python-cryptography the reference models import, strace for the
+          # ARSH socket rows, and xxd for ci/bootstrap-krc.sh's seed check.
+          sudo apt-get install -y -qq qemu-system-x86 qemu-system-arm qemu-user qemu-utils \
+              ovmf llvm python3-cryptography strace xxd
+
+      # Keyed on the pin file: a toolchain rebuild is only needed when the
+      # pinned KernRift ref or the seed release changes.
+      - name: Cache pinned KernRift toolchain
+        uses: actions/cache@v4
+        with:
+          path: ci/.krc
+          key: krc-${{ hashFiles('ci/KERNRIFT_PIN') }}
+
+      - name: Bootstrap the pinned KernRift compiler
+        run: |
+          KRC="$(ci/bootstrap-krc.sh | tail -1)"
+          echo "KRC=$KRC" >> "$GITHUB_ENV"
+
+      - name: Gate
+        run: ./test.sh
+
+      - name: Serial transcript on failure
+        if: failure()
+        run: |
+          echo "::group::serial transcript"
+          cat test_out.txt 2>/dev/null || echo "(no transcript -- build failed before boot)"
+          echo "::endgroup::"
+
+  # ===========================================================================
+  # Hard gate: flake detection, vacuity guard, stress. See hardtest.sh
+  # for why each exists. Separate job so the fast gate above still gives quick
+  # feedback -- this one boots QEMU a dozen times.
+  # ===========================================================================
+  kernrift-hard:
+    name: KernRift hard gate (flake + vacuity + stress)
+    runs-on: ubuntu-latest
+    # A HANG MUST SAY SO. This job has no KVM, so it runs 3-5x longer than the
+    # same script locally (37 min there, ~50 here when healthy). When the runner
+    # died mid-row it took 64 minutes to report, and GitHub's default cap is
+    # 360 -- so without this a genuine hang burns six hours before anyone hears.
+    #
+    # 180 WAS NEVER GOING TO BE ENOUGH EITHER, and on 2026-09-24 the arithmetic
+    # was finally done instead of guessed at. `test.sh` was timed locally at
+    # **32 minutes** -- it has grown steadily, and this job MULTIPLIES it:
+    #
+    #   section 1, RUNS=5   132 min   one full run plus four with UEFI/ISO skipped
+    #   section 2, 4 rows   128 min   12 of 16 already use the fast path; 4 do not
+    #   sections 3-5         25 min
+    #                       -------
+    #   total               285 min   LOCALLY, and this runner has no KVM
+    #
+    # So the 1h30m cancellation at 90 and the 3h01m30s one at 180 were both the
+    # cap, and this job has never once completed here. A guard that is cancelled
+    # every time protects nothing while costing the most of anything in CI.
+    #
+    # TWO CHANGES, BOTH AIMED AT GETTING ONE HONEST RUN. The cap goes to 330 --
+    # under GitHub's own 360 hard stop, so a hang still reports rather than
+    # burning six hours -- and HARD_RUNS drops 5 -> 3, which is a real reduction
+    # in flake sensitivity and is made deliberately: three runs still catch a
+    # flake, and a suite that finishes is worth more than a stricter one nobody
+    # has ever seen finish. RAISE IT BACK once a completed run says what the
+    # real duration is and whether 330 has room.
+    #
+    # NOT ADDRESSED HERE, and worth a decision rather than a quiet edit: this
+    # job runs on every push. With pushes batched it is one run per session
+    # rather than one per commit, which is most of the waste gone -- but moving
+    # it to a nightly schedule plus workflow_dispatch would remove the rest, at
+    # the cost of learning about a flake a day later.
+    timeout-minutes: 330
+    env:
+      HARD_RUNS: 3
+      # NO PHONE HERE, AND THERE NEVER WILL BE. Six mutation campaigns drive a
+      # real Redmi Note 8 Pro over fastboot; on a runner their logs read
+      # `phone-os-project not found at /home/runner/work/` and the baselines
+      # fail. That is not a regression, it is the environment -- and six
+      # permanent failures on every push made this job one that could never go
+      # green, which is how a genuine intermittent desktop flake sat underneath
+      # them for two runs with nobody looking.
+      #
+      # hardtest.sh skips ONLY the six it names, counts them, and puts the
+      # count on its tally line. A new handset campaign is not on that list and
+      # will fail here until someone adds it on purpose, which is the point:
+      # this makes CI honest, not quiet. A SEVENTH, separately named:
+      # mutate_a64emu_machine needs the built phone image (build-phone/Image),
+      # which a runner without phone-os-project cannot make, and is a counted
+      # skip under this variable too (PHONE_IMAGE_CAMPAIGNS in hardtest.sh). Locally the variable is unset and an
+      # unplugged phone still goes red, which is the case that behaviour was
+      # designed for.
+      APEX_NO_HANDSET: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -qq
+          # llvm supplies llvm-mc, which tools/check_mmu_abi.py disassembles
+          # the arm64 witness with. Without it that script raised
+          # FileNotFoundError and test-arm64.sh reported a bare `exit 1` -- the
+          # arm64 gate read as broken for eleven days over a missing package.
+          # The rest is what a fresh public clone needs for the rows that
+          # would otherwise skip or fail on the runner image's defaults:
+          # qemu-system-arm (qemu-system-aarch64: test.sh delegates the
+          # whole arm64 gate, which without it shrinks to its compiles),
+          # qemu-user (arm64 Linux binaries), qemu-utils (qemu-img), the
+          # python-cryptography the reference models import, strace for the
+          # ARSH socket rows, and xxd for ci/bootstrap-krc.sh's seed check.
+          sudo apt-get install -y -qq qemu-system-x86 qemu-system-arm qemu-user qemu-utils \
+              ovmf llvm python3-cryptography strace xxd
+
+      - name: Cache pinned KernRift toolchain
+        uses: actions/cache@v4
+        with:
+          path: ci/.krc
+          key: krc-${{ hashFiles('ci/KERNRIFT_PIN') }}
+
+      - name: Bootstrap the pinned KernRift compiler
+        run: |
+          KRC="$(ci/bootstrap-krc.sh | tail -1)"
+          echo "KRC=$KRC" >> "$GITHUB_ENV"
+
+      - name: Hard gate
+        run: ./hardtest.sh
+

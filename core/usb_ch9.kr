@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/usb_ch9.kr — the control endpoint: USB 2.0 chapter 9 standard requests
+// plus the three CDC class requests a host sends when it opens the port.
+//
+// A PURE FUNCTION OF THE SETUP PACKET, deliberately. Nothing here touches a
+// controller: usb_ctrl_setup takes the eight bytes of a SETUP transaction and
+// answers with one of four outcomes and, when there is data to return, a pointer
+// and a length. That makes the entire enumeration sequence replayable on x86 in
+// the gate -- every request a Linux host sends, in the order it sends them --
+// and leaves the transport with nothing to decide.
+//
+// WHY THAT SPLIT IS WORTH THE INDIRECTION. Enumeration failures are the worst
+// class of USB bug to debug on a machine with no console: the symptom is a
+// silent device, and the cause is equally likely to be a wrong descriptor byte,
+// a mishandled request, or a controller register. Two of those three are settled
+// here, in a place where a failure is a line of test output.
+
+import "usb_desc.kr"
+
+// --- what usb_ctrl_setup returns ----------------------------------------------
+//
+// STALL is a legitimate answer, not an error. It is how a device says "I do not
+// implement that", and a host that gets one for an optional request carries on
+// normally. Returning it for anything unrecognised is what USB 2.0 s9.2.7
+// requires; the alternative -- answering something plausible -- is how a device
+// ends up committed to behaviour it does not have.
+static uint64 USB_CTRL_STALL    = 0
+static uint64 USB_CTRL_DATA_IN  = 1     // usb_ctrl_ptr()/usb_ctrl_len() are the reply
+static uint64 USB_CTRL_ACK      = 2     // no data stage; acknowledge and finish
+static uint64 USB_CTRL_DATA_OUT = 3     // host sends usb_ctrl_len() bytes next
+
+// --- why we stalled -----------------------------------------------------------
+//
+// NOT AN ERRORS.md CODE, and the distinction is deliberate: these never reach
+// ar_errno and no shell command reports them. They exist so a test can assert
+// that a request was refused FOR THE RIGHT REASON. "stalled" is true of a
+// GET_DESCRIPTOR for a type we do not have and of one we simply forgot to
+// implement, and a test that cannot tell those apart passes while the device is
+// broken.
+static uint64 USB_STALL_NONE        = 0
+static uint64 USB_STALL_UNINIT      = 1     // usb_ch9_init was never called
+static uint64 USB_STALL_BAD_REQUEST = 2     // unknown standard bRequest
+static uint64 USB_STALL_BAD_DESC    = 3     // unknown descriptor type
+static uint64 USB_STALL_NO_STRING   = 4     // string index we do not have
+static uint64 USB_STALL_RECIPIENT   = 5     // right request, wrong recipient
+static uint64 USB_STALL_BAD_CLASS   = 6     // unknown CDC class request
+static uint64 USB_STALL_VENDOR      = 7     // vendor-specific request
+static uint64 USB_STALL_BAD_CONFIG  = 8     // SET_CONFIGURATION with a value we do not have
+static uint64 USB_STALL_BAD_IFACE   = 9     // interface or alternate setting we do not have
+static uint64 USB_STALL_BAD_FEATURE = 10    // feature selector we do not implement
+static uint64 USB_STALL_SHORT_DATA  = 11    // OUT data stage was not the length required
+
+// --- standard requests (USB 2.0 table 9-4) ------------------------------------
+static uint64 REQ_GET_STATUS        = 0
+static uint64 REQ_CLEAR_FEATURE     = 1
+static uint64 REQ_SET_FEATURE       = 3
+static uint64 REQ_SET_ADDRESS       = 5
+static uint64 REQ_GET_DESCRIPTOR    = 6
+static uint64 REQ_SET_DESCRIPTOR    = 7
+static uint64 REQ_GET_CONFIGURATION = 8
+static uint64 REQ_SET_CONFIGURATION = 9
+static uint64 REQ_GET_INTERFACE     = 10
+static uint64 REQ_SET_INTERFACE     = 11
+
+// --- CDC class requests (CDC 1.1 table 44) ------------------------------------
+static uint64 CDC_SET_LINE_CODING        = 0x20
+static uint64 CDC_GET_LINE_CODING        = 0x21
+static uint64 CDC_SET_CONTROL_LINE_STATE = 0x22
+
+// --- state --------------------------------------------------------------------
+static uint64 usb_ch9_ready = 0
+static uint64 usb_address = 0
+static uint64 usb_address_pending = 0
+static uint64 usb_have_pending = 0
+static uint64 usb_config_value = 0
+
+// HOW MANY TIMES THE HOST HAS SELECTED A CONFIGURATION, which is a different
+// question from "is one selected" and the transport needs both.
+//
+// usb_ctrl_config() answers the second and is level-triggered, so a transport
+// that brings its endpoints up on "config != 0" brings them up ONCE and then
+// cannot tell a re-enumeration from steady state. That matters because a bus
+// reset restarts the host's data toggles at DATA0 while the device keeps its
+// own, and a toggle mismatch is not an error on USB -- it is a packet the
+// device ACKs and discards. The symptom is a console that works until you
+// replug it and then silently drops everything, with every counter healthy.
+//
+// This counter is edge-triggered: it increments on every SET_CONFIGURATION,
+// including a repeat of the same value, so a transport can compare it against
+// the generation it last configured for and re-run its endpoint reset.
+static uint64 usb_config_gen = 0
+static uint64 usb_dtr = 0
+// How many times the host has ASSERTED DTR since boot. See the comment at the
+// SET_CONTROL_LINE_STATE handler for why the latch alone is not enough.
+static uint64 usb_dtr_sets = 0
+static uint64 usb_rts = 0
+static uint64 usb_stall_why = 0
+static uint64 usb_ctrl_p = 0
+static uint64 usb_ctrl_n = 0
+
+// Line coding: dwDTERate (4), bCharFormat (1), bParityType (1), bDataBits (1).
+// CDC 1.1 s6.2.13. STORED AND OTHERWISE IGNORED -- there is no UART behind this
+// endpoint, so a baud rate means nothing. It is kept because GET_LINE_CODING
+// must return what SET_LINE_CODING was given: a host that sets 115200 and reads
+// back 9600 concludes the device is broken, and some will refuse the port.
+static uint64 USB_LC_LEN = 7
+static u8[USB_LC_LEN] USB_LINE_CODING
+
+// Small replies (status words, configuration and interface numbers) are built
+// here. Descriptors are NOT copied -- usb_ctrl_ptr points straight into
+// usb_desc.kr's buffers, because a control reply is read before the next SETUP
+// arrives and copying 67 bytes to hand back a pointer is work for nobody.
+static u8[8] USB_CTRL_SCRATCH
+
+// A string descriptor is the one reply that must be generated on demand, so it
+// needs somewhere to live that outlives the call. 64 bytes: the longest string
+// is 24 characters, which is 2 + 48 = 50.
+static u8[64] USB_STR_SCRATCH
+
+fn usb_ch9_init() -> uint64 {
+    if usb_desc_init() == 0 { return 0 }
+    usb_address = 0
+    usb_address_pending = 0
+    usb_have_pending = 0
+    usb_config_value = 0
+    usb_config_gen = 0
+    usb_dtr = 0
+    usb_rts = 0
+    usb_stall_why = USB_STALL_NONE
+    usb_ctrl_p = 0
+    usb_ctrl_n = 0
+    // 115200 8N1: dwDTERate = 0x0001C200 little-endian, 1 stop bit (0), no
+    // parity (0), 8 data bits. A plausible default rather than zeros, so a host
+    // that reads before writing sees a sane port.
+    store8(USB_LINE_CODING + 0, 0x00)
+    store8(USB_LINE_CODING + 1, 0xC2)
+    store8(USB_LINE_CODING + 2, 0x01)
+    store8(USB_LINE_CODING + 3, 0x00)
+    store8(USB_LINE_CODING + 4, 0)      // bCharFormat: 1 stop bit
+    store8(USB_LINE_CODING + 5, 0)      // bParityType: none
+    store8(USB_LINE_CODING + 6, 8)      // bDataBits
+    usb_ch9_ready = 1
+    return 1
+}
+
+fn usb_ctrl_ptr() -> uint64  { return usb_ctrl_p }
+fn usb_ctrl_len() -> uint64  { return usb_ctrl_n }
+fn usb_stall_reason() -> uint64 { return usb_stall_why }
+fn usb_ctrl_address() -> uint64 { return usb_address }
+fn usb_ctrl_config() -> uint64  { return usb_config_value }
+fn usb_ctrl_config_gen() -> uint64 { return usb_config_gen }
+fn usb_ctrl_dtr() -> uint64     { return usb_dtr }
+fn usb_ctrl_dtr_sets() -> uint64 { return usb_dtr_sets }
+fn usb_ctrl_rts() -> uint64     { return usb_rts }
+fn usb_line_coding() -> uint64  { return USB_LINE_CODING }
+
+fn usb_stall(uint64 why) -> uint64 {
+    usb_stall_why = why
+    usb_ctrl_p = 0
+    usb_ctrl_n = 0
+    return USB_CTRL_STALL
+}
+
+// EVERY IN REPLY IS TRUNCATED TO wLength, and this is the single most commonly
+// skipped line in a first USB implementation. A host's opening move is
+// GET_DESCRIPTOR(DEVICE) with wLength 8 -- it wants only bMaxPacketSize0, so it
+// knows how big the control endpoint is before asking for the rest. Returning
+// all 18 bytes to that request overruns what the host allocated for it, and the
+// device that does so enumerates on some hosts and not others.
+fn usb_reply(uint64 p, uint64 n, uint64 wlen) -> uint64 {
+    if n > wlen { n = wlen }
+    usb_stall_why = USB_STALL_NONE
+    usb_ctrl_p = p
+    usb_ctrl_n = n
+    return USB_CTRL_DATA_IN
+}
+
+fn usb_ack() -> uint64 {
+    usb_stall_why = USB_STALL_NONE
+    usb_ctrl_p = 0
+    usb_ctrl_n = 0
+    return USB_CTRL_ACK
+}
+
+// --- GET_DESCRIPTOR (USB 2.0 s9.4.3) ------------------------------------------
+//
+// wValue's high byte is the descriptor type and its low byte is the index --
+// which is a string index for STRING and zero for everything here. wIndex is the
+// language ID for STRING and zero otherwise, and is deliberately NOT checked
+// against USB_LANGID: a host that asks for a language we do not have should get
+// our one language rather than a stall, which is what every real device does and
+// what Linux's usbcore expects when it probes with langid 0.
+fn usb_get_descriptor(uint64 wValue, uint64 wLength) -> uint64 {
+    uint64 dtype = (wValue >> 8) & 0xFF
+    uint64 didx = wValue & 0xFF
+    if dtype == 1 { return usb_reply(usb_desc_device(), usb_desc_device_len(), wLength) }
+    if dtype == 2 { return usb_reply(usb_desc_config(), usb_desc_config_len(), wLength) }
+    if dtype == 3 {
+        uint64 n = usb_desc_string(didx, USB_STR_SCRATCH, 64)
+        if n == 0 { return usb_stall(USB_STALL_NO_STRING) }
+        return usb_reply(USB_STR_SCRATCH, n, wLength)
+    }
+    if dtype == 6 { return usb_reply(usb_desc_qualifier(), usb_desc_qualifier_len(), wLength) }
+    if dtype == 7 { return usb_reply(usb_desc_other_speed(), usb_desc_config_len(), wLength) }
+    // Types we genuinely do not have: INTERFACE (4) and ENDPOINT (5) are never
+    // requested on their own -- USB 2.0 s9.4.3 says they are only accessible
+    // through the configuration -- and a device that answers them anyway is
+    // answering a request no correct host makes.
+    return usb_stall(USB_STALL_BAD_DESC)
+}
+
+// --- the standard request set -------------------------------------------------
+fn usb_standard(uint64 bmRequestType, uint64 bRequest,
+                uint64 wValue, uint64 wIndex, uint64 wLength) -> uint64 {
+    uint64 recip = bmRequestType & 0x1F
+
+    if bRequest == REQ_GET_DESCRIPTOR {
+        if recip != 0 { return usb_stall(USB_STALL_RECIPIENT) }
+        return usb_get_descriptor(wValue, wLength)
+    }
+
+    if bRequest == REQ_SET_ADDRESS {
+        if recip != 0 { return usb_stall(USB_STALL_RECIPIENT) }
+        // THE ADDRESS TAKES EFFECT AFTER THE STATUS STAGE, NOT NOW. USB 2.0
+        // s9.4.6 is explicit: the device keeps responding on its old address
+        // until the zero-length status transaction completes. Applying it here
+        // means the host's status stage goes to an address the device has just
+        // stopped answering, and enumeration stalls at exactly the point where
+        // it looks like the controller's fault. Held as pending; the transport
+        // calls usb_ctrl_status_done() when the stage completes.
+        usb_address_pending = wValue & 0x7F
+        usb_have_pending = 1
+        return usb_ack()
+    }
+
+    if bRequest == REQ_SET_CONFIGURATION {
+        if recip != 0 { return usb_stall(USB_STALL_RECIPIENT) }
+        uint64 v = wValue & 0xFF
+        // 0 is legal and means "unconfigured" -- it is how a host detaches the
+        // device without unplugging it. 1 is our only configuration.
+        if v > 1 { return usb_stall(USB_STALL_BAD_CONFIG) }
+        usb_config_value = v
+        usb_config_gen = usb_config_gen + 1
+        return usb_ack()
+    }
+
+    if bRequest == REQ_GET_CONFIGURATION {
+        if recip != 0 { return usb_stall(USB_STALL_RECIPIENT) }
+        store8(USB_CTRL_SCRATCH + 0, usb_config_value)
+        return usb_reply(USB_CTRL_SCRATCH, 1, wLength)
+    }
+
+    if bRequest == REQ_GET_STATUS {
+        // Two bytes whatever the recipient, and the contents differ by
+        // recipient (USB 2.0 s9.4.5).
+        store8(USB_CTRL_SCRATCH + 1, 0)
+        if recip == 0 {
+            // Bit 0 self-powered, bit 1 remote wakeup. Self-powered is 1 because
+            // the configuration descriptor says so -- these two must agree, and
+            // a device that advertises self-powered here and bus-powered there
+            // is one a host may power-manage incorrectly. Remote wakeup is 0 and
+            // is not advertised anywhere either.
+            store8(USB_CTRL_SCRATCH + 0, 1)
+            return usb_reply(USB_CTRL_SCRATCH, 2, wLength)
+        }
+        if recip == 1 {
+            store8(USB_CTRL_SCRATCH + 0, 0)     // interfaces: reserved, zero
+            return usb_reply(USB_CTRL_SCRATCH, 2, wLength)
+        }
+        if recip == 2 {
+            // Bit 0 is the halt state. THIS DEVICE NEVER HALTS AN ENDPOINT, so
+            // it is always 0 -- honest rather than unimplemented. When a halt
+            // condition exists (a short packet on a bulk OUT that the transport
+            // cannot absorb, say), this must start reporting it.
+            store8(USB_CTRL_SCRATCH + 0, 0)
+            return usb_reply(USB_CTRL_SCRATCH, 2, wLength)
+        }
+        return usb_stall(USB_STALL_RECIPIENT)
+    }
+
+    if bRequest == REQ_CLEAR_FEATURE {
+        // ENDPOINT_HALT (selector 0) on an endpoint is the one feature a host
+        // routinely clears, and acknowledging it is correct here because nothing
+        // is ever halted -- clearing a condition that does not exist is a no-op,
+        // not a lie. DEVICE_REMOTE_WAKEUP (1) and TEST_MODE (2) are stalled
+        // because we advertise neither, and a device that accepts a feature it
+        // did not advertise has told the host something false about itself.
+        if recip == 2 {
+            if wValue == 0 { return usb_ack() }
+        }
+        return usb_stall(USB_STALL_BAD_FEATURE)
+    }
+
+    if bRequest == REQ_SET_FEATURE {
+        if recip == 2 {
+            if wValue == 0 { return usb_ack() }
+        }
+        return usb_stall(USB_STALL_BAD_FEATURE)
+    }
+
+    if bRequest == REQ_GET_INTERFACE {
+        if recip != 1 { return usb_stall(USB_STALL_RECIPIENT) }
+        if wIndex > 1 { return usb_stall(USB_STALL_BAD_IFACE) }
+        // Every interface here has exactly one setting, alternate 0.
+        store8(USB_CTRL_SCRATCH + 0, 0)
+        return usb_reply(USB_CTRL_SCRATCH, 1, wLength)
+    }
+
+    if bRequest == REQ_SET_INTERFACE {
+        if recip != 1 { return usb_stall(USB_STALL_RECIPIENT) }
+        if wIndex > 1 { return usb_stall(USB_STALL_BAD_IFACE) }
+        // Only setting 0 exists. Accepting a request for setting 3 would leave
+        // the host believing it had switched to an interface with different
+        // endpoints.
+        if wValue != 0 { return usb_stall(USB_STALL_BAD_IFACE) }
+        return usb_ack()
+    }
+
+    // SET_DESCRIPTOR (7) lands here too, and stalling it is the correct and
+    // usual answer: USB 2.0 s9.4.8 makes it optional, and a device that lets a
+    // host rewrite its descriptors has no reason to.
+    return usb_stall(USB_STALL_BAD_REQUEST)
+}
+
+// --- the CDC class requests ---------------------------------------------------
+fn usb_class(uint64 bmRequestType, uint64 bRequest,
+             uint64 wValue, uint64 wIndex, uint64 wLength) -> uint64 {
+    uint64 recip = bmRequestType & 0x1F
+    // All three are addressed to the COMMUNICATIONS interface, which is
+    // interface 0 -- the one the Union descriptor names as the control
+    // interface. A host that sends them to interface 1 or to the device has
+    // misread the descriptors, and answering anyway would hide that.
+    if recip != 1 { return usb_stall(USB_STALL_RECIPIENT) }
+    if wIndex != 0 { return usb_stall(USB_STALL_BAD_IFACE) }
+
+    if bRequest == CDC_SET_LINE_CODING {
+        if wLength != USB_LC_LEN { return usb_stall(USB_STALL_SHORT_DATA) }
+        usb_stall_why = USB_STALL_NONE
+        usb_ctrl_p = 0
+        usb_ctrl_n = USB_LC_LEN
+        return USB_CTRL_DATA_OUT
+    }
+
+    if bRequest == CDC_GET_LINE_CODING {
+        return usb_reply(USB_LINE_CODING, USB_LC_LEN, wLength)
+    }
+
+    if bRequest == CDC_SET_CONTROL_LINE_STATE {
+        // THE ONE BIT THAT MATTERS ON THIS DEVICE. wValue bit 0 is DTR, which a
+        // host sets when a program actually opens the tty and clears when it
+        // closes. It is how the console learns anybody is listening -- without
+        // it, output written before anyone opens the port is transmitted into a
+        // host buffer nobody will ever read, and the first thing a user sees on
+        // connecting is a device that appears to have printed nothing.
+        // COUNTED, NOT JUST LATCHED, because the instantaneous value answers
+        // the wrong question. Reading `dtr` at a moment when nothing on the
+        // host has the port open correctly reports 0 and says NOTHING about
+        // whether the host ever opened it -- which on 2026-09-24 nearly turned
+        // a reading taken on the handset's own panel, while no host process was
+        // attached, into a conclusion about the host's driver.
+        //
+        // The count is history and survives the gap between the host closing
+        // and somebody asking. Zero means SET_CONTROL_LINE_STATE has never
+        // arrived, which is a real fault; non-zero means the host has been
+        // opening the port and the silence is somewhere else.
+        if (wValue & 1) != 0 { usb_dtr_sets = usb_dtr_sets + 1 }
+        usb_dtr = wValue & 1
+        usb_rts = (wValue >> 1) & 1
+        return usb_ack()
+    }
+
+    return usb_stall(USB_STALL_BAD_CLASS)
+}
+
+// --- the entry point ----------------------------------------------------------
+//
+// bmRequestType bits 6-5 are the type: 0 standard, 1 class, 2 vendor.
+fn usb_ctrl_setup(uint64 bmRequestType, uint64 bRequest,
+                  uint64 wValue, uint64 wIndex, uint64 wLength) -> uint64 {
+    if usb_ch9_ready == 0 { return usb_stall(USB_STALL_UNINIT) }
+    uint64 rtype = (bmRequestType >> 5) & 3
+    if rtype == 0 { return usb_standard(bmRequestType, bRequest, wValue, wIndex, wLength) }
+    if rtype == 1 { return usb_class(bmRequestType, bRequest, wValue, wIndex, wLength) }
+    // Vendor requests get their own stall reason rather than sharing
+    // BAD_REQUEST: a vendor request arriving at this device means a host is
+    // running a driver that has mistaken us for something else, which is a
+    // different problem from a standard request we failed to implement.
+    return usb_stall(USB_STALL_VENDOR)
+}
+
+// The OUT data stage of SET_LINE_CODING. Kept separate from usb_ctrl_setup
+// because the bytes do not exist yet when the SETUP packet arrives.
+fn usb_ctrl_out(uint64 buf, uint64 len) -> uint64 {
+    if usb_ch9_ready == 0 { return usb_stall(USB_STALL_UNINIT) }
+    if len != USB_LC_LEN { return usb_stall(USB_STALL_SHORT_DATA) }
+    uint64 i = 0
+    while i < USB_LC_LEN {
+        store8(USB_LINE_CODING + i, load8(buf + i))
+        i = i + 1
+    }
+    return usb_ack()
+}
+
+// Called by the transport when a status stage completes. Its only job today is
+// applying a pending SET_ADDRESS -- see that request for why it cannot be
+// applied any earlier.
+fn usb_ctrl_status_done() {
+    if usb_have_pending != 0 {
+        usb_address = usb_address_pending
+        usb_have_pending = 0
+    }
+}

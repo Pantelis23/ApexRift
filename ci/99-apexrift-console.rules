@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# ApexRift CDC-ACM console (begonia / MT6785).
+#
+# Matches only ApexRift's own VID/PID, so this widens access to nothing else.
+#
+# MODE 0666 + SYMLINK: no sudo, and a stable name. The ttyACM number changes on
+# every re-enumeration and this board re-enumerates constantly during bring-up.
+#
+# ID_MM_DEVICE_IGNORE IS NOT OPTIONAL. ModemManager probes every new ttyACM it
+# sees: it opens the port -- which is what makes cdc_acm submit IN URBs -- with
+# the DEFAULT line discipline, so ECHO is on, and it writes AT commands at it.
+# The effects were all diagnosed as device faults before the cause was found:
+# our own boot banner arriving back on the device's bulk OUT endpoint and being
+# parsed as a shell command ("unknown: ApexRift"), console output disappearing
+# because ModemManager consumed it, and spliced text where two readers had the
+# port at once. None of that is visible from the device end, which sees only
+# that somebody sent it bytes.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", \
+    MODE="0666", SYMLINK+="apexrift", \
+    ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", \
+    ENV{SYSTEMD_WANTS}=""

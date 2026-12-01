@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// hkdftest.kr — the guest prints, tools/hkdf_ref.py judges.
+//
+// Three layers, three published sources: RFC 4231 for HMAC, RFC 5869 for HKDF, and
+// RFC 8448's byte-level handshake trace for the TLS 1.3 labels.
+
+fn hk_hex(uint64 p, uint64 n) {
+    uint64 i = 0
+    while i < n { put_hex2(load8(p + i)); i = i + 1 }
+    nl()
+}
+
+fn hk_fill(uint64 p, uint64 n, uint64 b) {
+    uint64 i = 0
+    while i < n { store8(p + i, b); i = i + 1 }
+}
+
+fn cmd_hkdftest() {
+    u8[256] key
+    u8[256] msg
+    u8[64] out
+    uint64 pk = key
+    uint64 pm = msg
+    uint64 po = out
+
+    // --- RFC 4231 HMAC-SHA256 ----------------------------------------------------
+    // Case 1: 20 bytes of 0x0b, "Hi There".
+    hk_fill(pk, 20, 0x0B)
+    uint64 M1 = "Hi There"
+    uint64 i = 0
+    while i < 8 { store8(pm + i, load8(M1 + i)); i = i + 1 }
+    hmac_sha256(pk, 20, pm, 8, po)
+    puts("hkdf hmac1: "); hk_hex(po, 32)
+
+    // Case 2: key "Jefe", msg "what do ya want for nothing?" -- a key SHORTER than
+    // the block, so the zero-padding path.
+    uint64 K2 = "Jefe"
+    i = 0
+    while i < 4 { store8(pk + i, load8(K2 + i)); i = i + 1 }
+    uint64 M2 = "what do ya want for nothing?"
+    i = 0
+    while i < 28 { store8(pm + i, load8(M2 + i)); i = i + 1 }
+    hmac_sha256(pk, 4, pm, 28, po)
+    puts("hkdf hmac2: "); hk_hex(po, 32)
+
+    // Case 3: a 131-byte key, which is LONGER than the 64-byte block and so must be
+    // hashed first. TLS never does this, so without this row the long-key branch
+    // would sit unexercised.
+    hk_fill(pk, 131, 0xAA)
+    uint64 M3 = "Test Using Larger Than Block-Size Key - Hash Key First"
+    i = 0
+    while i < 54 { store8(pm + i, load8(M3 + i)); i = i + 1 }
+    hmac_sha256(pk, 131, pm, 54, po)
+    puts("hkdf hmac3: "); hk_hex(po, 32)
+
+    // An empty message, which exercises HMAC's padding with nothing to absorb.
+    hk_fill(pk, 20, 0x0B)
+    hmac_sha256(pk, 20, pm, 0, po)
+    puts("hkdf hmac_empty: "); hk_hex(po, 32)
+
+    // --- RFC 5869 HKDF-SHA256 ----------------------------------------------------
+    // Case 1: 22-byte IKM, 13-byte salt, 10-byte info, 42 bytes out.
+    u8[32] prk
+    u8[128] okm
+    uint64 pp = prk
+    uint64 pok = okm
+    hk_fill(pm, 22, 0x0B)                       // IKM
+    i = 0
+    while i < 13 { store8(pk + i, i); i = i + 1 }    // salt 00..0c
+    hkdf_extract(pk, 13, pm, 22, pp)
+    puts("hkdf prk1: "); hk_hex(pp, 32)
+
+    u8[16] info
+    uint64 pinf = info
+    i = 0
+    while i < 10 { store8(pinf + i, 0xF0 + i); i = i + 1 }
+    hkdf_expand(pp, pinf, 10, pok, 42)
+    puts("hkdf okm1: "); hk_hex(pok, 42)
+
+    // Case 3: zero-length salt AND zero-length info -- the degenerate path where
+    // HKDF-Extract's key is empty and Expand hashes only the counter.
+    hk_fill(pm, 22, 0x0B)
+    hkdf_extract(pk, 0, pm, 22, pp)
+    puts("hkdf prk3: "); hk_hex(pp, 32)
+    hkdf_expand(pp, pinf, 0, pok, 42)
+    puts("hkdf okm3: "); hk_hex(pok, 42)
+
+    // A request spanning more than one HMAC block boundary exactly: 64 bytes = two
+    // blocks, so T(2) must chain from T(1).
+    hkdf_expand(pp, pinf, 10, pok, 64)
+    puts("hkdf okm64: "); hk_hex(pok, 64)
+
+    // --- RFC 8448: the TLS 1.3 key schedule --------------------------------------
+    //
+    // These two need no handshake bytes, so the label construction is verifiable
+    // before any packet exists. Both are published in RFC 8448's trace.
+    u8[32] early
+    uint64 pe = early
+    tls13_early_secret(pe)
+    puts("hkdf early: "); hk_hex(pe, 32)
+
+    u8[32] eh
+    u8[32] derived
+    uint64 peh = eh
+    uint64 pdv = derived
+    tls13_empty_hash(peh)
+    puts("hkdf emptyhash: "); hk_hex(peh, 32)
+    uint64 DERIVED = "derived"
+    tls13_derive_secret(pe, DERIVED, 7, peh, pdv)
+    puts("hkdf derived: "); hk_hex(pdv, 32)
+
+    // handshake_secret, using RFC 8448's ECDHE shared secret.
+    uint64 SHARED = "\x8b\xd4\x05\x4f\xb5\x5b\x9d\x63\xfd\xfb\xac\xf9\xf0\x4b\x9f\x0d\x35\xe6\xd6\x3f\x53\x75\x63\xef\xd4\x62\x72\x90\x0f\x89\x49\x2d"
+    u8[32] shared
+    uint64 psh = shared
+    i = 0
+    while i < 32 { store8(psh + i, load8(SHARED + i)); i = i + 1 }
+    u8[32] hs
+    uint64 phs = hs
+    tls13_handshake_secret(pe, psh, phs)
+    puts("hkdf hs: "); hk_hex(phs, 32)
+
+    // The encoded HkdfLabel itself, so the wire format is checked directly rather
+    // than only through its output. The "tls13 " prefix is six bytes INCLUDING the
+    // space, and getting that wrong gives a schedule that is self-consistent and
+    // cannot talk to anything.
+    u8[128] lbl
+    uint64 plb = lbl
+    uint64 n = tls13_hkdf_label(plb, 128, DERIVED, 7, peh, 32, 32)
+    puts("hkdf label_len: "); print(n); nl()
+    puts("hkdf label: "); hk_hex(plb, n)
+
+    // A 12-byte output, which is what the record layer's IV derivation asks for --
+    // a length that is neither the hash length nor a multiple of it.
+    u8[16] iv
+    uint64 piv = iv
+    uint64 IVL = "iv"
+    tls13_expand_label(phs, IVL, 2, peh, 0, piv, 12)
+    puts("hkdf iv12: "); hk_hex(piv, 12)
+
+    // --- the refusals -------------------------------------------------------------
+    //
+    // More than 255 HKDF blocks cannot be expressed by a one-byte counter.
+    puts("hkdf reject_long: "); print(hkdf_expand(pp, pinf, 10, pok, 8161)); nl()
+
+    // A buffer too small for the encoded label. The first version of this row asked
+    // for olen = 300 and expected a refusal -- but olen is a uint16 field, so 300 is
+    // perfectly legal and the row was simply wrong about the code. Caught by reading
+    // the output rather than by the row failing.
+    puts("hkdf reject_cap: "); print(tls13_hkdf_label(plb, 32, DERIVED, 7, peh, 32, 32)); nl()
+
+    // A label whose "tls13 " prefix pushes it past the 255-byte opaque limit.
+    //
+    // THE BUFFER MUST BE BIG ENOUGH, or this row proves nothing. The first version
+    // passed a 128-byte cap, so the capacity check fired first and deleting the
+    // label-length check entirely still passed. 2+1+256+1+32 = 292, so a 320-byte
+    // buffer leaves only the label check able to reject.
+    puts("hkdf reject_label: "); print(tls13_hkdf_label(plb, 320, pm, 250, peh, 32, 32)); nl()
+
+    // And a context past its own 255-byte limit, with room to spare in the buffer so
+    // it is the clen check that fires and not the capacity one.
+    puts("hkdf reject_ctx: "); print(tls13_hkdf_label(plb, 320, DERIVED, 7, pm, 256, 32)); nl()
+
+    putsn("HKDFTEST DONE")
+}

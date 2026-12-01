@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/krgzip.kr -- gzip, ours, as a stdin -> stdout filter.
+//
+// WHY THIS EXISTS WHEN `gzip` IS ON EVERY MACHINE. LK will not boot a raw arm64
+// Image -- it gunzips its kernel or it bootloops -- so a gzip encoder sits on
+// the critical path between this tree and a phone that starts. Using the host's
+// meant that the one artefact nobody can inspect from inside ApexRift was also
+// the one produced by a tool ApexRift does not own.
+//
+// IT COMPRESSES FOR REAL, AND BETTER THAN zlib. std/gzip.kr finds every match
+// at every position once, parses each block as a shortest path under a cost
+// model it re-derives from its own output, and cuts blocks where cutting
+// prices lower -- zopfli's construction. On begonia's boot image that is
+// 1,616,196 bytes against zlib -9's 1,691,927 (4.5% less) and zopfli's
+// 1,616,925, where the stored-block encoder this replaced produced 13.5 MB. It
+// takes 24 seconds and 130 MB to do it, once per build.
+//
+// THOSE BYTE COUNTS ARE FOR ONE BUILD. The payload carries a build id, so every
+// build compresses to a slightly different size and zlib's number moves with
+// it. The RATIO is the stable claim; the counts are there to make it checkable
+// against a payload of 13,510,212 B.
+//
+// THE OUTPUT IS CHECKED BY SOMETHING THAT IS NOT US. KernRift's own suite runs
+// this encoder's output through a real `gunzip` and `gzip -t` -- which verifies
+// the CRC-32 and the ISIZE trailer rather than merely decoding -- ApexRift's
+// gate does the same, and tools/build-begonia-boot.sh round-trips every boot
+// image it builds before writing it. A bad boot image shows a splash forever
+// with nothing to read, so it is worth catching three times.
+
+import "../std/gzip.kr"
+
+fn main() {
+    // Grown rather than sized, because the caller is a build script piping a
+    // kernel image whose length is the thing being packaged and is not known
+    // here. One doubling costs a copy; guessing costs a truncated boot image.
+    uint64 cap = 1048576
+    uint64 buf = alloc(cap)
+    uint64 len = 0
+    while 1 {
+        if len == cap {
+            uint64 ncap = cap * 2
+            uint64 nb = alloc(ncap)
+            uint64 c = 0
+            while c < len {
+                store8(nb + c, load8(buf + c))
+                c = c + 1
+            }
+            buf = nb
+            cap = ncap
+        }
+        uint64 n = file_read(0, buf + len, cap - len)
+        if n == 0 { break }
+        // -errno arrives as a very large unsigned value; a short read that is
+        // really an error must not be mistaken for end of input, which would
+        // package a truncated kernel and boot nothing.
+        if n > 0xFFFFFFFFFFFFF000 { exit(1) }
+        len = len + n
+    }
+
+    uint64 olp = alloc(8)
+    uint64 out = gzip_deflate(buf, len, olp)
+    uint64 outlen = load64(olp)
+    uint64 w = file_write(1, out, outlen)
+    if w != outlen { exit(1) }
+    exit(0)
+}

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// spin_check.kr -- the lock's logic, on the build host.
+//
+// WHAT THIS CAN AND CANNOT PROVE, said plainly because the distinction is the
+// whole point. One core running these calls in order shows that a free lock is
+// takeable, a held one is not, and a released one is takeable again. It does
+// NOT show mutual exclusion: every assertion here passes against a lock that
+// does nothing except remember a flag, because nothing else is ever trying to
+// take it. Exclusion is proved on the handset by `spin`, which posts the same
+// increment loop to several cores at once and counts, with `spin nolock` as the
+// control that shows the cores really do overlap.
+//
+// WHAT IT DOES PROVE, AND IT IS NOT NOTHING: the compiler's atomics mean what
+// core/spin.kr assumes. `atomic_cas` returning 1-on-success rather than the
+// previous value is a thing KernRift's own documentation contradicts itself
+// about -- docs/LANGUAGE.md section 12 says one, IR_REFERENCE.md says the other
+// -- so it is pinned here. A compiler that changed its mind would otherwise
+// turn `spin_lock` into a function that returns immediately, always, and every
+// handset test would still pass on one core.
+
+// x86_64 ONLY, AND RUNNING IT ANYWHERE ELSE READS AS SUCCESS. tools/hostsys.kr
+// carries Linux x86_64 syscall numbers and says so; built for arm64 and run
+// under qemu-aarch64 this program prints NOTHING and still exits 0, because the
+// write went to a syscall number that means something else and the exit fell
+// through. Silence is not a pass. The gate builds it for x86_64; the arm64
+// atomics it depends on are confirmed separately, by a program that uses only
+// the architecture-independent builtins.
+import "hostsys.kr"
+import "../std/cstr.kr"
+import "../core/spin.kr"
+
+static u8[64] sc_nbuf
+static uint64 sc_checks = 0
+static uint64 sc_bad = 0
+
+fn sc_say(uint64 s) {
+    uint64 n = 0
+    while load8(s + n) != 0 { n = n + 1 }
+    h_write_all(1, s, n)
+}
+fn sc_dec(uint64 v) { cstr_u64_dec(sc_nbuf, 64, v)  sc_say(sc_nbuf) }
+
+fn want(uint64 got, uint64 expect, uint64 what, uint64 arg) {
+    sc_checks = sc_checks + 1
+    if got == expect { return }
+    sc_bad = sc_bad + 1
+    sc_say("  BAD ")  sc_say(what)
+    sc_say(" arg=")   sc_dec(arg)
+    sc_say(" got=")   sc_dec(got)
+    sc_say(" want=")  sc_dec(expect)
+    sc_say("\n")
+}
+
+fn main() -> uint64 {
+    // A. THE COMPILER'S ATOMICS, pinned. Everything below rests on these.
+    uint64 p = alloc(8)
+    atomic_store(p, 7)
+    want(atomic_load(p), 7, "atomic-store-load", 7)
+    want(atomic_cas(p, 7, 9), 1, "cas-returns-1-on-match", 7)
+    want(atomic_load(p), 9, "cas-stores-on-match", 9)
+    want(atomic_cas(p, 5, 11), 0, "cas-returns-0-on-mismatch", 5)
+    want(atomic_load(p), 9, "cas-leaves-value-on-mismatch", 9)
+    atomic_store(p, 10)
+    want(atomic_add(p, 5), 10, "add-returns-the-OLD-value", 10)
+    want(atomic_load(p), 15, "add-stores-the-sum", 15)
+
+    // B. THE LOCK. A free lock is takeable; a held one is not, by anybody.
+    uint64 lk = alloc(8)
+    spin_init(lk)
+    want(spin_is_held(lk), 0, "init-leaves-it-free", 0)
+    want(spin_trylock(lk, 3), 1, "free-is-takeable", 3)
+    want(spin_is_held(lk), 1, "taken-reads-as-held", 3)
+    want(spin_trylock(lk, 3), 0, "the-holder-cannot-retake-it", 3)
+    want(spin_trylock(lk, 5), 0, "nor-can-anyone-else", 5)
+    spin_unlock(lk)
+    want(spin_is_held(lk), 0, "unlock-frees-it", 0)
+    want(spin_trylock(lk, 5), 1, "and-the-next-core-gets-it", 5)
+    spin_unlock(lk)
+
+    // C. THE HOLDER IS RECORDED, and core 0 is distinguishable from free. A
+    //    lock that stored the raw core id would read as FREE while core 0 held
+    //    it, which is the one core that is always running.
+    uint64 c = 0
+    while c < 8 {
+        spin_init(lk)
+        want(spin_trylock(lk, c), 1, "every-core-can-take-it", c)
+        want(spin_holder(lk), c + 1, "the-holder-is-recorded", c)
+        uint64 held = 0
+        if spin_holder(lk) != 0 { held = 1 }
+        want(held, 1, "core-0-holding-is-not-free", c)
+        spin_unlock(lk)
+        want(spin_holder(lk), 0, "release-clears-the-holder", c)
+        c = c + 1
+    }
+
+    // D. spin_bump counts, single-threaded. This is the loop the handset runs
+    //    on several cores at once; here it only shows the arithmetic is right.
+    uint64 ct = alloc(8)
+    spin_init(lk)
+    store64(ct, 0)
+    spin_bump(lk, ct, 1, 5000)
+    want(load64(ct), 5000, "bump-counts", 5000)
+    want(spin_is_held(lk), 0, "bump-leaves-it-free", 0)
+    // Two passes accumulate, and the lock survives being taken ten thousand
+    // times -- a release that failed to clear would deadlock the second pass.
+    spin_bump(lk, ct, 2, 5000)
+    want(load64(ct), 10000, "bump-accumulates", 10000)
+
+    sc_say("spin_check: ")
+    sc_dec(sc_checks - sc_bad)  sc_say("/")  sc_dec(sc_checks)
+    sc_say(" ok, ")  sc_dec(sc_bad)  sc_say(" bad\n")
+    if sc_bad != 0 { h_exit(1) }
+    h_exit(0)
+    return 0
+}

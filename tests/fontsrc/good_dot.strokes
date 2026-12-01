@@ -1,0 +1,18 @@
+# good_dot: an H (so font_check `quality` has its V and H glyphs) and a full stop
+# drawn as one `dot`. A dot's point snaps on both axes, so its middle row and middle
+# column are the DOT profile: 3 at 16 px, 3 3 at 24, 3 3 3 at 32 (row H5.4-dot).
+# Valid only under --partial.
+font "Dot Face"
+em 1000
+metrics bottom -250 descender -205 xheight 500 cap 700 ascender 740 top 960
+pen 90 round round
+
+glyph U+0048 adv 680           # H
+  stroke M 105 0 L 105 700
+  stroke M 575 0 L 575 700
+  stroke M 105 350 L 575 350
+end
+
+glyph U+002E adv 260           # . (raised to y = 120, which is on no anchor, so the y snap is the dot rule alone)
+  dot 130 120
+end

@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_unknown_witness.kr — an image that runs correctly and then does something
+// tools/x86emu.kr does not model.
+//
+// THE ROW THIS EXISTS FOR IS THE MOST IMPORTANT ONE IN THE EMULATOR'S SUITE. An
+// interpreter that skipped instructions it did not recognise would produce runs
+// that look like passes, and every parity row -- "the emulator agrees with
+// QEMU" -- would keep passing while the emulator quietly stopped executing the
+// program. So the discipline has to be asserted directly: print something, hit
+// an opcode the decoder has never seen, and STOP, saying which one and where.
+//
+// `int3` is the chosen instruction. It was `rdtsc`, chosen because modelling
+// it "would mean inventing a clock" -- and then the emulator grew a virtual
+// clock for the timer, the kernel's `ping` needed rdtsc, and the canary was
+// modelled out from under this file. A breakpoint needs EXCEPTION delivery,
+// which is a different thing from the hardware interrupts now modelled and has
+// no user here, so it is the likelier of the two to stay unmodelled.
+
+import "../../std/x86.kr"
+
+fn wr(uint64 c) { outb(0x3F8, c) }
+fn wrs(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 { wr(load8(s + i))  i = i + 1 }
+}
+
+fn main() -> uint64 {
+    wrs("before\n")
+    asm { "int3" }
+    wrs("after\n")
+    asm { "hlt" }
+    return 0
+}

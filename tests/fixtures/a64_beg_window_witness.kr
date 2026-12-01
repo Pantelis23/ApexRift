@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_beg_window_witness.kr -- proves the 1 GiB window really holds the
+// framebuffer's own last byte, rather than trusting the trailer's printed
+// "ram 0x40000000+0x40000000" line, which a broken EMU_BEG_RAM_SIZE could
+// print correctly while the underlying alloc/bounds-check still used the old
+// size. Task 1's own review named this: "the 0x7FB83000 load is a better
+// witness than the trailer string: make it a row, not a hand measurement in
+// the ledger" -- it had been proven once, by hand, and then only described in
+// prose. This is that proof, made repeatable.
+//
+// 0x7FB833A8, EIGHT-ALIGNED AND AS CLOSE AS AN ALIGNED STORE64 CAN GET TO THE
+// TRUE LAST BYTE. boards/begonia/board_begonia.kr's paint ends at the
+// EXCLUSIVE address 0x7FB833B0 (BEGONIA_FB_BASE - BEGONIA_FB_SCANOUT_OFFSET,
+// plus BEGONIA_VRAM bytes), so the actual last byte written is 0x7FB833AF --
+// see tools/a64emu.kr's EMU_BEG_RAM_SIZE comment for the same arithmetic. A
+// store64 at 0x7FB833A8 touches exactly 0x7FB833A8..0x7FB833AF, the real last
+// eight bytes of that paint, without an unaligned access.
+//
+// BOTH SIDES ARE THE RULE, same shape as a64_unmodelled_witness.kr next to
+// it: under begonia this address is ordinary RAM and the store must not
+// fault; under virt (512 MiB, 0x40000000..0x60000000) the same address is
+// nowhere -- not RAM, not a device -- and must fault, because a profile
+// whose window quietly grew everywhere would pass this row by accident.
+//
+// EXIT CODE AND THE DEVLOG, NOT STDOUT, ARE THE EVIDENCE FOR begonia. This
+// fixture's own prints go through std/uart_pl011.kr, i.e. virt's PL011 at
+// 0x09000000 -- which a64_unmodelled_witness.kr's review fix correctly stops
+// answering under --machine=begonia. So under begonia this program's own
+// diagnostic line is silently dropped, same as any other unmodelled write,
+// and that is not a bug in THIS fixture: whether the store to 0x7FB833A8
+// faulted is what the emulator's own exit code and trailer say, not what the
+// guest managed to print about itself.
+
+import "../../std/uart_pl011.kr"
+import "../../std/cstr.kr"
+
+static u8[8] ONEC
+fn putc(uint64 c) { store8(ONEC, c)  write(1, ONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+
+fn main() -> uint64 {
+    putsn("BEG WINDOW witness start")
+    uint64 hi = 0x7FB833A8
+    store64(hi, 0xCAFEF00DCAFEF00D)
+    uint64 v = load64(hi)
+    if v == 0xCAFEF00DCAFEF00D { putsn("BEG WINDOW readback ok") }
+    else { putsn("BEG WINDOW readback WRONG") }
+    putsn("BEG WINDOW survived")
+    return 0
+}

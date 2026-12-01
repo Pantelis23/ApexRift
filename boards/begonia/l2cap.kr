@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/l2cap.kr — L2CAP as a layer, rather than as one shell command.
+//
+// WHY THIS EXISTS. The Bluetooth work reached SDP -- an ACL link, a configured
+// channel, all sixteen of the desktop's service records read -- inside a single
+// `btif l2conn`, with the channel identifiers in locals and the whole exchange
+// unwound when the command returned. That is enough to prove a protocol and not
+// enough to use one: nothing above L2CAP can exist if a channel cannot outlive
+// the function that opened it.
+//
+// So the state is here, the receive path is one pump, and the shell commands
+// become callers.
+//
+// --- what a peer asks for, and what the old code never answered ---------------
+//
+// The moment an ACL link comes up, BlueZ sends an INFORMATION REQUEST:
+//
+//     02 32 20 0a 00 06 00 01 00 0a 01 02 00 02 00
+//        ^handle    ^acl  ^l2c ^cid ^code=0x0a
+//
+// asking for the Extended Features Mask. `btif l2ping` printed it as "l2cap code
+// (9 = echo response) 0000000a" and moved on. Nothing answered it, and a peer
+// waiting on an information response before it will finish configuring a
+// channel is a peer that looks like it has stopped talking. Answering is two
+// packets of code and it is the difference between a stack and a demonstration.
+//
+// --- framing, once, in one place ----------------------------------------------
+//
+//   HCI ACL   02 | handle|PB<<12 : 16 LE | length : 16 LE | payload
+//   L2CAP     length : 16 LE | CID : 16 LE | payload
+//   signalling (CID 1)   code | id | length : 16 LE | data
+//
+// hci_acl_put(i, v) writes at HCI_ACL + 5 + i, so index 0 is the first byte of
+// the L2CAP header and the caller never sees the HCI part.
+
+import "btif.kr"
+
+static uint64 L2_CID_SIG = 1
+
+static uint64 L2_CONN_REQ  = 0x02
+static uint64 L2_CONN_RSP  = 0x03
+static uint64 L2_CFG_REQ   = 0x04
+static uint64 L2_CFG_RSP   = 0x05
+static uint64 L2_DISC_REQ  = 0x06
+static uint64 L2_DISC_RSP  = 0x07
+static uint64 L2_ECHO_REQ  = 0x08
+static uint64 L2_ECHO_RSP  = 0x09
+static uint64 L2_INFO_REQ  = 0x0A
+static uint64 L2_INFO_RSP  = 0x0B
+
+// OUR SOURCE CID IS 0x0040 AND THAT IS THE FIRST LEGAL ONE. CIDs below 0x0040
+// are reserved -- 0x0001 is signalling, 0x0002 connectionless -- so a channel
+// that picks 0 or 1 for itself collides with the fixed channels and the peer
+// answers on the wrong one.
+static uint64 L2_OUR_CID = 0x0040
+
+static uint64 l2_handle = 0
+static uint64 l2_dcid   = 0
+static uint64 l2_open   = 0
+static uint64 l2_nextid = 3
+static uint64 l2_out_cfg = 0
+static uint64 l2_in_cfg  = 0
+static uint64 l2_conn_result = 0xFFFF
+// The PSM an inbound connection asked for, so a caller can tell what arrived.
+static uint64 l2_in_psm = 0
+fn l2_in_psm_v() -> uint64 { return l2_in_psm }
+
+fn l2_handle_v() -> uint64 { return l2_handle }
+fn l2_dcid_v() -> uint64   { return l2_dcid }
+fn l2_is_open() -> uint64  { return l2_open }
+fn l2_conn_result_v() -> uint64 { return l2_conn_result }
+
+// Received application data, the most recent B-frame on our channel.
+static u8[512] L2_RXDATA
+static uint64 l2_rx_len = 0
+fn l2_rx_len_v() -> uint64 { return l2_rx_len }
+fn l2_rx_byte(uint64 i) -> uint64 { return load8(L2_RXDATA + i) }
+fn l2_rx_clear() { l2_rx_len = 0 }
+
+// Counters, so a pump that is discarding something says which something.
+static uint64 l2_seen_sig  = 0
+static uint64 l2_seen_data = 0
+static uint64 l2_seen_other = 0
+static uint64 l2_answered  = 0
+// HCI events handled, counted apart from L2CAP requests answered. They were one
+// counter, and "9 answered, 2 signalling packets seen" then had to be worked
+// out rather than read.
+static uint64 l2_events = 0
+fn l2_events_v() -> uint64 { return l2_events }
+
+// THE LAST FEW SIGNALLING CODES, because "3 packets seen, 3 answered" and a
+// channel that did not open is a count without a story. Two information
+// requests and a connection request mean something different from three
+// connection requests, and they send you to different halves of this file.
+static u8[8] L2_CODES
+static uint64 l2_ncodes = 0
+fn l2_ncodes_v() -> uint64 { return l2_ncodes }
+fn l2_code_at(uint64 i) -> uint64 { return load8(L2_CODES + i) }
+fn l2_out_cfg_v() -> uint64 { return l2_out_cfg }
+fn l2_in_cfg_v() -> uint64  { return l2_in_cfg }
+// What the last Connection Response we SENT said, so a peer that retransmits
+// its request can be told apart from one that never saw the answer.
+static uint64 l2_rsp_sent = 0
+fn l2_rsp_sent_v() -> uint64 { return l2_rsp_sent }
+// Why the send failed, kept at the point of failure. ar_errno is global and the
+// next call overwrites it, so reading it from the caller reports whatever
+// happened last rather than what happened here.
+static uint64 l2_send_err = 0
+fn l2_send_err_v() -> uint64 { return l2_send_err }
+fn l2_seen_sig_v() -> uint64   { return l2_seen_sig }
+fn l2_seen_data_v() -> uint64  { return l2_seen_data }
+fn l2_seen_other_v() -> uint64 { return l2_seen_other }
+fn l2_answered_v() -> uint64   { return l2_answered }
+
+fn l2_next_id() -> uint64 {
+    l2_nextid = l2_nextid + 1
+    // Identifier 0 is reserved and must never go on the wire.
+    if l2_nextid > 255 { l2_nextid = 1 }
+    return l2_nextid
+}
+
+// One signalling packet on CID 1. `dlen` is the length of the code-specific
+// data already written at hci_acl_put(4 + i).
+fn l2_send_sig(uint64 code, uint64 id, uint64 dlen) -> uint64 {
+    uint64 siglen = 4 + dlen
+    hci_acl_put(0, siglen & 0xFF)
+    hci_acl_put(1, (siglen >> 8) & 0xFF)
+    hci_acl_put(2, L2_CID_SIG)  hci_acl_put(3, 0)
+    hci_acl_put(4, code)
+    hci_acl_put(5, id)
+    hci_acl_put(6, dlen & 0xFF)
+    hci_acl_put(7, (dlen >> 8) & 0xFF)
+    return hci_send_acl(l2_handle, 4 + siglen, 0)
+}
+
+// A B-frame of application data on the open channel.
+fn l2_send_data(uint64 buf, uint64 len) -> uint64 {
+    if l2_open == 0 { return 0 }
+    if len > 200 { return 0 }
+    hci_acl_put(0, len & 0xFF)
+    hci_acl_put(1, (len >> 8) & 0xFF)
+    hci_acl_put(2, l2_dcid & 0xFF)
+    hci_acl_put(3, (l2_dcid >> 8) & 0xFF)
+    uint64 i = 0
+    while i < len { hci_acl_put(4 + i, load8(buf + i))  i = i + 1 }
+    return hci_send_acl(l2_handle, 4 + len, 0)
+}
+
+// --- the pump -----------------------------------------------------------------
+//
+// One received frame, classified and acted on. Returns 1 if a frame was taken,
+// 0 if nothing arrived inside `ms`.
+//
+// EVERYTHING THE PEER ASKS IS ANSWERED HERE, not at the call site, because a
+// caller waiting for its own reply will otherwise drop the peer's requests on
+// the floor -- and the peer is entitled to be waiting on those. That is the
+// same rule net/net.kr states for the ethernet ring: one place takes frames off,
+// and it hands each one to whoever owns it.
+fn l2_pump(uint64 ms) -> uint64 {
+    if stp_recv(ms) == 0 { return 0 }
+    if stp_rx_byte(0) != 2 {
+        // AN HCI EVENT, NOT ACL DATA. It still has to be answered: during
+        // pairing the frames that matter are events, and a controller that asks
+        // for a link key and gets no reply does not ask twice -- it fails the
+        // authentication, and the failure reads as the peer refusing.
+        // boards/begonia/btpair.kr owns them.
+        if stp_rx_byte(0) == 4 {
+            if bt_event() != 0 {
+                l2_events = l2_events + 1
+                return 1
+            }
+        }
+        l2_seen_other = l2_seen_other + 1
+        return 1
+    }
+    uint64 cid = stp_rx_byte(7) | (stp_rx_byte(8) << 8)
+    if cid != L2_CID_SIG {
+        // Application data. Only our own channel's, and only what fits.
+        l2_seen_data = l2_seen_data + 1
+        uint64 dl = stp_rx_byte(5) | (stp_rx_byte(6) << 8)
+        if cid == L2_OUR_CID {
+            uint64 keep = dl
+            if keep > 512 { keep = 512 }
+            uint64 i = 0
+            while i < keep { store8(L2_RXDATA + i, stp_rx_byte(9 + i))  i = i + 1 }
+            l2_rx_len = keep
+        }
+        return 1
+    }
+
+    l2_seen_sig = l2_seen_sig + 1
+    uint64 code = stp_rx_byte(9)
+    uint64 id   = stp_rx_byte(10)
+    if l2_ncodes < 8 { store8(L2_CODES + l2_ncodes, code)  l2_ncodes = l2_ncodes + 1 }
+
+    if code == L2_INFO_REQ {
+        // AN INFORMATION RESPONSE, which nothing here has ever sent. InfoType is
+        // echoed back; result 1 is "not supported", which is a legal and honest
+        // answer for a stack with no extended features -- and an answer is what
+        // the peer is waiting for. Claiming features we do not implement would
+        // be worse than saying no.
+        uint64 itype = stp_rx_byte(13) | (stp_rx_byte(14) << 8)
+        hci_acl_put(8, itype & 0xFF)
+        hci_acl_put(9, (itype >> 8) & 0xFF)
+        hci_acl_put(10, 1)  hci_acl_put(11, 0)      // result: not supported
+        l2_send_sig(L2_INFO_RSP, id, 4)
+        l2_answered = l2_answered + 1
+        return 1
+    }
+    if code == L2_ECHO_REQ {
+        l2_send_sig(L2_ECHO_RSP, id, 0)
+        l2_answered = l2_answered + 1
+        return 1
+    }
+    if code == L2_CONN_REQ {
+        // ANSWERING ONE IS WHAT MAKES THIS A SERVER. Everything above was
+        // written for a channel this end opens; an inbound connection arrives
+        // as a request naming a PSM and the peer's source CID, and a stack that
+        // does not reply is a stack nothing can connect to.
+        uint64 rpsm  = stp_rx_byte(13) | (stp_rx_byte(14) << 8)
+        uint64 rscid = stp_rx_byte(15) | (stp_rx_byte(16) << 8)
+        l2_dcid = rscid
+        l2_in_psm = rpsm
+        hci_acl_put(8, L2_OUR_CID & 0xFF)          // our cid, theirs to address
+        hci_acl_put(9, (L2_OUR_CID >> 8) & 0xFF)
+        hci_acl_put(10, rscid & 0xFF)
+        hci_acl_put(11, (rscid >> 8) & 0xFF)
+        hci_acl_put(12, 0)  hci_acl_put(13, 0)     // result: success
+        hci_acl_put(14, 0)  hci_acl_put(15, 0)     // status: none
+        if l2_send_sig(L2_CONN_RSP, id, 8) != 0 { l2_rsp_sent = l2_rsp_sent + 1 }
+        else { l2_send_err = ar_errno() }
+        l2_answered = l2_answered + 1
+        // Our own configuration request has to go out too: a channel is open
+        // only when BOTH directions are configured, and the peer will wait.
+        hci_acl_put(8, l2_dcid & 0xFF)
+        hci_acl_put(9, (l2_dcid >> 8) & 0xFF)
+        hci_acl_put(10, 0)  hci_acl_put(11, 0)
+        l2_send_sig(L2_CFG_REQ, l2_next_id(), 4)
+        return 1
+    }
+    if code == L2_CONN_RSP {
+        // dcid, scid, result, status
+        l2_dcid = stp_rx_byte(13) | (stp_rx_byte(14) << 8)
+        l2_conn_result = stp_rx_byte(17) | (stp_rx_byte(18) << 8)
+        return 1
+    }
+    if code == L2_CFG_REQ {
+        // Accept whatever was proposed. A stack that negotiates nothing must
+        // still ANSWER, and "success, no options" is a valid response; silently
+        // ignoring it leaves the peer's half of the channel unconfigured for
+        // ever, and a half-configured channel accepts nothing while looking
+        // open.
+        uint64 their_scid = stp_rx_byte(13) | (stp_rx_byte(14) << 8)
+        hci_acl_put(8, their_scid & 0xFF)
+        hci_acl_put(9, (their_scid >> 8) & 0xFF)
+        hci_acl_put(10, 0)  hci_acl_put(11, 0)      // flags
+        hci_acl_put(12, 0)  hci_acl_put(13, 0)      // result: success
+        l2_send_sig(L2_CFG_RSP, id, 6)
+        l2_answered = l2_answered + 1
+        l2_in_cfg = 1
+        if l2_out_cfg != 0 { l2_open = 1 }
+        return 1
+    }
+    if code == L2_CFG_RSP {
+        uint64 res = stp_rx_byte(17) | (stp_rx_byte(18) << 8)
+        if res == 0 { l2_out_cfg = 1 }
+        if l2_out_cfg != 0 {
+            if l2_in_cfg != 0 { l2_open = 1 }
+        }
+        return 1
+    }
+    if code == L2_DISC_REQ {
+        uint64 ddcid = stp_rx_byte(13) | (stp_rx_byte(14) << 8)
+        uint64 dscid = stp_rx_byte(15) | (stp_rx_byte(16) << 8)
+        hci_acl_put(8, ddcid & 0xFF)
+        hci_acl_put(9, (ddcid >> 8) & 0xFF)
+        hci_acl_put(10, dscid & 0xFF)
+        hci_acl_put(11, (dscid >> 8) & 0xFF)
+        l2_send_sig(L2_DISC_RSP, id, 4)
+        l2_answered = l2_answered + 1
+        l2_open = 0
+        return 1
+    }
+    if code == L2_DISC_RSP {
+        l2_open = 0
+        return 1
+    }
+    return 1
+}
+
+// Open a channel to `psm` on an existing ACL handle. Returns 1 when BOTH
+// directions are configured, which is the only state in which a channel is
+// actually usable.
+fn l2_open_channel(uint64 handle, uint64 psm, uint64 ms) -> uint64 {
+    l2_handle = handle
+    l2_dcid = 0
+    l2_open = 0
+    l2_out_cfg = 0
+    l2_in_cfg = 0
+    l2_conn_result = 0xFFFF
+    l2_rx_len = 0
+
+    hci_acl_put(8, psm & 0xFF)
+    hci_acl_put(9, (psm >> 8) & 0xFF)
+    hci_acl_put(10, L2_OUR_CID & 0xFF)
+    hci_acl_put(11, (L2_OUR_CID >> 8) & 0xFF)
+    if l2_send_sig(L2_CONN_REQ, l2_next_id(), 4) == 0 { return 0 }
+
+    uint64 waited = 0
+    uint64 asked = 0
+    // A HARD ITERATION CAP AS WELL AS A CLOCK. `waited` only advances when the
+    // pump finds nothing, so a peer that keeps sending would spin this loop for
+    // ever with the deadline never reached -- and nothing here pets the
+    // watchdog, so the handset would reboot rather than report. The cap makes
+    // the loop terminate on frames as well as on time.
+    uint64 spins = 0
+    while waited < ms {
+        spins = spins + 1
+        if spins > 400 { return 0 }
+        begonia_wdt_pet()
+        if l2_pump(100) == 0 { waited = waited + 100 } else {
+            // The configuration request goes out once, and only once the peer
+            // has named a destination CID -- sending it before that addresses a
+            // channel that does not exist yet.
+            if l2_dcid != 0 {
+                if asked == 0 {
+                    if l2_conn_result != 0 {
+                        // A pending result (1) means "wait"; anything else is a
+                        // refusal and there is nothing to configure.
+                        if l2_conn_result != 1 { return 0 }
+                    } else {
+                        hci_acl_put(8, l2_dcid & 0xFF)
+                        hci_acl_put(9, (l2_dcid >> 8) & 0xFF)
+                        hci_acl_put(10, 0)  hci_acl_put(11, 0)   // flags
+                        l2_send_sig(L2_CFG_REQ, l2_next_id(), 4)
+                        asked = 1
+                    }
+                }
+            }
+            if l2_out_cfg != 0 {
+                if l2_in_cfg != 0 {
+                    l2_open = 1
+                    return 1
+                }
+            }
+        }
+    }
+    return 0
+}
+
+// Wait for a peer to open a channel to us. Returns the PSM it asked for, or 0.
+fn l2_serve(uint64 handle, uint64 ms) -> uint64 {
+    l2_handle = handle
+    l2_dcid = 0
+    l2_open = 0
+    l2_out_cfg = 0
+    l2_in_cfg = 0
+    l2_in_psm = 0
+    l2_rx_len = 0
+    l2_ncodes = 0
+    uint64 waited = 0
+    uint64 spins = 0
+    while waited < ms {
+        spins = spins + 1
+        if spins > 2000 { return 0 }
+        begonia_wdt_pet()
+        if l2_pump(100) == 0 { waited = waited + 100 }
+        if l2_open != 0 { return l2_in_psm }
+    }
+    return 0
+}
+
+fn l2_close(uint64 ms) {
+    if l2_dcid == 0 { return }
+    hci_acl_put(8, l2_dcid & 0xFF)
+    hci_acl_put(9, (l2_dcid >> 8) & 0xFF)
+    hci_acl_put(10, L2_OUR_CID & 0xFF)
+    hci_acl_put(11, (L2_OUR_CID >> 8) & 0xFF)
+    l2_send_sig(L2_DISC_REQ, l2_next_id(), 4)
+    uint64 waited = 0
+    uint64 spins = 0
+    while waited < ms {
+        spins = spins + 1
+        if spins > 200 { waited = ms }
+        begonia_wdt_pet()
+        if l2_pump(100) == 0 { waited = waited + 100 }
+        if l2_open == 0 { waited = ms }
+    }
+    l2_open = 0
+    l2_dcid = 0
+}

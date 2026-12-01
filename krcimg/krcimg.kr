@@ -1,0 +1,944 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// krcimg.kr — the harness that turns the KernRift compiler into a machine.
+//
+// WHAT THIS IS. `krc.kr` compiles CLEAN under `--emit=image --target=none`
+// today: 0 errors and the same 47 warnings as the hosted build. It refuses only
+// for missing I/O providers, and NINE of them need a machine behind them --
+//
+//     write  exit  alloc  dealloc
+//     file_open  file_read  file_write  file_close  file_size
+//
+// -- which is one-for-one with ApexRift's Stage 1.5 services table
+// (docs/ARX_FORMAT.md). That is not a coincidence: the table has nine slots
+// because nine is the compiler's entire bare-metal I/O surface. This file
+// supplies those nine DIRECTLY, with no kernel in between, and the result is a
+// bootable image whose only purpose is to be the compiler.
+//
+// THE REFUSAL COUNT IS FOURTEEN, NOT NINE, and the five-way difference is
+// argued where those five are defined, further down. They were invisible in a
+// count taken from the services table because none of them needs a machine:
+// each has a correct constant answer on hardware with no operating system.
+//
+// THE DIFFERENCE FROM tools/run-krc-in-apexrift.sh, which is the thing this is
+// most easily confused with. There, krc is an ARX container loaded by a running
+// ApexRift, and the nine calls are `int 0x80` traps that the kernel services
+// (tools/krc_shim.kr). Here there is no kernel, no loader, no container, no
+// syscall and no ring 3 -- the compiler IS the image, and the nine calls are
+// ordinary function calls into the code below. It is a strictly smaller machine
+// and therefore a strictly stronger statement about what krc actually needs.
+//
+// LAYOUT. This file is CONCATENATED AFTER krc.kr, never imported, and the order
+// is forced: `_start` assigns `cli_argc`/`cli_argv`, which are statics declared
+// inside krc.kr, and a static must be declared before use. The imports
+// therefore cannot live here -- a mid-file import is silently ignored -- and
+// sit in krcimg_x86.kr / krcimg_arm64.kr instead, which the build script puts
+// in front of krc.kr. See tools/build-krc-image.sh.
+//
+// WHY `_start` AND NOT `main`. krc.kr already defines `main`, and --emit=image
+// prefers `_start` when both exist and are live (src/main.kr, find_entry_node:
+// "a bare-metal program is free to name its entry `main`, but if it also spells
+// `_start` it means it"). So the harness gets control first without renaming
+// anything in the compiler's source -- which matters, because the compiler's
+// source is the input to the self-compile this exists to attempt.
+
+// ---------------------------------------------------------------------------
+// The nine providers, part 1: memory.
+//
+// A FREE-LIST HEAP, AND MEASUREMENT SAYS IT DID NOT HAVE TO BE.
+//
+// The first version of this comment claimed a bump allocator "would exhaust any
+// plausible heap", on the reasoning that krc allocates ~21,000 times per
+// self-compile so a non-reclaiming allocator would need the SUM rather than the
+// PEAK. That was plausible and it was WRONG, and it was a mutation test that
+// said so: turning dealloc into a no-op -- which makes this exactly a bump
+// allocator -- still completes the full self-compile and still produces the
+// byte-identical artifact.
+//
+// The numbers, both from the guest's own accounting:
+//
+//     dealloc working:   peak live  196,360,960 B   (21,016 allocs, 20,897 frees)
+//     dealloc a no-op:   cumulative 204,106,096 B
+//
+// Reclamation buys 3.8%. krc frees almost everything at the very end, and its
+// large reservations are never freed at all, so there is nothing for a heap to
+// reclaim DURING a compile. That is worth writing down because the opposite is
+// the natural assumption and it would have gone into the record unchallenged.
+//
+// The free list is kept anyway -- it is 20 lines of shared code, it makes the
+// margin real instead of coincidental, and the moment a compile allocates in a
+// loop the two numbers stop being 4% apart. But it is margin, not correctness,
+// and this comment no longer says otherwise.
+//
+// The block format and the two scan primitives come from heap_core.kr, shared
+// with the kernel's ar_heap and the user arena rather than copied. Only the
+// policy is here: which region, and what to do when it fails.
+// ---------------------------------------------------------------------------
+// Error codes 179-181. See docs/ERRORS.md (source of truth). Everything else
+// this image can fail with is a PROPAGATION and allocates no code: the verdict
+// prints ar_errno() and the filesystem's own number survives to the reader.
+static uint64 E_KRI_HEAP_EXHAUSTED = 179
+static uint64 E_KRI_NO_OUTPUT      = 180
+static uint64 E_KRI_COMPILE_FAILED = 181
+
+static uint64 kri_hbase  = 0
+static uint64 kri_hend   = 0
+static uint64 kri_dirty  = 0
+
+// Accounting, so the report can state the actual working set instead of
+// repeating the 42 MB figure measured on Linux. `kri_live` is payload bytes
+// currently handed out; `kri_peak` is the high-water mark of that. Headers are
+// excluded deliberately -- the number to compare against a hosted RSS is what
+// the program asked for, not what the allocator spent.
+static uint64 kri_live   = 0
+static uint64 kri_peak   = 0
+static uint64 kri_allocs = 0
+static uint64 kri_frees  = 0
+
+fn kri_heap_init(uint64 base, uint64 len) {
+    kri_hbase = base
+    kri_hend  = base + len
+    store64(base, len - 16)      // one big free block covering the region
+    store64(base + 8, 0)         // used = 0
+}
+
+// FAILS LOUDLY AND PARKS, and does not go through `exit`.
+//
+// Two reasons, both measured elsewhere in this tree. First, every KernRift
+// program is compiled against an alloc that CANNOT fail -- on Linux it lowers
+// to a lazy mmap -- so nothing checks the result; krc reserves a large
+// register-allocator matrix and memsets it immediately, which from a returned 0
+// means a memset from address zero (tools/krc_shim.kr records that exact
+// crash). Second, routing this through `exit` would re-enter kri_finish, which
+// allocates in order to hash the output -- a reporting path that needs the
+// resource it is reporting the exhaustion of.
+fn kri_oom(uint64 n) {
+    kri_puts("\nKRCIMG OOM: allocation of 0x")
+    kri_hex(n)
+    kri_puts(" bytes refused; live=")
+    kri_dec(kri_live)
+    kri_puts(" peak=")
+    kri_dec(kri_peak)
+    kri_puts("\nKRCIMG FAIL oom E")
+    kri_dec(E_KRI_HEAP_EXHAUSTED)
+    kri_puts("\n")
+    while 1 { }
+}
+
+@builtin_override
+fn alloc(uint64 n) -> uint64 {
+    if ar_heap_size_overflows(n) != 0 { kri_oom(n) }
+    // A zero-byte request is NOT an error: on Linux the same call hands back a
+    // valid distinct pointer and krc makes zero-size allocations without
+    // checking. Ask for one byte, exactly as the ARX shim learned to.
+    uint64 want = n
+    if want == 0 { want = 1 }
+    want = (want + 15) & 0xFFFFFFFFFFFFFFF0
+    uint64 p = heap_fit_in(kri_hbase, kri_hend, want)
+    if p == 0 {
+        // Nothing fit. Coalescing is DEFERRED to here rather than done on every
+        // free, because free is O(1) and a sweep is O(heap): kernel.kr measured
+        // 21,005 sweeps for one krc self-compile when the sweep sat on the
+        // wrong side of that trade.
+        if kri_dirty != 0 {
+            kri_dirty = 0
+            heap_coalesce_in(kri_hbase, kri_hend)
+            p = heap_fit_in(kri_hbase, kri_hend, want)
+        }
+    }
+    if p == 0 { kri_oom(n) }
+    kri_allocs = kri_allocs + 1
+    kri_live = kri_live + want
+    if kri_live > kri_peak { kri_peak = kri_live }
+    return p
+}
+
+@builtin_override
+fn dealloc(uint64 p) {
+    if p == 0 { return }
+    // NO RANGE CHECK, and stated rather than left to be discovered. arxsvc.kr
+    // refuses a pointer outside the arena because there it is a confused-deputy
+    // boundary between a program and a kernel. There is no boundary here: the
+    // compiler is the whole machine, so a bad pointer is its own bug and
+    // refusing it would only hide it one frame later.
+    kri_frees = kri_frees + 1
+    kri_live = kri_live - load64(p - 16)
+    store64(p - 16 + 8, 0)
+    kri_dirty = 1
+}
+
+// ---------------------------------------------------------------------------
+// Console helpers. `write` itself comes from std/uart_16550.kr (x86_64) or
+// std/uart_pl011.kr (arm64) -- this file never touches a UART register, which
+// is what lets the same harness serve both architectures.
+//
+// puts/putsn are the names blockdev.kr and arfs.kr call. They are not
+// namespaced because those two files already expect them; everything this file
+// introduces of its own is prefixed `kri_`.
+// ---------------------------------------------------------------------------
+fn kri_puts(uint64 p) { write(1, p, str_len(p)) }
+fn puts(uint64 p)     { write(1, p, str_len(p)) }
+fn putsn(uint64 p)    { write(1, p, str_len(p)); write(1, "\n", 1) }
+
+fn kri_dec(uint64 v) {
+    u8[24] buf
+    uint64 b = buf
+    if v == 0 { store8(b, 48); write(1, b, 1); return }
+    uint64 n = 0
+    uint64 x = v
+    while x > 0 {
+        store8(b + n, 48 + (x % 10))
+        x = x / 10
+        n = n + 1
+    }
+    // Reverse in place, then one write: a byte at a time through a 115200-baud
+    // UART is 87 microseconds per character and this runs in a loop over a
+    // hex dump.
+    u8[24] out
+    uint64 o = out
+    uint64 i = 0
+    while i < n {
+        store8(o + i, load8(b + n - 1 - i))
+        i = i + 1
+    }
+    write(1, o, n)
+}
+
+fn kri_hex(uint64 v) {
+    uint64 HEX = "0123456789abcdef"
+    u8[16] buf
+    uint64 b = buf
+    uint64 n = 0
+    uint64 sh = 60
+    uint64 seen = 0
+    while sh < 64 {
+        uint64 d = (v >> sh) & 15
+        if d != 0 { seen = 1 }
+        if seen != 0 { store8(b + n, load8(HEX + d)); n = n + 1 }
+        if sh == 0 { sh = 64 } else { sh = sh - 4 }
+    }
+    if n == 0 { store8(b, 48); n = 1 }
+    write(1, b, n)
+}
+
+// ---------------------------------------------------------------------------
+// The nine providers, part 2: files.
+//
+// arfs.kr's API is inode-and-offset (fs_create/fs_resolve/fs_read/fs_write/
+// fs_stat/fs_truncate); the compiler's is handle-based. The adaptation below is
+// the same one arxsvc.kr makes for the services table, and it is REWRITTEN
+// rather than imported: arxsvc.kr carries 30 x86_64 inline-asm blocks (the
+// launcher trampoline, proc_exit's longjmp, out16) and cannot be built for
+// arm64 at all.
+//
+// A handle is a small integer, never an inode number -- returning the inode
+// would let a caller hand back any number and have the filesystem act on it.
+// That is a habit here rather than a boundary: there is no untrusted side in
+// this image. It costs sixteen slots and it means a stale handle is a clean
+// zero instead of a silent wrong-file operation, which is worth having while
+// debugging a compiler that is also the operating system.
+// ---------------------------------------------------------------------------
+static uint64 KRI_MAX_HANDLES = 16
+static uint64 kri_h_inode = 0      // 16 u64
+static uint64 kri_h_off   = 0      // 16 u64
+static uint64 kri_h_used  = 0      // 16 u64
+static uint64 fs_ready    = 0
+
+fn kri_handles_init() {
+    kri_h_inode = alloc(128)       // 16 * 8, literal: static init does not fold
+    kri_h_off   = alloc(128)
+    kri_h_used  = alloc(128)
+    uint64 i = 0
+    while i < KRI_MAX_HANDLES {
+        store64(kri_h_used + i * 8, 0)
+        store64(kri_h_inode + i * 8, 0)
+        store64(kri_h_off + i * 8, 0)
+        i = i + 1
+    }
+}
+
+fn kri_slot(uint64 h) -> uint64 {
+    if h == 0 { return KRI_MAX_HANDLES }
+    if h > KRI_MAX_HANDLES { return KRI_MAX_HANDLES }
+    uint64 s = h - 1
+    if load64(kri_h_used + s * 8) == 0 { return KRI_MAX_HANDLES }
+    return s
+}
+
+// mode 0 = read an existing file, anything else = create/truncate for writing.
+// That is the shape std/io.kr's read_file/write_file already call with.
+@builtin_override
+fn file_open(uint64 path, uint64 mode) -> uint64 {
+    if fs_ready == 0 { return 0 }
+    uint64 slot = 0
+    while slot < KRI_MAX_HANDLES {
+        if load64(kri_h_used + slot * 8) == 0 { break }
+        slot = slot + 1
+    }
+    if slot >= KRI_MAX_HANDLES { return 0 }
+    uint64 ino = fs_resolve(1, path)
+    if mode != 0 {
+        if ino == 0 { ino = fs_create(1, path) }
+        else {
+            if fs_truncate(ino) == 0 { return 0 }
+        }
+    }
+    if ino == 0 { return 0 }
+    store64(kri_h_inode + slot * 8, ino)
+    store64(kri_h_off + slot * 8, 0)
+    store64(kri_h_used + slot * 8, 1)
+    return slot + 1
+}
+
+// A HOLE IN THE COVERAGE, found by mutation and recorded rather than papered
+// over: a file_read that copies the right bytes but UNDER-REPORTS the count is
+// invisible to every check this image makes. Returning `n - 1` here still
+// produces the byte-identical artifact, because krc's read_file (std/io.kr)
+// sizes its buffer from file_size and then DISCARDS file_read's return value.
+// A genuinely short read -- 8 bytes fewer actually copied -- is caught, and
+// loudly (the compiler exits 1). So the untested surface is precisely "the
+// count is wrong while the data is right", and it is untestable from here: the
+// only consumer does not look at it.
+//
+// STILL OPEN WITH IMPORTS, re-measured rather than assumed to still hold. The
+// hole was found when the only input had zero imports and read_file was the one
+// caller. kernel.kr routes THIRTY files through here via import_process, which
+// is a second, independently written caller -- and it discards the return value
+// too (`file_read(fd, tmp, size)`, then it uses `size`). The same `return n - 1`
+// mutation still passes every row of tools/build-krc-image.sh --kernel. Two
+// callers, neither looking: the hole is a property of krc, not of this image.
+@builtin_override
+fn file_read(uint64 h, uint64 buf, uint64 len) -> uint64 {
+    uint64 s = kri_slot(h)
+    if s >= KRI_MAX_HANDLES { return 0 }
+    uint64 off = load64(kri_h_off + s * 8)
+    uint64 n = fs_read(load64(kri_h_inode + s * 8), off, buf, len)
+    if n == FS_ERR { return 0 }
+    store64(kri_h_off + s * 8, off + n)
+    return n
+}
+
+@builtin_override
+fn file_write(uint64 h, uint64 buf, uint64 len) -> uint64 {
+    uint64 s = kri_slot(h)
+    if s >= KRI_MAX_HANDLES { return 0 }
+    uint64 off = load64(kri_h_off + s * 8)
+    uint64 n = fs_write(load64(kri_h_inode + s * 8), off, buf, len)
+    if n == FS_ERR { return 0 }
+    store64(kri_h_off + s * 8, off + n)
+    return n
+}
+
+@builtin_override
+fn file_close(uint64 h) -> uint64 {
+    uint64 s = kri_slot(h)
+    if s >= KRI_MAX_HANDLES { return 0 }
+    store64(kri_h_used + s * 8, 0)
+    return 1
+}
+
+@builtin_override
+fn file_size(uint64 h) -> uint64 {
+    uint64 s = kri_slot(h)
+    if s >= KRI_MAX_HANDLES { return 0 }
+    u8[24] st_arr
+    uint64 st = st_arr
+    if fs_stat(load64(kri_h_inode + s * 8), st) == 0 { return 0 }
+    return load64(st + 8)
+}
+
+// ---------------------------------------------------------------------------
+// The verdict, and the ninth provider.
+//
+// `exit` cannot return -- there is nothing under main() on bare metal -- so it
+// is also the only place a successful compile is observable from. krc calls
+// exit on every error path and may or may not call it on success, so the report
+// is written once here and reached from both `exit` and the fall-through in
+// `_start`.
+// ---------------------------------------------------------------------------
+static uint64 KRI_OUT_PATH = 0     // set by kri_out_from_argv; a literal in a
+                                   // static reads back as 0 in this compiler
+static uint64 kri_reported = 0
+
+// Hex-dump the output over the serial line, 32 bytes to a line.
+//
+// A HASH ALONE SAYS NOTHING ABOUT WHERE TWO ARTIFACTS DIFFER, only that they
+// do, and diagnosing a one-byte disagreement in a 1.16 MB container from a
+// serial line is the difference between one boot and ten. The dump makes it a
+// `cmp` on the host.
+//
+// 2 MiB, chosen to cover the self-compile output (1,161,280 B) rather than to
+// be a round number. It is NOT free: 2.3 MB of hex is most of the run time of
+// the fast case. It is affordable because QEMU's `-serial file:` does not
+// emulate a baud rate -- the same dump over a real 115200 line would be four
+// minutes. Beyond the limit the hash is all there is, and the report SAYS so
+// rather than truncating silently, because a truncated dump that still
+// reassembled would compare equal on its prefix and pass.
+static uint64 KRI_DUMP_LIMIT = 2097152
+fn kri_dump(uint64 buf, uint64 len) {
+    if len > KRI_DUMP_LIMIT {
+        kri_puts("hexdump: skipped (")
+        kri_dec(len)
+        kri_puts(" bytes exceeds the 2097152-byte serial budget; compare the hash)\n")
+        return
+    }
+    uint64 HEX = "0123456789abcdef"
+    u8[80] line
+    uint64 l = line
+    uint64 i = 0
+    while i < len {
+        uint64 n = 0
+        while n < 32 {
+            if i + n >= len { break }
+            uint64 c = load8(buf + i + n)
+            store8(l + n * 2, load8(HEX + ((c >> 4) & 15)))
+            store8(l + n * 2 + 1, load8(HEX + (c & 15)))
+            n = n + 1
+        }
+        store8(l + n * 2, 10)
+        write(1, l, n * 2 + 1)
+        i = i + 32
+    }
+}
+
+fn kri_put_digest(uint64 d) {
+    uint64 HEX = "0123456789abcdef"
+    u8[64] line
+    uint64 l = line
+    uint64 i = 0
+    while i < 32 {
+        uint64 c = load8(d + i)
+        store8(l + i * 2, load8(HEX + ((c >> 4) & 15)))
+        store8(l + i * 2 + 1, load8(HEX + (c & 15)))
+        i = i + 1
+    }
+    write(1, l, 64)
+}
+
+// Read a file back out of ArFS whole, hash it, and report. Returns 1 if the
+// file was there and readable.
+fn kri_report_file(uint64 path) -> uint64 {
+    uint64 ino = fs_resolve(1, path)
+    if ino == 0 {
+        kri_puts("out: MISSING ")
+        kri_puts(path)
+        kri_puts("\n")
+        return 0
+    }
+    u8[24] st_arr
+    uint64 st = st_arr
+    if fs_stat(ino, st) == 0 {
+        kri_puts("out: STAT FAILED\n")
+        return 0
+    }
+    uint64 sz = load64(st + 8)
+    kri_puts("out.size: ")
+    kri_dec(sz)
+    kri_puts("\n")
+    if sz == 0 { return 0 }
+    uint64 buf = alloc(sz)
+    uint64 got = fs_read(ino, 0, buf, sz)
+    if got != sz {
+        kri_puts("out: SHORT READ ")
+        kri_dec(got)
+        kri_puts("\n")
+        return 0
+    }
+    u8[32] dig
+    uint64 d = dig
+    sha256_hash(buf, sz, d)
+    kri_puts("out.sha256: ")
+    kri_put_digest(d)
+    kri_puts("\n")
+    kri_dump(buf, sz)
+    return 1
+}
+
+fn kri_finish(uint64 code) {
+    // Idempotent: krc's exit reaches here, and so does the fall-through in
+    // _start if a compile ever returns instead of exiting. Reporting twice
+    // would give a log-scraping script two verdicts to choose between.
+    if kri_reported != 0 { while 1 { } }
+    kri_reported = 1
+
+    kri_puts("--- compiler returned ");  kri_dec(code); kri_puts(" ---\n")
+    uint64 ok = kri_report_file(KRI_OUT_PATH)
+
+    kri_puts("heap.peak: ");   kri_dec(kri_peak)
+    kri_puts("  allocs: ");    kri_dec(kri_allocs)
+    kri_puts("  frees: ");     kri_dec(kri_frees)
+    kri_puts("  live: ");      kri_dec(kri_live)
+    kri_puts("\n")
+
+    if code == 0 {
+        if ok != 0 {
+            kri_puts("KRCIMG OK\n")
+        } else {
+            kri_puts("KRCIMG FAIL no-output E")
+            kri_dec(E_KRI_NO_OUTPUT)
+            kri_puts("\n")
+        }
+    } else {
+        kri_puts("KRCIMG FAIL exit=")
+        kri_dec(code)
+        kri_puts(" E")
+        kri_dec(E_KRI_COMPILE_FAILED)
+        kri_puts("\n")
+    }
+    // Park. There is nothing under this on bare metal; the runner reads the
+    // verdict off the serial FILE and kills QEMU. Reading a never-exiting
+    // guest's piped stdout instead returns an EMPTY log -- QEMU block-buffers
+    // it and timeout's SIGTERM discards the buffer -- which cost this project a
+    // long hunt into a loader and a UART that were both fine.
+    while 1 { }
+}
+
+@builtin_override
+fn exit(uint64 code) {
+    kri_finish(code)
+}
+
+// ---------------------------------------------------------------------------
+// THE FINDING SAID NINE. IT IS NOT NINE -- and the five below are the
+// difference, measured by adding providers one at a time until the compile went
+// green rather than by reading the compiler.
+//
+// The nine (write, exit, alloc, dealloc, file_open/read/write/close/size) are
+// the ones that need a MACHINE behind them, and that is the claim worth making:
+// they are one-for-one with ApexRift's services table because nine is the size
+// of the compiler's real bare-metal surface. These five need nothing behind
+// them at all -- each has a correct constant answer on a machine with no
+// operating system -- which is why they were invisible in a count taken from
+// the services table. They still have to be written down, because --target=none
+// refuses a builtin at its CALL SITE and any live call site is fatal.
+//
+// tools/krc_shim.kr overrides the same five for the ARX build, and the answers
+// there are the same answers, for the same reasons. That is corroboration: two
+// independently written bare-metal ports of krc need exactly this set.
+// ---------------------------------------------------------------------------
+
+// krc creates a `.kernrift` cache directory with a RAW mkdir syscall, going
+// around the file_* builtins entirely. There is no kernel to trap into and ArFS
+// has no notion of that cache.
+//
+// Returns a negative errno, not 0. Returning 0 is the tempting lie: to a
+// syscall caller 0 means SUCCESS, so the compiler would believe a directory
+// exists that does not. The one call site says "Ignore failure (likely
+// exists)", so a refusal is the behaviour it already handles.
+@builtin_override
+fn syscall_raw(uint64 nr, uint64 a0, uint64 a1, uint64 a2, uint64 a3, uint64 a4, uint64 a5) -> uint64 {
+    return 0xFFFFFFFFFFFFFFFF
+}
+
+// The compiler times its own phases. There is no clock in this image -- no PIT,
+// no IDT, no generic timer -- so this is a CONSTANT ZERO and that is a real
+// limitation, not a stub: any "--time" output from a compile run here is
+// meaningless. It is stated rather than hidden because a zero elapsed time is
+// the kind of thing a later reader computes a rate from and divides by.
+//
+// It does NOT affect the artifact. That is load-bearing for this whole exercise
+// and it is checked rather than assumed: the ARX container the image produces
+// is byte-identical to the host's, and the host's clock was real.
+@builtin_override
+fn time_ns() -> uint64 {
+    return 0
+}
+
+// krc chmod +x's what it writes. ArFS has no permission bits at all, so there
+// is nothing to set. Reporting success is correct rather than a lie: the
+// caller's intent is "make this runnable", and a file in ArFS already is.
+@builtin_override
+fn set_executable(uint64 path) -> uint64 {
+    return 1
+}
+
+// The runner re-execs an extracted binary on Termux/Android. This machine has
+// no process model -- no fork, no exec, one program from power-on -- so this
+// cannot be backed. Refusing is honest: pretending to exec would lose the
+// program silently.
+@builtin_override
+fn exec_process(uint64 path) -> uint64 {
+    return 0xFFFFFFFFFFFFFFFF
+}
+@builtin_override
+fn exec_process_argv(uint64 path, uint64 argv) -> uint64 {
+    return 0xFFFFFFFFFFFFFFFF
+}
+
+// ---------------------------------------------------------------------------
+// Boot.
+// ---------------------------------------------------------------------------
+
+// Build argv the way a hosted entry stub would. krc reads cli_argc/cli_argv
+// directly (statics in main.kr) and --emit=image leaves them at 0, exactly as
+// --emit=arx does; tools/krc_shim.kr solves the same problem the same way.
+//
+// THE DEFAULT FLAGS ARE FIXED IN THE IMAGE. There is no command line on a
+// machine that boots into one program, and reaching for a host mechanism to
+// supply one (fw_cfg, a multiboot cmdline) would put a hypervisor dependency
+// into the one artifact that is meant to have none. An appliance is
+// reconfigured by rebuilding it.
+//
+// A blob MAY carry a command line, and that is not a contradiction: the blob is
+// part of the image file, so an image built with one is still a single
+// self-contained artifact that boots the same way everywhere. What is refused
+// is reading configuration from something outside the file at run time.
+//
+// --arch=x86_64 EVEN WHEN THE HOST IS arm64, deliberately. It makes the
+// expected output bytes independent of which machine ran the compiler, so the
+// arm64 image and the x86_64 image and the host krc2 are all being asked for
+// literally the same artifact -- and any difference between them is a real
+// codegen dependency on the host architecture rather than a difference in what
+// was requested.
+// ---------------------------------------------------------------------------
+// Where the source comes from.
+//
+// TWO MECHANISMS, IN ONE IMAGE, and the image picks at boot. Both are
+// device-free: nothing here reads a disk, a firmware interface or a hypervisor
+// channel, which is the property the whole exercise is about.
+//
+//   1. A generated byte array (krcimg_prog.kr). The source lives in the
+//      compiled data of the image itself. Zero assumptions about the loader --
+//      if the entry point runs, the bytes are there. Costs one `store8` per
+//      byte, so it is right at 2 KB and impossible at 3.1 MB.
+//
+//   2. An APPENDED BLOB at KRI_BLOB_ADDR, which is what anything bigger than a
+//      page needs. The build script pads the image file out to a fixed offset
+//      and appends a header plus a FILE TREE; the boot protocol loads the whole
+//      file, so the blob lands at a known address. This costs nothing per byte
+//      and is still one self-contained file.
+//
+// (2) does make one assumption (1) does not, which is why (1) remains the
+// default: it needs the loader to load PAST the image proper. Multiboot's
+// load_end_addr = 0 means exactly that and QEMU's arm64 raw loader does it too,
+// but a firmware that honoured some other length would silently leave the blob
+// absent -- so the magic is CHECKED rather than trusted, and a missing or
+// corrupt one falls back to (1) and says so on the serial line. A wrong answer
+// is never possible; only a different, announced input.
+//
+// A TREE, NOT A FILE, and the change is what makes an OS compilable here.
+// Everything this image compiled before carried ZERO imports -- krc.kr is one
+// generated blob, which is exactly why one appended file was enough and why the
+// import machinery had never been exercised. kernel.kr has 28 imports resolving
+// to 30 files across two directories, and krc resolves them RELATIVE TO THE
+// IMPORTING FILE through file_open, so nothing works until the tree exists in
+// ArFS at the right relative paths.
+//
+// The blob header is 32 bytes:
+//     0   "KRCIMGT1"
+//     8   u64 file count
+//     16  u64 offset of a NUL-terminated command line, or 0 for the default
+//     24  u64 offset of the first entry
+// and each entry, 8-byte aligned:
+//     0   u64 name length, excluding the NUL
+//     8   u64 data length
+//     16  name bytes + NUL, padded to 8
+//     +   data bytes, padded to 8
+//
+// OFFSETS RATHER THAN A PACKED LAYOUT, so the builder can lay the payloads out
+// however it likes and the image does not have to redo its arithmetic. The name
+// is NUL-terminated in the blob even though its length is given, so it can go
+// straight to fs_create with no copy; the length is what lets the walk step to
+// the next entry without a strlen, and the walk is the part that must not run
+// off the end.
+//
+// THE MAGIC CHANGED WITH THE LAYOUT (it was "KRCIMGSR", one file, no names).
+// Keeping it would have let a stale image and a new script -- or the reverse --
+// read each other's bytes as a plausible header and materialise garbage.
+static uint64 KRI_MAX_FILES = 4096
+fn kri_blob_files() -> uint64 {
+    uint64 m = "KRCIMGT1"
+    uint64 i = 0
+    while i < 8 {
+        if load8(KRI_BLOB_ADDR + i) != load8(m + i) { return 0 }
+        i = i + 1
+    }
+    uint64 n = load64(KRI_BLOB_ADDR + 8)
+    // Bounded. A count that cannot be true means the magic matched by accident
+    // on uninitialised RAM -- 1 in 2^64, but the failure mode would be a walk
+    // through the heap treating whatever it finds as file names and lengths.
+    // Per-entry bounds are checked during the walk, where the sizes are known.
+    if n == 0 { return 0 }
+    if n > KRI_MAX_FILES { return 0 }
+    return n
+}
+fn kri_blob_cmdline() -> uint64 {
+    uint64 off = load64(KRI_BLOB_ADDR + 16)
+    if off == 0 { return 0 }
+    return KRI_BLOB_ADDR + off
+}
+fn kri_tree_first() -> uint64 {
+    return KRI_BLOB_ADDR + load64(KRI_BLOB_ADDR + 24)
+}
+fn kri_align8(uint64 n) -> uint64 { return (n + 7) & 0xFFFFFFFFFFFFFFF8 }
+fn kri_ent_name(uint64 e)    -> uint64 { return e + 16 }
+fn kri_ent_datalen(uint64 e) -> uint64 { return load64(e + 8) }
+fn kri_ent_data(uint64 e)    -> uint64 { return e + 16 + kri_align8(load64(e) + 1) }
+fn kri_ent_next(uint64 e)    -> uint64 { return kri_ent_data(e) + kri_align8(load64(e + 8)) }
+
+// One failure shape for everything that goes wrong before the compiler starts.
+// It prints the filesystem's own code rather than allocating a new one -- see
+// the error-code block at the top: a propagation is not a new condition.
+fn kri_die(uint64 what, uint64 detail) {
+    kri_puts("KRCIMG FAIL ")
+    kri_puts(what)
+    kri_puts(" ")
+    kri_puts(detail)
+    kri_puts(" err=")
+    kri_dec(ar_errno())
+    kri_puts("\n")
+    while 1 { }
+}
+
+// `mkdir -p` over an absolute path's directory prefix.
+//
+// NEEDED BECAUSE THE IMPORTS ARE IN A SUBDIRECTORY: half of kernel.kr's tree is
+// `std/...`, and krc will open exactly `/std/cstr.kr`, so `/std` has to be a
+// real ArFS directory before the file can be created in it. Done per file
+// rather than from a directory list in the blob, so the tree is materialised
+// correctly whatever order the builder wrote it in.
+//
+// An existing directory is not an error; anything else is. E_EXISTS is the only
+// code fs_mkdir returns that means "the postcondition already holds".
+fn kri_mkdir_p(uint64 path) -> uint64 {
+    u8[128] pre_arr
+    uint64 pre = pre_arr
+    uint64 i = 0
+    while i < 127 {
+        uint64 c = load8(path + i)
+        if c == 0 { return 1 }
+        if c == 47 {
+            if i > 0 {
+                store8(pre + i, 0)
+                if fs_mkdir(1, pre) == 0 {
+                    if ar_errno() != E_EXISTS { return 0 }
+                }
+            }
+        }
+        store8(pre + i, c)
+        i = i + 1
+    }
+    // 127 bytes is ArFS's own prefix limit (E_PREFIX_TOO_LONG), so a path this
+    // long could not be created anyway. Refusing here keeps the failure at the
+    // point where the path is known instead of inside fs_create.
+    return 0
+}
+
+// Write the blob's tree into ArFS. Bounds every entry against the heap base
+// before touching it: a corrupt length would otherwise be read as a file size
+// and fs_write would copy from wherever the arithmetic landed.
+fn kri_materialise(uint64 nfiles) {
+    uint64 e = kri_tree_first()
+    uint64 k = 0
+    while k < nfiles {
+        // BOTH ENDS. The upper bound is the obvious one; the lower matters
+        // because tree_off comes out of the blob unvalidated, and
+        // KRI_BLOB_ADDR + a large enough offset WRAPS to a low address that
+        // would pass an upper-bound test on its own.
+        if e < KRI_BLOB_ADDR             { kri_die("tree-underrun", "") }
+        if e >= KRI_HEAP_BASE            { kri_die("tree-overrun", "") }
+        if kri_ent_next(e) > KRI_HEAP_BASE { kri_die("tree-overrun", kri_ent_name(e)) }
+        uint64 name = kri_ent_name(e)
+        uint64 len  = kri_ent_datalen(e)
+        if kri_mkdir_p(name) == 0 { kri_die("mkdir", name) }
+        uint64 ino = fs_create(1, name)
+        if ino == 0 { kri_die("create", name) }
+        if fs_write(ino, 0, kri_ent_data(e), len) != len { kri_die("write", name) }
+        e = kri_ent_next(e)
+        k = k + 1
+    }
+}
+
+// Read one materialised file back OUT of ArFS and report its digest.
+//
+// READ BACK, NOT ECHOED FROM THE BLOB, and that is the whole value of the line.
+// A filesystem that stored 563 KB slightly wrong produces a wrong artifact from
+// a correct compiler, and without this the two are indistinguishable from the
+// serial log. The host writes the same three fields into IMG.manifest, so the
+// check on the other side is a diff.
+fn kri_report_input(uint64 path) {
+    uint64 ino = fs_resolve(1, path)
+    if ino == 0 { kri_die("readback-missing", path) }
+    u8[24] st_arr
+    uint64 st = st_arr
+    if fs_stat(ino, st) == 0 { kri_die("readback-stat", path) }
+    uint64 sz = load64(st + 8)
+    uint64 buf = alloc(sz + 1)
+    if fs_read(ino, 0, buf, sz) != sz { kri_die("readback-short", path) }
+    u8[32] dig
+    uint64 d = dig
+    sha256_hash(buf, sz, d)
+    dealloc(buf)
+    kri_puts("in.file: ")
+    kri_put_digest(d)
+    kri_puts(" ")
+    kri_dec(sz)
+    kri_puts(" ")
+    kri_puts(path)
+    kri_puts("\n")
+}
+
+static uint64 KRI_MAX_ARGS = 32
+static uint64 kri_argv = 0
+fn kri_build_argv() -> uint64 {
+    kri_argv = alloc(264)          // (32 + 1) * 8, literal: static init does not fold
+    memset(kri_argv, 0, 264)       // argv[argc] == NULL, as on any hosted system
+    store64(kri_argv +  0, "krc")
+    store64(kri_argv +  8, "--arch=x86_64")
+    store64(kri_argv + 16, "--target=none")
+    store64(kri_argv + 24, "--emit=arx")
+    store64(kri_argv + 32, "/in.kr")
+    store64(kri_argv + 40, "-o")
+    store64(kri_argv + 48, "/out.arx")
+    return 7
+}
+
+// Split a blob-supplied command line into argv IN PLACE, NUL-terminating each
+// word. The buffer is the blob's own bytes, which are RAM the image owns and
+// nothing else reads afterwards.
+//
+// NO QUOTING, and that is a decision rather than an omission: a path with a
+// space in it cannot be expressed. Inventing a quoting rule here would create a
+// second parser that has to stay in step with the shell that generated the
+// string, and the shell already has one. Paths inside a freshly formatted ArFS
+// are chosen by the person building the image.
+//
+// argv[0] stays "krc" rather than being taken from the line, so the compiler's
+// diagnostics name themselves correctly no matter what the builder passed.
+fn kri_argv_from_line(uint64 line) -> uint64 {
+    kri_argv = alloc(264)
+    memset(kri_argv, 0, 264)
+    store64(kri_argv, "krc")
+    uint64 n = 1
+    uint64 p = line
+    while n < KRI_MAX_ARGS {
+        while load8(p) == 32 { p = p + 1 }
+        if load8(p) == 0 { break }
+        store64(kri_argv + n * 8, p)
+        n = n + 1
+        while load8(p) != 0 {
+            if load8(p) == 32 { store8(p, 0); p = p + 1; break }
+            p = p + 1
+        }
+    }
+    return n
+}
+
+// Where the verdict looks for the compiler's output.
+//
+// krc does not tell anyone where it wrote, so the only way to know is to read
+// the same command line it read. This MIRRORS krc's own argument scan
+// (src/main.kr) rather than approximating it: last `-o` wins, and `-oPATH`
+// joined is accepted, because a scan that disagreed with the compiler's would
+// report E180 no-output for a compile that had succeeded.
+fn kri_out_from_argv(uint64 argc) {
+    KRI_OUT_PATH = "/out.arx"
+    uint64 i = 1
+    while i < argc {
+        uint64 arg = load64(kri_argv + i * 8)
+        if str_starts_with(arg, "-o", 2) != 0 {
+            if str_len(arg) == 2 {
+                i = i + 1
+                if i < argc { KRI_OUT_PATH = load64(kri_argv + i * 8) }
+            } else {
+                KRI_OUT_PATH = arg + 2
+            }
+        }
+        i = i + 1
+    }
+}
+
+@export
+fn _start() -> uint64 {
+    kri_board_init()
+    kri_puts("=== ApexRift: the KernRift compiler as a machine (")
+    kri_puts(kri_arch_name())
+    kri_puts(") ===\n")
+
+    kri_heap_init(KRI_HEAP_BASE, KRI_HEAP_LEN)
+    kri_puts("heap: base=0x"); kri_hex(KRI_HEAP_BASE)
+    kri_puts(" len=");         kri_dec(KRI_HEAP_LEN)
+    kri_puts("\n")
+
+    uint64 blocks = bd_init()
+    kri_puts("ramdisk: "); kri_dec(blocks); kri_puts(" blocks of 4096\n")
+    if blocks == 0 {
+        kri_puts("KRCIMG FAIL no-ramdisk err=")
+        kri_dec(ar_errno())
+        kri_puts("\n")
+        while 1 { }
+    }
+
+    fs_bufs_init()
+    if fs_mkfs() == 0 {
+        kri_puts("KRCIMG FAIL mkfs err=")
+        kri_dec(ar_errno())
+        kri_puts("\n")
+        while 1 { }
+    }
+    fs_ready = 1
+    kri_handles_init()
+
+    // Materialise the source into the filesystem the compiler will read it
+    // from. The compiler is given a PATH, not a pointer: krc opens its input
+    // through file_open/file_size/file_read like any other build, so this
+    // exercises five of the nine providers before the compile even starts --
+    // and with a tree it exercises them thirty times over, once per import.
+    uint64 nfiles = kri_blob_files()
+    if nfiles != 0 {
+        kri_puts("source: appended tree, "); kri_dec(nfiles); kri_puts(" file(s)\n")
+        kri_materialise(nfiles)
+    } else {
+        // The embedded byte array is ONE file and always lands at /in.kr. It
+        // goes through the same fs_create/fs_write as a tree entry so there is
+        // one materialisation path to be wrong about, not two.
+        uint64 srclen = KRCIMG_PROG_LEN
+        uint64 src = alloc(srclen)
+        krcimg_prog_build(src)
+        kri_puts("source: embedded byte array\n")
+        uint64 ino = fs_create(1, "/in.kr")
+        if ino == 0 { kri_die("create", "/in.kr") }
+        if fs_write(ino, 0, src, srclen) != srclen { kri_die("write", "/in.kr") }
+        dealloc(src)
+    }
+
+    // Every file, read back out of ArFS and hashed. See kri_report_input for
+    // why the readback rather than the blob is what gets hashed.
+    if nfiles != 0 {
+        uint64 e = kri_tree_first()
+        uint64 k = 0
+        while k < nfiles {
+            kri_report_input(kri_ent_name(e))
+            e = kri_ent_next(e)
+            k = k + 1
+        }
+    } else {
+        kri_report_input("/in.kr")
+    }
+    kri_puts("in.files: "); kri_dec(nfiles); kri_puts("\n")
+
+    // `nfiles` is the blob test. The embedded fallback must NOT read a command
+    // line out of a blob that is not there.
+    uint64 line = 0
+    if nfiles != 0 { line = kri_blob_cmdline() }
+    if line != 0 {
+        kri_puts("--- krc ")
+        kri_puts(line)
+        kri_puts(" ---\n")
+        cli_argc = kri_argv_from_line(line)
+    } else {
+        kri_puts("--- krc --arch=x86_64 --target=none --emit=arx /in.kr -o /out.arx ---\n")
+        cli_argc = kri_build_argv()
+    }
+    cli_argv = kri_argv
+    // The output path the report reads back, TAKEN FROM THE COMMAND LINE rather
+    // than fixed at "/out.arx". It was fixed, and that was a latent
+    // disagreement: any blob passing a different `-o` -- which
+    // tools/run-krcimg.sh does for every --emit= other than arx -- produced a
+    // correct compile reported as E180 no-output. The scan mirrors krc's own
+    // (main.kr): last `-o` wins, and the joined `-oPATH` form is accepted.
+    kri_out_from_argv(cli_argc)
+    main()
+    // Only reached if krc's main returns instead of exiting.
+    kri_finish(0)
+    return 0
+}

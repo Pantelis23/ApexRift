@@ -1,0 +1,6 @@
+# E447 line 6
+font "Test Face"
+em 1000
+metrics bottom -250 descender -210 xheight 500 cap 700 ascender 740 top 960
+pen 90 round round
+const big 99999

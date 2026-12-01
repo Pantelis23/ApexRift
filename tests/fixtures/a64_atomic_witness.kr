@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_atomic_witness.kr — the acquire/release and exclusive instructions, which
+// a64emu could not decode at all until an image needed them.
+//
+// WHY THIS FIXTURE EXISTS, AND WHY IT DID NOT BEFORE. Nothing in this tree's
+// arm64 fixtures used an atomic, so no row could have found that a64emu's
+// decoder had no load/store-exclusive family in it. The real handset image did:
+// under `--machine=begonia` it ran 121,577,789 instructions and then halted on
+// 0xc89ffe98 at PC 0x400d4340 -- `STLR X24, [X20]`, which KernRift emits for
+// `atomic_store` (ci/.krc/kernrift/src/ir_aarch64.kr, IR_ATOMIC_STORE 90).
+//
+// A GATE ROW THAT ONLY SAID "IT NO LONGER HALTS" WOULD BE SATISFIED BY A
+// DECODER THAT SKIPPED THE INSTRUCTION. The interesting question is not whether
+// a64emu accepts STLR, it is whether STLR does what the hardware does -- so
+// every row here is compared against QEMU byte for byte by
+// tools/emu-vs-qemu.sh, which is evidence no self-check can produce.
+//
+// THE THREE THINGS EASIEST TO GET WRONG, each with a row of its own:
+//   - STLXR's status register is 0 on SUCCESS and 1 on failure. Backwards, the
+//     retry loop KernRift builds around it spins for ever on a store that
+//     worked.
+//   - atomic_add and friends return the OLD value, not the new one. KernRift's
+//     own changelog records getting this backwards once already.
+//   - the narrow forms (STLRB/STLRH/LDARB/LDARH) must touch exactly their own
+//     width: a byte store that writes four bytes corrupts its neighbours, and a
+//     byte load that sign-extends turns 0xFF into an enormous number.
+//
+// ALIGNMENT IS NOT OPTIONAL FOR THESE. LDAR/STLR fault on an unaligned address
+// regardless of SCTLR.A, so the scratch pointer is rounded up rather than used
+// as the array happens to land.
+
+import "../../std/uart_pl011.kr"
+import "../../std/cstr.kr"
+
+static u8[128] AB
+static u8[32] NB
+static u8[8] ONEC
+// Dedicated scratch for the hand-built CLREX / failed-STXR probe near the end
+// of main() -- separate from AB so its code buffer (needs ~44 bytes past
+// alignment) cannot overrun a 128-byte array sized for the tests above it.
+static u8[16] ECLR_P
+static u8[16] ECLR_R
+static u8[64] ECLR_CODE
+static u8[16] ECLR_OUT
+fn putc(uint64 c) { store8(ONEC, c)  write(1, ONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+fn dec(uint64 v) { uint64 n = fmt_uint(NB, v)  write(1, NB, n) }
+@builtin_override
+fn print(uint64 v) -> uint64 { dec(v)  return 0 }
+
+static uint64 bad = 0
+fn row(uint64 name, uint64 got, uint64 want) {
+    if got == want { puts("PASS ") }
+    else { puts("FAIL ")  bad = bad + 1 }
+    puts(name)
+    puts(" got=")
+    dec(got)
+    puts(" want=")
+    dec(want)
+    nl()
+}
+
+fn main() -> uint64 {
+    putsn("ATOMIC witness start")
+
+    uint64 p = (AB + 7) & 0xFFFFFFFFFFFFFFF8
+
+    // STLR then LDAR, 64 bits, through the widest value that is not a sign bit
+    // trap and one that is.
+    atomic_store(p, 0x0123456789ABCDEF)
+    row("stlr-ldar-roundtrip", atomic_load(p), 0x0123456789ABCDEF)
+    atomic_store(p, 0xFFFFFFFFFFFFFFFF)
+    row("stlr-ldar-all-ones", atomic_load(p), 0xFFFFFFFFFFFFFFFF)
+    atomic_store(p, 0)
+    row("stlr-ldar-zero", atomic_load(p), 0)
+
+    // A store-release must land in memory a PLAIN load can see, and a
+    // load-acquire must see what a plain store left. Those two are what make
+    // atomic_store usable for a field other code reads normally, which is
+    // exactly how core/record.kr uses it.
+    atomic_store(p, 12345)
+    row("stlr-visible-to-plain-load", load64(p), 12345)
+    store64(p, 54321)
+    row("ldar-sees-plain-store", atomic_load(p), 54321)
+
+    // The read-modify-writes, which are LDAXR/op/STLXR retry loops. Each
+    // returns the OLD value and leaves the new one behind, and both halves are
+    // asked for because a lowering that returned the new value would still
+    // leave the right thing in memory.
+    atomic_store(p, 40)
+    row("atomic-add-returns-old", atomic_add(p, 10), 40)
+    row("atomic-add-stored-new", atomic_load(p), 50)
+    row("atomic-sub-returns-old", atomic_sub(p, 8), 50)
+    row("atomic-sub-stored-new", atomic_load(p), 42)
+
+    atomic_store(p, 0xF0F0)
+    row("atomic-and-returns-old", atomic_and(p, 0xFF00), 0xF0F0)
+    row("atomic-and-stored-new", atomic_load(p), 0xF000)
+    row("atomic-or-returns-old", atomic_or(p, 0x000F), 0xF000)
+    row("atomic-or-stored-new", atomic_load(p), 0xF00F)
+    row("atomic-xor-returns-old", atomic_xor(p, 0xFFFF), 0xF00F)
+    row("atomic-xor-stored-new", atomic_load(p), 0x0FF0)
+
+    // COMPARE-AND-SWAP BOTH WAYS. A CAS that always reports success is the
+    // classic version of this bug -- KernRift's own arm64 lowering shipped one,
+    // with a branch displacement that landed on "success" whatever the compare
+    // did -- and it is invisible unless the failing case is asked for AND
+    // memory is checked afterwards.
+    atomic_store(p, 100)
+    row("cas-match-reports-success", atomic_cas(p, 100, 200), 1)
+    row("cas-match-stored", atomic_load(p), 200)
+    row("cas-mismatch-reports-failure", atomic_cas(p, 100, 300), 0)
+    row("cas-mismatch-left-memory-alone", atomic_load(p), 200)
+
+    // The volatile accessors, which are the same instructions in their narrow
+    // forms. Neighbours are pre-filled with a pattern so a store that is too
+    // wide shows up as a changed neighbour rather than as nothing.
+    uint64 q = p + 16
+    // TWENTY-FOUR BYTES OF PATTERN, not eight. The first version filled only
+    // q..q+7 and then asked whether q+8 was still 0xAA -- it never was, so the
+    // row read FAIL, identically under QEMU and under a64emu. That is worth
+    // recording: the comparison reproduced a wrong EXPECTATION exactly, which
+    // is the difference between a fixture that checks the emulator and one that
+    // checks itself.
+    store64(q, 0xAAAAAAAAAAAAAAAA)
+    store64(q + 8, 0xAAAAAAAAAAAAAAAA)
+    store64(q + 16, 0xAAAAAAAAAAAAAAAA)
+    vstore8(q, 0x5A)
+    row("vstore8-wrote-its-byte", load8(q), 0x5A)
+    row("vstore8-left-neighbour", load8(q + 1), 0xAA)
+    vstore16(q + 2, 0x1234)
+    row("vstore16-wrote-its-half", vload16(q + 2), 0x1234)
+    row("vstore16-left-neighbour", load8(q + 4), 0xAA)
+    vstore32(q + 4, 0xDEADBEEF)
+    row("vstore32-wrote-its-word", vload32(q + 4), 0xDEADBEEF)
+    row("vstore32-left-neighbour", load8(q + 8), 0xAA)
+    vstore64(q + 8, 0xFEEDFACECAFEBEEF)
+    row("vstore64-wrote-its-word", vload64(q + 8), 0xFEEDFACECAFEBEEF)
+    row("vstore64-left-neighbour", load8(q + 16), 0xAA)
+
+    // ZERO-EXTENSION, not sign-extension: LDARB of 0xFF is 255.
+    vstore8(q, 0xFF)
+    row("vload8-zero-extends", vload8(q), 255)
+    vstore16(q + 2, 0xFFFF)
+    row("vload16-zero-extends", vload16(q + 2), 65535)
+    vstore32(q + 4, 0xFFFFFFFF)
+    row("vload32-zero-extends", vload32(q + 4), 4294967295)
+
+    // CLREX, AND A FAILED STXR CLEARING THE MONITOR -- HAND-BUILT, because no
+    // KernRift builtin can force either: atomic_cas/atomic_add's retry loops
+    // always succeed with one core and no contention, and this compiler emits
+    // no CLREX at all. Raw machine words, exactly like el0_build in
+    // a64_el0_witness.kr, executed with call_ptr rather than through asm{}
+    // blocks, so nothing here depends on this compiler's own register
+    // allocation around inline asm -- only on the encodings being right,
+    // which is what the QEMU comparison this whole file runs under proves.
+    //
+    // REGISTERS, BY THE CALLING CONVENTION call_ptr USES: x0 = p, x1 = r
+    // (both AAPCS64 argument registers), x2 = outbuf, all three ordinary
+    // KernRift values, no hand-built prologue needed.
+    uint64 ep = (ECLR_P + 7) & 0xFFFFFFFFFFFFFFF8
+    uint64 er = (ECLR_R + 7) & 0xFFFFFFFFFFFFFFF8
+    uint64 ec = (ECLR_CODE + 3) & 0xFFFFFFFFFFFFFFFC
+    uint64 eo = (ECLR_OUT + 3) & 0xFFFFFFFFFFFFFFFC
+    atomic_store(ep, 111)
+    atomic_store(er, 222)
+    store32(ec + 0,  0xd2800aa3)   // movz x3, #0x55
+    store32(ec + 4,  0xc85ffc04)   // ldaxr x4, [x0]        -- claim p
+    store32(ec + 8,  0xd503305f)   // clrex
+    store32(ec + 12, 0xc8057c03)   // stxr w5, x3, [x0]     -- must FAIL (1)
+    store32(ec + 16, 0xb9000045)   // str w5, [x2]
+    store32(ec + 20, 0xc85ffc04)   // ldaxr x4, [x0]        -- reclaim p
+    store32(ec + 24, 0xc8057c23)   // stxr w5, x3, [x1]     -- to r, FAILS (1)
+    store32(ec + 28, 0xc8067c03)   // stxr w6, x3, [x0]     -- to p again
+    store32(ec + 32, 0xb9000445)   // str w5, [x2, #4]
+    store32(ec + 36, 0xb9000846)   // str w6, [x2, #8]
+    store32(ec + 40, 0xd65f03c0)   // ret
+    call_ptr(ec, ep, er, eo)
+    // A STXR TO p, AFTER CLREX CLAIMED IT AND CLEARED IT, MUST FAIL. Before
+    // this fix CLREX fell into the generic barrier no-op (it was decoded as
+    // "some barrier", never as the one that touches the monitor), so the
+    // claim from the LDAXR two lines above it survived and this store
+    // SUCCEEDED -- Ws=0, not 1.
+    row("clrex-clears-the-monitor", load32(eo), 1)
+    // A STXR TO r THAT FAILS (WRONG ADDRESS) MUST STILL CLEAR THE CLAIM ON p.
+    // Before this fix only a SUCCESSFUL exclusive store cleared it, so the
+    // claim from the second LDAXR survived a failed attempt on a DIFFERENT
+    // address, and the next STXR to p -- the one address that WAS claimed --
+    // still succeeded even though an exclusive attempt happened in between.
+    row("a-failed-stxr-still-clears-the-monitor", load32(eo + 8), 1)
+    // Memory itself must be untouched by both failures: p is still 111, not
+    // 0x55, because neither of the two failing stores may have landed.
+    row("failed-exclusives-leave-memory-alone", atomic_load(ep), 111)
+
+    if bad == 0 { putsn("ATOMIC OK") }
+    else { puts("ATOMIC FAILURES ")  dec(bad)  nl() }
+    putsn("ATOMIC DONE")
+    return 0
+}

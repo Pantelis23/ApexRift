@@ -1,0 +1,829 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// uefi.kr — booting ApexRift as a UEFI application.
+//
+// The same kernel.kr serves both paths. Under `qemu -kernel` the multiboot stub
+// enters main(); under UEFI the firmware does, with an image handle in rcx and
+// a system table in rdx. Nothing else about the kernel changes.
+//
+// THE DISCRIMINATOR IS THE SYSTEM TABLE'S OWN SIGNATURE, not a build flag and
+// not a guess. Under multiboot rdx holds whatever the stub left in it; under
+// UEFI it points at a table beginning with "IBI SYST". Checking that is
+// self-validating: a wrong reading cannot masquerade as a right one, and there
+// is no build variant to get out of step with reality.
+//
+// Everything here runs BEFORE ExitBootServices except the page tables, and the
+// ordering is not adjustable: GOP and the memory map must be in hand first,
+// because afterwards there is no firmware left to ask.
+
+// --- MS x64 thunks ----------------------------------------------------------
+//
+// UEFI is MS x64: arguments in rcx/rdx/r8/r9 with 32 bytes of shadow space the
+// CALLER reserves. KernRift emits SysV (rdi/rsi/rdx/rcx) and nothing in the
+// compiler adapts between them.
+//
+// The shuffle runs HIGHEST FIRST so no move destroys a source it has not read.
+// rdx already holds argument 2 in both conventions and is left alone.
+//
+// FIVE pushes, not four. Shadow space is 32 bytes, but at entry rsp is 8 mod 16
+// and MS x64 requires 16-byte alignment at the call; four pushes leave it
+// misaligned and firmware touching SSE faults. The fifth is padding. `sub rsp,
+// 32` would be the obvious way and the assembler has no immediate arithmetic.
+@naked
+fn uefi_call4(uint64 f, uint64 a1, uint64 a2, uint64 a3, uint64 a4) -> uint64 {
+    asm { "mov r9, r8" }
+    asm { "mov r8, rcx" }
+    asm { "mov rcx, rsi" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "call rdi" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "ret" }
+    return 0            // unreachable; after the ret so it cannot clobber rax
+}
+
+// Five arguments: MS x64 puts the fifth ON THE STACK at [rsp+32], above the
+// shadow area rather than instead of it. Pushing a5 first and the four shadow
+// pushes on top lands it exactly there and keeps the count at five, which is
+// also what holds the alignment. The two constraints agreeing is luck.
+@naked
+fn uefi_call5(uint64 f, uint64 a1, uint64 a2, uint64 a3, uint64 a4, uint64 a5) -> uint64 {
+    asm { "push r9" }
+    asm { "mov r9, r8" }
+    asm { "mov r8, rcx" }
+    asm { "mov rcx, rsi" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "call rdi" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "ret" }
+    return 0
+}
+
+fn uefi_call2(uint64 f, uint64 a1, uint64 a2) -> uint64 {
+    return uefi_call4(f, a1, a2, 0, 0)
+}
+
+// --- firmware structure offsets ---------------------------------------------
+static uint64 EFI_ST_SIG          = 0x5453595320494249   // "IBI SYST"
+static uint64 ST_CONOUT           = 64
+static uint64 ST_BOOTSERVICES     = 96
+static uint64 BS_GETMEMORYMAP     = 56
+static uint64 BS_EXITBOOTSERVICES = 232
+static uint64 BS_HANDLEPROTOCOL   = 152
+static uint64 BS_ALLOCATEPOOL     = 64
+static uint64 BS_LOCATEPROTOCOL   = 320
+
+// EFI_LOADED_IMAGE_PROTOCOL: DeviceHandle at 24 -- the volume we were loaded
+// from, which is how a program finds its own ESP without guessing.
+static uint64 LI_DEVICEHANDLE     = 24
+// EFI_SIMPLE_FILE_SYSTEM_PROTOCOL: OpenVolume at 8.
+static uint64 SFS_OPENVOLUME      = 8
+// EFI_FILE_PROTOCOL
+static uint64 FILE_OPEN           = 8
+static uint64 FILE_CLOSE          = 16
+static uint64 FILE_READ           = 32
+static uint64 FILE_GETPOSITION    = 48
+static uint64 FILE_SETPOSITION    = 56
+static uint64 EFI_FILE_MODE_READ  = 1
+static uint64 EFI_LOADER_DATA     = 2
+static uint64 GOP_MODE            = 24
+static uint64 MODE_INFO           = 8
+static uint64 MODE_FBBASE         = 24
+static uint64 MODE_FBSIZE         = 32
+static uint64 INFO_HRES           = 4
+static uint64 INFO_VRES           = 8
+static uint64 INFO_PPSL           = 32
+static uint64 MD_TYPE             = 0
+static uint64 MD_PSTART           = 8
+static uint64 MD_PAGES            = 24
+static uint64 EFI_CONVENTIONAL    = 7
+
+// 32 KiB holds ~680 descriptors; a real machine reports a few dozen. The size
+// cell is IN/OUT, so an undersized buffer reports its own requirement rather
+// than truncating silently.
+static u8[32768] uefi_mmap
+static u8[8] uefi_msize
+static u8[8] uefi_mkey
+static u8[8] uefi_mdsz
+static u8[8] uefi_mdver
+static u8[16] uefi_li_guid
+static u8[16] uefi_fs_guid
+static u8[8]  uefi_iface
+static u8[8]  uefi_root
+static u8[8]  uefi_file
+static u8[8]  uefi_rsize
+static u8[8]  uefi_rbuf
+static u8[512] uefi_wname
+static u8[16] uefi_gop_guid
+static u8[8]  uefi_gop_out
+
+static uint64 uefi_active   = 0
+static uint64 uefi_st       = 0
+static uint64 uefi_handle   = 0
+static uint64 uefi_fb       = 0
+static uint64 uefi_fb_w     = 0
+static uint64 uefi_fb_h     = 0
+static uint64 uefi_fb_pitch = 0
+static uint64 uefi_usable   = 0
+static uint64 uefi_big_at   = 0
+static uint64 uefi_big_len  = 0
+static uint64 uefi_pt       = 0
+static uint64 uefi_krc_buf  = 0
+static uint64 uefi_krc_len  = 0
+static uint64 uefi_kr_buf   = 0
+static uint64 uefi_kr_len   = 0
+static uint64 uefi_kimg_buf = 0
+static uint64 uefi_kimg_len = 0
+static uint64 uefi_kefi_buf = 0
+static uint64 uefi_kefi_len = 0
+static u8[8] uefi_szcell
+
+fn uefi_is_active() -> uint64 { return uefi_active }
+// The firmware's system table, for consumers that need something out of it
+// after boot. smbios.kr walks its configuration table: under UEFI the SMBIOS
+// anchor is published there rather than at 0xF0000, and that region may not be
+// mapped by the page tables we built.
+fn uefi_system_table() -> uint64 { return uefi_st }
+fn uefi_pt_base()  -> uint64 { return uefi_pt }
+fn uefi_krc_image() -> uint64 { return uefi_krc_buf }
+fn uefi_krc_size()  -> uint64 { return uefi_krc_len }
+fn uefi_kr_image()  -> uint64 { return uefi_kr_buf }
+fn uefi_kr_size()   -> uint64 { return uefi_kr_len }
+// A KERNEL IMAGE, NOT A PROGRAM, and it is here so `kexec` has something to
+// swap TO. The ESP is the only way a file reaches /bin on this path, and a
+// machine booted under UEFI can enter a multiboot target -- so the image
+// staged here is a --emit=image build, never the PE that is running.
+fn uefi_kimg_image() -> uint64 { return uefi_kimg_buf }
+fn uefi_kimg_size()  -> uint64 { return uefi_kimg_len }
+// AND ITS PE COUNTERPART, which is what `kexec` swaps to when the target is to
+// stay a UEFI kernel. kernel.img above is a --emit=image build and loses the
+// GOP framebuffer on the way in; this one keeps everything, because the
+// incoming image is the same shape as the one running.
+fn uefi_kefi_image() -> uint64 { return uefi_kefi_buf }
+fn uefi_kefi_size()  -> uint64 { return uefi_kefi_len }
+fn uefi_fb_base()  -> uint64 { return uefi_fb }
+fn uefi_fb_width() -> uint64 { return uefi_fb_w }
+fn uefi_fb_height()-> uint64 { return uefi_fb_h }
+fn uefi_fb_stride()-> uint64 { return uefi_fb_pitch }
+fn uefi_ram_usable() -> uint64 { return uefi_usable }
+fn uefi_region_at()  -> uint64 { return uefi_big_at }
+fn uefi_region_len() -> uint64 { return uefi_big_len }
+
+// ASCII to UTF-16, which is what every UEFI string is. KernRift literals are
+// bytes, so a widened copy is unavoidable rather than a convenience.
+fn uefi_widen(uint64 sname) -> uint64 {
+    uint64 i = 0
+    while load8(sname + i) != 0 {
+        if i >= 250 { break }
+        store16(uefi_wname + i * 2, load8(sname + i))
+        i = i + 1
+    }
+    store16(uefi_wname + i * 2, 0)
+    return uefi_wname
+}
+
+// Read a file off the volume this image was loaded from.
+//
+// This is the only way /bin can reach a REAL UEFI machine. The multiboot path
+// appends programs past the kernel and relies on load_end_addr = 0 to get them
+// loaded; a PE loader maps only what the section headers describe, so that
+// mechanism does not exist here. fw_cfg covers QEMU and is absent on hardware.
+//
+// The buffer comes from the FIRMWARE's allocator, not ours: this runs before
+// ar_heap exists. AllocatePool memory is EfiLoaderData, which the memory map
+// then reports as non-conventional, so the heap we place later will not overlap
+// it and the contents survive ExitBootServices.
+//
+// Returns the buffer, with the byte count written to size_cell. 0 on any
+// failure -- a missing file is normal, not an error: a machine booted without
+// programs on its ESP should still come up.
+fn uefi_read_esp_file(uint64 sname, uint64 maxlen, uint64 size_cell) -> uint64 {
+    if uefi_active == 0 { return 0 }
+    uint64 bs = load64(uefi_st + ST_BOOTSERVICES)
+    uint64 hp = load64(bs + BS_HANDLEPROTOCOL)
+
+    store64(uefi_li_guid, 0x11D295625B1B31A1)
+    store64(uefi_li_guid + 8, 0x3B7269C9A0003F8E)
+    if uefi_call4(hp, uefi_handle, uefi_li_guid, uefi_iface, 0) != 0 { return 0 }
+    uint64 dev = load64(load64(uefi_iface) + LI_DEVICEHANDLE)
+
+    store64(uefi_fs_guid, 0x11D26459964E5B22)
+    store64(uefi_fs_guid + 8, 0x3B7269C9A000398E)
+    if uefi_call4(hp, dev, uefi_fs_guid, uefi_iface, 0) != 0 { return 0 }
+    uint64 fs = load64(uefi_iface)
+
+    if uefi_call2(load64(fs + SFS_OPENVOLUME), fs, uefi_root) != 0 { return 0 }
+    uint64 root = load64(uefi_root)
+
+    if uefi_call5(load64(root + FILE_OPEN), root, uefi_file,
+                  uefi_widen(sname), EFI_FILE_MODE_READ, 0) != 0 {
+        uefi_call2(load64(root + FILE_CLOSE), root, 0)
+        return 0
+    }
+    uint64 fh = load64(uefi_file)
+
+    // THE EXACT SIZE, by seeking to the end and asking where we are.
+    //
+    // Allocating a fixed maximum instead costs that maximum in real memory:
+    // with an 8 MiB ceiling and two programs, 16 MiB vanished from the map and
+    // the reported RAM dropped by exactly that -- which is how this was found.
+    // Seek-and-tell needs no extra protocol and no FILE_INFO GUID.
+    uefi_call2(load64(fh + FILE_SETPOSITION), fh, 0xFFFFFFFFFFFFFFFF)
+    store64(uefi_rsize, 0)
+    uefi_call2(load64(fh + FILE_GETPOSITION), fh, uefi_rsize)
+    uint64 want = load64(uefi_rsize)
+    uefi_call2(load64(fh + FILE_SETPOSITION), fh, 0)
+    if want == 0 { uefi_call2(load64(fh + FILE_CLOSE), fh, 0); return 0 }
+    if want > maxlen { uefi_call2(load64(fh + FILE_CLOSE), fh, 0); return 0 }
+
+    if uefi_call4(load64(bs + BS_ALLOCATEPOOL), EFI_LOADER_DATA, want, uefi_rbuf, 0) != 0 {
+        uefi_call2(load64(fh + FILE_CLOSE), fh, 0)
+        return 0
+    }
+    uint64 buf = load64(uefi_rbuf)
+
+    // Read updates the size cell IN PLACE with what it actually delivered.
+    store64(uefi_rsize, want)
+    uint64 st2 = uefi_call4(load64(fh + FILE_READ), fh, uefi_rsize, buf, 0)
+    uefi_call2(load64(fh + FILE_CLOSE), fh, 0)
+    uefi_call2(load64(root + FILE_CLOSE), root, 0)
+    if st2 != 0 { return 0 }
+    uint64 got = load64(uefi_rsize)
+    if got == 0 { return 0 }
+    store64(size_cell, got)
+    return buf
+}
+
+// Is the code running right now part of a loaded PE image? Walks down from
+// this function's own page looking for an MZ header whose PE signature, x86-64
+// machine type and SizeOfImage all say "this image contains me". 16 MiB is
+// far past the kernel's own size, so the headers are always inside the window.
+// Under --emit=image there are no such headers to find; the walk ends at the
+// floor (address 0 for an image linked at 4 MiB) having read only low memory.
+static uint64 UEFI_PE_SCAN = 0x1000000
+fn uefi_self_is_pe() -> uint64 {
+    uint64 here = fn_addr("uefi_self_is_pe")
+    uint64 p = here & 0xFFFFFFFFFFFFF000
+    uint64 floor = 0
+    if p > UEFI_PE_SCAN { floor = p - UEFI_PE_SCAN }
+    while p >= floor {
+        if load16(p) == 0x5A4D {
+            uint64 lfanew = load32(p + 0x3C)
+            if lfanew < 0x1000 {
+                if load32(p + lfanew) == 0x00004550 {
+                    if load16(p + lfanew + 4) == 0x8664 {
+                        uint64 soi = load32(p + lfanew + 24 + 56)
+                        if p + soi > here { return 1 }
+                    }
+                }
+            }
+        }
+        if p < 0x1000 { return 0 }
+        p = p - 0x1000
+    }
+    return 0
+}
+
+// Called with the values rcx/rdx held at kernel entry. Returns 1 if this is a
+// UEFI boot and the handover completed.
+fn uefi_detect(uint64 handle, uint64 st) -> uint64 {
+    if st == 0 { return 0 }
+
+    // THE POINTER IS BOUNDS-CHECKED BEFORE IT IS DEREFERENCED, and that is not
+    // defensive habit -- it is required for the legacy path to survive.
+    //
+    // The multiboot stub never writes rdx (KernRift main.kr's x86 stub touches
+    // edi/eax/ecx only), so on that path it holds whatever the firmware left.
+    // At this point only the first GiB is mapped -- the stub's PD loop covers
+    // 512 * 2 MiB -- and this runs BEFORE idt_init, so a dereference outside
+    // that window is a page fault with no handler: a triple fault, silent, and
+    // before a single character of output. It works today only because QEMU's
+    // multiboot entry happens to leave something benign in rdx.
+    //
+    // 8-byte alignment as well as the range: a real system table is aligned,
+    // and requiring it costs nothing while removing most stray values.
+    //
+    // SO THE TEST IS "AM I A PE IMAGE", NOT CS AND NOT AN ADDRESS RANGE.
+    // Firmware can only start a PE (--emit=uefi), and the multiboot loader can
+    // only start a multiboot image (--emit=image); the build decides which,
+    // and uefi_self_is_pe() asks the build by finding this code's own PE
+    // headers in memory. On the multiboot path that scan reads only the low
+    // megabytes below this code, which the stub's 1 GiB map covers, and finds
+    // none -- so rdx is never dereferenced there.
+    //
+    // It used to test CS == 0x08, on the grounds that the multiboot stub
+    // far-jumps to selector 0x08. That is the stub's choice and not only the
+    // stub's: OVMF happens to run DXE on 0x38, but firmware is free to put its
+    // 64-bit code segment at 0x08, and on such a machine this kernel would
+    // have taken itself for a multiboot boot -- CMOS for RAM, a QEMU ramfb for
+    // a display -- and shown nothing at all. The comment that introduced the
+    // test called that risk out; a real laptop is where it would land.
+    if uefi_self_is_pe() == 0 { return 0 }
+    // Alignment costs nothing and removes most stray values.
+    if (st & 7) != 0 { return 0 }
+    // A stray pointer is far likelier than a coincidental 8-byte signature, so
+    // this is the check that makes "are we under UEFI" answerable at all.
+    if load64(st) != EFI_ST_SIG { return 0 }
+    uefi_handle = handle
+    uefi_st = st
+    uefi_active = 1
+    return 1
+}
+
+fn uefi_find_gop() -> uint64 {
+    uint64 bs = load64(uefi_st + ST_BOOTSERVICES)
+    store64(uefi_gop_guid, 0x4a3823dc9042a9de)
+    store64(uefi_gop_guid + 8, 0x6a5180d0de7afb96)
+    if uefi_call4(load64(bs + BS_LOCATEPROTOCOL), uefi_gop_guid, 0, uefi_gop_out, 0) != 0 { return 0 }
+    uint64 gop = load64(uefi_gop_out)
+    uint64 mode = load64(gop + GOP_MODE)
+    uint64 info = load64(mode + MODE_INFO)
+    uefi_fb       = load64(mode + MODE_FBBASE)
+    uefi_fb_w     = load32(info + INFO_HRES)
+    uefi_fb_h     = load32(info + INFO_VRES)
+    uefi_fb_pitch = load32(info + INFO_PPSL)
+    return 1
+}
+
+// The identity map's ceiling: 64 GiB, 264 KiB of tables. RAM above it is
+// counted in uefi_usable but never handed out -- uefi_scan_memory clips every
+// region to it, so nothing the heap or the tables use can lie outside the map.
+static uint64 UEFI_MAP_CEIL = 0x1000000000
+
+// Sum conventional memory and find the largest contiguous region.
+//
+// Strided by the REPORTED DescriptorSize, never by 48: the spec allows firmware
+// to grow the descriptor, and a hardcoded stride walks a garbage map.
+fn uefi_scan_memory() -> uint64 {
+    uint64 msz = load64(uefi_msize)
+    uint64 dsz = load64(uefi_mdsz)
+    if dsz == 0 { return 0 }
+    uefi_usable = 0
+    uefi_big_at = 0
+    uefi_big_len = 0
+    uint64 off = 0
+    while off + dsz <= msz {
+        uint64 d = uefi_mmap + off
+        if load32(d + MD_TYPE) == EFI_CONVENTIONAL {
+            uint64 bytes = load64(d + MD_PAGES) * 4096
+            uefi_usable = uefi_usable + bytes
+            // ONLY THE PART THE IDENTITY MAP WILL REACH COUNTS. The heap and
+            // the page tables themselves are carved from this region, and the
+            // map stops at UEFI_MAP_CEIL. Measured on a 64 GiB laptop: the
+            // largest free region ran to the top of RAM at 66 GiB, the tables
+            // went at its top, the CPU walked them happily (CR3 is physical)
+            // and the kernel's first WRITE to them -- ar_mm_make_user, step 6
+            // -- page-faulted at 0x107FFBC000, two GiB past what it had mapped.
+            uint64 start = load64(d + MD_PSTART)
+            uint64 end = start + bytes
+            if end > UEFI_MAP_CEIL { end = UEFI_MAP_CEIL }
+            if end > start {
+                if end - start > uefi_big_len {
+                    uefi_big_len = end - start
+                    uefi_big_at = start
+                }
+            }
+        }
+        off = off + dsz
+    }
+    return 1
+}
+
+// Leave firmware behind.
+//
+// The MapKey must match the CURRENT map and anything that allocates invalidates
+// it, so the map is re-fetched immediately before the call. ONE retry, not a
+// loop: if it keeps failing, something is allocating every pass and looping
+// hides that rather than surfacing it.
+fn uefi_exit_boot_services() -> uint64 {
+    uint64 bs = load64(uefi_st + ST_BOOTSERVICES)
+    uint64 gmm = load64(bs + BS_GETMEMORYMAP)
+    uint64 ebs = load64(bs + BS_EXITBOOTSERVICES)
+    uint64 tries = 0
+    while tries < 2 {
+        store64(uefi_msize, 32768)
+        if uefi_call5(gmm, uefi_msize, uefi_mmap, uefi_mkey, uefi_mdsz, uefi_mdver) != 0 { return 0 }
+        uefi_scan_memory()
+        if uefi_call2(ebs, uefi_handle, load64(uefi_mkey)) == 0 {
+            asm { "cli" }        // firmware timers may still be armed
+            return 1
+        }
+        tries = tries + 1
+    }
+    return 0
+}
+
+// How many GiB the identity map will cover, from the state as it stands. Pure,
+// so the boot diagnostics can ask before ExitBootServices what the map will
+// be after it -- and the answer is the one uefi_build_page_tables then uses.
+fn uefi_fb_gib() -> uint64 {
+    return (uefi_fb + uefi_fb_h * uefi_fb_pitch * 4 + 0x3FFFFFFF) / 0x40000000
+}
+fn uefi_map_gib() -> uint64 {
+    uint64 top = uefi_big_at + uefi_big_len
+    uint64 gib = (top + 0x3FFFFFFF) / 0x40000000
+    if gib == 0 { return 0 }
+    if gib > UEFI_MAP_CEIL / 0x40000000 { gib = UEFI_MAP_CEIL / 0x40000000 }   // 264 KiB of tables
+    // AND NEVER LESS THAN 4 GiB, because 32-bit PCI BARs live below it and every
+    // driver here says "the identity map stops at 4 GiB" -- true of the
+    // multiboot stub, and false here whenever RAM is small. Measured at -m 2048:
+    // the 6300ESB watchdog's BAR at 0x800C6000 page-faulted on `md`, and the
+    // kstage loader, which arms that watchdog before IDT setup, hung the machine
+    // silently instead of jumping. The framebuffer case below was this same bug
+    // for one device, fixed for that device; this is the rest of them. Three
+    // more page directories, 12 KiB.
+    if gib < 4 { gib = 4 }
+    // THE FRAMEBUFFER IS NOT RAM, AND A MAP SIZED FROM RAM ALONE LOSES IT. The
+    // GOP BAR sits in the PCI window above the top of low RAM -- 0x80000000 on
+    // this q35 -- so whether the loop below happens to cover it depends on how
+    // much memory the machine has. Measured both ways: at -m 8192 the region
+    // above 4 GiB drags the map out to 10 GiB and the BAR is covered by
+    // accident; at -m 2048 RAM tops out exactly where the BAR begins, gopcon's
+    // first fill hit the first unmapped byte, and with no IDT yet that was the
+    // whole machine -- serial stopped one line after [mem], the screen kept the
+    // firmware's leftovers. So the framebuffer's range is folded in explicitly.
+    // A framebuffer past the 64 GiB ceiling is not folded in: it gets tables
+    // of its own (uefi_fb_extra_pages), not 900 GiB of identity map.
+    if uefi_fb != 0 {
+        uint64 fbgib = uefi_fb_gib()
+        if fbgib <= UEFI_MAP_CEIL / 0x40000000 {
+            if fbgib > gib { gib = fbgib }
+        }
+    }
+    return gib
+}
+
+// THE FRAMEBUFFER CAN BE ANYWHERE, and on real hardware it is not near RAM.
+// Measured on a laptop (2560x1600, 64 GiB): GOP at 0xE4_0000_0000 -- 912 GiB,
+// past the 64 GiB ceiling AND past the first PML4 slot (512 GiB). The old rule
+// dropped any framebuffer above the ceiling, so that machine booted with no
+// display at all and showed the firmware's last screen forever.
+//
+// So the GiB slots the framebuffer occupies beyond the RAM map get their own
+// page directories -- and, outside PML4 slot 0, their own PDPT -- carved after
+// the RAM map's tables. PML4 at pt and slot 0's PDPT at pt + 4096 stay where
+// every walker in kernel.kr expects them; those walkers only ever touch RAM,
+// which is all inside slot 0. Two GiB slots is a 2 GiB span, far past any
+// real framebuffer; more than that is refused rather than mapped.
+//
+// Returns the extra 4 KiB tables needed for a map of `gib` GiB, or 0 when the
+// framebuffer is inside that map, or none.
+static uint64 UEFI_FB_MAX_SLOTS = 2
+fn uefi_fb_extra_pages(uint64 gib) -> uint64 {
+    if uefi_fb == 0 { return 0 }
+    uint64 lo = uefi_fb / 0x40000000
+    uint64 hi = uefi_fb_gib()
+    if hi <= gib { return 0 }
+    if lo < gib { lo = gib }
+    uint64 n = 0
+    uint64 last_slot = 0
+    uint64 g = lo
+    while g < hi {
+        n = n + 1                              // its page directory
+        uint64 slot = g / 512
+        if slot != 0 {
+            if slot != last_slot { n = n + 1 } // a PDPT for that PML4 slot
+        }
+        last_slot = slot
+        g = g + 1
+    }
+    return n
+}
+fn uefi_fb_mappable() -> uint64 {
+    if uefi_fb == 0 { return 1 }
+    if uefi_fb_gib() - uefi_fb / 0x40000000 > UEFI_FB_MAX_SLOTS { return 0 }
+    if uefi_fb_gib() > 512 * 512 { return 0 }  // past 256 TiB: not 4-level
+    return 1
+}
+
+// Identity-map every gibibyte of RAM with 2 MiB pages, from tables carved out
+// of the top of the largest conventional region.
+//
+// IDENTITY is what makes the CR3 load survivable: code, stack and the GOP
+// framebuffer keep the addresses they already have, so execution continues on
+// the next instruction. Anything else faults immediately.
+//
+// 2 MiB rather than 1 GiB pages: 1 GiB pages need a CPUID check and a fallback
+// path, and the saving is ~136 KiB of tables.
+//
+// Tables live at the TOP of the region because the bottom is where the heap
+// goes; low-end tables would leave a hole in the middle of the usable span.
+fn uefi_build_page_tables() -> uint64 {
+    // A framebuffer this map cannot reach is dropped: that boots a machine
+    // with no display, where keeping it faults on the first write and only
+    // one of those can report anything. Anywhere a 4-level map reaches is
+    // reachable now (uefi_fb_extra_pages), so this is the pathological case.
+    if uefi_fb_mappable() == 0 { uefi_fb = 0 }
+    uint64 gib = uefi_map_gib()
+    if gib == 0 { return 0 }
+    uint64 top = uefi_big_at + uefi_big_len
+    uint64 extra = uefi_fb_extra_pages(gib)
+    uint64 need = 8192 + gib * 4096 + extra * 4096
+    if need >= uefi_big_len { return 0 }
+    uint64 pt = (top - need) & 0xFFFFFFFFFFFFF000
+    uefi_pt = pt
+    memset(pt, 0, need)
+    uint64 pdpt = pt + 4096
+    store64(pt, pdpt | 3)
+    uint64 i = 0
+    while i < gib {
+        uint64 pd = pt + 8192 + i * 4096
+        store64(pdpt + i * 8, pd | 3)
+        uint64 j = 0
+        while j < 512 {
+            store64(pd + j * 8, (i * 0x40000000 + j * 0x200000) | 0x83)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if extra != 0 {
+        uint64 cur = pt + 8192 + gib * 4096
+        uint64 g = uefi_fb / 0x40000000
+        if g < gib { g = gib }
+        uint64 hi = uefi_fb_gib()
+        while g < hi {
+            uint64 slot = g / 512
+            uint64 sp = pdpt
+            if slot != 0 {
+                if load64(pt + slot * 8) == 0 {
+                    store64(pt + slot * 8, cur | 3)
+                    cur = cur + 4096
+                }
+                sp = load64(pt + slot * 8) & 0xFFFFFFFFFFFFF000
+            }
+            uint64 fpd = cur
+            cur = cur + 4096
+            store64(sp + (g % 512) * 8, fpd | 3)
+            uint64 k = 0
+            while k < 512 {
+                store64(fpd + k * 8, (g * 0x40000000 + k * 0x200000) | 0x83)
+                k = k + 1
+            }
+            g = g + 1
+        }
+    }
+    write_cr3(pt)
+    // The tables themselves are now unusable as heap; shrink the region so the
+    // allocator never hands them out. Forgetting this corrupts paging the first
+    // time the heap grows far enough, which is arbitrarily far from the cause.
+    uefi_big_len = pt - uefi_big_at
+    return 1
+}
+
+// The whole handover, in the only order that works.
+// Pull /bin off the ESP while the firmware can still read it.
+//
+// MUST happen before ExitBootServices -- afterwards there is no file protocol,
+// no allocator, and no way back. The buffers are firmware-allocated
+// EfiLoaderData, so the memory map reports them as non-conventional and the
+// heap placed later cannot land on top of them.
+//
+// A missing file is not a failure. A machine whose ESP carries only the kernel
+// should still boot; it just has an empty /bin.
+static uint64 UEFI_MAX_PROG = 8388608          // 8 MiB (8 * 1024 * 1024 folds too -- see docs/KERNRIFT_GAPS.md G7)
+fn uefi_preload_bin() {
+    uefi_krc_buf = uefi_read_esp_file("\\EFI\\BOOT\\krc.arx", UEFI_MAX_PROG, uefi_szcell)
+    if uefi_krc_buf != 0 { uefi_krc_len = load64(uefi_szcell) }
+    uefi_kr_buf = uefi_read_esp_file("\\EFI\\BOOT\\kr.arx", UEFI_MAX_PROG, uefi_szcell)
+    if uefi_kr_buf != 0 { uefi_kr_len = load64(uefi_szcell) }
+    uefi_kimg_buf = uefi_read_esp_file("\\EFI\\BOOT\\kernel.img", UEFI_MAX_PROG, uefi_szcell)
+    if uefi_kimg_buf != 0 { uefi_kimg_len = load64(uefi_szcell) }
+    uefi_kefi_buf = uefi_read_esp_file("\\EFI\\BOOT\\kernel.efi", UEFI_MAX_PROG, uefi_szcell)
+    if uefi_kefi_buf != 0 { uefi_kefi_len = load64(uefi_szcell) }
+}
+
+// THE THIRD WAY THIS KERNEL CAN COME UP, and the one with no firmware in it.
+//
+// uefi_boot() above is what a kernel FIRMWARE started does. A kernel a kexec
+// started has the same job and cannot do any of it: boot services were exited
+// by the kernel handing over, so GetMemoryMap, the file protocol and
+// ExitBootServices are all gone. Calling them is not a degraded path, it is a
+// jump through a function pointer into memory that has been reclaimed.
+//
+// SO IT ADOPTS INSTEAD OF ASKING. Every field here was captured by a kernel
+// that still HAD a firmware, published into core/handoff.kr's boot record
+// immediately before the point of no return, and checksummed. The incoming
+// kernel takes them as its own and never touches a boot service.
+//
+// THE PAGE TABLES ARE REBUILT, NOT INHERITED. They could be inherited -- the
+// outgoing kernel's tables are still live at the moment of the jump, which is
+// how this code is executing at all -- and that would be wrong: they sit at
+// the TOP of the region being handed over, and uefi_build_page_tables shrinks
+// uefi_big_len to exclude them. Inheriting the tables without inheriting that
+// shrink would let the new heap allocate the page tables it is running on. So
+// the region is adopted and the tables are built fresh from it, which re-runs
+// the same exclusion.
+//
+// IT MUST RUN BEFORE uefi_boot, NOT AFTER. uefi_detect() on a zeroed system
+// table fails, so a kernel that asked first would already have decided it was
+// a multiboot boot -- and then sized RAM from CMOS and looked for a ramfb that
+// this machine does not have.
+fn uefi_adopt() -> uint64 {
+    if handoff_take_boot() == 0 { return 0 }
+    uefi_active   = 1
+    uefi_st       = handoff_boot_st()
+    uefi_fb       = handoff_boot_fb()
+    uefi_fb_w     = handoff_boot_fbw()
+    uefi_fb_h     = handoff_boot_fbh()
+    uefi_fb_pitch = handoff_boot_fbp()
+    uefi_big_at   = handoff_boot_bigat()
+    uefi_big_len  = handoff_boot_biglen()
+    uefi_usable   = handoff_boot_usable()
+    // THE /bin BUFFERS COME ACROSS AS POINTERS, and they stay valid for a
+    // reason worth stating: they are firmware-allocated EfiLoaderData, so the
+    // memory map reported them as non-conventional and the region adopted on
+    // the line above already excludes them. Carrying the pointers without the
+    // region, or the region without the pointers, would each be wrong.
+    uefi_krc_buf  = handoff_boot_krcb()
+    uefi_krc_len  = handoff_boot_krcl()
+    uefi_kr_buf   = handoff_boot_krb()
+    uefi_kr_len   = handoff_boot_krl()
+    uefi_kimg_buf = handoff_boot_kimgb()
+    uefi_kimg_len = handoff_boot_kimgl()
+    uefi_kefi_buf = handoff_boot_kefib()
+    uefi_kefi_len = handoff_boot_kefil()
+    if uefi_build_page_tables() == 0 {
+        // A region too small to hold its own page tables is not one this
+        // kernel can run in, and there is no firmware to go back to.
+        uefi_active = 0
+        return 0
+    }
+    return 1
+}
+
+// Everything the boot record needs, read out of the state firmware gave us.
+// Publishing is the OUTGOING kernel's job and lives here because these are the
+// statics that answer it; the point of no return is in kernel.kr.
+fn uefi_publish_handoff() {
+    handoff_publish_boot(uefi_st, uefi_fb, uefi_fb_w, uefi_fb_h, uefi_fb_pitch,
+                         uefi_big_at, uefi_big_len, uefi_usable)
+    handoff_publish_bin(uefi_krc_buf, uefi_krc_len, uefi_kr_buf, uefi_kr_len,
+                        uefi_kimg_buf, uefi_kimg_len, uefi_kefi_buf, uefi_kefi_len)
+    handoff_seal_boot()
+}
+
+// The boot diagnostics' firmware-side report (core/bootdiag.kr): everything
+// a photo of the screen needs to tell the likely real-hardware failures apart,
+// said while ConOut still exists. A no-op unless the stamp carries "+diag".
+//
+// ITS OWN GetMemoryMap, into the same buffer uefi_exit_boot_services is about
+// to refill. Printing allocates inside the firmware, which invalidates any map
+// key taken before it -- so this must not share a map with the EBS call, and
+// it does not: that one is fetched afresh after the last line below.
+fn uefi_diag_line(uint64 label, uint64 v) {
+    bdg_say(label)
+    bdg_hex(v)
+    bdg_say("\r\n")
+}
+fn uefi_diag_report() {
+    if bdg_active() == 0 { return }
+    uint64 rsp = 0
+    asm { "mov rax, rsp" } out(rax -> rsp)
+    uint64 here = fn_addr("uefi_diag_report")
+    bdg_say("\r\nApexRift boot diagnostics, build ")
+    bdg_say(ar_build_stamp() + 8)
+    bdg_say("\r\n")
+    uefi_diag_line("  code segment  ", idt_read_cs())
+    uefi_diag_line("  system table  ", uefi_st)
+    uefi_diag_line("  kernel code   ", here)
+    uefi_diag_line("  stack         ", rsp)
+    // What the firmware left switched on. SMAP (CR4 bit 21) or CET (CR4 bit
+    // 23) left set would fault this kernel's first write to a user page or
+    // its first unusual return; WP (CR0 bit 16) is harmless here.
+    uefi_diag_line("  CR0           ", read_cr0())
+    uefi_diag_line("  CR4           ", read_cr4())
+    uefi_diag_line("  EFER          ", rdmsr(0xC0000080))
+    if uefi_fb != 0 {
+        bdg_say("  GOP           ")
+        bdg_dec(uefi_fb_w)
+        bdg_say("x")
+        bdg_dec(uefi_fb_h)
+        bdg_say(" pitch ")
+        bdg_dec(uefi_fb_pitch)
+        bdg_say(" at ")
+        bdg_hex(uefi_fb)
+        bdg_say("\r\n")
+    } else {
+        bdg_say("  GOP           NONE -- no screen after the firmware exits\r\n")
+    }
+    bdg_say("  /bin from ESP krc ")
+    bdg_dec(uefi_krc_len)
+    bdg_say("  kr ")
+    bdg_dec(uefi_kr_len)
+    bdg_say("  kernel.img ")
+    bdg_dec(uefi_kimg_len)
+    bdg_say("\r\n")
+    uint64 bs = load64(uefi_st + ST_BOOTSERVICES)
+    store64(uefi_msize, 32768)
+    if uefi_call5(load64(bs + BS_GETMEMORYMAP), uefi_msize, uefi_mmap, uefi_mkey, uefi_mdsz, uefi_mdver) != 0 {
+        bdg_say("  memory map    GetMemoryMap FAILED\r\n")
+    } else {
+        uefi_scan_memory()
+        // The highest address ANY descriptor reaches, whatever its type: what
+        // a map sized from the largest free region alone could leave out.
+        uint64 msz = load64(uefi_msize)
+        uint64 dsz = load64(uefi_mdsz)
+        uint64 top_all = 0
+        uint64 n = 0
+        uint64 off = 0
+        while off + dsz <= msz {
+            uint64 d = uefi_mmap + off
+            uint64 end = load64(d + MD_PSTART) + load64(d + MD_PAGES) * 4096
+            if end > top_all { top_all = end }
+            n = n + 1
+            off = off + dsz
+        }
+        bdg_say("  memory map    ")
+        bdg_dec(n)
+        bdg_say(" entries, usable ")
+        bdg_dec(uefi_usable / 1048576)
+        bdg_say(" MiB, highest ")
+        bdg_hex(top_all)
+        bdg_say("\r\n")
+        // THE ENTRIES THAT DECIDE WHERE THE HEAP GOES: every free region of
+        // 16 MiB or more, and whatever holds this code and its stack. Type 7
+        // is conventional (free); 1/2 loader code/data; 3/4 boot services.
+        off = 0
+        while off + dsz <= msz {
+            uint64 e = uefi_mmap + off
+            uint64 ty = load32(e + MD_TYPE)
+            uint64 ps = load64(e + MD_PSTART)
+            uint64 np = load64(e + MD_PAGES)
+            uint64 pe = ps + np * 4096
+            uint64 show = 0
+            if ty == EFI_CONVENTIONAL { if np >= 4096 { show = 1 } }
+            if here >= ps { if here < pe { show = 2 } }
+            if rsp >= ps { if rsp < pe { show = 3 } }
+            if show != 0 {
+                bdg_say("    type ")
+                bdg_dec(ty)
+                bdg_say(" at ")
+                bdg_hex(ps)
+                bdg_say(" pages ")
+                bdg_hex(np)
+                if show == 2 { bdg_say("  <- kernel code") }
+                if show == 3 { bdg_say("  <- stack") }
+                bdg_say("\r\n")
+            }
+            off = off + dsz
+        }
+        uefi_diag_line("  largest free  ", uefi_big_at)
+        uefi_diag_line("    length      ", uefi_big_len)
+        uint64 gib = uefi_map_gib()
+        bdg_say("  identity map  ")
+        bdg_dec(gib)
+        bdg_say(" GiB")
+        uint64 lim = gib * 0x40000000
+        if here >= lim { bdg_say("  *** KERNEL CODE OUTSIDE IT ***") }
+        if rsp >= lim { bdg_say("  *** STACK OUTSIDE IT ***") }
+        if here < lim {
+            if rsp < lim { bdg_say(", code and stack inside it") }
+        }
+        bdg_say("\r\n")
+        if uefi_fb != 0 {
+            if uefi_fb_mappable() == 0 {
+                bdg_say("  framebuffer   *** UNREACHABLE -- will be dropped ***\r\n")
+            } else {
+                bdg_say("  framebuffer   mapped, ")
+                bdg_dec(uefi_fb_extra_pages(gib))
+                bdg_say(" extra table(s)\r\n")
+            }
+        }
+    }
+    bdg_legend()
+    bdg_say("leaving the firmware in 10 s -- photograph this screen\r\n")
+    bdg_stall()
+}
+
+fn uefi_boot(uint64 handle, uint64 st) -> uint64 {
+    if uefi_detect(handle, st) == 0 { return 0 }
+    bdg_init()
+    bdg_bs_up()
+    uefi_find_gop()                    // optional: serial-only boots are valid
+    bdg_set_fb(uefi_fb, uefi_fb_w, uefi_fb_h, uefi_fb_pitch)
+    uefi_preload_bin()                 // last chance: the file protocol dies below
+    uefi_diag_report()
+    bdg_bs_gone()                      // nothing may print between the map and EBS
+    if uefi_exit_boot_services() == 0 { return 0 }
+    bdg_mark(1)
+    if uefi_build_page_tables() == 0 { return 0 }
+    // The tables may have dropped the framebuffer; the strip must not write
+    // to one the new map does not reach.
+    bdg_set_fb(uefi_fb, uefi_fb_w, uefi_fb_h, uefi_fb_pitch)
+    bdg_install_fault_screen()         // +diag: a fault from here on is painted
+    bdg_mark(2)
+    return 1
+}

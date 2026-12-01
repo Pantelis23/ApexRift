@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// net/dhcp.kr — a DHCP client, so a link can be given an address instead of told one.
+//
+// WHY IT IS HERE AND NOT IN A BOARD FILE. The first DHCP exchange this tree ever
+// made was composed by hand inside begonia's `fw` command family, as an 802.11
+// frame with the IP and UDP headers written byte by byte, because at the time
+// there was no carrier under the stack to send it through. That proved the radio
+// carried traffic and it should not have survived that: DHCP is not a property
+// of a radio. It runs over UDP on every link, and the moment the radio became a
+// net/link.kr carrier there was exactly one correct place for it.
+//
+// SCOPE, stated plainly: DISCOVER, OFFER, REQUEST, ACK, and the three options
+// worth having -- the subnet mask, the router and the lease time. No renewal
+// timer, no rebinding, no DECLINE, no RELEASE, no client identifier beyond the
+// hardware address. A lease is taken and then held until something else asks for
+// one. What it does do is hold the state machine's rules exactly:
+//
+//   * the REQUEST carries the SAME xid as the DISCOVER it answers, and the
+//     server ignores one that does not
+//   * the REQUEST names the offered address in option 50 and the server in
+//     option 54, and carries ciaddr ZERO -- the address is not ours yet
+//   * the ACK is matched on xid, not on arrival
+//
+// THE BROADCAST FLAG IS NOT SET, and that is a decision with a scar behind it.
+// Setting it asks the server to reply by broadcast; on an 802.11 link a
+// broadcast from the access point is encrypted with the GROUP key, which is a
+// different key from the one a station's own traffic uses. The first working
+// exchange on this tree's radio was invisible for exactly that reason -- the
+// DISCOVER was acknowledged on its first attempt and the reply, almost
+// certainly sent every time, went out on the one path that could not yet be
+// decoded. A unicast reply travels under the pairwise key.
+//
+// Accepting that unicast reply is what net/ip.kr's ip_accept_foreign exists for:
+// it is addressed to the address being OFFERED, which is not ours until we
+// accept it. The window is opened here and closed here.
+
+static uint64 DHCP_CLIENT_PORT = 68
+static uint64 DHCP_SERVER_PORT = 67
+
+static uint64 DHCP_DISCOVER = 1
+static uint64 DHCP_OFFER    = 2
+static uint64 DHCP_REQUEST  = 3
+static uint64 DHCP_ACK      = 5
+static uint64 DHCP_NAK      = 6
+
+static uint64 E_DHCP_NO_OFFER  = 278
+static uint64 E_DHCP_NO_ACK    = 279
+static uint64 E_DHCP_NAK       = 280
+static uint64 E_DHCP_NO_MEMORY = 281
+
+// The fixed part of a BOOTP message: op..file. Options follow the four-byte
+// magic cookie after it.
+static uint64 DHCP_FIXED = 236
+
+static uint64 dhcp_offered  = 0
+static uint64 dhcp_server   = 0
+static uint64 dhcp_mask     = 0
+static uint64 dhcp_router   = 0
+static uint64 dhcp_lease    = 0
+static uint64 dhcp_dns      = 0
+static uint64 dhcp_xid      = 0
+
+fn dhcp_offered_ip() -> uint64 { return dhcp_offered }
+fn dhcp_server_ip() -> uint64  { return dhcp_server }
+fn dhcp_mask_v() -> uint64     { return dhcp_mask }
+fn dhcp_router_ip() -> uint64  { return dhcp_router }
+fn dhcp_lease_secs() -> uint64 { return dhcp_lease }
+fn dhcp_dns_ip() -> uint64     { return dhcp_dns }
+
+// Build the fixed header plus the magic cookie into `m`, and return the offset
+// at which options begin.
+fn dhcp_head(uint64 m, uint64 xid) -> uint64 {
+    memset(m, 0, DHCP_FIXED + 4)
+    store8(m + 0, 1)                 // BOOTREQUEST
+    store8(m + 1, 1)                 // ethernet
+    store8(m + 2, 6)                 // six-byte hardware address
+    net_put32(m + 4, xid)
+    // secs zero, and NO BROADCAST FLAG at +10. See the note at the top.
+    uint64 i = 0
+    while i < 6 { store8(m + 28 + i, link_mac_byte(i))  i = i + 1 }
+    store8(m + DHCP_FIXED + 0, 0x63)
+    store8(m + DHCP_FIXED + 1, 0x82)
+    store8(m + DHCP_FIXED + 2, 0x53)
+    store8(m + DHCP_FIXED + 3, 0x63)
+    return DHCP_FIXED + 4
+}
+
+// Walk the option block for one code. Returns the offset of its VALUE, or 0.
+// `len_out`, when non-zero, receives the length.
+//
+// A MALFORMED OPTION BLOCK MUST NOT RUN OFF THE END. Every step is bounded by
+// `n`, because this parses a buffer written by someone else's DHCP server and
+// the one thing that cannot be assumed about it is that it is well formed.
+fn dhcp_option(uint64 m, uint64 n, uint64 want, uint64 len_out) -> uint64 {
+    uint64 i = DHCP_FIXED + 4
+    uint64 found = 0
+    while i < n {
+        uint64 code = load8(m + i)
+        if code == 255 { return found }          // End
+        if code == 0 {
+            i = i + 1                            // Pad, no length byte
+        } else {
+            if (i + 1) >= n { return found }
+            uint64 l = load8(m + i + 1)
+            if (i + 2 + l) > n { return found }
+            if code == want {
+                if len_out != 0 { store64(len_out, l) }
+                return i + 2
+            }
+            i = i + 2 + l
+        }
+    }
+    return found
+}
+
+fn dhcp_opt_u32(uint64 m, uint64 n, uint64 want) -> uint64 {
+    uint64 lenbuf = alloc(8)
+    if lenbuf == 0 { return 0 }
+    uint64 optat = dhcp_option(m, n, want, lenbuf)
+    uint64 l = load64(lenbuf)
+    dealloc(lenbuf)
+    if optat == 0 { return 0 }
+    if l < 4 { return 0 }
+    return net_get32(m + optat)
+}
+
+fn dhcp_message_type(uint64 m, uint64 n) -> uint64 {
+    uint64 optat = dhcp_option(m, n, 53, 0)
+    if optat == 0 { return 0 }
+    return load8(m + optat)
+}
+
+// Wait for a reply of `want` carrying our xid. Returns its length, or 0.
+static uint64 dhcp_saw_nak = 0
+fn dhcp_saw_nak_v() -> uint64 { return dhcp_saw_nak }
+
+fn dhcp_wait(uint64 want, uint64 timeout_ticks) -> uint64 {
+    uint64 buf = alloc(2048)
+    if buf == 0 { return 0 }
+    uint64 t0 = sys_ticks()
+    uint64 got = 0
+    // A dead-clock backstop, for the reason net/arp.kr keeps one: if the timer
+    // interrupt is not running, sys_ticks never advances and a timeout that is
+    // only measured in ticks never fires. A hang is a worse failure than a
+    // wrong answer, and this loop must terminate on a machine with no clock.
+    uint64 spins = 0
+    while got == 0 {
+        spins = spins + 1
+        if spins > ARP_SPIN_CAP { break }
+        net_poll(buf, 2048)
+        if udp_have_datagram() != 0 {
+            uint64 m = udp_rx_base()
+            uint64 n = udp_reply_len()
+            udp_forget()
+            // Ours only: the transaction id has to match, and the message type
+            // has to be the one being waited for. A server answering someone
+            // else's DISCOVER on the same segment arrives here too.
+            if n > (DHCP_FIXED + 4) {
+                if net_get32(m + 4) == dhcp_xid {
+                    uint64 t = dhcp_message_type(m, n)
+                    if t == DHCP_NAK {
+                        // The server refused. Recorded rather than folded into
+                        // "nothing came back": a refusal and a silence send an
+                        // operator to different places -- one to the server's
+                        // lease table, the other to the link.
+                        dhcp_saw_nak = 1
+                        dealloc(buf)
+                        return 0
+                    }
+                    if t == want { got = n }
+                }
+            }
+        }
+        if got == 0 {
+            if (sys_ticks() - t0) >= timeout_ticks { got = 0  break }
+        }
+    }
+    dealloc(buf)
+    return got
+}
+
+// Take a lease. Returns 1 and sets the stack's address and gateway, or 0.
+//
+// THE ADDRESS IS ZEROED FIRST and that is required, not tidiness: RFC 2131 says
+// a client with no confirmed address sends from 0.0.0.0, and a server that sees
+// a source address it did not lease is entitled to ignore the message.
+// RETRANSMISSION, because one frame is not a protocol. This sent one DISCOVER
+// and one REQUEST and gave up if either went unanswered, and on a radio a
+// frame goes missing: the handset's first `net dhcp` after a clean join on an
+// Android hotspot came back E278 while the next two, on the same link a minute
+// later, leased at once. RFC 2131 4.1 has the client retransmit with a
+// randomised exponential backoff starting at four seconds. This doubles the
+// wait -- timeout, 2x, 4x -- without the randomisation, which exists to keep a
+// building full of clients that lost power together from retransmitting in
+// lockstep and is not a property one client can be tested for. The xid stays
+// the same across retransmissions, so a reply to an EARLIER copy that arrives
+// late is still ours and still accepted.
+//
+// A NAK ends it. A refusal is an answer, and RFC 2131 sends a refused client
+// back to DISCOVER rather than to the same REQUEST again. NOT COVERED BY THE
+// GATE: QEMU's server never refuses, and a reply injected by hand cannot land
+// inside dhcp_wait's own poll. Without the check a NAK still fails with 280,
+// because dhcp_saw_nak is not cleared between tries -- the retries it would add
+// cost time, not correctness.
+static uint64 DHCP_TRIES = 3
+
+// How many DHCP messages the last acquisition handed to UDP, and a test knob
+// that swallows chosen ones after reporting them sent: bit k of the mask drops
+// the k-th message of the next acquisition, counting from zero. A mask rather
+// than a count because the REQUEST's retransmission needs a lost REQUEST after
+// a delivered DISCOVER, which "drop the next N" cannot say. The knob is how the
+// gate makes a server that misses a message without a second network; the
+// counter is the witness that says a lease on the handset needed a
+// retransmission, rather than leaving that to be inferred from elapsed time.
+static uint64 dhcp_sends = 0
+static uint64 dhcp_drop_mask = 0
+fn dhcp_sends_v() -> uint64 { return dhcp_sends }
+fn dhcp_drop_mask_set(uint64 m) { dhcp_drop_mask = m }
+
+fn dhcp_send(uint64 m, uint64 len) -> uint64 {
+    uint64 k = dhcp_sends
+    dhcp_sends = dhcp_sends + 1
+    if k < 64 {
+        if ((dhcp_drop_mask >> k) & 1) != 0 { return 1 }
+    }
+    return udp_send(IP_BROADCAST, DHCP_SERVER_PORT, m, len)
+}
+
+// Send, wait, and send again with the wait doubled. Returns the reply length,
+// or 0 once every try is spent, a send is refused, or the server said NAK.
+fn dhcp_exchange(uint64 m, uint64 len, uint64 want, uint64 timeout_ticks) -> uint64 {
+    uint64 wait = timeout_ticks
+    uint64 tries = 0
+    while tries < DHCP_TRIES {
+        if dhcp_send(m, len) == 0 { return 0 }
+        uint64 n = dhcp_wait(want, wait)
+        if n != 0 { return n }
+        if dhcp_saw_nak != 0 { return 0 }
+        wait = wait * 2
+        tries = tries + 1
+    }
+    return 0
+}
+
+fn dhcp_acquire(uint64 timeout_ticks) -> uint64 {
+    dhcp_offered = 0
+    dhcp_server = 0
+    dhcp_mask = 0
+    dhcp_router = 0
+    dhcp_lease = 0
+    dhcp_dns = 0
+    dhcp_saw_nak = 0
+    dhcp_sends = 0
+    dhcp_xid = rng_u64() & 0xFFFFFFFF
+    if dhcp_xid == 0 { dhcp_xid = 0x41504558 }
+
+    uint64 m = alloc(548)
+    if m == 0 { dhcp_drop_mask = 0  return ar_set_err(E_DHCP_NO_MEMORY) }
+
+    net_set_ip(0)
+    udp_bind(DHCP_CLIENT_PORT)
+    ip_accept_foreign_set(1)
+
+    // --- DISCOVER ---
+    uint64 o = dhcp_head(m, dhcp_xid)
+    store8(m + o, 53)  store8(m + o + 1, 1)  store8(m + o + 2, DHCP_DISCOVER)
+    o = o + 3
+    store8(m + o, 55)  store8(m + o + 1, 4)                 // parameter request
+    store8(m + o + 2, 1)                                    //   subnet mask
+    store8(m + o + 3, 3)                                    //   router
+    store8(m + o + 4, 6)                                    //   name servers
+    store8(m + o + 5, 51)                                   //   lease time
+    o = o + 6
+    store8(m + o, 255)
+    o = o + 1
+
+    uint64 ok = 0
+    uint64 n = dhcp_exchange(m, o, DHCP_OFFER, timeout_ticks)
+    if n != 0 {
+        uint64 r = udp_rx_base()
+        // The OFFER's yiaddr is the address, at +16. siaddr is not the
+        // server identifier -- option 54 is, and they differ on relayed
+        // networks. Falling back to siaddr is worse than failing loudly,
+        // so option 54 is required.
+        dhcp_offered = net_get32(r + 16)
+        dhcp_server = dhcp_opt_u32(r, n, 54)
+        dhcp_mask = dhcp_opt_u32(r, n, 1)
+        dhcp_router = dhcp_opt_u32(r, n, 3)
+        dhcp_lease = dhcp_opt_u32(r, n, 51)
+        // Option 6 is a LIST of servers, and dhcp_opt_u32 takes the first
+        // four bytes, which is the first one. A resolver list is a fallback
+        // policy this tree does not have yet; taking the primary is honest,
+        // and net/dns.kr's own upstream list is where alternatives belong.
+        dhcp_dns = dhcp_opt_u32(r, n, 6)
+        if dhcp_offered != 0 {
+            if dhcp_server != 0 {
+                // --- REQUEST, same xid, ciaddr still zero ---
+                o = dhcp_head(m, dhcp_xid)
+                store8(m + o, 53)  store8(m + o + 1, 1)
+                store8(m + o + 2, DHCP_REQUEST)
+                o = o + 3
+                store8(m + o, 50)  store8(m + o + 1, 4)
+                net_put32(m + o + 2, dhcp_offered)       // requested address
+                o = o + 6
+                store8(m + o, 54)  store8(m + o + 1, 4)
+                net_put32(m + o + 2, dhcp_server)        // server identifier
+                o = o + 6
+                store8(m + o, 55)  store8(m + o + 1, 4)
+                store8(m + o + 2, 1)
+                store8(m + o + 3, 3)
+                store8(m + o + 4, 6)
+                store8(m + o + 5, 51)
+                o = o + 6
+                store8(m + o, 255)
+                o = o + 1
+                uint64 an = dhcp_exchange(m, o, DHCP_ACK, timeout_ticks)
+                if an != 0 {
+                    uint64 a = udp_rx_base()
+                    // The ACK is authoritative over the OFFER: a server
+                    // may hand back different values, and the lease is
+                    // for what it acknowledged, not what it floated.
+                    dhcp_offered = net_get32(a + 16)
+                    uint64 am = dhcp_opt_u32(a, an, 1)
+                    uint64 ar = dhcp_opt_u32(a, an, 3)
+                    uint64 al = dhcp_opt_u32(a, an, 51)
+                    uint64 ad = dhcp_opt_u32(a, an, 6)
+                    if am != 0 { dhcp_mask = am }
+                    if ar != 0 { dhcp_router = ar }
+                    if al != 0 { dhcp_lease = al }
+                    if ad != 0 { dhcp_dns = ad }
+                    ok = 1
+                }
+            }
+        }
+    }
+
+    // The window closes whatever happened. A failed acquisition that left the
+    // stack accepting datagrams addressed to other machines would be a worse
+    // outcome than no address at all.
+    ip_accept_foreign_set(0)
+    udp_unbind()
+    dealloc(m)
+
+    // One acquisition's worth. A knob left set would silently drop the next
+    // real exchange on a machine that ran the gate's cases first.
+    dhcp_drop_mask = 0
+
+    if ok == 0 {
+        // Back to no address rather than to the one that was being offered:
+        // claiming an address the server did not acknowledge is how two
+        // machines end up with one.
+        net_set_ip(0)
+        if dhcp_saw_nak != 0 { return ar_set_err(E_DHCP_NAK) }
+        if dhcp_offered != 0 { return ar_set_err(E_DHCP_NO_ACK) }
+        return ar_set_err(E_DHCP_NO_OFFER)
+    }
+
+    net_set_ip(dhcp_offered)
+    if dhcp_router != 0 { net_set_gw(dhcp_router) }
+    if dhcp_dns != 0 { dns_set_server(dhcp_dns) }
+    return 1
+}

@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// bootdiag.kr — how far did a UEFI boot get, on a machine with no serial port.
+//
+// A laptop has no COM1, and everything this kernel prints before gopcon_init
+// goes to serial only. So a boot that stops anywhere before the console comes
+// up looks the same on real hardware whatever stopped it: the firmware's logo
+// or a black screen. This file makes that interval visible.
+//
+// TWO HALVES, because the firmware's own text output dies at ExitBootServices:
+//
+//   BEFORE it: lines through ConOut->OutputString, which every UEFI firmware
+//   draws on its own screen. They carry the facts the boot depends on (code
+//   segment, memory map, where the image and stack sit against the identity
+//   map about to be built) and a legend for the strip below, then pause so a
+//   photo can catch them even if what follows resets the machine.
+//
+//   AFTER it: a strip of blocks along the bottom of the GOP framebuffer, one
+//   per checkpoint, written straight to the pixels -- no allocator, no font,
+//   nothing that could itself be what hangs. A lit block is a checkpoint the
+//   boot passed; the first dim one after the lit run is the step it stopped
+//   in. Groups of five, so a photo can be counted.
+//
+// OFF UNLESS THE BUILD STAMP SAYS "+diag". tools/make-usb.sh stamps that by
+// default; run.sh and the gate never do, so no QEMU session, screenshot or
+// serial capture sees any of this, and the 10 s pause costs nothing in the
+// dev loop. Triggered by the stamp rather than a file on the ESP because
+// reading a file is itself one of the things that might fail.
+
+static uint64 bdg_on       = 0
+static uint64 bdg_bs_live  = 0       // ConOut usable: set at detect, cleared before EBS
+static uint64 bdg_fb       = 0
+static uint64 bdg_w        = 0
+static uint64 bdg_h        = 0
+static uint64 bdg_ppsl     = 0       // pixels per scan line
+static uint64 BDG_SLOTS    = 23
+static uint64 BDG_SIZE     = 20
+static uint64 BDG_GAP      = 8
+static uint64 BDG_GROUPGAP = 16
+static uint64 BDG_LIT      = 0x0000E000   // green: same in RGB and BGR order
+static uint64 BDG_DIM      = 0x00383838
+static uint64 BDG_STALL_US = 10000000
+static uint64 BS_STALL     = 248
+static u8[24] bdg_num
+
+// "+diag" anywhere in the stamp's 32-byte payload.
+fn bdg_init() {
+    uint64 s = ar_build_stamp() + 8
+    uint64 i = 0
+    bdg_on = 0
+    while i + 5 <= 32 {
+        if load8(s + i) == 0 { return }
+        if load8(s + i) == 43 {
+            if load8(s + i + 1) == 100 {
+                if load8(s + i + 2) == 105 {
+                    if load8(s + i + 3) == 97 {
+                        if load8(s + i + 4) == 103 {
+                            bdg_on = 1
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn bdg_active() -> uint64 { return bdg_on }
+fn bdg_bs_up()   { bdg_bs_live = 1 }
+fn bdg_bs_gone() { bdg_bs_live = 0 }
+
+fn bdg_say(uint64 s) {
+    if bdg_on == 0 { return }
+    if bdg_bs_live == 0 { return }
+    uint64 st = uefi_system_table()
+    if st == 0 { return }
+    uint64 conout = load64(st + ST_CONOUT)
+    if conout == 0 { return }
+    uefi_call2(load64(conout + 8), conout, uefi_widen(s))
+}
+
+fn bdg_hex(uint64 v) {
+    store8(bdg_num, 48)
+    store8(bdg_num + 1, 120)
+    uint64 i = 0
+    while i < 16 {
+        uint64 d = (v >> ((15 - i) * 4)) & 15
+        if d < 10 { store8(bdg_num + 2 + i, 48 + d) } else { store8(bdg_num + 2 + i, 87 + d) }
+        i = i + 1
+    }
+    store8(bdg_num + 18, 0)
+    bdg_say(bdg_num)
+}
+
+fn bdg_dec(uint64 v) {
+    uint64 n = 0
+    uint64 t = v
+    while 1 == 1 {
+        n = n + 1
+        t = t / 10
+        if t == 0 { break }
+    }
+    store8(bdg_num + n, 0)
+    t = v
+    while n > 0 {
+        n = n - 1
+        store8(bdg_num + n, 48 + t % 10)
+        t = t / 10
+    }
+    bdg_say(bdg_num)
+}
+
+fn bdg_stall() {
+    if bdg_on == 0 { return }
+    if bdg_bs_live == 0 { return }
+    uint64 bs = load64(uefi_system_table() + ST_BOOTSERVICES)
+    uefi_call2(load64(bs + BS_STALL), BDG_STALL_US, 0)
+}
+
+fn bdg_set_fb(uint64 fb, uint64 w, uint64 h, uint64 ppsl) {
+    bdg_fb = fb
+    bdg_w = w
+    bdg_h = h
+    bdg_ppsl = ppsl
+}
+
+fn bdg_square(uint64 x, uint64 y, uint64 color) {
+    uint64 r = 0
+    while r < BDG_SIZE {
+        uint64 row = bdg_fb + ((y + r) * bdg_ppsl + x) * 4
+        uint64 c = 0
+        while c < BDG_SIZE {
+            store32(row + c * 4, color)
+            c = c + 1
+        }
+        r = r + 1
+    }
+}
+
+// Checkpoint n (1-based) passed. Redraws the WHOLE strip each time, because
+// gopcon_init clears the screen at checkpoint 15 and the strip has to survive
+// that; 23 squares of 400 pixels is nothing next to a console repaint.
+fn bdg_mark(uint64 n) {
+    if bdg_on == 0 { return }
+    if bdg_fb == 0 { return }
+    if bdg_h < 64 { return }
+    uint64 y = bdg_h - 48
+    uint64 x = 16
+    uint64 i = 1
+    while i <= BDG_SLOTS {
+        if x + BDG_SIZE > bdg_w { return }
+        uint64 color = BDG_DIM
+        if i <= n { color = BDG_LIT }
+        bdg_square(x, y, color)
+        x = x + BDG_SIZE + BDG_GAP
+        if i % 5 == 0 { x = x + BDG_GROUPGAP }
+        i = i + 1
+    }
+}
+
+// A SECOND, SMALLER ROW above the strip, for the parts of one checkpoint.
+// The main strip says which step a boot stopped in; this says where inside
+// it, without renumbering the legend every time a step needs a closer look.
+// Yellow, so it cannot be mistaken for the main strip in a photo.
+static uint64 BDG_SUB_SLOTS = 10
+static uint64 BDG_SUB_LIT   = 0x00E0C000
+fn bdg_sub(uint64 n) {
+    if bdg_on == 0 { return }
+    if bdg_fb == 0 { return }
+    if bdg_h < 96 { return }
+    uint64 y = bdg_h - 80
+    uint64 x = 16
+    uint64 i = 1
+    while i <= BDG_SUB_SLOTS {
+        if x + BDG_SIZE > bdg_w { return }
+        uint64 color = BDG_DIM
+        if i <= n { color = BDG_SUB_LIT }
+        bdg_square(x, y, color)
+        x = x + BDG_SIZE + BDG_GAP
+        i = i + 1
+    }
+}
+
+// The legend, printed before ExitBootServices so the same photo carries it.
+// Numbers match the bdg_mark() calls in core/uefi.kr and kernel.kr main().
+fn bdg_legend() {
+    bdg_say("progress blocks, bottom left, groups of 5. Lit = passed:\r\n")
+    bdg_say("  1 left firmware   2 page tables   3 kernel entry   4 serial   5 nx\r\n")
+    bdg_say("  6 memory/heap     7 banner        8 filesystem     9 health  10 pci scan\r\n")
+    bdg_say(" 11 watchdog       12 smbios       13 nic           14 kstage  15 screen console\r\n")
+    bdg_say(" 16 /bin           17 machine      18 gdt+idt       19 syscalls 20 idt load\r\n")
+    bdg_say(" 21 timer          22 input        23 desktop starting\r\n")
+    bdg_say("yellow row above it: parts of step 6 -- 1 crash-record carve  2 arena made\r\n")
+    bdg_say("  user-accessible  3 arena set up  4 kernel heap set up  5 crash record read\r\n")
+    bdg_say("a CPU fault paints 5 red hex lines top-left: vector, error, RIP, CR2, RSP\r\n")
+}
+
+// --- the fault screen --------------------------------------------------------
+//
+// A CPU exception before idt_init would otherwise run through the FIRMWARE's
+// IDT -- still loaded, its handlers in boot-services memory nobody owns any
+// more -- and the machine just stops. In a +diag build uefi_boot installs this
+// kernel's stub table straight after the page tables, pointed at bdg_isr, so a
+// fault paints its numbers on the screen instead. main() rebuilds the table
+// and points it at apex_fault_common at checkpoint 18, as it always did.
+//
+// NO FONT, because the font needs the heap and this has to work before there
+// is one: a 3x5 hex font, 15 bits a glyph, drawn at 8x scale. Five red lines,
+// top-left, in this order (bdg_legend says the same on the firmware screen):
+//   vector   error code   RIP   CR2 (the faulting address)   RSP
+static uint64 BDG_FAULT_FG = 0x00FF4040
+static uint64 BDG_FAULT_BG = 0x00000000
+static uint64 BDG_PX       = 8
+
+fn bdg_glyph(uint64 d) -> uint64 {
+    if d == 0  { return 0x7b6f }
+    if d == 1  { return 0x2c97 }
+    if d == 2  { return 0x73e7 }
+    if d == 3  { return 0x73cf }
+    if d == 4  { return 0x5bc9 }
+    if d == 5  { return 0x79cf }
+    if d == 6  { return 0x79ef }
+    if d == 7  { return 0x7249 }
+    if d == 8  { return 0x7bef }
+    if d == 9  { return 0x7bcf }
+    if d == 10 { return 0x7bed }
+    if d == 11 { return 0x6bae }
+    if d == 12 { return 0x7927 }
+    if d == 13 { return 0x6b6e }
+    if d == 14 { return 0x79e7 }
+    return 0x79e4
+}
+
+fn bdg_block(uint64 x, uint64 y, uint64 w, uint64 h, uint64 color) {
+    uint64 r = 0
+    while r < h {
+        uint64 row = bdg_fb + ((y + r) * bdg_ppsl + x) * 4
+        uint64 c = 0
+        while c < w {
+            store32(row + c * 4, color)
+            c = c + 1
+        }
+        r = r + 1
+    }
+}
+
+// `ndig` hex digits of v, most significant first, at (x, y).
+fn bdg_draw_hex(uint64 x, uint64 y, uint64 v, uint64 ndig) {
+    uint64 i = 0
+    while i < ndig {
+        uint64 d = (v >> ((ndig - 1 - i) * 4)) & 15
+        uint64 g = bdg_glyph(d)
+        uint64 gx = x + i * 4 * BDG_PX
+        uint64 r = 0
+        while r < 5 {
+            uint64 c = 0
+            while c < 3 {
+                uint64 bit = (g >> ((4 - r) * 3 + (2 - c))) & 1
+                uint64 col = BDG_FAULT_BG
+                if bit != 0 { col = BDG_FAULT_FG }
+                bdg_block(gx + c * BDG_PX, y + r * BDG_PX, BDG_PX, BDG_PX, col)
+                c = c + 1
+            }
+            r = r + 1
+        }
+        i = i + 1
+    }
+}
+
+@noreturn
+fn bdg_fault(uint64 vec, uint64 err, uint64 rip, uint64 cr2, uint64 rsp) {
+    if bdg_fb != 0 {
+        if bdg_w >= 16 * 4 * BDG_PX + 32 {
+            uint64 lh = 7 * BDG_PX
+            bdg_block(8, 8, 17 * 4 * BDG_PX, 5 * lh + 16, BDG_FAULT_BG)
+            bdg_draw_hex(16, 16 + 0 * lh, vec, 2)
+            bdg_draw_hex(16, 16 + 1 * lh, err, 8)
+            bdg_draw_hex(16, 16 + 2 * lh, rip, 16)
+            bdg_draw_hex(16, 16 + 3 * lh, cr2, 16)
+            bdg_draw_hex(16, 16 + 4 * lh, rsp, 16)
+        }
+    }
+    while 1 == 1 { asm { "cli" } asm { "hlt" } }
+}
+
+// isr_common's frame contract (std/idt.kr): [rsp+0x100] vector, +0x108 error
+// code, +0x110 RIP, +0x128 the interrupted RSP.
+@naked
+fn bdg_isr() {
+    uint64 vec = 0
+    uint64 err = 0
+    uint64 rip = 0
+    uint64 orsp = 0
+    uint64 cr2 = 0
+    asm { "mov rax, [rsp+0x100]" } out(rax -> vec)
+    asm { "mov rax, [rsp+0x108]" } out(rax -> err)
+    asm { "mov rax, [rsp+0x110]" } out(rax -> rip)
+    asm { "mov rax, [rsp+0x128]" } out(rax -> orsp)
+    // Read CR2 inline: calling read_cr2() here would hold vec/err/rip/orsp in
+    // caller-saved registers across a call, which a @naked body (no frame)
+    // cannot do safely.
+    asm { "mov rax, cr2" } out(rax -> cr2)
+    bdg_fault(vec, err, rip, cr2, orsp)
+}
+
+fn bdg_install_fault_screen() {
+    if bdg_on == 0 { return }
+    idt_init()
+    idt_install_default_handlers()
+    idt_set_common_handler(fn_addr("bdg_isr"))
+    idt_load()
+}

@@ -1,0 +1,734 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/arshcfg.kr -- where `arsh` keeps its identity and the machines it knows.
+//
+// THE PROBLEM THIS SOLVES IS TYPING, AND TYPING IS A SAFETY PROBLEM HERE. The
+// working invocation until now was
+//
+//     arshcli --key=client.key exec 192.168.1.42 2222 <64 hex digits> 'ub'
+//
+// which nobody types twice: they paste it from a note, and a pasted note is how
+// the wrong host key ends up in the wrong command. The host public key is the
+// whole of the client's protection against talking to something else wearing
+// the handset's address -- `arsh_tcp_connect` refuses before it sends a byte if
+// it does not match -- so a workflow that makes that argument tedious is a
+// workflow that encourages dropping it. Saving it once, under a name, is the
+// fix.
+//
+// NO TRUST ON FIRST USE, DELIBERATELY. ssh offers to remember whatever answers
+// the first time, which trades a real guarantee for convenience on the one
+// connection where an impostor is cheapest. `arsh save` takes the key as an
+// argument because the operator has it in front of them -- `arsh-srv` on the
+// handset prints it -- and there is no moment in this workflow where nobody
+// knows it yet.
+//
+// THE PARSER AND THE RENDERER TOUCH NO FILES, which is what makes them testable
+// without one. Everything below the "FILES" banner does I/O; everything above
+// it is a buffer in and a buffer out, and tools/arshcfg_check.kr exercises that
+// half directly.
+//
+// ON DISK, under $XDG_CONFIG_HOME/arsh or ~/.config/arsh on Linux, and under
+// %USERPROFILE%\.arsh on Windows (XDG_CONFIG_HOME is IGNORED there):
+//
+//     id        this client's 64-hex signing key, mode 0600 on Linux, one line
+//     config    profiles, one per line, plus which is the default
+//
+// The config is plain text on purpose. It holds one secret -- none, in fact:
+// the host public keys in it are public, and the only secret is in `id`. A
+// format a person can read and repair with an editor is worth more here than
+// anything compact.
+
+import "../ci/.krc/kernrift/std/cstr.kr"
+import "../ci/.krc/kernrift/std/sys.kr"
+import "../ci/.krc/kernrift/std/args.kr"
+import "../core/errno.kr"
+
+static uint64 E_ARSH_CFG_PARSE   = 380
+static uint64 E_ARSH_CFG_FULL    = 381
+static uint64 E_ARSH_KEY_PERMS   = 382
+static uint64 E_ARSH_NO_PROFILE  = 383
+static uint64 E_ARSH_NO_IDENTITY = 384
+static uint64 E_ARSH_CFG_SHORT   = 395
+
+// SIXTEEN PROFILES, AND THE LIMIT IS REPORTED RATHER THAN WRAPPED. This is a
+// list of machines a person maintains by hand; the seventeenth is far more
+// likely to be a runaway script appending than a real one, and silently
+// dropping it would lose a profile the caller was told it had saved.
+static uint64 ACFG_MAX      = 16
+static uint64 ACFG_NAME_CAP = 32
+static uint64 ACFG_IP_CAP   = 16
+static uint64 ACFG_PK_CAP   = 72
+static uint64 ACFG_NONE     = 0xFFFF
+
+static u8[512]  acfg_names
+static u8[256]  acfg_ips
+static uint64[16] acfg_ports
+static u8[1152] acfg_pks
+static u8[32]   acfg_defname
+static uint64 acfg_n   = 0
+static uint64 acfg_def = 0xFFFF
+static uint64 acfg_auto_default = 1
+
+fn acfg_name(uint64 i) -> uint64 { return acfg_names + i * ACFG_NAME_CAP }
+fn acfg_ip(uint64 i)   -> uint64 { return acfg_ips   + i * ACFG_IP_CAP }
+fn acfg_pk(uint64 i)   -> uint64 { return acfg_pks   + i * ACFG_PK_CAP }
+fn acfg_port(uint64 i) -> uint64 { return acfg_ports[i] }
+fn acfg_count()        -> uint64 { return acfg_n }
+fn acfg_default()      -> uint64 { return acfg_def }
+
+fn acfg_reset() {
+    acfg_n = 0
+    acfg_def = ACFG_NONE
+    store8(acfg_defname, 0)
+}
+
+fn acfg_find(uint64 name) -> uint64 {
+    uint64 i = 0
+    while i < acfg_n {
+        if cstr_eq(acfg_name(i), name) != 0 { return i }
+        i = i + 1
+    }
+    return ACFG_NONE
+}
+
+// A NAME IS RESTRICTED BECAUSE IT IS ALSO A LINE IN A FILE. A name containing a
+// space would render as two tokens and read back as a different profile with a
+// truncated address; one containing a newline would render as two lines. Rather
+// than quote on the way out and unquote on the way in, the set of names is
+// narrowed to those that survive the round trip untouched.
+fn acfg_name_ok(uint64 name) -> uint64 {
+    uint64 n = cstr_len(name)
+    if n == 0 { return 0 }
+    if n >= ACFG_NAME_CAP { return 0 }
+    uint64 i = 0
+    while i < n {
+        uint64 c = load8(name + i)
+        uint64 ok = 0
+        if c >= 97 { if c <= 122 { ok = 1 } }
+        if c >= 65 { if c <=  90 { ok = 1 } }
+        if c >= 48 { if c <=  57 { ok = 1 } }
+        if c == 45 { ok = 1 }
+        if c == 95 { ok = 1 }
+        if c == 46 { ok = 1 }
+        if ok == 0 { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn acfg_hex_digit(uint64 c) -> uint64 {
+    if c >= 48 { if c <= 57 { return 1 } }
+    if c >= 97 { if c <= 102 { return 1 } }
+    if c >= 65 { if c <= 70 { return 1 } }
+    return 0
+}
+
+// EXACTLY 64 HEX DIGITS. An Ed25519 key is 32 bytes and nothing else is one; a
+// short one is a truncated paste, which is the single likeliest way for this
+// argument to be wrong, and it must not become a profile that then fails at
+// connect time looking like a handshake fault.
+//
+// Named for the shape and not for `pk`, because the identity file below holds a
+// SECRET key of exactly the same shape and checks it with this.
+fn acfg_hex32_ok(uint64 pk) -> uint64 {
+    if cstr_len(pk) != 64 { return 0 }
+    uint64 i = 0
+    while i < 64 {
+        if acfg_hex_digit(load8(pk + i)) == 0 { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// A dotted quad, checked here rather than left to the connect path, for the
+// same reason as the key: a profile that cannot possibly work should be
+// refused by the command that writes it, while the operator is still looking.
+fn acfg_ip_ok(uint64 s) -> uint64 {
+    if cstr_len(s) >= ACFG_IP_CAP { return 0 }
+    uint64 parts = 0
+    uint64 i = 0
+    uint64 digits = 0
+    uint64 val = 0
+    while 1 != 0 {
+        uint64 c = load8(s + i)
+        if c == 0 {
+            if digits == 0 { return 0 }
+            if val > 255 { return 0 }
+            parts = parts + 1
+            if parts != 4 { return 0 }
+            return 1
+        }
+        if c == 46 {
+            if digits == 0 { return 0 }
+            if val > 255 { return 0 }
+            parts = parts + 1
+            digits = 0
+            val = 0
+        } else {
+            if c < 48 { return 0 }
+            if c > 57 { return 0 }
+            digits = digits + 1
+            if digits > 3 { return 0 }
+            val = val * 10 + (c - 48)
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// Add or replace. REPLACE RATHER THAN APPEND, because `arsh save phone ...`
+// after the handset's address changes is the common case, and two profiles
+// called `phone` is a config whose meaning depends on parse order.
+fn acfg_set(uint64 name, uint64 ip, uint64 port, uint64 pk) -> uint64 {
+    if acfg_name_ok(name) == 0 { return ar_set_err(E_ARSH_CFG_PARSE) }
+    if acfg_ip_ok(ip) == 0     { return ar_set_err(E_ARSH_CFG_PARSE) }
+    if acfg_hex32_ok(pk) == 0  { return ar_set_err(E_ARSH_CFG_PARSE) }
+    if port == 0               { return ar_set_err(E_ARSH_CFG_PARSE) }
+    if port > 65535            { return ar_set_err(E_ARSH_CFG_PARSE) }
+    uint64 i = acfg_find(name)
+    if i == ACFG_NONE {
+        if acfg_n >= ACFG_MAX { return ar_set_err(E_ARSH_CFG_FULL) }
+        i = acfg_n
+        acfg_n = acfg_n + 1
+        cstr_copy(acfg_name(i), name, ACFG_NAME_CAP)
+    }
+    cstr_copy(acfg_ip(i), ip, ACFG_IP_CAP)
+    cstr_copy(acfg_pk(i), pk, ACFG_PK_CAP)
+    acfg_ports[i] = port
+    // THE FIRST PROFILE BECOMES THE DEFAULT, BUT ONLY WHEN ONE IS BEING ADDED --
+    // never while reading the file back. Without this a fresh install that
+    // saves one machine would need a second command before `arsh` worked, and
+    // the only sensible default for a list of one is its only member.
+    //
+    // AND IT MUST NOT FIRE DURING A PARSE, which is subtler and was a real bug.
+    // acfg_remove deliberately leaves NO default when the default is the one
+    // removed, rather than promoting a neighbour -- but if reading the config
+    // back promoted the first entry anyway, that decision lasted exactly until
+    // the next command. With two machines saved, forgetting the default would
+    // silently point bare `arsh` at the other one, after printing that there
+    // was now no default. A config with no `default` line has no default.
+    if acfg_auto_default != 0 {
+        if acfg_def == ACFG_NONE {
+            acfg_def = i
+            cstr_copy(acfg_defname, name, ACFG_NAME_CAP)
+        }
+    }
+    return 1
+}
+
+fn acfg_set_default(uint64 name) -> uint64 {
+    uint64 i = acfg_find(name)
+    if i == ACFG_NONE { return ar_set_err(E_ARSH_NO_PROFILE) }
+    acfg_def = i
+    cstr_copy(acfg_defname, name, ACFG_NAME_CAP)
+    return 1
+}
+
+// Removing the default leaves NO default rather than promoting a neighbour:
+// which machine `arsh` alone talks to is a decision, and inheriting it from
+// whichever profile happened to sit next in the file is not one anybody made.
+fn acfg_remove(uint64 name) -> uint64 {
+    uint64 i = acfg_find(name)
+    if i == ACFG_NONE { return ar_set_err(E_ARSH_NO_PROFILE) }
+    uint64 was_default = 0
+    if i == acfg_def { was_default = 1 }
+    uint64 j = i
+    while j + 1 < acfg_n {
+        cstr_copy(acfg_name(j), acfg_name(j + 1), ACFG_NAME_CAP)
+        cstr_copy(acfg_ip(j),   acfg_ip(j + 1),   ACFG_IP_CAP)
+        cstr_copy(acfg_pk(j),   acfg_pk(j + 1),   ACFG_PK_CAP)
+        acfg_ports[j] = acfg_ports[j + 1]
+        j = j + 1
+    }
+    acfg_n = acfg_n - 1
+    if was_default != 0 {
+        acfg_def = ACFG_NONE
+        store8(acfg_defname, 0)
+    } else {
+        // The surviving default may have SHIFTED DOWN a slot. Re-finding it by
+        // name is the only correct way to fix the index, which is why the name
+        // is kept beside it.
+        acfg_def = acfg_find(acfg_defname)
+    }
+    return 1
+}
+
+// --- the text format --------------------------------------------------------
+//
+// One directive per line, blank lines and `#` comments ignored:
+//
+//     default phone
+//     profile phone 192.168.1.42 2222 <64 hex>
+//
+// AN UNKNOWN DIRECTIVE IS AN ERROR, NOT A SKIP. A config written for a newer
+// arsh, or one with `profil` typed, should say so rather than come up with
+// fewer machines than the file describes and let the operator wonder why.
+
+// A parse that fails must leave the auto-default flag as it found it: the
+// alternative is a refused config silently changing how the NEXT save behaves.
+fn acfg_parse_fail() -> uint64 {
+    acfg_auto_default = 1
+    return ar_set_err(E_ARSH_CFG_PARSE)
+}
+
+// CR IS WHITESPACE TOO, so a config repaired in Notepad (CRLF) parses: the CR
+// would otherwise ride on the last token of every line and turn a 64-digit
+// key into 65 characters. The store itself always writes LF.
+fn acfg_is_space(uint64 c) -> uint64 {
+    if c == 32 { return 1 }
+    if c == 9  { return 1 }
+    if c == 13 { return 1 }
+    return 0
+}
+
+// Copies the next whitespace-delimited token into `out` and returns the
+// position after it. ACFG_TOK_END when the line holds no more tokens, and
+// ACFG_TOK_BAD when one does not fit.
+//
+// THOSE TWO ARE NOT THE SAME ANSWER, and collapsing them hides a line. An
+// over-long first token returning "no more tokens" would make a line that is
+// plainly not blank look blank, and the parser would skip a profile the file
+// clearly declares instead of complaining about it.
+static uint64 ACFG_TOK_END = 0
+static uint64 ACFG_TOK_BAD = 0xFFFFFFFFFFFFFFFF
+
+fn acfg_token(uint64 p, uint64 endp, uint64 out, uint64 cap) -> uint64 {
+    uint64 i = p
+    while i < endp { if acfg_is_space(load8(i)) == 0 { break }  i = i + 1 }
+    if i >= endp { store8(out, 0)  return ACFG_TOK_END }
+    uint64 n = 0
+    while i < endp {
+        if acfg_is_space(load8(i)) != 0 { break }
+        if n + 1 >= cap { store8(out, 0)  return ACFG_TOK_BAD }
+        store8(out + n, load8(i))
+        n = n + 1
+        i = i + 1
+    }
+    store8(out + n, 0)
+    return i
+}
+
+static u8[80] acfg_t0
+static u8[80] acfg_t1
+static u8[80] acfg_t2
+static u8[80] acfg_t3
+static u8[80] acfg_t4
+
+fn acfg_parse(uint64 buf, uint64 len) -> uint64 {
+    acfg_reset()
+    acfg_auto_default = 0
+    // A default named before the profile it names is legal, so the name is
+    // remembered as text and resolved to an index only once the whole file has
+    // been read. Order in a config file is not something a person should have
+    // to get right.
+    u8[32] wantdef
+    uint64 wd = wantdef
+    store8(wd, 0)
+    uint64 p = buf
+    uint64 endall = buf + len
+    while p < endall {
+        uint64 e = p
+        while e < endall { if load8(e) == 10 { break }  e = e + 1 }
+        uint64 q = acfg_token(p, e, acfg_t0, 80)
+        if q == ACFG_TOK_BAD { return acfg_parse_fail() }
+        uint64 first = load8(acfg_t0)
+        if first != 0 {
+            if first != 35 {
+                if cstr_eq(acfg_t0, "profile") != 0 {
+                    q = acfg_token(q, e, acfg_t1, 80)
+                    if q == ACFG_TOK_END { return acfg_parse_fail() }
+                    if q == ACFG_TOK_BAD { return acfg_parse_fail() }
+                    q = acfg_token(q, e, acfg_t2, 80)
+                    if q == ACFG_TOK_END { return acfg_parse_fail() }
+                    if q == ACFG_TOK_BAD { return acfg_parse_fail() }
+                    q = acfg_token(q, e, acfg_t3, 80)
+                    if q == ACFG_TOK_END { return acfg_parse_fail() }
+                    if q == ACFG_TOK_BAD { return acfg_parse_fail() }
+                    q = acfg_token(q, e, acfg_t4, 80)
+                    if q == ACFG_TOK_END { return acfg_parse_fail() }
+                    if q == ACFG_TOK_BAD { return acfg_parse_fail() }
+                    uint64 pe = 0
+                    uint64 prt = cstr_parse_u64(acfg_t3, pe)
+                    if prt == 0xFFFFFFFFFFFFFFFF { return acfg_parse_fail() }
+                    // acfg_set refuses a malformed profile, and that refusal is
+                    // the file's refusal: a config holding one bad line is not
+                    // partly loaded.
+                    if acfg_set(acfg_t1, acfg_t2, prt, acfg_t4) == 0 {
+                        acfg_auto_default = 1
+                        return 0
+                    }
+                } else {
+                if cstr_eq(acfg_t0, "default") != 0 {
+                    q = acfg_token(q, e, acfg_t1, 80)
+                    if q == ACFG_TOK_END { return acfg_parse_fail() }
+                    if q == ACFG_TOK_BAD { return acfg_parse_fail() }
+                    cstr_copy(wd, acfg_t1, ACFG_NAME_CAP)
+                } else {
+                    return acfg_parse_fail()
+                }
+                }
+            }
+        }
+        p = e + 1
+    }
+    acfg_auto_default = 1
+    if load8(wd) != 0 {
+        if acfg_set_default(wd) == 0 { return 0 }
+    }
+    return 1
+}
+
+// Appends one string and CARRIES AN OVERFLOW FORWARD rather than clamping.
+// Once a write would not fit, every later call returns the same sentinel, so
+// acfg_render can check once at the end and a caller can never be handed a
+// plausible byte count for a config that was cut short. A truncated config is
+// not a smaller config: it is a file that parses as a different set of
+// machines, quite possibly with the default pointing at one that is no longer
+// in it.
+fn acfg_emit(uint64 out, uint64 cap, uint64 n, uint64 s) -> uint64 {
+    if n == ACFG_TOK_BAD { return ACFG_TOK_BAD }
+    uint64 l = cstr_len(s)
+    if n + l + 1 > cap { return ACFG_TOK_BAD }
+    uint64 i = 0
+    while i < l { store8(out + n + i, load8(s + i))  i = i + 1 }
+    store8(out + n + l, 0)
+    return n + l
+}
+
+// Renders the whole config. Returns the number of bytes written, or 0 if the
+// buffer is too small -- never a truncated config, because a config file cut
+// short is one that parses as a shorter list of machines.
+fn acfg_render(uint64 out, uint64 cap) -> uint64 {
+    uint64 n = 0
+    n = acfg_emit(out, cap, n, "# arsh profiles -- written by `arsh save`. See docs/ARSH.md.\n")
+    n = acfg_emit(out, cap, n, "# profile <name> <ip> <port> <host-public-key-64-hex>\n")
+    if acfg_def != ACFG_NONE {
+        n = acfg_emit(out, cap, n, "default ")
+        n = acfg_emit(out, cap, n, acfg_name(acfg_def))
+        n = acfg_emit(out, cap, n, "\n")
+    }
+    uint64 i = 0
+    while i < acfg_n {
+        u8[24] pb
+        uint64 pbp = pb
+        cstr_u64_dec(pbp, 24, acfg_ports[i])
+        n = acfg_emit(out, cap, n, "profile ")
+        n = acfg_emit(out, cap, n, acfg_name(i))
+        n = acfg_emit(out, cap, n, " ")
+        n = acfg_emit(out, cap, n, acfg_ip(i))
+        n = acfg_emit(out, cap, n, " ")
+        n = acfg_emit(out, cap, n, pbp)
+        n = acfg_emit(out, cap, n, " ")
+        n = acfg_emit(out, cap, n, acfg_pk(i))
+        n = acfg_emit(out, cap, n, "\n")
+        i = i + 1
+    }
+    if n == ACFG_TOK_BAD { return 0 }
+    return n
+}
+
+// --- FILES -------------------------------------------------------------------
+//
+// Everything above this line is a buffer in and a buffer out; everything below
+// touches the filesystem. tools/arshcfg_check.kr gates the half above without
+// needing either. THE OS SURFACE IS KernRift's std (std/sys.kr, std/args.kr) and
+// the file_* builtins -- Linux and Windows through one source; nothing here
+// reaches a raw syscall, so nothing here is pruned from a Windows build.
+
+static uint64 E_ARSH_CFG_PATH = 385
+
+// 0600 and 0700 in decimal, because KernRift has no octal literal and 384 for
+// "owner read and write" reads as a magic number otherwise.
+static uint64 ACFG_MODE_FILE   = 384
+static uint64 ACFG_MODE_DIR    = 448
+// 0077: every permission bit that is not the owner's.
+static uint64 ACFG_PERM_OTHERS = 63
+
+static u8[256]  acfg_envbuf
+static u8[256]  acfg_dirbuf
+static u8[320]  acfg_pathbuf
+static u8[320]  acfg_tmpbuf
+static u8[8192] acfg_filebuf
+
+// A failed builtin: Linux returns -errno (the top page of the address space),
+// Windows' file_open returns INVALID_HANDLE_VALUE (all ones). Both read here.
+fn acfg_is_err(uint64 r) -> uint64 {
+    if r > 0xFFFFFFFFFFFFF000 { return 1 }
+    return 0
+}
+
+// The path separator of the OS this build runs on.
+fn acfg_sep() -> uint64 {
+    if get_target_os() == 2 { return "\\" } else { return "/" }
+}
+
+// Linux: $XDG_CONFIG_HOME/arsh, else $HOME/.config/arsh. Windows:
+// %USERPROFILE%\.arsh ONLY -- XDG_CONFIG_HOME is IGNORED there: MSYS2, Git-Bash
+// and scoop export it (in POSIX or Windows form), and honouring it would skip
+// the user's real C:\Users\<name>\.arsh\id and either fail on a path Win32
+// cannot open or quietly start a second store. Returns 0 when there is nowhere
+// to put it -- an unset or empty variable, or one too long for its buffer
+// (-ERANGE: A TRUNCATED PATH IS A PATH TO A DIFFERENT FILE) -- which the
+// callers report as E385, rather than defaulting to the current directory.
+fn acfg_dir() -> uint64 {
+    if load8(acfg_dirbuf) != 0 { return acfg_dirbuf }
+    uint64 r = 0
+    uint64 tail = 0
+    if get_target_os() == 2 {
+        r = sys_getenv("USERPROFILE", acfg_envbuf, 256)
+        tail = "\\.arsh"
+    } else {
+        r = sys_getenv("XDG_CONFIG_HOME", acfg_envbuf, 256)
+        tail = "/arsh"
+        // An EMPTY XDG_CONFIG_HOME falls back to HOME, as an unset one does; a
+        // too-long one does NOT (it is refused below, as it always was).
+        if r == 0 { r = 0 - 2 }
+        if r == 0 - 2 {
+            r = sys_getenv("HOME", acfg_envbuf, 256)
+            tail = "/.config/arsh"
+        }
+    }
+    if r == 0 { return 0 }
+    if acfg_is_err(r) != 0 { return 0 }
+    cstr_copy(acfg_dirbuf, acfg_envbuf, 256)
+    cstr_append(acfg_dirbuf, tail, 256)
+    if cstr_len(acfg_dirbuf) + 1 >= 256 { store8(acfg_dirbuf, 0)  return 0 }
+    return acfg_dirbuf
+}
+
+// dir + separator + leaf, into `out`. Same truncation rule.
+fn acfg_path(uint64 out, uint64 cap, uint64 leaf) -> uint64 {
+    uint64 d = acfg_dir()
+    if d == 0 { return ar_set_err(E_ARSH_CFG_PATH) }
+    if cstr_copy(out, d, cap) != cstr_len(d) { return ar_set_err(E_ARSH_CFG_PATH) }
+    cstr_append(out, acfg_sep(), cap)
+    cstr_append(out, leaf, cap)
+    if cstr_len(out) != cstr_len(d) + 1 + cstr_len(leaf) {
+        return ar_set_err(E_ARSH_CFG_PATH)
+    }
+    return 1
+}
+
+// mkdir -p over the whole path: NUL each separator in turn, create, put it
+// back. Every intermediate result is ignored -- EEXIST is the ordinary case,
+// and on Windows CreateDirectoryA("C:") answers ACCESS_DENIED and
+// %USERPROFILE% ALREADY_EXISTS -- because only the final open decides. `\` is
+// a separator on Windows only: on Linux it is an ordinary filename character.
+fn acfg_mkdirs() -> uint64 {
+    uint64 d = acfg_dir()
+    if d == 0 { return ar_set_err(E_ARSH_CFG_PATH) }
+    uint64 i = 1
+    while load8(d + i) != 0 {
+        uint64 c = load8(d + i)
+        uint64 sep = 0
+        if c == 47 { sep = 1 }
+        if c == 92 { if get_target_os() == 2 { sep = 1 } }
+        if sep != 0 {
+            store8(d + i, 0)
+            sys_mkdir(d, ACFG_MODE_DIR)
+            store8(d + i, c)
+        }
+        i = i + 1
+    }
+    sys_mkdir(d, ACFG_MODE_DIR)
+    return 1
+}
+
+// Reads the whole of `path` into `buf` (NUL-terminated). Returns the byte
+// count, or one of four refusals:
+//
+//   MISSING  no such file. NOT AN ERROR: a first run has no config. Decided by
+//            sys_last_errno == ENOENT, read IMMEDIATELY after the failed open --
+//            on Windows every open failure is the same INVALID_HANDLE_VALUE, so
+//            a config held open by another process, ACL-denied or AV-locked
+//            would otherwise read as "missing", and `save` would render one
+//            profile over the whole file.
+//   ERR      exists and cannot be opened, or a read failed (E385).
+//   BIG      larger than cap-1 bytes (E381 for the config): refused before a
+//            byte is parsed, because a read cut at the buffer is a shorter list.
+//   SHORT    the bytes read did not reach the size the file reports, or the
+//            size could not be read (E395): what catches Windows' file_read,
+//            which reports a failed ReadFile as 0 = end of file, and a file that
+//            changed size under the read.
+static uint64 ACFG_READ_MISSING = 0xFFFFFFFFFFFFFFFE
+static uint64 ACFG_READ_ERR     = 0xFFFFFFFFFFFFFFFD
+static uint64 ACFG_READ_BIG     = 0xFFFFFFFFFFFFFFFC
+static uint64 ACFG_READ_SHORT   = 0xFFFFFFFFFFFFFFFB
+
+fn acfg_read_file(uint64 path, uint64 buf, uint64 cap) -> uint64 {
+    uint64 fd = file_open(path, 0)
+    if acfg_is_err(fd) != 0 {
+        uint64 e = sys_last_errno(fd)
+        if e == 2 { return ACFG_READ_MISSING }
+        return ACFG_READ_ERR
+    }
+    uint64 size = file_size(fd)
+    if acfg_is_err(size) != 0 { file_close(fd)  return ACFG_READ_SHORT }
+    if size > cap - 1 { file_close(fd)  return ACFG_READ_BIG }
+    uint64 n = 0
+    while n + 1 < cap {
+        uint64 got = file_read(fd, buf + n, cap - 1 - n)
+        if acfg_is_err(got) != 0 { file_close(fd)  return ACFG_READ_ERR }
+        if got == 0 { break }
+        n = n + got
+    }
+    file_close(fd)
+    if n != size { return ACFG_READ_SHORT }
+    store8(buf + n, 0)
+    return n
+}
+
+// A SHORT WRITE IS NOT AN ERROR AND MUST NOT BE TREATED AS ONE: resume it.
+// Returns the bytes written -- n on success, fewer on failure. Linux's
+// file_write is a count or -errno; Windows' a count, 0 on failure. A 0 is
+// retried a bounded number of times, then is a failure (h_write_all's rule).
+fn acfg_write_all(uint64 fd, uint64 buf, uint64 n) -> uint64 {
+    uint64 off = 0
+    uint64 spins = 0
+    while off < n {
+        uint64 w = file_write(fd, buf + off, n - off)
+        if acfg_is_err(w) != 0 { return off }
+        if w == 0 {
+            spins = spins + 1
+            if spins > 1000 { return off }
+        } else {
+            spins = 0
+            off = off + w
+        }
+    }
+    return off
+}
+
+// Write `<leaf>.new`, then rename it over `<leaf>`. THE RENAME IS THE POINT: a
+// config written in place is, for the length of one write, a file that parses
+// as fewer machines than it should. rename(2) is atomic within a filesystem;
+// on NTFS MoveFileExA(REPLACE_EXISTING) means there is never a moment with no
+// valid config.
+//
+// THREE GUARDS, IN THIS ORDER, EACH CHECKED: the whole buffer written, the
+// file closed, the rename done. Any refusal leaves the old file intact and
+// `<leaf>.new` behind (the next save truncates it: O_TRUNC / CREATE_ALWAYS).
+// On Windows a rename refused because another arsh.exe holds the config
+// (file_open grants FILE_SHARE_READ only, never FILE_SHARE_DELETE) is E385.
+//
+// PERMISSIONS (Linux): file_open(p, 1) creates at 0644 where the old raw open
+// passed 0600, so the CHMOD COMES BEFORE THE WRITE, AND IS CHECKED: a refused
+// chmod closes the file and refuses the save (E385) before a byte of the secret
+// is written. (A leftover `.new` that is a symlink to a file this account does
+// not own opens for writing and refuses the chmod; unchecked, the save wrote
+// into it and renamed the symlink over the config.) And chmod anyway when it
+// already existed -- O_CREAT sets the mode only on creation, and a leftover
+// .new from a killed run keeps whatever it had.
+//
+// THE CHMOD DOES NOT CLOSE THE 0644 WINDOW ON ITS OWN. Another account that
+// opened the empty file in that window KEEPS its descriptor across the chmod
+// and reads the secret once it is written. What closes the window is the 0700
+// DIRECTORY, which no other account can traverse to open `.new` at all -- and
+// this tool sets 0700 only when it creates the directory (mkdir's mode applies
+// on creation only). A directory that already existed keeps whatever mode it
+// has. On Windows sys_chmod is a no-op: the profile directory's default ACL is
+// private.
+fn acfg_write_file(uint64 leaf, uint64 buf, uint64 n, uint64 mode) -> uint64 {
+    if acfg_mkdirs() == 0 { return 0 }
+    if acfg_path(acfg_pathbuf, 320, leaf) == 0 { return 0 }
+    if acfg_path(acfg_tmpbuf, 320, leaf) == 0 { return 0 }
+    cstr_append(acfg_tmpbuf, ".new", 320)
+    uint64 fd = file_open(acfg_tmpbuf, 1)
+    if acfg_is_err(fd) != 0 { return ar_set_err(E_ARSH_CFG_PATH) }
+    if acfg_is_err(sys_chmod(acfg_tmpbuf, mode)) != 0 {
+        file_close(fd)
+        return ar_set_err(E_ARSH_CFG_PATH)
+    }
+    uint64 w = acfg_write_all(fd, buf, n)
+    uint64 c = file_close(fd)
+    if w != n { return ar_set_err(E_ARSH_CFG_PATH) }
+    // close: Linux 0 or -errno; Windows CloseHandle's BOOL, 0 on failure.
+    uint64 closed = 1
+    if get_target_os() == 2 {
+        if (c & 0xFFFFFFFF) == 0 { closed = 0 }
+    } else {
+        if acfg_is_err(c) != 0 { closed = 0 }
+    }
+    if closed == 0 { return ar_set_err(E_ARSH_CFG_PATH) }
+    if acfg_is_err(sys_rename(acfg_tmpbuf, acfg_pathbuf)) != 0 {
+        return ar_set_err(E_ARSH_CFG_PATH)
+    }
+    return 1
+}
+
+// A missing config is an empty one: a fresh install has no profiles and that is
+// not a failure. Every other refusal is the file's, with its own code.
+fn acfg_load() -> uint64 {
+    acfg_reset()
+    if acfg_path(acfg_pathbuf, 320, "config") == 0 { return 0 }
+    uint64 n = acfg_read_file(acfg_pathbuf, acfg_filebuf, 8192)
+    if n == ACFG_READ_MISSING { return 1 }
+    if n == ACFG_READ_ERR { return ar_set_err(E_ARSH_CFG_PATH) }
+    if n == ACFG_READ_BIG { return ar_set_err(E_ARSH_CFG_FULL) }
+    if n == ACFG_READ_SHORT { return ar_set_err(E_ARSH_CFG_SHORT) }
+    return acfg_parse(acfg_filebuf, n)
+}
+
+fn acfg_save() -> uint64 {
+    uint64 n = acfg_render(acfg_filebuf, 8192)
+    if n == 0 { return ar_set_err(E_ARSH_CFG_FULL) }
+    return acfg_write_file("config", acfg_filebuf, n, ACFG_MODE_FILE)
+}
+
+// --- the identity key --------------------------------------------------------
+
+// THE PERMISSION CHECK IS NOT CEREMONY. This file is the client's signing key:
+// whoever reads it can log in to the handset as this client for as long as the
+// key is in the allow-list. ssh refuses a group- or world-readable identity for
+// this reason, and the failure it prevents is a shared machine, a backup
+// restored with a default umask, or a repository someone copied a dotfile into.
+//
+// REFUSED, NOT REPAIRED. Silently chmod'ing it would hide the fact that the key
+// has been readable -- possibly for months -- and the right response to that is
+// to generate a new one, which the operator can only decide if they are told.
+//
+// E382 IS LINUX ONLY. Windows has no mode to read (sys_file_mode is -ENOSYS);
+// the key relies on the profile directory's default ACL, and whether it exists
+// is decided by the read below (missing -> E384).
+fn acfg_identity_load(uint64 out, uint64 cap) -> uint64 {
+    if acfg_path(acfg_pathbuf, 320, "id") == 0 { return 0 }
+    if get_target_os() != 2 {
+        uint64 m = sys_file_mode(acfg_pathbuf)
+        if acfg_is_err(m) != 0 { return ar_set_err(E_ARSH_NO_IDENTITY) }
+        if (m & ACFG_PERM_OTHERS) != 0 { return ar_set_err(E_ARSH_KEY_PERMS) }
+    }
+    u8[128] kb
+    uint64 kp = kb
+    uint64 n = acfg_read_file(acfg_pathbuf, kp, 128)
+    if n == ACFG_READ_MISSING { return ar_set_err(E_ARSH_NO_IDENTITY) }
+    if n == ACFG_READ_ERR { return ar_set_err(E_ARSH_CFG_PATH) }
+    // An id file longer than any key is not a key: the same code as a bad one.
+    if n == ACFG_READ_BIG { return ar_set_err(E_ARSH_NO_IDENTITY) }
+    if n == ACFG_READ_SHORT { return ar_set_err(E_ARSH_CFG_SHORT) }
+    // Trailing newline and whitespace are what an editor leaves behind.
+    while n > 0 {
+        uint64 c = load8(kp + n - 1)
+        if c == 10 { n = n - 1 } else {
+        if c == 13 { n = n - 1 } else {
+        if c == 32 { n = n - 1 } else {
+        if c == 9  { n = n - 1 } else { break } } } }
+    }
+    store8(kp + n, 0)
+    if acfg_hex32_ok(kp) == 0 { return ar_set_err(E_ARSH_NO_IDENTITY) }
+    if cap < 65 { return ar_set_err(E_ARSH_CFG_PATH) }
+    cstr_copy(out, kp, cap)
+    return 1
+}
+
+fn acfg_identity_save(uint64 hex) -> uint64 {
+    if acfg_hex32_ok(hex) == 0 { return ar_set_err(E_ARSH_NO_IDENTITY) }
+    u8[80] ob
+    uint64 op = ob
+    cstr_copy(op, hex, 80)
+    cstr_append(op, "\n", 80)
+    return acfg_write_file("id", op, 65, ACFG_MODE_FILE)
+}
+
+fn acfg_identity_path() -> uint64 {
+    if acfg_path(acfg_pathbuf, 320, "id") == 0 { return 0 }
+    return acfg_pathbuf
+}

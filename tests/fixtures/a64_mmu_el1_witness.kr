@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_mmu_el1_witness.kr — does arch/arm64/mmu_arm64.kr work at EL1?
+//
+// IT HAD NEVER RUN ANYWHERE. mmu_arm64.kr is EL-aware -- mmu_msr_tcr,
+// mmu_enable and mmu_tlbi_all each dispatch on a64_current_el() -- but every
+// file that imports it is under boards/begonia/, and that handset runs at EL2.
+// So the whole EL1 half (mmu_enable1, mmu_msr_mair1/tcr1/ttbr01, mmu_tlbi_all1,
+// and the TCR_EL1 value, which has a different layout from TCR_EL2) was written,
+// committed, and never executed.
+//
+// THAT MATTERS NOW because the handset drops to EL1 at entry: at EL2 with
+// HCR_EL2.E2H = 0 a program cannot be run unprivileged at all, and AP[1] is
+// RES1 so the tables cannot even express "kernel-only". The drop puts begonia
+// on this code -- so this is the path the phone boots through, and QEMU virt,
+// which enters at EL1, is where it can be exercised without a power button.
+//
+// WHAT WOULD BE CAUGHT. A wrong TCR_EL1 or a bad table makes the enable fault
+// or hang, and with vectors installed first that arrives as a report rather
+// than silence. A translation that is merely WRONG -- mapping the right
+// addresses to the wrong places -- passes an "it did not crash" check and is
+// what the round-trip rows below exist for.
+
+import "../../std/uart_pl011.kr"
+import "../../std/cstr.kr"
+import "../../arch/arm64/a64_vectors.kr"
+import "../../arch/arm64/mmu_arm64.kr"
+
+static u8[32] NB
+static u8[32] HB
+static u8[8] ONEC
+fn putc(uint64 c) { store8(ONEC, c)  write(1, ONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+fn dec(uint64 v) { uint64 n = fmt_uint(NB, v)  write(1, NB, n) }
+fn put_hex(uint64 v) { cstr_u64_hex0x(HB, 32, v, 8)  puts(HB) }
+@builtin_override
+fn print(uint64 v) -> uint64 { dec(v)  return 0 }
+
+// A fault here is fatal: translation is either on and correct or the machine is
+// somewhere nobody designed. Parking after the report keeps the output.
+fn a64_fault_after_report() {
+    putsn("MMUEL1 DONE")
+    while 1 { }
+}
+
+static uint64 fails = 0
+fn row(uint64 name, uint64 ok) {
+    if ok != 0 { puts("PASS ") } else { puts("FAIL ")  fails = fails + 1 }
+    putsn(name)
+}
+
+// A page the witness writes through, to prove translation maps it to itself.
+static u8[8192] PROBE
+
+fn main() -> uint64 {
+    pl011_init()
+    putsn("=== arm64 MMU at EL1 ===")
+    row("vectors-installed", a64_vectors_init() != 0)
+    row("running at EL1", a64_current_el() == 1)
+    puts("  CurrentEL ")  dec(a64_current_el())  nl()
+
+    // AP[1] IS NOT RES1 HERE, which is the whole reason the drop is worth
+    // making: at EL2 mmu_ap_fix forces the bit that would deny EL0 access,
+    // because there is no unprivileged level under EL2 to deny. At EL1 the
+    // tables can finally say "kernel-only".
+    row("mmu_ap_fix is 0 at EL1", mmu_ap_fix() == 0)
+    puts("  TCR value ")  put_hex(mmu_tcr_value())  nl()
+
+    // A value written BEFORE translation is on, read back after. If the tables
+    // map the probe page anywhere but to itself, this reads something else --
+    // which "the enable did not fault" would not notice.
+    uint64 probe = (PROBE + 4095) & 0xFFFFFFFFFFFFF000
+    store64(probe, 0x5EEDFACE12345678)
+    store64(probe + 8, probe)
+    puts("  probe page ")  put_hex(probe)  nl()
+
+    mmu_program()
+    putsn("  tables built; enabling translation...")
+    mmu_activate()
+
+    // Reaching here at all is the first result: a bad TCR_EL1 or a malformed
+    // table faults on the very next instruction fetch.
+    putsn("  survived the enable")
+    row("mmu-on (SCTLR.M)", (a64_sctlr() & 1) != 0)
+    puts("  SCTLR ")  put_hex(a64_sctlr())  nl()
+    row("probe-value-survived", load64(probe) == 0x5EEDFACE12345678)
+    row("probe-self-address-survived", load64(probe + 8) == probe)
+
+    // Writes AFTER the enable must land in the same place reads see. With the
+    // MMU on and caches enabled this also exercises the attributes: a mapping
+    // marked Device would still round-trip, so this is necessary and not
+    // sufficient -- it is the cheap half.
+    store64(probe + 16, 0xA5A5A5A5A5A5A5A5)
+    row("write-after-enable-reads-back", load64(probe + 16) == 0xA5A5A5A5A5A5A5A5)
+
+    // The UART still answers, which means the peripheral window is still
+    // Device-mapped rather than swallowed by the identity map's Normal memory.
+    putsn("  the console still works, so the peripheral window survived")
+
+    puts("fails: ")  dec(fails)  nl()
+    if fails == 0 { putsn("MMUEL1 OK") }
+    putsn("MMUEL1 DONE")
+    while 1 { }
+    return 0
+}

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_pwrap_witness.kr — the parts of the battery path that do not need a PMIC.
+//
+// WHY A WITNESS FOR ARITHMETIC. boards/begonia/pwrap.kr has never had a test of
+// any kind: it only runs on one handset, and the only way it was ever checked
+// was by reading numbers off a USB console. That is how a stale AUXADC result
+// register got reported as a live battery voltage for weeks -- the value was
+// plausible, the conversion was right, and nothing anywhere could say that the
+// sample had not been taken.
+//
+// The conversion itself still needs the handset. The ENCODING does not: which
+// bit of RQST0 asks for a channel, which register answers, and what the raw
+// count means in millivolts are all arithmetic, and arithmetic is exactly what
+// silently rots when a register map is edited. So the half that can be pinned
+// here is pinned here, and pwrap_adc_selftest carries the same checks onto the
+// phone so the two cannot drift.
+//
+// The burst accessors are checked in their EMPTY state on purpose. A burst that
+// converted nothing must not divide by zero and must not call itself live --
+// that is the failure that would turn "the PMIC stopped answering" into a
+// confident reading of 0 mV, and it costs nothing to hold it down here.
+
+import "../../std/uart_pl011.kr"
+import "../../std/cstr.kr"
+import "../../boards/begonia/pwrap.kr"
+
+static u8[32] NB
+static u8[8] ONEC
+fn putc(uint64 c) { store8(ONEC, c)  write(1, ONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+fn dec(uint64 v) { uint64 n = fmt_uint(NB, v)  write(1, NB, n) }
+@builtin_override
+fn print(uint64 v) -> uint64 { dec(v)  return 0 }
+
+static uint64 bad = 0
+fn row(uint64 name, uint64 got, uint64 want) {
+    if got == want { puts("PASS ") }
+    else { puts("FAIL ")  bad = bad + 1 }
+    puts(name)
+    puts(" got=")
+    dec(got)
+    puts(" want=")
+    dec(want)
+    nl()
+}
+
+fn main() -> uint64 {
+    putsn("PWRAP witness start")
+
+    // Which bit of RQST0 asks for which channel. Channel 0 is BATADC and is the
+    // only one the battery path uses; 15 is the last one RQST0 covers, and 16
+    // must refuse rather than wrap into channel 0's bit.
+    row("rqst-bit-ch0", pwrap_adc_rqst_bit(0), 1)
+    row("rqst-bit-ch1", pwrap_adc_rqst_bit(1), 2)
+    row("rqst-bit-ch15", pwrap_adc_rqst_bit(15), 32768)
+    row("rqst-bit-ch16-refused", pwrap_adc_rqst_bit(16), 0)
+
+    // Which register answers. Channel 0 MUST be 0x1088: that is the register
+    // the old code was reading directly, and it returned a sane voltage, so it
+    // is the one address here that is confirmed against the handset rather than
+    // taken from a header.
+    row("result-reg-ch0", pwrap_adc_result_reg(0), 0x1088)
+    row("result-reg-ch1", pwrap_adc_result_reg(1), 0x108A)
+    row("result-reg-ch15", pwrap_adc_result_reg(15), 0x10A6)
+    row("result-reg-ch16-refused", pwrap_adc_result_reg(16), 0)
+
+    // vref 1800 mV, 15-bit result, 7/2 divider. The middle row is the exact
+    // sample this handset reported, so a change to the scaling shows up as the
+    // number in the bring-up log no longer reproducing.
+    row("mv-zero", pwrap_bat_mv(0), 0)
+    row("mv-full-scale", pwrap_bat_mv(32768), 6300)
+    row("mv-handset-sample", pwrap_bat_mv(19217), 3694)
+
+    row("pct-above-full-clamps", pwrap_bat_pct(4400), 100)
+    row("pct-at-full", pwrap_bat_pct(4350), 100)
+    row("pct-at-empty", pwrap_bat_pct(3400), 0)
+    row("pct-below-empty-clamps", pwrap_bat_pct(3000), 0)
+    row("pct-midpoint", pwrap_bat_pct(3875), 50)
+
+    row("mah-half", pwrap_bat_mah(50), 2250)
+    row("mah-empty", pwrap_bat_mah(100), 4500)
+
+    // AN EMPTY BURST, AND IT IS ASKED FOR RATHER THAN ASSUMED. Calling
+    // pwrap_bat_burst(0) runs the reset and then converts nothing, which leaves
+    // min at 0xFFFFFFFF and max at 0 -- an impossible pair that every accessor
+    // below has to catch. Reading the accessors before any burst would leave
+    // both at their static 0 and the guards would be unreachable, which is a
+    // check that passes without testing anything.
+    row("empty-burst-returns-fail", pwrap_bat_burst(0), 0)
+    row("empty-burst-n", pwrap_bat_burst_n(), 0)
+    row("empty-burst-mean", pwrap_bat_burst_mean(), 0)
+    row("empty-burst-min", pwrap_bat_burst_min(), 0)
+    row("empty-burst-max", pwrap_bat_burst_max(), 0)
+    row("empty-burst-spread", pwrap_bat_burst_spread(), 0)
+    row("empty-burst-not-live", pwrap_bat_burst_live(), 0)
+
+    // The liveness verdict, branch by branch. n == 0 wins over everything;
+    // an acknowledged request is enough on its own; so is movement between
+    // samples; and a burst that was neither acknowledged nor moved is exactly
+    // the stale register this whole path was rewritten to stop reporting.
+    row("live-empty-beats-all", pwrap_burst_live_of(0, 8, 10, 20), 0)
+    row("live-busy-alone", pwrap_burst_live_of(8, 1, 100, 100), 1)
+    row("live-movement-alone", pwrap_burst_live_of(8, 0, 100, 101), 1)
+    row("live-neither-is-stale", pwrap_burst_live_of(8, 0, 100, 100), 0)
+
+    // The same checks the phone runs, as one number.
+    row("selftest-aggregate", pwrap_adc_selftest(), 0)
+
+    if bad == 0 { putsn("PWRAP OK") }
+    else { puts("PWRAP FAILURES ")  dec(bad)  nl() }
+    putsn("PWRAP DONE")
+    return 0
+}

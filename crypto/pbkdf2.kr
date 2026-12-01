@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// pbkdf2.kr — PBKDF2-HMAC-SHA1, RFC 2898 / RFC 8018.
+//
+// THIS IS THE WPA2 PMK. IEEE 802.11i defines it exactly:
+//
+//     PMK = PBKDF2(HMAC-SHA1, passphrase, SSID, 4096, 256 bits)
+//
+// The SSID is the SALT -- not a nonce, not a constant -- which is why the same
+// passphrase on two networks gives two different keys, and why a rainbow table
+// has to be built per SSID. Getting the salt wrong produces a key that is
+// stable, correct-looking, and rejected by the access point with no diagnostic
+// beyond a failed handshake.
+//
+// 4096 ITERATIONS IS THE SPEC, NOT A TUNING KNOB. It is deliberately slow: the
+// whole point is to make offline guessing expensive. On this tree that is
+// 2 x 4096 SHA-1 compressions per 20 bytes of output, twice over for a 32-byte
+// PMK -- so roughly 16,000 compressions per association. Slow enough to notice
+// on a phone, and lowering it would silently weaken every key derived.
+//
+// Only PRF = HMAC-SHA1 is implemented, because that is what WPA2 specifies.
+// WPA3 uses SAE and does not come through here at all.
+
+import "hmac_sha1.kr"
+
+// U_1 = PRF(P, S || INT(i)); U_n = PRF(P, U_{n-1}); T_i = U_1 ^ ... ^ U_c
+//
+// Statics, per crypto/sha1.kr's no-heap rule -- and here it matters most,
+// because this loop runs thousands of times per call.
+static u8[256] PB_SALT      // salt || the 4-byte block counter
+static u8[32]  PB_U
+static u8[32]  PB_T
+
+// `out` takes `dklen` bytes. Returns 1, or 0 if the salt will not fit.
+//
+// THE COUNTER IS BIG-ENDIAN AND ONE-BASED. INT(i) in the spec is a four-octet
+// big-endian integer starting at 1, and both halves of that are easy to get
+// wrong in a way that yields a plausible key: little-endian gives a different
+// derivation entirely, and starting at 0 shifts every block.
+fn pbkdf2_hmac_sha1(u64 pass, u64 passlen, u64 salt, u64 saltlen, u64 iters, u64 out, u64 dklen) -> uint64 {
+    if saltlen + 4 > 256 { return 0 }
+    u64 i = 0
+    while i < saltlen { store8(PB_SALT + i, load8(salt + i))  i = i + 1 }
+
+    u64 done = 0
+    u64 block = 1
+    while done < dklen {
+        store8(PB_SALT + saltlen + 0, (block >> 24) & 0xFF)
+        store8(PB_SALT + saltlen + 1, (block >> 16) & 0xFF)
+        store8(PB_SALT + saltlen + 2, (block >> 8) & 0xFF)
+        store8(PB_SALT + saltlen + 3, block & 0xFF)
+
+        // U_1 over salt || counter, then T starts as a copy of it.
+        hmac_sha1(pass, passlen, PB_SALT, saltlen + 4, PB_U)
+        i = 0
+        while i < 20 { store8(PB_T + i, load8(PB_U + i))  i = i + 1 }
+
+        u64 c = 1
+        while c < iters {
+            hmac_sha1(pass, passlen, PB_U, 20, PB_U)
+            i = 0
+            while i < 20 {
+                store8(PB_T + i, load8(PB_T + i) ^ load8(PB_U + i))
+                i = i + 1
+            }
+            c = c + 1
+        }
+
+        // The last block is truncated, not padded.
+        u64 take = 20
+        if dklen - done < take { take = dklen - done }
+        i = 0
+        while i < take { store8(out + done + i, load8(PB_T + i))  i = i + 1 }
+        done = done + take
+        block = block + 1
+    }
+    return 1
+}
+
+// The WPA2 PMK, named so call sites read as the standard does. 32 bytes out.
+fn wpa2_pmk(u64 passphrase, u64 passlen, u64 ssid, u64 ssidlen, u64 out) -> uint64 {
+    return pbkdf2_hmac_sha1(passphrase, passlen, ssid, ssidlen, 4096, out, 32)
+}

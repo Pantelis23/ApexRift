@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/vproc.kr -- the CPU core rails: what the numbers mean.
+//
+// SEPARATE FROM pwrap.kr ON PURPOSE. Everything here is arithmetic and tables
+// -- no register touches a line of it -- so it compiles and runs on the build
+// host, and tools/vproc_check.kr gates it without a handset. The half that
+// needs the PMIC is in pwrap.kr, where it is four lines of pwrap_read16. Split
+// that way, the part most likely to be wrong is the part that can be tested.
+//
+// `cpufreq` has been able to reprogram either cluster's PLL since the benchmark
+// work, and its own comment named the hole it left: "THE VOLTAGE IS NOT OURS
+// AND THAT IS THE RISK. Vproc is whatever LK left, and a frequency the rail
+// cannot support is instability rather than a clean refusal." This file began
+// as the reading half of closing that; the write half now lives below (the
+// bounds and the safe ordering) and in pwrap.kr (the transaction). Everything
+// that decides WHETHER a code is safe is here, pure and host-gated; pwrap.kr
+// only performs a code these functions have already passed.
+//
+// THE ENCODING, PINNED AT BOTH ENDS. VOSEL is 7 bits and uV = 400000 + code *
+// 6250. Mainline describes this exact buck as
+//
+//     MT6359_BUCK("buck_vproc1", VPROC1, "vsys-vproc1", 400000, 1193750, 6250, ...)
+//
+// and 400000 + 127 * 6250 = 1193750 exactly, so the declared endpoints fix both
+// the base and the step with no room left over. MediaTek's own MIN_VPROC_VOLT,
+// 600000 uV, is code 32 exactly. And all 48 voltages in the operating-point
+// tables below are whole numbers of steps above 400000 -- vproc_check.kr
+// asserts that rather than taking my word for it.
+//
+// WHICH BUCK FEEDS WHICH CLUSTER, BECAUSE THE VENDOR'S OWN FILES APPEAR TO
+// DISAGREE. mtk_cpufreq_platform.c assigns the rails outright:
+//
+//     [MT_CPU_DVFS_LL]  = { .cpu_id = 0,  .Vproc_buck_id = CPU_DVFS_VPROC2 }
+//     [MT_CPU_DVFS_L]   = { .cpu_id = 6,  .Vproc_buck_id = CPU_DVFS_VPROC1 }
+//     [MT_CPU_DVFS_CCI] = { .cpu_id = 10, .Vproc_buck_id = CPU_DVFS_VPROC2 }
+//
+// cpu_id 6 is the A76 pair -- begonia's DTB puts those two at reg 0x600 and
+// 0x700 -- so the BIG cluster is on VPROC1, and the little cluster SHARES
+// VPROC2 with the interconnect. mtk_cpufreq_opp_tbl.h looks like it says the
+// reverse, spelling the big cluster's voltage table CPU_DVFS_VOLT*_VPROC2. It
+// does not: that same file has a _VPROC3 table for the CCI and the MT6359 has
+// no third CPU buck, so the suffix there numbers a TABLE, not a rail. The file
+// that assigns a .Vproc_buck_id is the one that decides.
+//
+// THAT DISTINCTION IS WHY THE READING CAME FIRST. Getting it backwards and then
+// writing would mean setting the little cluster -- the one running everything,
+// including the console saying what happened -- to a voltage chosen for the
+// A76s. The mapping (VPROC1 = big, VPROC2 = little + CCI) is the vendor's, taken
+// from the file that assigns .Vproc_buck_id; the write path below and in
+// begonia.kr uses exactly it, and never lowers the shared VPROC2 below VBOOT.
+
+static uint64 MT6359_VPROC1_CON0 = 0x1708
+static uint64 MT6359_VPROC1_DBG0 = 0x1726
+static uint64 MT6359_VPROC1_DBG1 = 0x1728
+static uint64 MT6359_VPROC1_ELR0 = 0x172E
+
+static uint64 MT6359_VPROC2_CON0 = 0x1788
+static uint64 MT6359_VPROC2_DBG0 = 0x17A6
+static uint64 MT6359_VPROC2_DBG1 = 0x17A8
+static uint64 MT6359_VPROC2_ELR0 = 0x17B2
+
+// VOSEL is bits 6:0 of both DBG0 (what the buck is doing) and ELR0 (what it was
+// asked for); DA_*_EN is bit 0 of DBG1.
+static uint64 VPROC_VOSEL_MASK = 0x7F
+static uint64 VPROC_UV_BASE    = 400000
+static uint64 VPROC_UV_STEP    = 6250
+
+// MediaTek's bounds from mtk_cpufreq_platform.c, NOT the PMIC's. The chip will
+// take any code up to 127, which is 1193.75 mV; these are where the vendor's
+// driver stops, and they are the numbers that carry a claim about the silicon.
+static uint64 VPROC_UV_MIN_SPEC = 600000
+static uint64 VPROC_UV_MAX_SPEC = 1120000
+
+static uint64 VPROC_CODE_BAD = 0xFFFF
+static uint64 VPROC_OPP_NONE = 0xFFFF
+static uint64 VPROC_OPP_COUNT = 16
+
+fn vproc_code_uv(uint64 code) -> uint64 {
+    return VPROC_UV_BASE + (code & VPROC_VOSEL_MASK) * VPROC_UV_STEP
+}
+
+// VSRAM -- the cache rail that tracks VPROC -- has a DIFFERENT base: 500000 uV,
+// not 400000 (vendor mt6359_vsram_transfer2volt; mainline ldo_vsram_proc1 runs
+// 500000..1293750 in the same 6250 step). Decoding a VSRAM code on the VPROC
+// scale reads 100 mV low, which makes a healthy tracking rail look stuck at the
+// VPROC voltage -- exactly the "not tracking" picture a raise is meant to rule
+// out. So VSRAM gets its own decode.
+static uint64 VSRAM_UV_BASE = 500000
+fn vproc_vsram_code_uv(uint64 code) -> uint64 {
+    return VSRAM_UV_BASE + (code & VPROC_VOSEL_MASK) * VPROC_UV_STEP
+}
+
+// The inverse, REFUSING anything off the ladder instead of rounding onto it.
+// Rounding is the friendlier behaviour and the wrong one: a caller that asks
+// for 1000000 uV, silently gets 1001250 and is told it succeeded has been
+// misinformed about the voltage its CPU is running at. Returns VPROC_CODE_BAD.
+fn vproc_uv_code(uint64 uv) -> uint64 {
+    if uv < VPROC_UV_BASE { return VPROC_CODE_BAD }
+    uint64 d = uv - VPROC_UV_BASE
+    if (d % VPROC_UV_STEP) != 0 { return VPROC_CODE_BAD }
+    uint64 c = d / VPROC_UV_STEP
+    if c > 127 { return VPROC_CODE_BAD }
+    return c
+}
+
+// ARMPLL CON1 decoded: freq = 26 MHz * pcw / 2^14 / 2^posdiv, pcw in bits 21:0,
+// posdiv in 26:24 -- the arithmetic `cpufreq` writes, run backwards.
+//
+// ROUNDED TO WHOLE MHz, AND THE ROUNDING IS LOAD-BEARING. The bootloader's big
+// CON1, 0x0114dd89, decodes to 1085308 kHz and the vendor's table calls that
+// point 1085000. Compared in kHz the PLL looks 308 kHz too fast for its own
+// operating point, the lookup below picks the NEXT point up, and a stock boot
+// gets reported as 25 mV undervolted -- a false alarm on a handset that is
+// exactly as MediaTek shipped it. The table names its points in whole MHz, so
+// the comparison happens in whole MHz. Nearest, not truncated: the little
+// cluster's 1174593 kHz is the vendor's 1175 and truncation would call it 1174.
+fn vproc_pll_mhz(uint64 con1) -> uint64 {
+    uint64 pcw = con1 & 0x3FFFFF
+    uint64 posdiv = (con1 >> 24) & 7
+    uint64 khz = ((26000 * pcw) >> 14) >> posdiv
+    return (khz + 500) / 1000
+}
+
+// ---------------------------------------------------------------------------
+// THE VENDOR'S OPERATING POINTS, so that a rail reading can be checked against
+// something instead of merely printed.
+//
+// begonia is an MT6785T (Helio G90T), so these are the _6785T tables from
+// mtk_cpufreq_opp_tbl.h and not the plain _6785 ones. They differ exactly where
+// it matters: the big cluster's top point is 2050 MHz at 1118.75 mV here,
+// against 2002 MHz at 1100.00 mV there.
+//
+// AND 2171 MHz, WHICH THIS TREE HAS BEEN TREATING AS THE CEILING, IS NOT AN
+// OPERATING POINT AT ALL. It comes from the DTB's cpu@102 clock-frequency, and
+// that DTB is already known unreliable here -- it labels these A76 cores
+// arm,cortex-a75. The vendor's DVFS table tops out at 2050, which is also why
+// the handset refuses every CON1 word above about 2100: `cpufreq 2171 big` was
+// asking for a speed the part does not have.
+//
+// THESE TABLES GIVE THE READING SOMETHING TO BE CHECKED AGAINST, which is why
+// they are compiled in rather than left in a document. LK leaves the big PLL at
+// 1085 MHz -- entry 11 of the big table exactly -- and the little at 1175,
+// entry 10 exactly. Both of those points run at 775000 uV, code 60.
+//
+// THAT IS AN EXPECTATION, NOT A PREDICTION, AND THE DIFFERENCE MATTERS. It
+// assumes the bootloader provisioned each rail for the clock it also
+// programmed, which is an assumption about LK and not a property of this code.
+// A rail reading something else is a FINDING -- quite possibly that LK sets a
+// conservative voltage and leaves it there, which would explain how
+// `cpufreq 2000 big` ran three benchmarks without complaint at a clock the
+// table pairs with 1118.75 mV. What WOULD be a fault here is a reading nowhere
+// near any entry in either table: an address or a shift that is wrong does not
+// land near the vendor's ladder by accident.
+//
+// THE FREQUENCIES ARE AN INDEPENDENT CHECK THAT ALREADY PASSED. The two clocks
+// this tree measured on the handset long before any of this existed -- 1085 on
+// the big pair from its own PMU, 1175 on the little from PMCCNTR_EL0 -- occur
+// in one table each and not the other: the little table has 1075 where the big
+// has 1085, and the big has 1169 where the little has 1175. That is how the
+// tables were matched to the clusters, rather than by trusting a comment.
+
+// CPU_DVFS_FREQ*_L_6785T -- the A76 pair.
+fn vproc_opp_big_mhz(uint64 i) -> uint64 {
+    if i ==  0 { return 2050 }
+    if i ==  1 { return 1986 }
+    if i ==  2 { return 1923 }
+    if i ==  3 { return 1860 }
+    if i ==  4 { return 1796 }
+    if i ==  5 { return 1733 }
+    if i ==  6 { return 1670 }
+    if i ==  7 { return 1530 }
+    if i ==  8 { return 1419 }
+    if i ==  9 { return 1308 }
+    if i == 10 { return 1169 }
+    if i == 11 { return 1085 }
+    if i == 12 { return 1002 }
+    if i == 13 { return  919 }
+    if i == 14 { return  835 }
+    if i == 15 { return  774 }
+    return 0
+}
+
+// CPU_DVFS_VOLT*_VPROC2_6785T, which that header states in 10 uV; these are uV.
+fn vproc_opp_big_uv(uint64 i) -> uint64 {
+    if i ==  0 { return 1118750 }
+    if i ==  1 { return 1093750 }
+    if i ==  2 { return 1062500 }
+    if i ==  3 { return 1037500 }
+    if i ==  4 { return 1012500 }
+    if i ==  5 { return  981250 }
+    if i ==  6 { return  956250 }
+    if i ==  7 { return  912500 }
+    if i ==  8 { return  875000 }
+    if i ==  9 { return  843750 }
+    if i == 10 { return  800000 }
+    if i == 11 { return  775000 }
+    if i == 12 { return  743750 }
+    if i == 13 { return  718750 }
+    if i == 14 { return  693750 }
+    if i == 15 { return  675000 }
+    return 0
+}
+
+// CPU_DVFS_FREQ*_LL_6785T -- the six A55s.
+fn vproc_opp_little_mhz(uint64 i) -> uint64 {
+    if i ==  0 { return 2000 }
+    if i ==  1 { return 1933 }
+    if i ==  2 { return 1866 }
+    if i ==  3 { return 1800 }
+    if i ==  4 { return 1733 }
+    if i ==  5 { return 1666 }
+    if i ==  6 { return 1618 }
+    if i ==  7 { return 1500 }
+    if i ==  8 { return 1375 }
+    if i ==  9 { return 1275 }
+    if i == 10 { return 1175 }
+    if i == 11 { return 1075 }
+    if i == 12 { return  975 }
+    if i == 13 { return  875 }
+    if i == 14 { return  774 }
+    if i == 15 { return  500 }
+    return 0
+}
+
+// CPU_DVFS_VOLT*_VPROC1_6785T.
+fn vproc_opp_little_uv(uint64 i) -> uint64 {
+    if i ==  0 { return 1031250 }
+    if i ==  1 { return 1006250 }
+    if i ==  2 { return  981250 }
+    if i ==  3 { return  950000 }
+    if i ==  4 { return  925000 }
+    if i ==  5 { return  900000 }
+    if i ==  6 { return  875000 }
+    if i ==  7 { return  856250 }
+    if i ==  8 { return  825000 }
+    if i ==  9 { return  800000 }
+    if i == 10 { return  775000 }
+    if i == 11 { return  750000 }
+    if i == 12 { return  725000 }
+    if i == 13 { return  700000 }
+    if i == 14 { return  675000 }
+    if i == 15 { return  600000 }
+    return 0
+}
+
+// The CHEAPEST operating point that still reaches `mhz`. The tables run fast to
+// slow, so that is the last entry at or above the clock -- walk up from the
+// slow end and take the first that qualifies. VPROC_OPP_NONE when the clock is
+// above every point the vendor ships, which is the honest answer for a speed
+// `cpufreq` was talked into and MediaTek never validated.
+fn vproc_opp_for_big_mhz(uint64 mhz) -> uint64 {
+    uint64 i = VPROC_OPP_COUNT
+    while i > 0 {
+        i = i - 1
+        if vproc_opp_big_mhz(i) >= mhz { return i }
+    }
+    return VPROC_OPP_NONE
+}
+
+fn vproc_opp_for_little_mhz(uint64 mhz) -> uint64 {
+    uint64 i = VPROC_OPP_COUNT
+    while i > 0 {
+        i = i - 1
+        if vproc_opp_little_mhz(i) >= mhz { return i }
+    }
+    return VPROC_OPP_NONE
+}
+
+// ---------------------------------------------------------------------------
+// THE INTERCONNECT (CCI), which shares VPROC2 with the A55s. Its own PLL is
+// CCIPLL_CON1 at 0x1000c2a4 (decoded by vproc_pll_mhz, the same ARMPLL form);
+// nothing in this OS moves it, so it sits at whatever LK left (measured: 612
+// MHz). Its operating points are CPU_DVFS_FREQ*_CCI_6785T /
+// CPU_DVFS_VOLT*_VPROC3_6785T -- the "VPROC3" table names the CCI, not a third
+// rail (the MT6359 has two CPU bucks). VPROC2 must satisfy the HIGHER of the A55
+// demand and the CCI demand, which is exactly what the vendor driver does
+// (max(LL, CCI)); flooring on the A55s alone is the hole Fable's review found.
+static uint64 CCIPLL_CON1 = 0x1000c2a4
+
+fn vproc_opp_cci_mhz(uint64 i) -> uint64 {
+    if i ==  0 { return 1400 }
+    if i ==  1 { return 1330 }
+    if i ==  2 { return 1260 }
+    if i ==  3 { return 1190 }
+    if i ==  4 { return 1155 }
+    if i ==  5 { return 1120 }
+    if i ==  6 { return 1050 }
+    if i ==  7 { return  980 }
+    if i ==  8 { return  927 }
+    if i ==  9 { return  875 }
+    if i == 10 { return  822 }
+    if i == 11 { return  752 }
+    if i == 12 { return  682 }
+    if i == 13 { return  612 }
+    if i == 14 { return  560 }
+    if i == 15 { return  500 }
+    return 0
+}
+
+// CPU_DVFS_VOLT*_VPROC3_6785T, stated in 10 uV in the header; these are uV.
+fn vproc_opp_cci_uv(uint64 i) -> uint64 {
+    if i ==  0 { return 1031250 }
+    if i ==  1 { return  993750 }
+    if i ==  2 { return  950000 }
+    if i ==  3 { return  906250 }
+    if i ==  4 { return  887500 }
+    if i ==  5 { return  862500 }
+    if i ==  6 { return  843750 }
+    if i ==  7 { return  818750 }
+    if i ==  8 { return  800000 }
+    if i ==  9 { return  781250 }
+    if i == 10 { return  768750 }
+    if i == 11 { return  743750 }
+    if i == 12 { return  718750 }
+    if i == 13 { return  693750 }
+    if i == 14 { return  675000 }
+    if i == 15 { return  600000 }
+    return 0
+}
+
+fn vproc_opp_for_cci_mhz(uint64 mhz) -> uint64 {
+    uint64 i = VPROC_OPP_COUNT
+    while i > 0 {
+        i = i - 1
+        if vproc_opp_cci_mhz(i) >= mhz { return i }
+    }
+    return VPROC_OPP_NONE
+}
+
+// The CCI's voltage demand at its current clock: the cheapest CCI point that
+// still reaches it, or its maximum if the clock is above every point (which LK
+// never sets). This is the number VPROC2 must not drop below on the CCI's
+// account.
+fn vproc_cci_uv_for(uint64 cci_mhz) -> uint64 {
+    uint64 opp = vproc_opp_for_cci_mhz(cci_mhz)
+    if opp == VPROC_OPP_NONE { return vproc_opp_cci_uv(0) }
+    return vproc_opp_cci_uv(opp)
+}
+
+// ---------------------------------------------------------------------------
+// THE WRITE HALF'S ARITHMETIC -- bounds and the safe target, still no register.
+//
+// This is the part of setting a rail that can be wrong in a way a console would
+// not catch, so it lives here where tools/vproc_check.kr gates it, and pwrap.kr
+// does only the transaction once these have said a code is safe. The rule the
+// whole write half turns on: you may RAISE a rail freely within the vendor's
+// validated range, but you may never drop it below what the clock running on it
+// needs -- undervolting a live clock is the instability `cpufreq`'s own comment
+// warned about, pointed at the one cluster (VPROC2) that is also the console.
+
+static uint64 VPROC_UV_NONE = 0xFFFFFFFF     // "no vendor operating point for this"
+static uint64 VPROC_REQ_OK        = 0        // the request is safe to write
+static uint64 VPROC_REQ_BELOW_MIN = 1        // under the cluster's slowest validated point
+static uint64 VPROC_REQ_ABOVE_MAX = 2        // over the cluster's fastest validated point
+static uint64 VPROC_REQ_STARVES   = 3        // below what the clock now running needs
+
+// The cluster's validated voltage window: the top and bottom of its own opp
+// table (entry 0 is fastest/highest, 15 slowest/lowest). Above the top is an
+// overvolt the vendor never signs off; below the bottom is pointless and, for
+// the shared VPROC2, still has to power the interconnect.
+fn vproc_cluster_max_uv(uint64 big) -> uint64 {
+    if big != 0 { return vproc_opp_big_uv(0) }
+    return vproc_opp_little_uv(0)
+}
+fn vproc_cluster_min_uv(uint64 big) -> uint64 {
+    if big != 0 { return vproc_opp_big_uv(VPROC_OPP_COUNT - 1) }
+    return vproc_opp_little_uv(VPROC_OPP_COUNT - 1)
+}
+
+// The voltage the vendor pairs with a clock: the uV of the cheapest operating
+// point that still reaches `mhz`, or VPROC_UV_NONE when the clock is above every
+// point the part ships -- which is the 2050 MHz ceiling stated as a voltage.
+fn vproc_target_uv_for(uint64 big, uint64 mhz) -> uint64 {
+    uint64 opp = VPROC_OPP_NONE
+    if big != 0 { opp = vproc_opp_for_big_mhz(mhz) } else { opp = vproc_opp_for_little_mhz(mhz) }
+    if opp == VPROC_OPP_NONE { return VPROC_UV_NONE }
+    if big != 0 { return vproc_opp_big_uv(opp) }
+    return vproc_opp_little_uv(opp)
+}
+
+// The bootloader's VBOOT, and the voltage the whole system is stable on right
+// now. It is the floor for VPROC2 for a reason bigger than the A55s -- see below.
+// The floor a rail must not go under while `current_mhz` runs on it. A clock
+// with an operating point needs at least that point's voltage; a clock ABOVE
+// every operating point (an overclock `cpufreq` was talked into) needs at least
+// the cluster's maximum, because the vendor named nothing higher to ask for.
+//
+// VPROC2 ALSO POWERS THE INTERCONNECT (CCI), so its floor is the HIGHER of the
+// A55 demand and the CCI demand at the CCI's own clock -- exactly max(LL, CCI),
+// the vendor driver's rule. `cci_mhz` is the CCI's live clock (read from
+// CCIPLL_CON1 by the caller; the earlier interim clamped at VBOOT because this
+// table did not exist yet). For VPROC1 (big, unshared) cci_mhz is ignored.
+fn vproc_floor_uv_for(uint64 big, uint64 current_mhz, uint64 cci_mhz) -> uint64 {
+    uint64 t = vproc_target_uv_for(big, current_mhz)
+    if t == VPROC_UV_NONE { t = vproc_cluster_max_uv(big) }
+    if big == 0 {
+        uint64 c = vproc_cci_uv_for(cci_mhz)
+        if c > t { t = c }
+    }
+    return t
+}
+
+// The order to move clock and rail in, decided from the CURRENT rail voltage --
+// and REFUSING when that reading cannot be trusted. This is the one decision a
+// dead PMIC link must not corrupt: a timed-out pwrap read is 0xFFFFFFFF, which
+// masks to VOSEL code 127, the maximum -- so an unguarded caller reads "already
+// at the top", takes the lower-first path, and clocks a CPU up on a rail it
+// never raised. The caller passes whether its reading was valid; an invalid one
+// is VPROC_RAIL_UNSAFE, not a direction, and the caller must then do nothing.
+static uint64 VPROC_RAIL_LOWER  = 0     // PLL first, then lower the rail
+static uint64 VPROC_RAIL_RAISE  = 1     // raise the rail first, then the PLL
+static uint64 VPROC_RAIL_UNSAFE = 2     // current rail unreadable -- touch nothing
+fn vproc_rail_first(uint64 target_uv, uint64 cur_uv, uint64 cur_valid) -> uint64 {
+    if cur_valid == 0 { return VPROC_RAIL_UNSAFE }
+    if target_uv > cur_uv { return VPROC_RAIL_RAISE }
+    return VPROC_RAIL_LOWER
+}
+
+// Is it safe to drive this cluster's rail to `target_uv` while `current_mhz`
+// runs on it? The one place the write half's safety is decided, and it is pure
+// arithmetic so the gate can prove it. Returns a VPROC_REQ_* reason.
+fn vproc_check_request(uint64 big, uint64 target_uv, uint64 current_mhz, uint64 cci_mhz) -> uint64 {
+    if target_uv > vproc_cluster_max_uv(big) { return VPROC_REQ_ABOVE_MAX }
+    if target_uv < vproc_cluster_min_uv(big) { return VPROC_REQ_BELOW_MIN }
+    if target_uv < vproc_floor_uv_for(big, current_mhz, cci_mhz) { return VPROC_REQ_STARVES }
+    return VPROC_REQ_OK
+}
+
+// --- the DVFS governor's level decision, pure so the gate can prove it -------
+//
+// The governor is two-level: BUSY -> full clocks, IDLE -> low, where "busy" is
+// any run-queue occupancy (jobs queued or running -- see core/sched.kr). The
+// asymmetry is deliberate. RISING IS IMMEDIATE: work waiting must not sit at a
+// low clock while a counter catches up. FALLING IS HELD: a burst of short jobs
+// would otherwise thrash the rails up and down every sample, and each move costs
+// a PMIC transaction and a 100 us settle, so idleness must persist for
+// GOV_IDLE_HOLD samples before the clocks drop.
+//
+// TWO PURE FUNCTIONS with no state of their own, so the whole decision is proven
+// on the build host rather than only on a phone that writes voltage as it runs.
+static uint64 VPROC_GOV_LO   = 0   // idle: low clocks
+static uint64 VPROC_GOV_HI   = 1   // busy: full clocks
+static uint64 VPROC_GOV_HOLD = 2   // not enough idle yet -- keep the current level
+
+// The idle-sample run AFTER this sample: reset to 0 the instant there is load,
+// otherwise one more consecutive idle sample.
+fn vproc_gov_next_idle(uint64 load, uint64 idle_run) -> uint64 {
+    if load > 0 { return 0 }
+    return idle_run + 1
+}
+
+// The level this sample calls for. Any load at all -> HI at once. Otherwise HI
+// is held until the idle run reaches the hold count, then LO. HOLD means "leave
+// the clocks where they are". idle_run_after is the value vproc_gov_next_idle
+// just returned, so a single idle sample cannot drop the clocks unless the hold
+// count is zero.
+fn vproc_gov_level(uint64 load, uint64 idle_run_after, uint64 idle_hold) -> uint64 {
+    if load > 0 { return VPROC_GOV_HI }
+    if idle_run_after >= idle_hold { return VPROC_GOV_LO }
+    return VPROC_GOV_HOLD
+}

@@ -1,0 +1,30 @@
+# good_min: a few glyphs that exercise every record shape the writer must handle:
+# a stem glyph, a curve, an empty glyph (space), an alias, a part and a use.
+# Valid only under --partial (it holds 5 of the 410 codepoints).
+font "Test Face"
+em 1000
+metrics bottom -250 descender -210 xheight 500 cap 700 ascender 740 top 960
+pen 90 round round
+
+part bar
+  stroke M 105 350 L 575 350
+end
+
+glyph U+0020 adv 280           # space: empty, w = h = 0
+end
+
+glyph U+0048 adv 680           # H
+  stroke M 105 0 L 105 700
+  stroke M 575 0 L 575 700
+  use bar
+end
+
+glyph U+0397 = U+0048          # Greek Eta: an alias, shares H's bitmap
+
+glyph U+006F adv 580           # o
+  stroke M 290 500 C 400 500 490 388 490 250 C 490 112 400 0 290 0 C 180 0 90 112 90 250 C 90 388 180 500 290 500 Z
+end
+
+glyph U+002E adv 260           # a dot
+  dot 130 0
+end

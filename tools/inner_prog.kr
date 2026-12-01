@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// inner_prog.kr — the KernRift program the booted compiler image compiles.
+//
+// This file is never compiled by the host build. It is the INPUT: it gets
+// baked into krcimg_prog.kr as a byte array (tools/gen-krcimg-prog.sh), the
+// image writes it into its ArFS as /in.kr, and krc compiles it there. The same
+// bytes are compiled on the host by tools/build-krc-image.sh, and the two ARX
+// containers must be identical.
+//
+// WHAT IT HAS TO CONTAIN, and why it is not `fn main() -> uint64 { return 42 }`:
+// a trivial function compiles to a couple of instructions and would prove that
+// the compiler ran, not that it worked. Every construct below makes the output
+// depend on a different part of the compiler, so a byte-identical result covers
+// more than a "hello world" ever could:
+//
+//   * a static, written and read      -> rip-relative data addressing
+//   * a call between two functions    -> the internal call fixup table
+//   * a while loop with a break       -> branch emission and label patching
+//   * nested arithmetic and a modulo  -> the register allocator under pressure
+//   * a string literal                -> the .rodata region and its offsets
+//   * recursion                       -> the frame layout
+//
+// Deliberately small all the same. The image is booted under QEMU in a gate,
+// and a large input buys nothing here: the self-compile attempt is what
+// measures scale, and it uses krc.kr rather than this.
+
+static uint64 inner_acc = 0
+
+fn inner_gcd(uint64 a, uint64 b) -> uint64 {
+    if b == 0 { return a }
+    return inner_gcd(b, a % b)
+}
+
+fn inner_collatz(uint64 n) -> uint64 {
+    uint64 steps = 0
+    uint64 x = n
+    while 1 {
+        if x == 1 { break }
+        if x % 2 == 0 { x = x / 2 } else { x = 3 * x + 1 }
+        steps = steps + 1
+    }
+    return steps
+}
+
+fn main() -> uint64 {
+    uint64 msg = "inner program, compiled on bare metal"
+    inner_acc = str_len(msg)
+    uint64 i = 1
+    while i <= 40 {
+        inner_acc = inner_acc + inner_collatz(i) * inner_gcd(i, 24)
+        i = i + 1
+    }
+    return inner_acc & 0xFFFF
+}

@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// module.kr -- loadable kernel modules.
+//
+// A MODULE IS NOT A PROGRAM, and every difference between them follows from one
+// fact: a module runs at KERNEL PRIVILEGE, inside the kernel's own address
+// space, and stays resident after the call that loaded it returns.
+//
+//   * A program is isolated FROM the kernel. It runs unprivileged, allocates
+//     from the arena, and every pointer it hands over is checked against the
+//     arena's bounds -- because it is untrusted and the page tables say so.
+//   * A module IS the kernel. It is loaded into kernel memory the arena cannot
+//     reach, it is entered privileged, and nothing it does afterwards can be
+//     checked by anything. Loading one is a trust decision made ONCE, at load
+//     time, and there is no second line of defence behind it.
+//
+// So the checks that matter here all happen BEFORE the module is entered, and
+// that is the whole shape of this file. The container's flags, its MODINFO
+// table, its ABI and its name are validated by arx_load_image while refusing is
+// still free; the descriptor the module returns is validated before a single
+// pointer out of it is ever called.
+//
+// WHAT THIS IS NOT. The checksum is integrity, not authenticity -- a hostile
+// module forges it trivially, exactly as docs/ARX_FORMAT.md says for programs.
+// There is no signing and no key story, so `insmod` is as privileged an action
+// as writing to the kernel's own memory, because it is that action. The
+// filesystem permissions are the boundary, and today there are none.
+
+// --- the module ABI -----------------------------------------------------------
+//
+// A module states which ABI it was built against, in its container, and the
+// loader refuses a mismatch before entering it. THE VERSION IS A REFUSAL AND
+// NOT A NEGOTIATION: a module built for a kernel whose service table has moved
+// cannot be run "carefully", because it will call slot 7 believing it is
+// something else, at kernel privilege.
+//
+// Bump this whenever a slot MOVES or CHANGES MEANING. Appending a slot at the
+// end does not need a bump -- that is what `count` is for, and a module checks
+// count before using a slot it needs.
+static uint64 MOD_ABI = 1
+
+// Codes 288-298. 282-287 are raised by arx_load_image and live in arx.kr.
+static uint64 E_MOD_ABI           = 288
+static uint64 E_MOD_DUPLICATE     = 289
+static uint64 E_MOD_TABLE_FULL    = 290
+static uint64 E_MOD_INIT_REFUSED  = 291
+static uint64 E_MOD_DESC_RANGE    = 292
+static uint64 E_MOD_EXIT_RANGE    = 293
+static uint64 E_MOD_NOT_LOADED    = 294
+static uint64 E_MOD_PERMANENT     = 295
+static uint64 E_MOD_EXIT_REFUSED  = 296
+static uint64 E_MOD_CMDS_FULL     = 297
+static uint64 E_MOD_CMD_DUPLICATE = 298
+
+// --- the descriptor a module's init returns -----------------------------------
+//
+// The container says what a module IS before it runs; the descriptor says what
+// it CAN DO once it has. They are separate because they are known at different
+// times and validated by different means -- MODINFO is checked without
+// executing anything, and this cannot exist until the module has run.
+//
+// off 0   size      -- >= MOD_DESC_MIN, and inside the image. FIRST so the
+//                      structure can grow without a second version number.
+// off 8   exit_fn   -- fn() -> u64, or 0 for a module that cannot be unloaded
+// off 16  flags     -- must be 0 in ABI 1
+// off 24  reserved  -- must be 0
+static uint64 MOD_DESC_MIN = 32
+static uint64 MOD_D_SIZE   = 0
+static uint64 MOD_D_EXIT   = 8
+static uint64 MOD_D_FLAGS  = 16
+static uint64 MOD_D_RESV   = 24
+
+// --- the registry -------------------------------------------------------------
+//
+// Fixed tables with literal sizes, not a linked list: the whole point of the
+// registry is to be readable when something has gone wrong, and eight modules
+// is far past what this machine has any use for.
+//
+// THE NAME IS COPIED, not pointed at. MODINFO's name lives in the LOAD BUFFER,
+// which is freed as soon as the image is copied out of it -- so a registry
+// holding the pointer would name every module after whatever the allocator put
+// there next. That is also why the name survives a module whose init refuses:
+// the copy happens before the entry is called.
+static uint64 MOD_MAX      = 8
+static uint64 MOD_NAME_CAP = 64
+static u8[512] mod_names                 // MOD_MAX * MOD_NAME_CAP, literal
+static u64[8] mod_used
+static u64[8] mod_raw                    // what was allocated, for dealloc
+static u64[8] mod_base                   // where the image begins, after align
+static u64[8] mod_size
+static u64[8] mod_prot_base
+static u64[8] mod_prot_len
+static u64[8] mod_exit_fn
+static u64[8] mod_abi
+static u64[8] mod_ver
+static uint64 mod_count = 0
+
+fn mod_name_at(uint64 i) -> uint64 { return mod_names + i * MOD_NAME_CAP }
+fn mod_count_v() -> uint64 { return mod_count }
+fn mod_is_used(uint64 i) -> uint64 { return mod_used[i] }
+fn mod_abi_at(uint64 i) -> uint64 { return mod_abi[i] }
+fn mod_ver_at(uint64 i) -> uint64 { return mod_ver[i] }
+fn mod_base_at(uint64 i) -> uint64 { return mod_base[i] }
+fn mod_size_at(uint64 i) -> uint64 { return mod_size[i] }
+fn mod_exit_at(uint64 i) -> uint64 { return mod_exit_fn[i] }
+
+// Index of a loaded module by name, or MOD_MAX for none.
+fn mod_find(uint64 name) -> uint64 {
+    uint64 i = 0
+    while i < MOD_MAX {
+        if mod_used[i] != 0 {
+            if cstr_eq(mod_name_at(i), name) != 0 { return i }
+        }
+        i = i + 1
+    }
+    return MOD_MAX
+}
+
+// --- commands a module registers ----------------------------------------------
+//
+// THE OWNER IS RECORDED WITH THE COMMAND, and that is the point of the table
+// rather than a convenience. Unloading a module whose command is still in the
+// shell's dispatch leaves a function pointer into memory that has gone back to
+// the allocator: the next `insmod` reuses it, and the shell then calls whatever
+// landed there. So `rmmod` withdraws its module's commands, and it can only do
+// that because each row says whose it is.
+static uint64 MODCMD_MAX = 16
+static u8[1024] modcmd_names             // MODCMD_MAX * MOD_NAME_CAP, literal
+static u64[16] modcmd_used
+static u64[16] modcmd_fn
+static u64[16] modcmd_owner
+
+fn modcmd_name_at(uint64 i) -> uint64 { return modcmd_names + i * MOD_NAME_CAP }
+fn modcmd_is_used(uint64 i) -> uint64 { return modcmd_used[i] }
+fn modcmd_fn_at(uint64 i) -> uint64 { return modcmd_fn[i] }
+fn modcmd_owner_at(uint64 i) -> uint64 { return modcmd_owner[i] }
+fn modcmd_max() -> uint64 { return MODCMD_MAX }
+
+// Copy a NUL-terminated name into a fixed cell, truncating at the cap. The cap
+// is enforced upstream (MODINFO names are refused past 63), so truncation here
+// is the belt to that braces rather than the only guard.
+fn mod_name_copy(uint64 dst, uint64 src) {
+    uint64 i = 0
+    while i < MOD_NAME_CAP - 1 {
+        uint64 c = load8(src + i)
+        if c == 0 { break }
+        store8(dst + i, c)
+        i = i + 1
+    }
+    store8(dst + i, 0)
+}
+
+// Which module is being initialised right now, so a registration service can
+// record the owner without the module having to name itself -- and, more to the
+// point, without being able to name someone else. MOD_MAX when no init is on
+// the stack, which makes a registration from outside one a refusal rather than
+// an entry owned by module 0.
+static uint64 mod_initializing = 8
+
+// Slot: register a shell command. Returns 1 on success, 0 with ar_errno set.
+fn mod_svc_register_command(uint64 name, uint64 f) -> uint64 {
+    if mod_initializing >= MOD_MAX { return ar_set_err(E_MOD_NOT_LOADED) }
+    if load8(name) == 0 { return ar_set_err(E_MOD_CMD_DUPLICATE) }
+    uint64 i = 0
+    while i < MODCMD_MAX {
+        if modcmd_used[i] != 0 {
+            if cstr_eq(modcmd_name_at(i), name) != 0 {
+                return ar_set_err(E_MOD_CMD_DUPLICATE)
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < MODCMD_MAX {
+        if modcmd_used[i] == 0 {
+            mod_name_copy(modcmd_name_at(i), name)
+            modcmd_fn[i] = f
+            modcmd_owner[i] = mod_initializing
+            modcmd_used[i] = 1
+            return 1
+        }
+        i = i + 1
+    }
+    return ar_set_err(E_MOD_CMDS_FULL)
+}
+
+// Withdraw every command a module registered. Called on unload, and also on a
+// FAILED LOAD -- an init that registers three commands and then returns 0 has
+// left three live function pointers into an image about to be freed.
+fn mod_withdraw_commands(uint64 owner) -> uint64 {
+    uint64 n = 0
+    uint64 i = 0
+    while i < MODCMD_MAX {
+        if modcmd_used[i] != 0 {
+            if modcmd_owner[i] == owner {
+                modcmd_used[i] = 0
+                modcmd_fn[i] = 0
+                store8(modcmd_name_at(i), 0)
+                n = n + 1
+            }
+        }
+        i = i + 1
+    }
+    return n
+}
+
+// Dispatch a command line to a module command. Returns 1 if one handled it.
+// `out` receives the command's return value.
+fn mod_dispatch(uint64 name, uint64 args, uint64 out) -> uint64 {
+    uint64 i = 0
+    while i < MODCMD_MAX {
+        if modcmd_used[i] != 0 {
+            if cstr_eq(modcmd_name_at(i), name) != 0 {
+                store64(out, call_ptr(modcmd_fn[i], args))
+                return 1
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// --- the services a module may call -------------------------------------------
+//
+// A SEPARATE TABLE FROM THE PROGRAM ONE, and deliberately so. The program table
+// is a boundary: every pointer crossing it is bounds-checked because the caller
+// is untrusted. Nothing here is checked, because a module could reach all of it
+// without asking -- it runs in the same address space at the same privilege,
+// and a check that the caller can skip is decoration.
+//
+// What the table IS for is a STABLE ABI. A module that called kernel functions
+// by address would break on every rebuild; this is the vtable that lets a
+// module built once keep working, and MOD_ABI is the promise about its shape.
+// THE EMBEDDER SUPPLIES THE CONSOLE AND THE CLOCK, exactly as it supplies
+// arena_alloc and arx_host_arch to arx.kr. There are two embedders -- kernel.kr
+// on x86_64 and boards/begonia on arm64 -- and their consoles have nothing in
+// common: one is a VGA text grid, the other is a framebuffer and a USB endpoint
+// with two sessions. Reaching for kernel.kr's `puts` here would make this file
+// unbuildable for the handset, which is the same mistake core/record.kr was
+// split apart to undo.
+//
+// TWO HOOKS, NOT EIGHT. Everything else a module can print is built on write(),
+// here, once -- so an embedder adds a console by writing one function.
+static uint64 MOD_SVC_COUNT = 8
+static uint64 mod_svc_table = 0
+fn mod_svc_table_ptr() -> uint64 { return mod_svc_table }
+fn mod_svc_count() -> uint64 { return MOD_SVC_COUNT }
+fn mod_abi_v() -> uint64 { return MOD_ABI }
+
+static u8[32] mod_numbuf
+
+fn mod_svc_write(uint64 buf, uint64 len) -> uint64 { return mod_host_write(buf, len) }
+fn mod_svc_puts(uint64 s) -> uint64 {
+    uint64 n = 0
+    while load8(s + n) != 0 { n = n + 1 }
+    return mod_host_write(s, n)
+}
+fn mod_svc_put_u64(uint64 v) -> uint64 {
+    cstr_u64_dec(mod_numbuf, 32, v)
+    return mod_svc_puts(mod_numbuf)
+}
+fn mod_svc_put_hex(uint64 v) -> uint64 {
+    cstr_u64_hex0x(mod_numbuf, 32, v, 8)
+    return mod_svc_puts(mod_numbuf)
+}
+fn mod_svc_alloc(uint64 n) -> uint64 {
+    // arx_mod_alloc refuses with 0 rather than halting, which is the contract
+    // this slot needs: a module has to be able to handle "no".
+    if n == 0 { return 0 }
+    return arx_mod_alloc(n)
+}
+fn mod_svc_free(uint64 p) -> uint64 { arx_mod_free(p)  return 1 }
+fn mod_svc_time_ns() -> uint64 { return mod_host_time_ns() }
+
+fn mod_svc_init() {
+    mod_svc_table = arx_mod_alloc(8 + MOD_SVC_COUNT * 8)
+    store32(mod_svc_table, MOD_ABI)
+    store32(mod_svc_table + 4, MOD_SVC_COUNT)
+    store64(mod_svc_table + 8,  fn_addr("mod_svc_write"))
+    store64(mod_svc_table + 16, fn_addr("mod_svc_puts"))
+    store64(mod_svc_table + 24, fn_addr("mod_svc_put_u64"))
+    store64(mod_svc_table + 32, fn_addr("mod_svc_put_hex"))
+    store64(mod_svc_table + 40, fn_addr("mod_svc_alloc"))
+    store64(mod_svc_table + 48, fn_addr("mod_svc_free"))
+    store64(mod_svc_table + 56, fn_addr("mod_svc_register_command"))
+    store64(mod_svc_table + 64, fn_addr("mod_svc_time_ns"))
+}
+
+// Is [p, p+n) inside module i's image?
+fn mod_ptr_in_image(uint64 i, uint64 p, uint64 n) -> uint64 {
+    if p < mod_base[i] { return 0 }
+    uint64 end = mod_base[i] + mod_size[i]
+    if n > mod_size[i] { return 0 }
+    if p > end - n { return 0 }
+    return 1
+}
+
+// --- load ---------------------------------------------------------------------
+//
+// SPLIT IN THREE because there are two front doors and only one contract. A
+// module normally comes off the filesystem; the gate loads one from a buffer in
+// RAM so it can test the loader without a compiler and without a volume. Those
+// differ only in where the bytes come from, and every check worth having is
+// downstream of that -- so the checks live in one function that neither door
+// can skip.
+fn mod_reserve() -> uint64 {
+    if mod_svc_table == 0 { mod_svc_init() }
+    uint64 slot = 0
+    while slot < MOD_MAX {
+        if mod_used[slot] == 0 { return slot }
+        slot = slot + 1
+    }
+    ar_set_err(E_MOD_TABLE_FULL)
+    return MOD_MAX
+}
+
+// Everything from "the image is in memory" to "the module is live". Returns the
+// slot, or MOD_MAX with ar_errno set -- and on every failure path the image is
+// freed and the slot is left as it was found.
+fn mod_adopt(uint64 slot, uint64 entry) -> uint64 {
+    // TAKE OWNERSHIP OF THE MAPPING IMMEDIATELY. arx_release and the protection
+    // statics describe THE LAST LOAD, and the next one overwrites them -- so a
+    // module that did not copy them out here would be released by whatever was
+    // loaded after it, and the memory it is still executing from handed back.
+    uint64 raw   = arx_last_base()
+    uint64 pbase = arx_last_prot_base()
+    uint64 plen  = arx_last_prot_len()
+    arx_forget_prot()
+
+    // The name is copied BEFORE the module runs, so a module whose init refuses
+    // can still be named in the report -- which is the reason MODINFO carries
+    // it at all.
+    mod_name_copy(mod_name_at(slot), arx_mod_name())
+    mod_abi[slot]  = arx_mod_abi()
+    mod_ver[slot]  = arx_mod_ver()
+    mod_raw[slot]  = raw
+    mod_base[slot] = pbase
+    mod_size[slot] = plen
+    mod_prot_base[slot] = pbase
+    mod_prot_len[slot]  = plen
+    mod_exit_fn[slot] = 0
+
+    // SIGNED, AND IT IS CHECKED HERE RATHER THAN IN mod_load_image, because
+    // this is the first point at which the SLOT owns the image. mod_refuse
+    // frees what mod_prot_base/mod_prot_len describe, and those are set six
+    // lines above -- a refusal before them leaks the module's memory and leaves
+    // its pages read-only in the allocator's free list. Measured: refusing in
+    // the caller made three later rows of modtest fail on a registry that was
+    // no longer clean.
+    if mod_sig_required != 0 {
+        if arx_sig_present_v() == 0 { return mod_refuse(slot, E_MOD_UNSIGNED) }
+    }
+    if mod_abi[slot] != MOD_ABI { return mod_refuse(slot, E_MOD_ABI) }
+    if mod_find(mod_name_at(slot)) < MOD_MAX { return mod_refuse(slot, E_MOD_DUPLICATE) }
+
+    // ENTER IT. Everything above this line is the last chance to refuse.
+    mod_used[slot] = 1
+    mod_initializing = slot
+    uint64 desc = call_ptr(entry, mod_svc_table)
+    mod_initializing = MOD_MAX
+
+    if desc == 0 { return mod_refuse(slot, E_MOD_INIT_REFUSED) }
+
+    // THE DESCRIPTOR IS THE MODULE'S WORD AND IS CHECKED LIKE ANY OTHER INPUT.
+    // Not because the module could not corrupt the kernel directly -- it can,
+    // it is the kernel -- but because the overwhelmingly likely cause of a bad
+    // descriptor is a MISTAKE, and a mistake that produces a clear refusal is
+    // worth far more than one that produces a jump to a wild address.
+    //
+    // The size is read only after the fixed minimum is known to be inside the
+    // image, or reading it would be the over-read it exists to prevent.
+    if mod_ptr_in_image(slot, desc, MOD_DESC_MIN) == 0 {
+        return mod_refuse(slot, E_MOD_DESC_RANGE)
+    }
+    uint64 dsz = load64(desc + MOD_D_SIZE)
+    if dsz < MOD_DESC_MIN { return mod_refuse(slot, E_MOD_DESC_RANGE) }
+    if mod_ptr_in_image(slot, desc, dsz) == 0 { return mod_refuse(slot, E_MOD_DESC_RANGE) }
+    if load64(desc + MOD_D_FLAGS) != 0 { return mod_refuse(slot, E_MOD_DESC_RANGE) }
+    if load64(desc + MOD_D_RESV) != 0 { return mod_refuse(slot, E_MOD_DESC_RANGE) }
+
+    // 0 is legitimate and means "cannot be unloaded". Any other value must
+    // point inside the image, or rmmod would later call an address the module
+    // named and nothing checked.
+    uint64 ex = load64(desc + MOD_D_EXIT)
+    if ex != 0 {
+        if mod_ptr_in_image(slot, ex, 1) == 0 { return mod_refuse(slot, E_MOD_EXIT_RANGE) }
+    }
+    mod_exit_fn[slot] = ex
+    mod_count = mod_count + 1
+    return slot
+}
+
+// Undo a partial load and name the reason. One function because there are seven
+// refusal paths in mod_adopt and each one has to withdraw the module's commands
+// as well as free its image -- an init that registers three commands and THEN
+// returns 0 has left three live function pointers into memory about to go back
+// to the allocator.
+fn mod_refuse(uint64 slot, uint64 code) -> uint64 {
+    mod_withdraw_commands(slot)
+    mod_used[slot] = 0
+    store8(mod_name_at(slot), 0)
+    mod_abi[slot] = 0
+    mod_ver[slot] = 0
+    mod_free_image(slot)
+    ar_set_err(code)
+    return MOD_MAX
+}
+
+// Load a module from a file. Returns its index, or MOD_MAX with ar_errno set.
+fn mod_load(uint64 base_dir, uint64 path) -> uint64 {
+    uint64 slot = mod_reserve()
+    if slot >= MOD_MAX { return MOD_MAX }
+    arx_set_want_module(1)
+    uint64 entry = arx_load(base_dir, path)
+    arx_set_want_module(0)
+    // The filesystem's own code, or the loader's, propagated unchanged.
+    if entry == 0 { return MOD_MAX }
+    return mod_adopt(slot, entry)
+}
+
+// --- signatures, and why the requirement lives HERE ---------------------------
+//
+// A module is entered at KERNEL privilege with the kernel's own service table in
+// its first argument, out of a filesystem the operator can write. The container
+// checksum is FNV-1a, which is integrity and not authenticity: it is invertible,
+// so anybody who can edit the file recomputes it in the same pass. A program is
+// a different question entirely -- the page tables and svc_ptr_ok stand behind
+// it -- which is why an unsigned PROGRAM still runs and an unsigned module does
+// not.
+//
+// THE CHECK IS AT ADOPTION, NOT IN THE PARSER. core/arx.kr validates a container
+// against the format and says whether a signature was present and good;
+// deciding whether that is enough to hand something kernel privilege is a trust
+// question, and it belongs at the boundary where a file becomes code. It also
+// keeps arxtest's hand-built containers -- which no runtime can sign, because no
+// private key exists in the kernel -- exercising the format rules they were
+// written for.
+//
+// ENFORCEMENT IS A FLAG BECAUSE LINUX'S IS. `module.sig_enforce` exists for the
+// same reason: an operator may be running modules they build themselves before
+// they have a key story. It defaults ON, it is reported, and turning it off is
+// a deliberate typed command rather than a default nobody notices.
+static uint64 E_MOD_UNSIGNED = 314
+static uint64 mod_sig_required = 1
+
+fn mod_sig_require(uint64 on) { mod_sig_required = on }
+fn mod_sig_required_v() -> uint64 { return mod_sig_required }
+
+// Load a module from a container already in memory. The gate's door.
+fn mod_load_image(uint64 buf, uint64 len) -> uint64 {
+    uint64 slot = mod_reserve()
+    if slot >= MOD_MAX { return MOD_MAX }
+    arx_set_want_module(1)
+    uint64 entry = arx_load_image(buf, len)
+    arx_set_want_module(0)
+    if entry == 0 { return MOD_MAX }
+    return mod_adopt(slot, entry)
+}
+
+// Restore RWX and hand the memory back. Split out because six refusal paths in
+// mod_load need it and a module torn down without restoring permissions leaves
+// read-only pages in the allocator's free list -- which, at EL1, is a page the
+// free list itself cannot be written into.
+fn mod_free_image(uint64 i) {
+    if mod_prot_len[i] != 0 {
+        ar_mm_protect(mod_prot_base[i], mod_prot_len[i], 1, 1)
+        mod_prot_base[i] = 0
+        mod_prot_len[i] = 0
+    }
+    // The embedder's counterpart to arx_mod_alloc: this file does not know what
+    // kernel memory is either.
+    if mod_raw[i] != 0 { arx_mod_free(mod_raw[i]) }
+    mod_raw[i] = 0
+    mod_base[i] = 0
+    mod_size[i] = 0
+    mod_exit_fn[i] = 0
+}
+
+// --- unload -------------------------------------------------------------------
+//
+// Returns 1 on success, 0 with ar_errno set.
+fn mod_unload(uint64 name) -> uint64 {
+    uint64 i = mod_find(name)
+    if i >= MOD_MAX { return ar_set_err(E_MOD_NOT_LOADED) }
+    if mod_exit_fn[i] == 0 { return ar_set_err(E_MOD_PERMANENT) }
+
+    // THE MODULE MAY REFUSE. A driver holding a device open, or an allocation
+    // it cannot give back, has a better claim on the answer than the shell
+    // does -- and unloading it anyway would free the code that owns them.
+    // Non-zero from exit means "not now", and nothing is torn down.
+    if call_ptr(mod_exit_fn[i]) != 0 { return ar_set_err(E_MOD_EXIT_REFUSED) }
+
+    // COMMANDS GO FIRST, and the order is load-bearing: withdrawing after the
+    // free leaves a window in which the dispatch table points at memory the
+    // allocator has already handed to somebody else.
+    mod_withdraw_commands(i)
+    mod_free_image(i)
+    mod_used[i] = 0
+    store8(mod_name_at(i), 0)
+    mod_abi[i] = 0
+    mod_ver[i] = 0
+    mod_count = mod_count - 1
+    return 1
+}

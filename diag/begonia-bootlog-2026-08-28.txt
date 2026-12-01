@@ -1,0 +1,128 @@
+ApexRift on begonia (MT6785)
+
+panel 1080x2340 32bpp, watchdog disabled
+
+fb base
+
+dtb at
+
+wdt status
+
+
+
+record
+
+boot seq 0001
+
+rec seq 0002
+
+blockdev: ramdisk clamped to fit heap
+
+blockdev: ok, blocks
+
+FSTEST OK
+
+fstest:   ok
+
+ERRTEST OK
+
+errtest:  ok
+
+
+
+-- touch probe --
+
+spi5 cg before 00000000
+
+spi5 cg after 00000000
+
+pio mode 32-39 65555000
+
+spi status0 00000000
+
+spi cmd 00003000
+
+miso idle 1
+
+irq idle 0
+
+touch: chip id
+
+fw download a3
+
+fw: MCU running (A0-AF)
+
+
+
+SELFTEST OK -- ApexRift runs on this phone
+
+
+
+-- usb mtu3 (R7) --
+
+hw sub id 00000000
+
+pw sts1 00000000
+
+pw sts2 00000000
+
+pw ctrl0 10411021
+
+pw ctrl1 00000001
+
+pw ctrl2 00000001
+
+u2 ctrl0p 0000004f
+
+otg sts 00000000
+
+dev conf 00000000
+
+
+
+mtu3: powered
+
+hw sub id now 00000000
+
+pll spins 00000000
+
+mac spins 00000000
+
+sts1 now 00003d0f
+
+sts2 now 00000001
+
+ctrl0 now 10411020
+
+ctrl2 now 00000000
+
+u2ctrl now 00000048
+
+otg now 04000400
+
+devconf now 00000000
+
+
+
+mtu3: HOST SAW US (plain connect)
+
+ci phase1 00000004
+
+ci phase2 00000000
+
+spins1 0003dca8
+
+spins2 00000000
+
+devconf B 00000003
+
+linkintr 00000001
+
+episr 00000000
+
+ep0csr 00000440
+
+pm after 000060e1
+
+otg B 160016c0
+

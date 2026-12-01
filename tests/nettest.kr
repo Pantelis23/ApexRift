@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// nettest.kr — synthesised frames, fed to the real dispatcher.
+//
+// WHY THIS EXISTS. Everything else that tests this stack needs a peer, and a
+// peer only ever sends CORRECT packets. So every rejection path -- bad checksum,
+// wrong destination, a length that lies, a fragment, a reply for somebody else
+// -- is unreachable from any live test, and measured: with the inbound IP
+// checksum check deleted, the entire network gate passes unchanged. Rejection
+// code that nothing exercises is rejection code that has never run.
+//
+// These frames go through net_dispatch, which is the same entry point net_poll
+// uses after e1k_recv. Only the DMA is skipped; every validation, every handler
+// and every reply this provokes is the real one, and the replies really leave
+// the card.
+//
+// THE SYNTHETIC PEER is 10.0.2.77 at 52:54:00:77:77:77. Case 1 is an ARP request
+// from it, which teaches the cache its address -- so the echo replies that later
+// cases provoke can be addressed without a three-second resolution each.
+
+static uint64 NT_PEER_IP = 0x0A00024D            // 10.0.2.77
+static u8[6]  nt_peer_mac
+static uint64 nt_pass = 0
+static uint64 nt_fail = 0
+
+fn nt_check(uint64 name, uint64 got, uint64 want) {
+    if got == want {
+        nt_pass = nt_pass + 1
+        return
+    }
+    nt_fail = nt_fail + 1
+    puts("  nettest FAIL: ")
+    puts(name)
+    puts(" (got ")
+    print(got)
+    puts(", want ")
+    print(want)
+    putsn(")")
+}
+
+// A frame with an ethernet header from the synthetic peer to us.
+fn nt_eth(uint64 f, uint64 ethertype) {
+    uint64 i = 0
+    while i < 6 { store8(f + i, e1k_mac_byte(i)); i = i + 1 }        // dst: us
+    i = 0
+    while i < 6 { store8(f + 6 + i, load8(nt_peer_mac + i)); i = i + 1 }
+    net_put16(f + 12, ethertype)
+}
+
+// An ARP packet. `spa` is who it claims to be from, `tpa` what it asks about.
+fn nt_arp_from(uint64 f, uint64 op, uint64 spa, uint64 tpa) -> uint64 {
+    memset(f, 0, 64)
+    nt_eth(f, ETHERTYPE_ARP)
+    uint64 a = f + ETH_HDR_LEN
+    net_put16(a + 0, 1)
+    net_put16(a + 2, 0x0800)
+    store8(a + 4, 6)
+    store8(a + 5, 4)
+    net_put16(a + 6, op)
+    uint64 i = 0
+    while i < 6 { store8(a + 8 + i, load8(nt_peer_mac + i)); i = i + 1 }
+    net_put32(a + 14, spa)
+    net_put32(a + 24, tpa)
+    return 60
+}
+
+fn nt_arp(uint64 f, uint64 op, uint64 tpa) -> uint64 {
+    return nt_arp_from(f, op, NT_PEER_IP, tpa)
+}
+
+// An IPv4 + ICMP frame from the peer. Returns the frame length.
+//
+// Every field a test wants to corrupt is a parameter, so the corruption happens
+// where a real sender would have put a correct value -- not by scribbling on a
+// finished packet, which is a different thing and would not exercise the same
+// arithmetic.
+fn nt_icmp(uint64 f, uint64 dstip, uint64 kind, uint64 id, uint64 seq,
+           uint64 plen, uint64 totfudge, uint64 fragflags,
+           uint64 ipck_break, uint64 icmpck_break) -> uint64 {
+    uint64 iplen = IP_HDR_LEN + ICMP_HDR_LEN + plen
+    uint64 total = ETH_HDR_LEN + iplen
+    uint64 wire = total
+    if wire < 60 { wire = 60 }
+    memset(f, 0, wire)
+    nt_eth(f, ETHERTYPE_IPV4)
+
+    uint64 h = f + ETH_HDR_LEN
+    store8(h + 0, IP_VER_IHL)
+    store8(h + 1, 0)
+    net_put16(h + 2, iplen + totfudge)
+    net_put16(h + 4, 0x1234)
+    net_put16(h + 6, fragflags)
+    store8(h + 8, 64)
+    store8(h + 9, IP_PROTO_ICMP)
+    net_put16(h + 10, 0)
+    net_put32(h + 12, NT_PEER_IP)
+    net_put32(h + 16, dstip)
+    net_put16(h + 10, ip_checksum(h, IP_HDR_LEN) ^ ipck_break)
+
+    uint64 m = h + IP_HDR_LEN
+    store8(m + 0, kind)
+    store8(m + 1, 0)
+    net_put16(m + 2, 0)
+    net_put16(m + 4, id)
+    net_put16(m + 6, seq)
+    uint64 i = 0
+    while i < plen { store8(m + ICMP_HDR_LEN + i, 65 + (i % 26)); i = i + 1 }
+    net_put16(m + 2, ip_checksum(m, ICMP_HDR_LEN + plen) ^ icmpck_break)
+    return wire
+}
+
+fn cmd_nettest() {
+    nt_pass = 0
+    nt_fail = 0
+    uint64 i = 0
+    while i < 6 { store8(nt_peer_mac + i, 0x77); i = i + 1 }
+    store8(nt_peer_mac + 0, 0x52)
+    store8(nt_peer_mac + 1, 0x54)
+    store8(nt_peer_mac + 2, 0x00)
+
+    uint64 f = alloc(2048)
+    if f == 0 { putsn("nettest: out of memory"); return }
+
+    // --- ARP -------------------------------------------------------------------
+    uint64 a0 = arp_reply_count()
+    uint64 n = nt_arp(f, 1, net_ip())
+    net_dispatch(f, n)
+    nt_check("arp request for us is answered", arp_reply_count() - a0, 1)
+    // ... and it taught the cache who asked, which every case below relies on.
+    uint64 learned = 0
+    if arp_cache_find(NT_PEER_IP) < arp_cache_size() { learned = 1 }
+    nt_check("the asker is learned", learned, 1)
+
+    a0 = arp_reply_count()
+    n = nt_arp(f, 1, 0x0A00024E)            // 10.0.2.78, not us
+    net_dispatch(f, n)
+    // ANSWERING THIS WOULD BE CLAIMING AN ADDRESS THAT IS NOT OURS -- the
+    // mechanism behind ARP spoofing, and not something to do by accident.
+    nt_check("arp request for someone else is ignored", arp_reply_count() - a0, 0)
+
+    // A SENDER CLAIMING TO BE US. On a healthy link this cannot happen; when it
+    // does it is a misconfigured duplicate or somebody doing it deliberately, and
+    // caching it would overwrite our own identity with theirs -- every packet we
+    // then sent to ourselves would go to their card. Nothing on a real link here
+    // ever sends this, so only a synthesised frame can settle it.
+    n = nt_arp_from(f, 1, net_ip(), 0x0A00024E)
+    net_dispatch(f, n)
+    uint64 selfclaim = 0
+    if arp_cache_find(net_ip()) < arp_cache_size() { selfclaim = 1 }
+    nt_check("a sender claiming our address is not learned", selfclaim, 0)
+
+    // --- ICMP echo, the happy path ------------------------------------------------
+    uint64 e0 = icmp_answered_count()
+    n = nt_icmp(f, net_ip(), 8, 0x1111, 7, 32, 0, 0, 0, 0)
+    net_dispatch(f, n)
+    nt_check("echo request is answered", icmp_answered_count() - e0, 1)
+
+    // A MINIMAL echo, whose datagram is shorter than ethernet's 60-byte floor, so
+    // the frame carries padding the header does not account for. A handler that
+    // takes its payload length from the FRAME instead of the header hands those
+    // pad bytes to the checksum and rejects a valid packet.
+    e0 = icmp_answered_count()
+    n = nt_icmp(f, net_ip(), 8, 0x1111, 8, 0, 0, 0, 0, 0)
+    net_dispatch(f, n)
+    nt_check("a padded minimal echo is answered", icmp_answered_count() - e0, 1)
+
+    // An ODD payload length, so the checksum's trailing-byte path runs at all.
+    e0 = icmp_answered_count()
+    n = nt_icmp(f, net_ip(), 8, 0x1111, 9, 33, 0, 0, 0, 0)
+    net_dispatch(f, n)
+    nt_check("an odd-length echo is answered", icmp_answered_count() - e0, 1)
+
+    // --- ICMP echo, the rejections --------------------------------------------------
+    e0 = icmp_answered_count()
+    n = nt_icmp(f, net_ip(), 8, 0x1111, 10, 32, 0, 0, 0, 0x0001)
+    net_dispatch(f, n)
+    nt_check("a corrupt icmp checksum is refused", icmp_answered_count() - e0, 0)
+
+    uint64 d0 = ip_rx_dropped_count()
+    e0 = icmp_answered_count()
+    n = nt_icmp(f, net_ip(), 8, 0x1111, 11, 32, 0, 0, 0x0001, 0)
+    net_dispatch(f, n)
+    nt_check("a corrupt ip checksum is refused", icmp_answered_count() - e0, 0)
+    nt_check("... and counted as a drop", ip_rx_dropped_count() - d0, 1)
+
+    d0 = ip_rx_dropped_count()
+    e0 = icmp_answered_count()
+    n = nt_icmp(f, 0x0A00024E, 8, 0x1111, 12, 32, 0, 0, 0, 0)
+    net_dispatch(f, n)
+    nt_check("a datagram for someone else is refused", icmp_answered_count() - e0, 0)
+    nt_check("... and counted as a drop", ip_rx_dropped_count() - d0, 1)
+
+    // A header claiming more bytes than the frame contains. Believing it reads
+    // past the end of the buffer.
+    d0 = ip_rx_dropped_count()
+    e0 = icmp_answered_count()
+    n = nt_icmp(f, net_ip(), 8, 0x1111, 13, 32, 400, 0, 0, 0)
+    net_dispatch(f, n)
+    nt_check("a length longer than the frame is refused", icmp_answered_count() - e0, 0)
+    nt_check("... and counted as a drop", ip_rx_dropped_count() - d0, 1)
+
+    // Fragments, both kinds. Treating one as a whole datagram passes a truncated
+    // payload upward, which is worse than dropping it.
+    d0 = ip_rx_dropped_count()
+    n = nt_icmp(f, net_ip(), 8, 0x1111, 14, 32, 0, 0x2000, 0, 0)
+    net_dispatch(f, n)
+    nt_check("a more-fragments packet is refused", ip_rx_dropped_count() - d0, 1)
+    d0 = ip_rx_dropped_count()
+    n = nt_icmp(f, net_ip(), 8, 0x1111, 15, 32, 0, 0x0001, 0, 0)
+    net_dispatch(f, n)
+    nt_check("a non-zero fragment offset is refused", ip_rx_dropped_count() - d0, 1)
+
+    // --- cache expiry ---------------------------------------------------------------
+    //
+    // A minute is too long to sit in a gate, so this settles the RULE rather than
+    // the duration: with the lifetime set to zero every entry is already spent,
+    // and `arp_cache_valid` must say so. A cache that never expires answers
+    // confidently and wrongly for as long as the machine is up, and nothing
+    // observable goes wrong until traffic silently goes somewhere else.
+    // ONE SLOT, NOT A SCAN. arp_cache_valid clears the valid byte of anything it
+    // finds expired, so calling arp_cache_find under a zero lifetime would sweep
+    // the WHOLE table -- including the gateway entry the rest of the session
+    // depends on. Measured: doing it that way made every later `arp cache` row
+    // fail, and the mutation sweep read that as every mutation being caught.
+    // A self-test that destroys the state it runs in is not measuring the code.
+    uint64 slot = arp_cache_find(NT_PEER_IP)
+    uint64 present = 0
+    if slot < arp_cache_size() { present = 1 }
+    nt_check("the peer is cached before expiry", present, 1)
+    uint64 saved_ttl = arp_ttl()
+    arp_set_ttl(0)
+    nt_check("a spent entry is not returned", arp_cache_valid(slot), 0)
+    arp_set_ttl(saved_ttl)
+    // Relearn it: the cases below send replies, and ip_send needs a next hop.
+    n = nt_arp(f, 1, net_ip())
+    net_dispatch(f, n)
+
+    // --- echo REPLIES, which is the matching logic rather than the parsing --------
+    //
+    // A reply carrying somebody else's identifier must not be taken for ours. On
+    // a shared link this is ordinary traffic, not an attack.
+    icmp_forget()
+    n = nt_icmp(f, net_ip(), 0, 0x9999, 21, 32, 0, 0, 0, 0)
+    net_dispatch(f, n)
+    nt_check("a reply for another identifier is not ours", icmp_last_seq(), 0)
+
+    n = nt_icmp(f, net_ip(), 0, ICMP_ID, 22, 32, 0, 0, 0, 0)
+    net_dispatch(f, n)
+    nt_check("a reply for our identifier is recorded", icmp_last_seq(), 22)
+
+    // THE SEQUENCE, tested without any timing. `icmp_wanted()` is the sequence
+    // the last request went out with; a reply for anything else is somebody
+    // else's answer, or our own from a previous question, and must not satisfy
+    // the outstanding one. Recording it is fine -- matching it is not.
+    icmp_forget()
+    uint64 want = icmp_wanted()
+    n = nt_icmp(f, net_ip(), 0, ICMP_ID, want + 7, 32, 0, 0, 0, 0)
+    net_dispatch(f, n)
+    nt_check("a reply for the wrong sequence is recorded", icmp_last_seq(), want + 7)
+    nt_check("... but does not satisfy the request", icmp_matched(), 0)
+    n = nt_icmp(f, net_ip(), 0, ICMP_ID, want, 32, 0, 0, 0, 0)
+    net_dispatch(f, n)
+    nt_check("a reply for the right sequence does", icmp_matched(), 1)
+
+    // THE MTU. A 1500-byte datagram is the largest the link carries and is
+    // sent; one byte more is refused as E190. The gate also finds the 1500 on
+    // the wire in the capture, so "sent" is not only a return value.
+    uint64 big = alloc(1500)
+    memset(big, 0x42, 1500)
+    ar_clear_err()
+    uint64 sent1500 = ip_send(NT_PEER_IP, 17, big, 1480)
+    if sent1500 != 0 { sent1500 = 1 }
+    nt_check("a 1500-byte datagram is sent", sent1500, 1)
+    ar_clear_err()
+    ip_send(NT_PEER_IP, 17, big, 1481)
+    nt_check("... and a 1501-byte one is refused as E190", ar_errno(), 190)
+    dealloc(big)
+
+    dealloc(f)
+    puts("  nettest: ")
+    print(nt_pass)
+    puts(" passed, ")
+    print(nt_fail)
+    nl()
+    if nt_fail == 0 { putsn("NETTEST OK") } else { putsn("NETTEST FAILED") }
+}

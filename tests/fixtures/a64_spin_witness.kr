@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_spin_witness.kr -- the kernel's lock, on arm64, judged by QEMU.
+//
+// WHY THIS IS NOT COVERED BY tools/spin_check.kr. That runs on the build host
+// and is x86_64 only, because tools/hostsys.kr carries x86_64 syscall numbers.
+// core/spin.kr's whole purpose is the handset, where `atomic_cas` lowers to an
+// LDAXR/STLXR retry loop rather than a single x86 LOCK CMPXCHG -- a completely
+// different construction, on a completely different memory model. A lock proved
+// on x86_64 is a lock that has not been proved where it will run.
+//
+// WHY THIS IS NOT COVERED BY a64_spin ON THE HANDSET EITHER. That proves
+// exclusion between real cores, which is the property that matters, and it
+// cannot run anywhere but on the phone. This one runs on every gate, needs no
+// hardware, and is compared against QEMU byte for byte by tools/emu-vs-qemu.sh
+// -- so the arm64 lowering of every atomic this lock depends on is checked by
+// an implementation nobody here wrote, on every change, forever.
+//
+// THE ONE THING IT STILL CANNOT SEE is contention: one core taking a lock in
+// sequence passes against a lock that does nothing. That is the handset's job
+// and the reason `spin nolock` exists as its control.
+
+import "../../std/uart_pl011.kr"
+import "../../std/cstr.kr"
+import "../../core/spin.kr"
+
+static u8[32] SNB
+static u8[8] SONEC
+static u8[128] SLOCKS
+fn putc(uint64 c) { store8(SONEC, c)  write(1, SONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+fn dec(uint64 v) { uint64 n = fmt_uint(SNB, v)  write(1, SNB, n) }
+@builtin_override
+fn print(uint64 v) -> uint64 { dec(v)  return 0 }
+
+static uint64 bad = 0
+fn row(uint64 name, uint64 got, uint64 want) {
+    if got == want { puts("PASS ") }
+    else { puts("FAIL ")  bad = bad + 1 }
+    puts(name)
+    puts(" got=")
+    dec(got)
+    puts(" want=")
+    dec(want)
+    nl()
+}
+
+fn main() -> uint64 {
+    // LDAXR/STLXR fault on an unaligned address whatever SCTLR.A says, so the
+    // lock word is rounded up rather than used where the array happens to land.
+    uint64 lk = (SLOCKS + 7) & 0xFFFFFFFFFFFFFFF8
+    uint64 ct = lk + 64
+
+    // A. The compiler's atomics, on ARM64 specifically. core/spin.kr is built
+    //    on `atomic_cas` returning 1 for success and NOT the previous value --
+    //    a thing KernRift's own docs contradict themselves about. If the arm64
+    //    lowering ever disagreed with the x86_64 one, spin_lock would return
+    //    immediately, always, and nothing else here would notice.
+    atomic_store(lk, 7)
+    row("cas-match-returns-1", atomic_cas(lk, 7, 9), 1)
+    row("cas-match-stores", atomic_load(lk), 9)
+    row("cas-miss-returns-0", atomic_cas(lk, 5, 11), 0)
+    row("cas-miss-leaves-value", atomic_load(lk), 9)
+    atomic_store(lk, 10)
+    row("add-returns-old", atomic_add(lk, 5), 10)
+    row("add-stores-sum", atomic_load(lk), 15)
+
+    // B. The lock itself.
+    spin_init(lk)
+    row("init-is-free", spin_is_held(lk), 0)
+    row("free-is-takeable", spin_trylock(lk, 3), 1)
+    row("held-reads-held", spin_is_held(lk), 1)
+    row("holder-recorded", spin_holder(lk), 4)
+    row("holder-cannot-retake", spin_trylock(lk, 3), 0)
+    row("other-cannot-take", spin_trylock(lk, 5), 0)
+    spin_unlock(lk)
+    row("unlock-frees", spin_is_held(lk), 0)
+    row("holder-cleared", spin_holder(lk), 0)
+    row("next-core-gets-it", spin_trylock(lk, 5), 1)
+    spin_unlock(lk)
+
+    // C. Core 0 holding must not read as free -- it is the one core always
+    //    running, so a lock storing the raw id would be invisible exactly when
+    //    it mattered most.
+    spin_init(lk)
+    row("core0-takes", spin_trylock(lk, 0), 1)
+    row("core0-holding-is-not-free", spin_is_held(lk), 1)
+    row("core0-holder-is-1", spin_holder(lk), 1)
+    spin_unlock(lk)
+
+    // D. The counting loop the handset runs on several cores at once. Here it
+    //    is one core, so this is arithmetic and the release path surviving a
+    //    few thousand round trips -- not exclusion.
+    spin_init(lk)
+    store64(ct, 0)
+    spin_bump(lk, ct, 1, 2000)
+    row("bump-counts", load64(ct), 2000)
+    spin_bump(lk, ct, 2, 2000)
+    row("bump-accumulates", load64(ct), 4000)
+    row("bump-leaves-free", spin_is_held(lk), 0)
+
+    if bad == 0 { putsn("SPIN OK") }
+    else { puts("SPIN FAILURES ")  dec(bad)  nl() }
+    putsn("SPIN DONE")
+    return 0
+}

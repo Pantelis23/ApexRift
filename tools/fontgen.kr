@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: Apache-2.0
+// tools/fontgen.kr -- the Apex Sans font generator: command line, the refusal
+// line, and the one allocation wrapper. The parser and every source check are
+// in tools/fontgen_parse.kr, the rasteriser in tools/fontgen_raster.kr and the
+// ARF1 / .kr writer in tools/fontgen_emit.kr (all imported below).
+//
+//   fontgen <src> <outdir> [--partial] [--poison]   write font_data_{16,24,32}.kr
+//   fontgen --check <src> [--partial] [--poison]    validate only; prints `ok`
+//   fontgen --refs <src>                            each glyph's direct components
+//
+// EVERY REFUSAL IS ONE LINE ON STDERR,
+//     fontgen: E<code> <NAME>: <detail> (<file>:<line>)
+// and exit 1. Codes with no source line (443, 444, 458, 460) print <file>:0.
+// A malformed command line is 461: the same line with `-:0`, then the usage
+// text, exit 2. The codes are the host-tools block of docs/ERRORS.md. They are
+// declared here, in this one file, because test.sh row H5.0 compares this
+// file's constants with the registry and with the bad-source corpus.
+//
+// THE INPUT IS READ WHOLE, the way tools/begoniapack.kr's bp_slurp does it: a
+// short read is 443, never a truncated font.
+//
+// NOTHING FROM THE HOST IS READ except the source file and the command line: no
+// time, no environment, no directory listing (SPEC 6.3, determinism).
+
+import "fontgen_parse.kr"
+import "fontgen_raster.kr"
+import "fontgen_emit.kr"
+
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+
+static uint64 E_FONT_SRC_READ = 443
+static uint64 E_FONT_OUT_WRITE = 444
+static uint64 E_FONT_DIRECTIVE = 445
+static uint64 E_FONT_OPERANDS = 446
+static uint64 E_FONT_NUMBER = 447
+static uint64 E_FONT_HEADER = 448
+static uint64 E_FONT_METRIC_ORDER = 449
+static uint64 E_FONT_PEN = 450
+static uint64 E_FONT_DUP = 451
+static uint64 E_FONT_UNDEF = 452
+static uint64 E_FONT_CYCLE = 453
+static uint64 E_FONT_PATH = 454
+static uint64 E_FONT_BLOCK = 455
+static uint64 E_FONT_ADVANCE = 456
+static uint64 E_FONT_INK = 457
+static uint64 E_FONT_MISSING = 458
+static uint64 E_FONT_EXTRA = 459
+static uint64 E_FONT_RECORD = 460
+static uint64 E_FONT_USAGE = 461
+// shared by every SP1 desktop tool (docs/ERRORS.md, Host tools block)
+static uint64 E_TOOL_NO_MEMORY = 473
+
+// --poison: every allocation made through fg_alloc is filled with 0xA5 before
+// use, so a read of an uninitialised byte shows in the output (row H4 compares
+// a poisoned run with a normal one). Statics are zero by the language, so only
+// the heap needs it, and every table of this tool grows through fg_alloc.
+static uint64 fg_poison = 0
+// The path named in refusal lines, set by main before the source is read.
+static uint64 fg_file = 0
+
+// The message buffer: the detail of a refusal is built here, a piece at a time.
+// A piece that does not fit is dropped, never written past the end.
+static u8[8192] fg_mbuf
+static uint64 fg_mlen = 0
+static u8[64] fg_nbuf
+
+fn fg_alloc(uint64 n) -> uint64 {
+    uint64 p = alloc(n)
+    // A FAILED ALLOCATION IS A REFUSAL, never a pointer written through. krc's
+    // alloc returns 0 when its mmap fails (measured: the emitted code is
+    // `cmp rax, 0xfffff000 / ja ... / xor rax, rax`), not -errno, so the test is
+    // for 0. Any table of this tool can be the one that fails, which is why it
+    // has a code of its own, shared by every SP1 desktop tool (473).
+    if p == 0 {
+        fg_fail(E_TOOL_NO_MEMORY, "E_TOOL_NO_MEMORY", "out of memory", fg_file, 0, 1)
+    }
+    if fg_poison != 0 {
+        uint64 i = 0
+        while i < n {
+            store8(p + i, 0xA5)
+            i = i + 1
+        }
+    }
+    return p
+}
+
+fn fg_is_err(uint64 r) -> uint64 {
+    if r > 0xFFFFFFFFFFFFF000 { return 1 }
+    return 0
+}
+
+fn fg_write_all(uint64 fd, uint64 buf, uint64 n) -> uint64 {
+    uint64 done = 0
+    while done < n {
+        uint64 w = file_write(fd, buf + done, n - done)
+        if fg_is_err(w) != 0 { return done }
+        if w == 0 { return done }
+        done = done + w
+    }
+    return done
+}
+
+fn fg_say(uint64 s) {
+    uint64 n = 0
+    while load8(s + n) != 0 { n = n + 1 }
+    fg_write_all(2, s, n)
+}
+
+fn fg_m_reset() {
+    fg_mlen = 0
+    store8(fg_mbuf, 0)
+}
+
+fn fg_m_bytes(uint64 p, uint64 n) {
+    uint64 i = 0
+    while i < n {
+        if fg_mlen + 2 >= 8192 { return }
+        store8(fg_mbuf + fg_mlen, load8(p + i))
+        fg_mlen = fg_mlen + 1
+        i = i + 1
+    }
+    store8(fg_mbuf + fg_mlen, 0)
+}
+
+fn fg_m_str(uint64 s) {
+    uint64 n = 0
+    while load8(s + n) != 0 { n = n + 1 }
+    fg_m_bytes(s, n)
+}
+
+// Unsigned decimal into buf (at least 21 bytes); returns the length. Digits are
+// produced least significant first, then reversed in place.
+fn fg_dec_into(uint64 buf, uint64 v) -> uint64 {
+    uint64 n = 0
+    uint64 t = v
+    if t == 0 {
+        store8(buf, 48)
+        return 1
+    }
+    while t != 0 {
+        store8(buf + n, 48 + (t % 10))
+        t = t / 10
+        n = n + 1
+    }
+    uint64 i = 0
+    while i < n / 2 {
+        uint64 x = load8(buf + i)
+        store8(buf + i, load8(buf + (n - 1 - i)))
+        store8(buf + (n - 1 - i), x)
+        i = i + 1
+    }
+    return n
+}
+
+fn fg_m_dec(uint64 v) {
+    uint64 n = fg_dec_into(fg_nbuf, v)
+    fg_m_bytes(fg_nbuf, n)
+}
+
+fn fg_say_dec(uint64 v) {
+    uint64 n = fg_dec_into(fg_nbuf, v)
+    fg_write_all(2, fg_nbuf, n)
+}
+
+// A signed value held in a u64: negative values print with a minus sign. The
+// magnitude is taken by negation, so only a non-negative number is divided.
+fn fg_m_sdec(uint64 v) {
+    if signed_lt(v, 0) {
+        fg_m_str("-")
+        fg_m_dec(0 - v)
+        return
+    }
+    fg_m_dec(v)
+}
+
+// U+XXXX: at least four upper-case hex digits.
+fn fg_m_cp(uint64 v) {
+    uint64 digits = 4
+    if v > 0xFFFF { digits = 5 }
+    if v > 0xFFFFF { digits = 6 }
+    fg_m_str("U+")
+    uint64 k = digits
+    while k > 0 {
+        k = k - 1
+        uint64 d = (v >> (k * 4)) & 15
+        if d < 10 {
+            store8(fg_nbuf, 48 + d)
+        } else {
+            store8(fg_nbuf, 55 + d)
+        }
+        fg_m_bytes(fg_nbuf, 1)
+    }
+}
+
+// Append n bytes of a token to the message, escaped and bounded: at most 40
+// bytes, each outside 0x20..0x7E as \xHH, and `...` when cut. A refusal never
+// puts a raw control byte on the terminal or echoes a 300 KB token.
+fn fg_m_esc(uint64 p, uint64 n) {
+    uint64 lim = n
+    if lim > 40 { lim = 40 }
+    uint64 i = 0
+    while i < lim {
+        uint64 c = load8(p + i)
+        if c >= 0x20 && c <= 0x7E {
+            fg_m_bytes(p + i, 1)
+        } else {
+            fg_m_str("\\x")
+            uint64 hi = c >> 4
+            uint64 lo = c & 15
+            if hi < 10 { store8(fg_nbuf, 48 + hi) } else { store8(fg_nbuf, 55 + hi) }
+            if lo < 10 { store8(fg_nbuf + 1, 48 + lo) } else { store8(fg_nbuf + 1, 55 + lo) }
+            fg_m_bytes(fg_nbuf, 2)
+        }
+        i = i + 1
+    }
+    if n > 40 { fg_m_str("...") }
+}
+
+// Print the refusal line, no exit.
+fn fg_fail_line(uint64 code, uint64 name, uint64 detail, uint64 file, uint64 line) {
+    fg_say("fontgen: E")
+    fg_say_dec(code)
+    fg_say(" ")
+    fg_say(name)
+    fg_say(": ")
+    fg_say(detail)
+    fg_say(" (")
+    fg_say(file)
+    fg_say(":")
+    fg_say_dec(line)
+    fg_say(")\n")
+}
+
+fn fg_fail(uint64 code, uint64 name, uint64 detail, uint64 file, uint64 line, uint64 status) {
+    fg_fail_line(code, name, detail, file, line)
+    exit(status)
+}
+
+fn fg_usage_text() {
+    fg_say("usage: fontgen <src> <outdir> [--partial] [--poison]\n")
+    fg_say("       fontgen --check <src> [--partial] [--poison]\n")
+    fg_say("       fontgen --refs <src>\n")
+    fg_say("  --check validates only and prints `ok`; --refs prints each glyph's direct\n")
+    fg_say("  `use`s and takes neither --partial nor --poison.\n")
+}
+
+// 461: one E461 line, then the usage text, exit 2.
+fn fg_usage_fail(uint64 detail) {
+    fg_fail_line(E_FONT_USAGE, "E_FONT_USAGE", detail, "-", 0)
+    fg_usage_text()
+    exit(2)
+}
+
+fn fg_streq(uint64 a, uint64 b) -> uint64 {
+    uint64 i = 0
+    while load8(a + i) == load8(b + i) {
+        if load8(a + i) == 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn main() -> uint64 {
+    uint64 check = 0
+    uint64 refs = 0
+    uint64 partial = 0
+    uint64 poison = 0
+    uint64 npos = 0
+    uint64 pos1 = 0
+    uint64 pos2 = 0
+    uint64 a = 1
+    while a < cli_argc {
+        uint64 s = load64(cli_argv + a * 8)
+        if fg_streq(s, "--check") {
+            if check != 0 { fg_usage_fail("--check given twice") }
+            check = 1
+        } else if fg_streq(s, "--refs") {
+            if refs != 0 { fg_usage_fail("--refs given twice") }
+            refs = 1
+        } else if fg_streq(s, "--partial") {
+            if partial != 0 { fg_usage_fail("--partial given twice") }
+            partial = 1
+        } else if fg_streq(s, "--poison") {
+            if poison != 0 { fg_usage_fail("--poison given twice") }
+            poison = 1
+        } else if load8(s) == 45 && load8(s + 1) == 45 {
+            fg_m_reset()
+            fg_m_str("unknown flag ")
+            fg_m_esc(s, fp_cstr_len(s))
+            fg_usage_fail(fg_mbuf)
+        } else {
+            if npos == 0 { pos1 = s }
+            if npos == 1 { pos2 = s }
+            npos = npos + 1
+        }
+        a = a + 1
+    }
+    if check != 0 && refs != 0 { fg_usage_fail("--check and --refs are exclusive") }
+    if refs != 0 && partial != 0 { fg_usage_fail("--refs does not take --partial") }
+    if refs != 0 && poison != 0 { fg_usage_fail("--refs does not take --poison") }
+    if check != 0 || refs != 0 {
+        if npos == 0 { fg_usage_fail("no source file given") }
+        if npos > 1 { fg_usage_fail("--check and --refs take no outdir") }
+    } else {
+        if npos != 2 { fg_usage_fail("expected <src> <outdir>") }
+    }
+
+    fg_poison = poison
+    fg_file = pos1
+    if refs != 0 {
+        // A listing, not a validation of coverage: the glyphs the file holds,
+        // so a partial source can be listed. Every other check still runs.
+        uint64 rf = fp_load(pos1, 1)
+        fp_print_refs(rf)
+        exit(0)
+    }
+    uint64 f = fp_load(pos1, partial)
+    if check != 0 {
+        println("ok")
+        exit(0)
+    }
+    fe_generate(f, pos2, pos1)
+    exit(0)
+}

@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arch/arm64/rng_hw_a64.kr — the arm64 hardware entropy source for core/rng.kr.
+//
+// See core/rng.kr's "the hardware source" comment for the contract. This file
+// provides the two names it asks for and nothing else.
+//
+// --- what AArch64 actually offers ---------------------------------------------
+//
+// RNDR and RNDRRS, both ARMv8.5 (FEAT_RNG), both system registers rather than
+// instructions. That is the whole difference from x86_64, where rdrand and
+// rdseed are ordinary opcodes: here the generator is reached with MRS, so a
+// compiler whose system-register table does not name them cannot express it at
+// all. KernRift 11dd369 added rndr, rndrrs, id_aa64isar0_el1 and nzcv for this.
+//
+// THE PROBE IS MANDATORY, NOT DEFENSIVE. MRS of an *unimplemented* system
+// register does not read zero -- it takes an undefined-instruction exception.
+// So this cannot be written as "read it and see": ID_AA64ISAR0_EL1[63:60] must
+// say FEAT_RNG is present before RNDR is ever executed. The field is 0b0001 when
+// RNDR and RNDRRS are implemented and 0b0000 when they are not.
+//
+// ON THIS HANDSET IT IS ZERO, AND THAT IS THE EXPECTED ANSWER. begonia is an
+// MT6785 -- Cortex-A55, ARMv8.2 -- which predates FEAT_RNG by three revisions.
+// So rng_hw_class() returns 0 here, core/rng.kr keeps rng_src at
+// RNG_SRC_JITTER, and rng_require_hardware() refuses. That refusal is the
+// correct outcome and the reason this file is written properly rather than
+// stubbed to zero: a stub would be right on this board by accident and wrong on
+// the first ARMv8.5 machine, in the silent direction.
+//
+// --- reading the failure ------------------------------------------------------
+//
+// RNDR DOES NOT REPORT FAILURE IN THE VALUE. When the generator cannot produce a
+// genuine random number in reasonable time it sets PSTATE.NZCV to 0b0100 -- Z
+// set, everything else clear -- and writes ZERO to the destination. A caller
+// that reads only the register mixes a zero into its pool and counts it as
+// entropy, which is the exact shape of the rdseed carry-flag trap core/rng.kr
+// documents on the other architecture. So NZCV is read immediately after, before
+// anything else can disturb the flags, and a Z-set result is reported as "no
+// word" rather than as the zero it looks like.
+
+import "a64_sysreg.kr"
+
+// THE PROBE ALREADY EXISTS AND IS NOT REPEATED HERE. a64_sysreg.kr's
+// a64_has_rndr() reads the same ID_AA64ISAR0_EL1 field for the `cpu` command,
+// and a second copy of a feature test is a second thing that can disagree with
+// the first -- which for a probe that gates an instruction that TRAPS when
+// absent is not a cosmetic disagreement. What this file adds is the read
+// itself, which nothing had.
+static u8[32] RNG_A64_SCRATCH
+
+// RNDR into scratch+0 and the resulting NZCV into scratch+8, in that order and
+// with nothing between them. The flags belong to the MRS that just ran; any
+// instruction that writes NZCV in between silently replaces the answer.
+fn rng_a64_st_rndr(uint64 dst) {
+    asm {
+        "mrs x1, rndr";
+        "mrs x2, nzcv";
+        "str x1, [x0]";
+        "str x2, [x0, #8]"
+    } clobbers(x1, x2)
+}
+
+static uint64 rng_hw_cls = 0
+
+fn rng_hw_word() -> uint64 {
+    rng_hw_cls = 0
+    if a64_has_rndr() == 0 { return 0 }
+    uint64 tries = 0
+    // Same bound as the x86 side uses for rdseed: the generator is allowed to
+    // decline, and declining repeatedly is a condition to give up on rather
+    // than to spin in with interrupts off.
+    while tries < 32 {
+        rng_a64_st_rndr(RNG_A64_SCRATCH)
+        uint64 v = load64(RNG_A64_SCRATCH)
+        uint64 nzcv = load64(RNG_A64_SCRATCH + 8)
+        // Z is bit 30 of NZCV. Set means the read did not produce a number.
+        if ((nzcv >> 30) & 1) == 0 {
+            // RNDR IS THE CONDITIONED SOURCE, so it is reported as the stronger
+            // of the two classes core/rng.kr knows about. RNDRRS re-seeds per
+            // read and is what a caller wanting the *seed* generator would use;
+            // this file asks for RNDR because rng_seed mixes four draws and
+            // re-seeding between them buys nothing it does not already get.
+            rng_hw_cls = RNG_SRC_RDSEED
+            return v
+        }
+        tries = tries + 1
+    }
+    return 0
+}
+
+fn rng_hw_class() -> uint64 { return rng_hw_cls }

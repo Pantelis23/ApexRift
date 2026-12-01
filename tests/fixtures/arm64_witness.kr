@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arm64_witness.kr — the runtime witness for ARX arch = 2.
+//
+// WHY THIS FILE EXISTS. krc refuses `--emit=arx --arch=arm64`, and its refusal
+// says exactly what would lift it: the page-congruence invariant "would ship
+// with static byte assertions and NO RUNTIME WITNESS ... Enabling it later is
+// deleting this row plus that witness". ApexRift's loader learning to validate
+// arm64 containers is not that witness -- it still refuses to ENTER them,
+// because ApexRift is x86_64. Nothing had ever loaded an arm64 ARX image and
+// watched ADRP resolve afterwards. This does, under qemu-system-aarch64 virt.
+//
+// WHAT IT PROVES, precisely. The payload does not return a constant. It reads
+// its answer out of a global through an ADRP+ADD pair:
+//
+//     adrp x0, #4096      ; (PC & ~0xFFF) + 4096
+//     add  x0, x0, #0
+//     ldr  x0, [x0]
+//     ret
+//
+// with the code at image offset 0 and the word at image offset 4096. That
+// encoding is fixed when the bytes are written and can only be right if the
+// loader places the image at an address CONGRUENT MOD 4096 to the layout it was
+// built against -- which, since ARX offsets are from the image base, means a
+// 4096-aligned base. Put it anywhere else and `page(PC)` truncates to a
+// different page: ADRP returns a pointer off by exactly the misalignment, the
+// load reads whatever is there, and nothing faults. A payload returning a
+// literal would pass in that world. This one cannot.
+//
+// The base is chosen at run time by the arena, so it is not a build-time
+// constant being checked against itself.
+//
+// This is a HOST-INDEPENDENT check of arx.kr's real placement path: the same
+// arx_load_image() the x86_64 kernel uses, compiled for arm64, with
+// arx_host_arch() reporting arm64 so a well-formed arch-2 container is entered
+// rather than refused at step 7.5.
+
+// BOTH IMPORTS MUST BE AT THE TOP, above the services they depend on. A
+// mid-file `import` in this language is SILENTLY IGNORED -- not diagnosed as a
+// misplaced import, just absent, so the only symptom is "use of undeclared
+// identifier" for things the imported file plainly defines. Ordering still
+// works out: an imported file may forward-reference a FUNCTION defined later
+// (arx.kr calling arena_alloc below), but a STATIC must be declared before use,
+// which is why arx.kr's H_*/T_*/S_* offsets have to arrive first.
+// The fixtures come along because arx.kr's arxtest() names their statics, and a
+// static must be declared before use even inside a function this witness never
+// calls. They are pure data -- x86_64 payload bytes that nothing here enters.
+//
+// arxsvc.kr IS STILL ABSENT HERE, but the reason has changed and the old one
+// was wrong twice over. It said the file "holds 30 x86_64 inline-asm blocks ...
+// and krc compiles those into an arm64 image WITHOUT COMPLAINT". It holds 63,
+// and krc does complain -- reachable foreign asm is a hard error and now names
+// the architecture outright.
+//
+// core/arxsvc.kr is architecture-neutral as of the split; the assembly lives in
+// arch/x86_64/arxsvc_x86.kr and arch/arm64/arxsvc_a64.kr, and the arm64 half is
+// exercised by tests/fixtures/arm64_svc_witness.kr. This witness keeps its
+// stubs because it tests the LOADER's placement path and has its own minimal
+// arena -- pulling in the service layer would drag the heap and the filesystem
+// in with it for no gain here.
+import "../../std/uart_pl011.kr"
+import "arx_e2e_fixture.kr"
+import "arx_svc_fixture.kr"
+import "arx_exit_fixture.kr"
+import "arx_a64_fixture.kr"
+import "../../core/arx.kr"
+
+// ---------------------------------------------------------------------------
+// The kernel services arx.kr expects. ApexRift supplies these from kernel.kr;
+// here they are the smallest thing that satisfies the contract, because the
+// subject under test is the loader, not the allocator.
+// ---------------------------------------------------------------------------
+
+static uint64 W_ERRNO = 0
+
+fn ar_set_err(uint64 code) -> uint64 {
+    W_ERRNO = code
+    return 0
+}
+
+fn ar_errno() -> uint64 {
+    return W_ERRNO
+}
+
+// A BUMP ARENA, never freed. arx.kr only needs alloc/free/largest_free to
+// behave monotonically for one load; reclamation would add a variable this
+// witness is not measuring.
+//
+// 512 KiB is comfortably above image_size + align for the fixture and leaves
+// arena_largest_free() a truthful answer to give.
+static u8[524288] w_arena
+static uint64 W_ARENA_LEN = 524288
+static uint64 w_bump = 0
+
+fn arena_alloc(uint64 n) -> uint64 {
+    uint64 want = (n + 15) & 0xFFFFFFFFFFFFFFF0
+    if want > W_ARENA_LEN - w_bump { return 0 }
+    uint64 p = w_arena + w_bump
+    w_bump = w_bump + want
+    return p
+}
+
+fn arena_free(uint64 _p) -> uint64 {
+    return 1
+}
+
+fn arena_largest_free() -> uint64 {
+    return W_ARENA_LEN - w_bump
+}
+
+// arxsvc.kr's name for the same question about the kernel heap. This witness
+// has one pool, so both answer from it.
+fn ar_heap_largest_free() -> uint64 {
+    return W_ARENA_LEN - w_bump
+}
+
+fn ar_heap_oom() {
+    uint64 m = "witness: heap exhausted\n"
+    write(1, m, str_len(m))
+    while 1 { }
+}
+
+fn ar_heap_size_overflows(uint64 n) -> uint64 {
+    if n > 0xFFFFFFFFFFFFFFF0 { return 1 }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem stubs. arx.kr's own arxtest() drives ArFS; this witness never
+// calls it, but the symbols must resolve. Each returns a failure that would be
+// loud if anything did reach it.
+// ---------------------------------------------------------------------------
+
+fn fs_create(uint64 _dir, uint64 _path) -> uint64 { return 0 }
+fn fs_resolve(uint64 _dir, uint64 _path) -> uint64 { return 0 }
+fn fs_read(uint64 _ino, uint64 _off, uint64 _buf, uint64 _len) -> uint64 { return 0 }
+fn fs_write(uint64 _ino, uint64 _off, uint64 _buf, uint64 _len) -> uint64 { return 0 }
+fn fs_stat(uint64 _ino, uint64 _st) -> uint64 { return 0 }
+fn fs_unlink(uint64 _dir, uint64 _path) -> uint64 { return 0 }
+fn fs_truncate(uint64 _ino) -> uint64 { return 0 }
+
+// W^X, which this witness cannot apply and must not pretend to.
+//
+// core/arx.kr's load path calls ar_mm_protect and REFUSES the container when it
+// returns 0 (commit 1e1a075, "refuse a container the loader cannot protect").
+// The real implementation is kernel.kr:474 and needs page tables; this witness
+// runs with the MMU off, so there is nothing to protect and the honest stub is
+// the one that lets the loader proceed.
+//
+// RETURNING 1 IS A CLAIM THIS FILE CANNOT BACK. It means "protection applied"
+// when nothing was applied. That is acceptable here only because this witness
+// exists to prove ADRP relocation on arm64, not W^X -- the protection
+// behaviour itself is covered on the x86_64 gate, which has an MMU. Do not
+// reuse this stub in a witness that means to test the loader's refusals.
+//
+// Its absence is why this whole script stopped compiling at 1e1a075 and stayed
+// broken: the arm64 gate is not part of test.sh, so nothing reported it.
+// No a64_vectors.kr in this witness, so no cache maintenance to call. It never
+// executes a loaded image -- it exercises the loader's refusals -- so there is
+// nothing whose instructions could be stale.
+fn ar_mm_sync_icache(uint64 _base, uint64 _len) { }
+fn ar_mm_protect(uint64 _base, uint64 _len, uint64 _w, uint64 _x) -> uint64 { return 1 }
+
+// Stage 1.5 services. arxtest() drives these; this witness tests the Stage 1
+// load path only, so they exist to satisfy the linker and would be loud.
+fn svc_handles_reset() { }
+fn svc_table_ptr() -> uint64 { return 0 }
+fn svc_run_program(uint64 _entry, uint64 _arg) -> uint64 { return 0 }
+
+// THE ONE FUNCTION THAT MAKES THIS A WITNESS RATHER THAN A SECOND VALIDATOR.
+// Reporting arm64 is what carries a well-formed arch-2 container past step 7.5
+// and into the call -- the thing no x86_64 build can do.
+fn arx_host_arch() -> uint64 {
+    return ARX_ARCH_ARM64
+}
+
+// ---------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------
+
+fn w_puts(uint64 s) {
+    write(1, s, str_len(s))
+}
+
+fn w_hex(uint64 v) {
+    uint64 digits = "0123456789ABCDEF"
+    uint64 i = 0
+    while i < 16 {
+        uint64 nib = (v >> ((15 - i) * 4)) & 0xF
+        pl011_putc(load8(digits + nib))
+        i = i + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The container
+// ---------------------------------------------------------------------------
+
+// Code at image offset 0, the answer at image offset 4096.
+static uint64 W_DATA_OFF = 4096
+static uint64 W_IMG_SIZE = 4104
+static uint64 W_FILE_OFF = 128
+static uint64 W_ANSWER   = 0x5EED
+
+// adrp x0, #4096 / add x0, x0, #0 / ldr x0, [x0] / ret
+//
+// Hand-encoded rather than compiled, so the witness cannot be satisfied by a
+// compiler that quietly emitted something else. Verified against ARMv8-A:
+//   ADRP  1 immlo 10000 immhi Rd     -> imm21 = (immhi<<2)|immlo = 1 page
+//   ADD   sf=1 100010 sh imm12 Rn Rd -> imm12 = 0
+//   LDR   1111100101 imm12 Rn Rt     -> unsigned offset 0, 64-bit
+//   RET   D65F03C0
+static uint64 W_I_ADRP = 0xB0000000
+static uint64 W_I_ADD  = 0x91000000
+static uint64 W_I_LDR  = 0xF9400000
+static uint64 W_I_RET  = 0xD65F03C0
+
+fn w_build(uint64 buf) -> uint64 {
+    uint64 total = W_FILE_OFF + W_IMG_SIZE
+    memset(buf, 0, total)
+
+    store32(buf + H_MAGIC, ARX_MAGIC)
+    store16(buf + H_VERSION, ARX_VERSION)
+    store16(buf + H_HDRSIZE, 64)
+    store16(buf + H_ARCH, ARX_ARCH_ARM64)
+    store16(buf + H_FLAGS, ARX_FLAG_PIC)
+    store32(buf + H_TABCOUNT, 1)
+    store64(buf + H_TABOFF, 64)
+    store64(buf + H_ENTRY, 0)
+    store64(buf + H_IMGSIZE, W_IMG_SIZE)
+    // 4096 is not decoration here: it is the whole point. arx.kr refuses
+    // anything smaller for arch 2 (code 176) precisely so this holds.
+    store64(buf + H_ALIGN, 4096)
+    store64(buf + H_RESERVED, 0)
+
+    store32(buf + 64 + T_KIND, ARX_KIND_SEGMENT)
+    store32(buf + 64 + T_FLAGS, ARX_TFLAG_MANDATORY)
+    store64(buf + 64 + T_OFF, 88)
+    store64(buf + 64 + T_SIZE, S_ENTSZ)
+
+    // One segment covering code AND the data word, so the 4096 gap between them
+    // is part of the image and moves with it.
+    store64(buf + 88 + S_FILEOFF, W_FILE_OFF)
+    store64(buf + 88 + S_MEMOFF, 0)
+    store64(buf + 88 + S_FILESZ, W_IMG_SIZE)
+    store64(buf + 88 + S_MEMSZ, W_IMG_SIZE)
+    store32(buf + 88 + S_FLAGS, 1 + ARX_SEG_X)
+    store32(buf + 88 + S_ALIGN, 0)
+
+    store32(buf + W_FILE_OFF + 0,  W_I_ADRP)
+    store32(buf + W_FILE_OFF + 4,  W_I_ADD)
+    store32(buf + W_FILE_OFF + 8,  W_I_LDR)
+    store32(buf + W_FILE_OFF + 12, W_I_RET)
+    store64(buf + W_FILE_OFF + W_DATA_OFF, W_ANSWER)
+
+    store64(buf + H_CKSUM, 0)
+    store64(buf + H_CKSUM, arx_checksum(buf, total))
+    return total
+}
+
+fn main() -> uint64 {
+    pl011_init()
+    w_puts("=== ARX arm64 runtime witness ===\n")
+
+    uint64 fail = 0
+    uint64 buf = arena_alloc(8192)
+    uint64 n = w_build(buf)
+
+    ar_set_err(0xDEAD)
+    uint64 entry = arx_load_image(buf, n)
+
+    if entry == 0 {
+        w_puts("FAIL load refused, code=")
+        w_hex(ar_errno())
+        w_puts("\n")
+        fail = 1
+    }
+
+    if entry != 0 {
+        // THE PLACED ADDRESS IS `entry`, NOT arx_last_base(). The latter is the
+        // raw arena block kept so a caller can dealloc it, and it is
+        // deliberately NOT rounded -- asserting 4096-alignment on it fails
+        // against a perfectly correct load. This fixture puts entry at image
+        // offset 0, so entry IS the image base. arxtest makes the same check
+        // the same way.
+        w_puts("raw=")
+        w_hex(arx_last_base())
+        w_puts(" entry=")
+        w_hex(entry)
+        w_puts("\n")
+
+        // The invariant, stated as an assertion rather than a hope.
+        if (entry & 4095) != 0 {
+            w_puts("FAIL image base is not 4096-aligned\n")
+            fail = 1
+        }
+
+        // ADRP is only exercised if the image actually moved off whatever the
+        // encoding would trivially satisfy. The arena is a static array, so
+        // this also records where it landed.
+        uint64 got = call_ptr(entry)
+        w_puts("payload returned ")
+        w_hex(got)
+        w_puts("\n")
+        if got != W_ANSWER {
+            w_puts("FAIL adrp resolved to the wrong page\n")
+            fail = 1
+        }
+    }
+
+    // A REAL COMPILER-PRODUCED CONTAINER, not the hand-encoded one above.
+    //
+    // The hand-encoded payload proves the loader places an image page-
+    // congruently, because it was written to depend on exactly that. It cannot
+    // prove that `krc --emit=arx --arch=arm64` produces something this loader
+    // runs -- that is a claim about the PRODUCER, and until it holds, enabling
+    // the emission would be shipping bytes nothing can load. This fixture is
+    // krc's own output, and its program writes a static and calls another
+    // function, so the answer depends on ADRP-addressed data and an internal
+    // call surviving placement at an address the compiler never saw.
+    uint64 abuf = arena_alloc(ARX_A64_LEN + 16)
+    uint64 alen = arx_a64_build(abuf)
+    ar_set_err(0xDEAD)
+    uint64 aentry = arx_load_image(abuf, alen)
+    if aentry == 0 {
+        w_puts("FAIL krc arm64 container refused, code=")
+        w_hex(ar_errno())
+        w_puts("\n")
+        fail = 1
+    }
+    if aentry != 0 {
+        if (aentry & 4095) != 0 {
+            w_puts("FAIL krc container base is not 4096-aligned\n")
+            fail = 1
+        }
+        uint64 ares = call_ptr(aentry)
+        w_puts("krc arm64 container returned ")
+        w_hex(ares)
+        w_puts("\n")
+        if ares != ARX_A64_EXPECT {
+            w_puts("FAIL krc arm64 container returned the wrong value\n")
+            fail = 1
+        }
+    }
+
+    // A foreign container must still be refused, on this host too -- the same
+    // step 7.5 that refuses arm64 on x86_64 must refuse x86_64 here, or the
+    // check is not doing anything on either.
+    uint64 fbuf = arena_alloc(8192)
+    uint64 fn2 = w_build(fbuf)
+    store16(fbuf + H_ARCH, ARX_ARCH_X86_64)
+    store64(fbuf + H_CKSUM, 0)
+    store64(fbuf + H_CKSUM, arx_checksum(fbuf, fn2))
+    ar_set_err(0xDEAD)
+    if arx_load_image(fbuf, fn2) != 0 {
+        w_puts("FAIL x86_64 container was entered on arm64\n")
+        fail = 1
+    }
+    if ar_errno() != E_ARX_ARCH {
+        w_puts("FAIL foreign refusal used the wrong code\n")
+        fail = 1
+    }
+
+    if fail == 0 {
+        w_puts("WITNESS OK\n")
+    } else {
+        w_puts("WITNESS FAIL\n")
+    }
+
+    // PARK, do not return. There is nothing under main() on bare metal: the
+    // entry stub has no caller to go back to, so returning runs whatever
+    // follows in memory. The runner reads the verdict off the serial log and
+    // kills QEMU on a timeout, which is the expected end of this program.
+    while 1 { }
+    return fail
+}
+
+// core/arx.kr asks the embedder for kernel memory when it is loading a MODULE.
+// This harness never loads one -- it has no kernel heap to put one in -- so the
+// refusal is the honest answer rather than a bump allocator that would make a
+// module look loadable here and not on a real machine.
+fn arx_mod_alloc(uint64 _n) -> uint64 { return 0 }
+fn arx_mod_free(uint64 _p) { }

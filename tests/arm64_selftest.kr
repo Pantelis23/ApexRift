@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arm64_selftest.kr — run the portable subsystems on the other architecture.
+//
+// WHY. ApexRift's gate is 109 assertions on x86_64 and, until this file, four on
+// arm64 -- all of them about the ARX loader. Meanwhile arfs.kr and the
+// blockdev.kr/blockdev_ram.kr split are thousands of lines combined, all with
+// zero inline asm and zero port I/O, exercised on exactly one architecture.
+// That is a lot of portable logic taking its correctness on trust.
+//
+// WHAT IT ACTUALLY PROVES: the same source through TWO CODE GENERATORS produces
+// the same results. That is differential testing of the backends, and it is
+// where a codegen defect or an accidental reliance on x86 semantics shows up --
+// on 2908 lines that previously had one witness.
+//
+// WHAT IT DOES NOT PROVE, measured rather than assumed: alignment. The obvious
+// claim to make here is that arm64 is strict about unaligned access where
+// x86_64 is permissive, so this harness would catch a misaligned computed
+// offset. IT WOULD NOT, in this configuration. QEMU `-kernel` on virt enters
+// with the MMU OFF and SCTLR_EL1.A clear, and a deliberate `load64(0x41000001)`
+// inserted here completed and printed "SURVIVED". Alignment checking would need
+// SCTLR_EL1.A set, which this harness does not do. The claim is written down
+// because it is exactly the kind of plausible justification that would
+// otherwise be believed for years.
+//
+// Deliberately NOT the kernel. kernel.kr is x86_64 to the bone -- GDT, IDT,
+// PS/2, VGA, port I/O, the UEFI thunks -- and porting it is a different project.
+// This links only what is already architecture-neutral and runs its existing
+// self-tests unmodified, so a failure here is a real portability defect rather
+// than a harness artefact.
+
+import "../arch/arm64/arm64_heap.kr"
+import "../std/uart_pl011.kr"
+import "../std/cstr.kr"
+import "../core/blockdev.kr"
+import "../core/blockdev_noufs.kr"
+import "../core/blockdev_ram.kr"
+import "../core/blockdev_novirtio.kr"
+import "../core/errno.kr"
+import "../core/arfs.kr"
+import "../core/fsjournal.kr"
+import "../core/ansi.kr"
+
+// THE MOUNT GATE arfs.kr sets and clears (fs_mkfs, fs_mount), which every
+// embedder declares -- kernel.kr and begonia.kr both do. This harness did not,
+// so arfs's writes quietly created a local in each function instead; KernRift
+// fec00fe makes that an error, which is how it was found.
+static uint64 fs_ready = 0
+
+// The heap itself lives in arm64_heap.kr; see the note there for why it has to
+// be a separate file.
+// dealloc IS A NO-OP and that is a deliberate limitation, stated rather than
+// hidden: these tests allocate and free a bounded number of times in one run,
+// so a bump allocator survives them. It does mean this harness cannot detect a
+// use-after-free or a double-free the way a reclaiming allocator would, and it
+// is not evidence about the kernel's real ar_heap.
+@builtin_override
+fn alloc(uint64 n) -> uint64 {
+    uint64 want = (n + 15) & 0xFFFFFFFFFFFFFFF0
+    if want > A64_HEAP_LEN - a64_bump {
+        uint64 m = "selftest: heap exhausted\n"
+        write(1, m, str_len(m))
+        while 1 { }
+    }
+    uint64 p = A64_HEAP_BASE + a64_bump
+    a64_bump = a64_bump + want
+    return p
+}
+
+@builtin_override
+fn dealloc(uint64 _p) { }
+
+fn puts(uint64 p) { write(1, p, str_len(p)) }
+fn nl() { pl011_putc(10) }
+fn putsn(uint64 p) { puts(p); nl() }
+
+fn a64_dec(uint64 v) {
+    if v == 0 { pl011_putc(48); return }
+    u8[24] buf
+    uint64 b = buf
+    uint64 n = 0
+    uint64 x = v
+    while x > 0 {
+        store8(b + n, 48 + (x % 10))
+        x = x / 10
+        n = n + 1
+    }
+    while n > 0 {
+        n = n - 1
+        pl011_putc(load8(b + n))
+    }
+}
+
+fn main() -> uint64 {
+    pl011_init()
+    putsn("=== ApexRift portable self-tests on arm64 ===")
+
+    uint64 fail = 0
+
+    // The ramdisk ArFS is formatted onto. Reported because a smaller-than-asked
+    // volume changes what the tests below can reach, and bd_init clamps quietly.
+    uint64 bd = bd_init()
+    puts("blockdev: ")
+    if bd == 0 {
+        putsn("FAIL (bd_init returned 0)")
+        fail = 1
+    } else {
+        a64_dec(bd_block_count())
+        putsn(" blocks")
+    }
+
+    if bd != 0 {
+        // fstest and errtest are the SAME functions the x86_64 gate runs, called
+        // unmodified. That is the point: any difference in outcome is a
+        // difference between the architectures, not between two test harnesses.
+        puts("fstest:   ")
+        if fstest() == 0 { putsn("FAIL"); fail = 1 } else { putsn("ok") }
+
+        puts("errtest:  ")
+        if errtest() == 0 { putsn("FAIL"); fail = 1 } else { putsn("ok") }
+
+        // The redo-journal engine's crash-injection self-test. Arch-neutral raw
+        // block I/O, but codegen has miscompiled ArFS before, so it earns its
+        // own arm64 run rather than trusting the x86_64 pass.
+        puts("fsjrn:    ")
+        if jfstest() == 0 { putsn("FAIL"); fail = 1 } else { putsn("ok") }
+    }
+
+    // core/ansi.kr's escape-sequence recogniser, the same ansi_selftest the
+    // x86_64 `ansitest` command runs. It prints ANSITEST OK / ANSITEST FAIL
+    // itself. term_feed (the local console's own parser) lives in kernel.kr,
+    // which no arm64 image contains, so the term_feed-versus-recogniser state
+    // check is x86_64-only by construction.
+    if ansi_selftest() == 0 { fail = 1 }
+
+    if fail == 0 {
+        putsn("SELFTEST OK")
+    } else {
+        putsn("SELFTEST FAIL")
+    }
+
+    // Park. Nothing exists under main() on bare metal; the runner reads the
+    // verdict off the serial log and kills QEMU.
+    while 1 { }
+    return fail
+}

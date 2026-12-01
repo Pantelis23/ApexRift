@@ -1,0 +1,1782 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// journal.kr — the persistent event journal: a RAM ring plus text lines
+// appended to log/boot-NNNNNN.txt on the mounted volume.
+//
+// See docs/superpowers/specs/2026-09-15-kernel-self-diagnosis-design.md,
+// section "core/journal.kr — the persistent log", for the design this
+// implements.
+//
+// TWO PATHS, and they do not share a failure mode. jr_event only ever writes
+// into JR_RING -- a fixed array, no allocation, no device touched -- so it is
+// safe to call from anywhere kernel code runs, including a context a real
+// crash would reach (see below for what that promise costs). jr_flush is the
+// other path: it is the ONLY function here that touches storage, and it runs
+// only from defined flush points (the shell idle loop, the main loop), never
+// from jr_event itself. A caller that wants an event durable soon still
+// cannot make jr_event durable directly -- that is the point: the record
+// path must not be able to block or fault on a device.
+//
+// SAFE TO CALL FROM ANYWHERE MEANS INTERRUPT-SAFE, NOT JUST ALLOCATION-FREE.
+// jr_event's ring update is wrapped in save_flags_cli/restore_flags, the same
+// pair core/record.kr's rec_write uses and for the same reason: an event
+// raised from an IRQ or a fault handler while jr_flush (running with
+// interrupts enabled) is mid-format must not race the formatter over
+// jr_head/jr_count. jr_flush's own commit -- retiring exactly the entries it
+// formatted -- also runs under that pair; see its header comment for why a
+// snapshot taken before formatting, not the live counters, is what gets
+// retired.
+//
+// THE JOURNAL NEVER JOURNALS ITS OWN FAILURES. jr_flush's own append can fail
+// (a short write), and reporting that failure through jr_event would recurse
+// through the very append that just failed, re-arming the same fault forever.
+// So a failed append goes to the DRAM crash record instead (rec_event,
+// REC_KIND_JOURNAL, 337) and a counter (jr_write_failures) -- never back
+// through this file's own front door. See jr_flush's header comment for why
+// that record entry is written once per failure EPISODE and not once per
+// retry.
+//
+// NOT HOOKED TO ar_set_err. The spec is explicit about this and the reason is
+// call-site density, not principle: ar_set_err is a one-line setter with over
+// a hundred call sites across ArFS alone, most of them ordinary control flow
+// (E_NOENT from a lookup that was expected to miss, E_HOLE_READ as an
+// advisory, E_FILE_MAX as the short-write signal a caller is meant to read,
+// not treat as news). Journaling every one of those would flood the ring with
+// non-events and bury the WARN/ERR lines that are actually worth a page of
+// crash log. Callers that want a filesystem failure journaled call jr_event
+// themselves, at the point that knows the failure is real.
+//
+// NO ARCH IMPORT HERE, same rule as core/record.kr just above this import in
+// kernel.kr: sys_ticks(), puts(), putsn(), save_flags_cli() and
+// restore_flags() come from whichever ENTRY imported this file (kernel.kr on
+// x86_64, boards/begonia/begonia.kr on arm64, both via std/x86.kr or
+// arch/arm64/a64_sysreg.kr with identical signatures), and this file declares
+// none of them.
+
+// --- severities --------------------------------------------------------------
+static uint64 JR_INFO = 0
+static uint64 JR_WARN = 1
+static uint64 JR_ERR  = 2
+
+// A record-derived entry's severity is JR_WARN OR'd with one of these two
+// flags. Task 2's own bits: never used by jr_event, only by jr_event_rec.
+// They live above the three severities (0/1/2) so `sev & 0xFF` still
+// recovers the base severity unchanged everywhere that comparison is made
+// (the urgency scan in jr_flush, in particular) -- a record-derived line is
+// always WRN and must still be seen as urgent by that unmodified check.
+static uint64 JR_REC_RECOVERED = 0x100   // "recovered after reset: ..."
+static uint64 JR_REC_LIVE      = 0x200   // no "recovered after reset" wording
+
+// --- the crash-record kind this file owns -------------------------------------
+//
+// REC_KIND_JOURNAL is 11, the next free slot in core/record.kr's kind table
+// (0-10 taken). See that table's own entry for kind 11 for why this is the
+// one kind with a name here instead of a bare literal at its call site.
+static uint64 REC_KIND_JOURNAL = 11
+
+// docs/ERRORS.md 337. Raised only into the crash record (rec_event below),
+// never returned to a caller -- see the header note on why ar_set_err/jr_event
+// are not used for the journal's own failures.
+static uint64 E_JR_WRITE = 337
+
+// --- the ring ------------------------------------------------------------
+//
+// 128 entries of 96 bytes: +0 u64 ticks, +8 u32 severity, +12 u32 code,
+// +16 u8[16] source (NUL-terminated), +32 u8[64] text (NUL-terminated).
+// 16 + 64 = 80, plus the 16-byte header, is 96 -- chosen so the entry size is
+// a round number and every field lands on at least a 4-byte boundary.
+static uint64 JR_RING_CAP    = 128
+static uint64 JR_ENT_SIZE    = 96
+static uint64 JR_ENT_TICKS   = 0
+static uint64 JR_ENT_SEV     = 8
+static uint64 JR_ENT_CODE    = 12
+static uint64 JR_ENT_SRC     = 16
+static uint64 JR_ENT_TEXT    = 32
+static u8[12288] JR_RING          // 128 * 96
+
+// Head/tail are indices into the ring, not byte offsets. jr_count is kept
+// alongside them rather than derived from head-tail, because head==tail is
+// ambiguous between "empty" and "full" on its own.
+static uint64 jr_head       = 0
+static uint64 jr_tail       = 0
+static uint64 jr_count      = 0
+// Events dropped because the ring was already at JR_RING_CAP when jr_event was
+// called. THE RING NEVER OVERWRITES AN UNFLUSHED ENTRY -- that would silently
+// turn a real event into a different one -- so overflow is refused and counted
+// instead, and jr_flush reports the count as one line rather than pretending
+// nothing was lost.
+static uint64 jr_supp        = 0
+
+// hz supplied to jr_start; 0 until then. Both the line-format's seconds/ms
+// split and the storm/age thresholds below are expressed in ticks of this
+// rate, so a jr_start that never ran leaves every flush a no-op (jr_open
+// stays 0 and jr_flush's first check catches it before hz is ever divided).
+static uint64 jr_hz          = 0
+// The `now` argument of the last flush that actually WROTE SOMETHING
+// (durably, to the device). Used only for the INFO age test -- see jr_flush's
+// header comment for why age is measured from here rather than from an
+// entry's own timestamp, and why the storm bound below no longer shares this
+// field.
+static uint64 jr_last_flush  = 0
+// The `now` argument of the last flush ATTEMPT, successful or not. This is
+// what the storm bound is gated on (see jr_flush's header comment): unlike
+// jr_last_flush, this moves on a failed attempt too, so a persistently
+// failing device is still throttled to one attempt per storm window instead
+// of retrying as fast as flush points are called.
+static uint64 jr_last_try    = 0
+// 1 = the last write attempt (if any) succeeded, or none has happened yet
+// since jr_start/jr_reset_for_test; 0 = the journal is mid-failure-episode.
+// Gates the crash-record write in jr_flush's failure path to a single entry
+// per episode -- see that function's header comment.
+static uint64 jr_last_ok     = 1
+// Re-entrancy latch: set for the duration of an actual write attempt inside
+// jr_flush, cleared on the way out (success or failure). See jr_flush's
+// header comment for why this kernel cannot currently exercise the case it
+// guards.
+static uint64 jr_busy        = 0
+// Failed appends since the last jr_start/jr_reset_for_test. Counts every
+// failed ATTEMPT, not every episode -- jr_write_failures() can advance faster
+// than the crash record does, by design; see jr_flush's header comment.
+static uint64 jr_wfail       = 0
+// Rotation unlinks that failed for a reason other than "it was not there",
+// since the last jr_start/jr_reset_for_test. SEPARATE FROM jr_wfail, which
+// is the journal's own log writes: a rotation failure costs nothing this
+// boot (the log is open, every line still lands) and costs retention on
+// every later one, so reporting it as a write failure would send a reader
+// looking at the wrong file. NO 337 EITHER, for the same reason the journal
+// never journals its own append failures through jr_event and for one more:
+// this is the one jr_start failure that is not a failure OF this boot's
+// journal, and a crash record entry per boot for a file that cannot be
+// removed would be a permanent entry no reset ever clears.
+static uint64 jr_rot_fail    = 0
+// 1 once jr_start has files open on the mounted volume; 0 means every flush
+// is RAM-only for this boot (no fs at start, or some step of opening the
+// files failed).
+static uint64 jr_open        = 0
+// "log/boot-NNNNNN.txt", or empty when RAM-only. Includes the "log/" prefix
+// because jr_current_name() hands this straight to a caller that wants a
+// fs_resolve-able path, not a bare filename.
+static u8[32] JR_NAME
+static uint64 jr_ino         = 0
+static uint64 jr_off         = 0
+
+// --- crash-record pull (Task 2) -------------------------------------------
+//
+// Count of entries jr_start's own recovery walk queued this boot -- what
+// jr_recovered() reports. Cleared by jr_reset_for_test and, redundantly but
+// harmlessly, right before jr_start's own recovery walk runs -- NOT at the
+// top of jr_start unconditionally, because a no-op second call (jr_open
+// already 1; see jr_start's own guard) must go on reporting the ORIGINAL
+// call's count, not wipe it.
+static uint64 jr_recovered_cnt = 0
+// RECOVERED-labelled entries the last jr_pull_range call actually queued.
+// jr_pull_range returns the last sequence it covered (see its header), so
+// the count it used to return lives here instead; jr_start copies it into
+// jr_recovered_cnt, and jr_flush's live pull ignores it.
+static uint64 jr_pull_recovered = 0
+// High-water mark: the highest core/record.kr sequence number already
+// turned into a journal ring entry BY THIS BOOT, whether that entry has
+// reached the device yet or not. See jr_pull_range's header for why this is
+// not the same thing as "what log/recseq holds on disk", and jr_flush's own
+// live-pull comment for why the two are allowed to disagree.
+static uint64 jr_rec_seen    = 0
+
+// RECORD KINDS THE JOURNAL DOES NOT COPY. A bit per kind, kinds 0..63, set by
+// the board through jr_rec_skip_kind before the journal starts.
+//
+// WHY A BOARD NEEDS IT. Every crash-record entry the journal copies becomes a
+// WRN line, and a WRN makes jr_flush write straight away (see jr_event_rec on
+// why record lines are WRN). That is right for milestones and faults, which a
+// boot writes a few dozen of. It is wrong for telemetry: begonia's loop log
+// writes kinds 8 and 9, fifteen entries every minute, so an idle handset
+// added about 1 KB a minute of samples to its log and forced a write each
+// time. A real ERR line ended up among a hundred sample lines, and
+// `journal 20` on the phone showed nothing else. The samples still live in the
+// crash record, which `rec tail` reads. They were never journal material.
+//
+// A SKIPPED ENTRY STILL COUNTS AS SEEN. jr_pull_range just does not queue it,
+// and its callers advance jr_rec_seen, and later log/recseq, past it as usual.
+// Holding the sequence back on a skipped entry would make every later pull
+// walk the same samples again.
+//
+// A KIND OF 64 OR MORE IS NEVER SKIPPED. The mask has no bit for it, and
+// jr_rec_skip_kind ignores such a request rather than wrapping the shift onto
+// some other kind's bit.
+static uint64 jr_rec_skip_mask = 0
+
+// WHICH ENTRIES PREDATE THIS BOOT. The board calls jr_set_boot_seq with
+// rec_seq_now() right after rec_init, before this boot writes its first
+// record entry. An entry with a sequence at or below that number was written
+// by an earlier boot, and only those get "recovered after reset:".
+//
+// WITHOUT IT THE LABEL WAS WRONG ON EVERY BOOT. jr_start runs late in
+// bring-up, and by then the boot has already written its own milestones to
+// the crash record (BEGONIA1, USB_STAR, TOUCH_UP...). The recovery walk
+// labelled all of them "recovered after reset:", so every handset log opened
+// with this boot's own progress presented as evidence from a previous one. A
+// hand `ufs mount rw` made it worse: it labelled live entries the same way
+// with no reset anywhere.
+//
+// UNSET (jr_boot_seq_set == 0) KEEPS THE OLD RULE: everything jr_start pulls
+// is RECOVERED and everything jr_flush pulls is LIVE. jr_reset_for_test
+// clears it, so the jrtest rows written before this existed still measure
+// what they always did. The rows that exercise the boundary set it on
+// purpose.
+static uint64 jr_boot_seq     = 0
+static uint64 jr_boot_seq_set = 0
+// The open log/recseq inode, once jr_start has resolved or created it; 0
+// otherwise (RAM-only boot, or rec_region == 0). jr_flush writes through
+// this directly rather than re-resolving the path on every live pull.
+static uint64 jr_recseq_ino  = 0
+// Once-per-episode gate for log/recseq's OWN durable-rewrite write (jr_
+// flush's success path) -- on its own static rather than reusing jr_last_ok,
+// which gates the MAIN append's failure episode. SHARING ONE GATE WOULD BE
+// OBSERVABLY WRONG, IN BOTH DIRECTIONS (an earlier version of this comment
+// said the opposite; a review disproved it with rows, and jr_flush's
+// recseq-rewrite comment carries the full argument):
+//   - too many 337s: the success path resets jr_last_ok = 1 at its end, so a
+//     second consecutive recseq failure would find the shared gate open again
+//     and raise a second 337 for the same episode (tests/jrtest.kr's
+//     rqw3-one-record-entry-total goes red);
+//   - a lost 337: after a failed main append jr_last_ok is 0, so a following
+//     flush whose append succeeds but whose recseq write fails would find the
+//     shared gate still closed and report nothing (rqg-recseq-337-after-
+//     append-episode goes red).
+static uint64 jr_recseq_last_ok = 1
+// TEST-ONLY HOOK (MINOR 4's proof). When non-zero, jr_flush's live-pull step
+// clears this and calls jr_flush(now) recursively right there, before its
+// own jr_pull_range/jr_rec_seen update -- standing in for a re-entrant
+// caller, which nothing in this kernel is today. The nested call's return is
+// stored in jr_test_reenter_ret; the busy guard (set before the pull runs)
+// must refuse it (0), proving the guard actually covers the pull and not
+// only the format/append path after it.
+static uint64 jr_test_reenter = 0
+static uint64 jr_test_reenter_ret = 0
+// TEST-ONLY HOOK (IMPORTANT 2's staging). When non-zero, jr_flush raises one
+// rec_event immediately before its own jr_append call (clearing itself in
+// the process), standing in for a record entry an interrupt or fault
+// handler writes in the window between this call's live pull and its
+// append -- the interleaving the self-hide fix in the append-failure branch
+// must not swallow. Same idea as jr_test_mid_flush, staged at a different
+// point in the function.
+static uint64 jr_test_pre_append_rec = 0
+
+// The test clock. 0/unset means jr_now() reads sys_ticks(); once
+// jr_set_clock_for_test has run, jr_event stamps this fixed value instead, so
+// a test can script exact ages without a real clock in the loop.
+static uint64 jr_clock_set   = 0
+static uint64 jr_test_clock  = 0
+
+// TEST-ONLY HOOK. When non-zero, jr_flush calls jr_event exactly once between
+// finishing the device write and committing the ring (clearing itself in the
+// process), standing in for an event an interrupt or a fault handler raises
+// while a flush is in progress -- the one interleaving a single-threaded test
+// cannot otherwise stage, the same idea as core/record.kr's rec_abandon
+// staging a writer that dies mid-write. See jr_flush's header comment.
+//
+// IT FORGES A LINE IN A PRODUCTION RING, AND THAT IS ACCEPTED ON EXACTLY ONE
+// CONDITION (final wave, MINOR 7 -- recorded, not changed). The entry it
+// raises has source "test" and lands in the same ring every real event does,
+// so on a build where it fired by accident a reader would find a journal line
+// no subsystem wrote. What keeps that impossible is that it has ONE entry
+// point: jr_reset_for_test clears it, kernel.kr's cmd_jrtest is the only
+// caller of that, and tests/jrtest.kr's row sets it immediately before the
+// jr_flush it stages and the flush clears it again. ANYONE ADDING A SECOND
+// WAY TO SET THIS -- a shell command, a boot flag, a module -- takes that
+// argument away and should instead give the hook its own severity or source
+// so a forged line is recognisable in a log.
+static uint64 jr_test_mid_flush = 0
+
+// The batch buffer jr_flush formats pending lines into before one fs_write.
+// 32 KiB, grown from Task 1's 16 KiB by Task 2's record-derived lines, which
+// are longer than any ordinary entry can format to.
+//
+// THE BOUND THIS RELIES ON, RECOMPUTED FOR TASK 2:
+//
+// An ordinary entry (jr_format) is still at most 122 bytes -- unchanged from
+// Task 1: a 27-byte "+S.mmms " prefix generous enough for a ticks value that
+// will not occur this millennium, 4 for "SEV ", 16 for "SRC ", 11 for a
+// 32-bit "CODE " in decimal, and 64 for "TEXT\n".
+//
+// A record-derived entry (jr_format_rec) is longer, and its RECOVERED form
+// is the longer of its own two cases (LIVE omits "recovered after reset: "):
+// the same 27-byte prefix; 4 for "WRN "; 4 for "rec "; 11 for a 32-bit code
+// in decimal; 28 for "recovered after reset: kind "; 10 for a 32-bit kind in
+// decimal; 7 for " arg 0x"; 16 for the zero-padded hex arg; 1 for the space
+// before the message; 75 for the longest ar_strerror string (docs/ERRORS.md
+// 337, "the journal could not open, update or append to its log files on the
+// volume" -- measured, not assumed, by walking every string that function
+// returns); 1 for "\n". 27+4+4+11+28+10+7+16+1+75+1 = 184 bytes.
+//
+// The ring holds at most 128 entries regardless of which formatter produced
+// them, so the worst case this buffer ever has to hold is 128 lines at the
+// longer of the two bounds plus one suppressed-count line: 128 * 184 + 80 =
+// 23632, under 32768 with margin. jr_flush writes the whole batch in ONE
+// fs_write on that bound; if the ring size or any field width ever grows
+// again, this bound needs redoing before the single-append assumption still
+// holds.
+static uint64 JR_BATCH_CAP = 32768
+static u8[32768] JR_BATCH
+
+// ---------------------------------------------------------------------------
+
+// THE SKIP MASK IS NOT CLEARED HERE, and that is MINOR 6's fix rather than
+// an omission. The mask is BOARD CONFIGURATION -- begonia sets kinds 8 and 9
+// once, during bring-up, long before any test runs -- and wiping it left
+// kernel.kr's cmd_jrtest restarting the live journal with a configuration
+// the board had set and the test had silently removed. cmd_jrtest restores
+// jr_boot_seq by hand for exactly this reason; the mask has no equivalent
+// board-side value to restore from on x86_64, so it is simply left alone.
+// The two tests/jrtest.kr rows that set a skip kind clear the mask
+// themselves when they are done (jr_rec_skip_mask = 0), which is also what
+// keeps `jrtest` from leaving the live journal skipping kind 12.
+fn jr_reset_for_test() {
+    jr_boot_seq = 0
+    jr_boot_seq_set = 0
+    jr_head = 0
+    jr_tail = 0
+    jr_count = 0
+    jr_supp = 0
+    jr_hz = 0
+    jr_last_flush = 0
+    jr_last_try = 0
+    jr_last_ok = 1
+    jr_busy = 0
+    jr_wfail = 0
+    jr_open = 0
+    store8(JR_NAME, 0)
+    jr_ino = 0
+    jr_off = 0
+    jr_clock_set = 0
+    jr_test_clock = 0
+    jr_test_mid_flush = 0
+    jr_recovered_cnt = 0
+    jr_rec_seen = 0
+    jr_pull_recovered = 0
+    jr_rot_fail = 0
+    jr_recseq_ino = 0
+    jr_recseq_last_ok = 1
+    jr_test_pre_append_rec = 0
+    jr_test_reenter = 0
+    jr_test_reenter_ret = 0
+}
+
+fn jr_now() -> uint64 {
+    if jr_clock_set != 0 { return jr_test_clock }
+    return sys_ticks()
+}
+
+fn jr_set_clock_for_test(uint64 t) {
+    jr_clock_set = 1
+    jr_test_clock = t
+}
+
+// Copy `src` into `dst` (NUL-terminated, up to cap-1 bytes), replacing any
+// byte below 0x20 with '?'. jr_event's ONLY caller of this rather than plain
+// cstr_copy -- source/text are the two fields that land in a formatted line
+// verbatim, and the line format has no escaping. An embedded newline in
+// either would forge what reads as a second, independently parseable journal
+// line the moment jr_format emits it; replacing it here, before the byte ever
+// reaches the ring, is the one place that can still stop it cheaply.
+fn jr_copy_sanitized(uint64 dst, uint64 src, uint64 cap) -> uint64 {
+    if cap == 0 { return 0 }
+    uint64 i = 0
+    uint64 limit = cap - 1
+    while i < limit {
+        uint64 c = load8(src + i)
+        if c == 0 { break }
+        if c < 32 { c = 63 }
+        store8(dst + i, c)
+        i = i + 1
+    }
+    store8(dst + i, 0)
+    return i
+}
+
+// Record an event into the ring. NEVER TOUCHES STORAGE AND NEVER ALLOCATES --
+// see the header comment; this is the half of the journal that must be safe
+// to call from anywhere, including an interrupt or fault context that could
+// preempt jr_flush mid-format. THE RING UPDATE THEREFORE RUNS WITH
+// INTERRUPTS OFF, the same save_flags_cli/restore_flags pair
+// core/record.kr's rec_write uses: without it, an event raised between
+// jr_flush reading jr_head and this function writing it could compute the
+// same slot jr_flush is about to walk past, or advance jr_count out from
+// under jr_flush's snapshot (see that function's header comment for the
+// other half of this fix). source/text are copied and truncated to the field
+// widths (15 / 63 usable characters) with control bytes replaced by '?' --
+// see jr_copy_sanitized; a caller that hands in a longer string loses only
+// the tail of it, never the event.
+fn jr_event(uint64 sev, uint64 source, uint64 code, uint64 text) {
+    uint64 fl = save_flags_cli()
+    if jr_count >= JR_RING_CAP {
+        jr_supp = jr_supp + 1
+        restore_flags(fl)
+        return
+    }
+    uint64 e = JR_RING + jr_head * JR_ENT_SIZE
+    store64(e + JR_ENT_TICKS, jr_now())
+    store32(e + JR_ENT_SEV, sev)
+    store32(e + JR_ENT_CODE, code)
+    jr_copy_sanitized(e + JR_ENT_SRC, source, 16)
+    jr_copy_sanitized(e + JR_ENT_TEXT, text, 64)
+    jr_head = (jr_head + 1) % JR_RING_CAP
+    jr_count = jr_count + 1
+    restore_flags(fl)
+}
+
+// See jr_rec_skip_mask. Kinds of 64 and up are refused rather than wrapped.
+fn jr_rec_skip_kind(uint64 kind) {
+    if kind >= 64 { return }
+    jr_rec_skip_mask = jr_rec_skip_mask | (1 << kind)
+}
+
+fn jr_rec_skipped(uint64 kind) -> uint64 {
+    if kind >= 64 { return 0 }
+    return (jr_rec_skip_mask >> kind) & 1
+}
+
+// See jr_boot_seq. The board's one call, made right after rec_init.
+fn jr_set_boot_seq(uint64 seq) {
+    jr_boot_seq = seq
+    jr_boot_seq_set = 1
+}
+
+// jr_event's sibling for a crash-record entry pulled from core/record.kr --
+// see jr_pull_range, jr_start's recovery walk and jr_flush's live pull, the
+// three callers. NOT a thin wrapper over jr_event: a record entry has no
+// text to sanitize and copy, and its severity, code and text fields carry
+// different things than jr_event's do --
+//
+//   severity: JR_WARN OR'd with `flag` (JR_REC_RECOVERED or JR_REC_LIVE).
+//             Always WRN, never INF or ERR -- see the two constants' own
+//             comment for why the flush-urgency check still recognises this.
+//
+//             RECONSIDERED IN TASK 4 ROUND 1, AND KEPT, for a recovered entry
+//             in particular. Severity is the journal's only urgency lever:
+//             WRN means "write at the next flush point", INF means "wait up
+//             to two seconds". A recovered entry is the one line that
+//             describes the moment before the last reset, and a machine
+//             that reset once may reset again within those two seconds -- a
+//             watchdog loop, a fault that recurs on the same path. Waiting
+//             buys nothing and risks losing exactly the evidence the
+//             recovery walk exists for. The costs that made WRN look wrong
+//             are handled at their source instead: telemetry kinds are
+//             skipped (jr_rec_skip_mask), a first boot copies at most one
+//             ring's worth (jr_start's M1 floor), and this boot's own
+//             entries are no longer labelled recovered (jr_boot_seq). What
+//             remains is a few dozen lines per boot, each worth writing
+//             straight away.
+//   code:     the record entry's own code (an ERRORS.md code, or 0).
+//   source:   the literal "rec", same for every entry this function writes.
+//   text:     NOT A STRING. The record entry's `kind` as a u32 at +0 and its
+//             `arg` as a u64 at +8 -- binary, not sanitized, not
+//             NUL-terminated at a string boundary within the field. 4 + 8 =
+//             12 of the field's 64 bytes; the rest stays whatever the ring
+//             previously held there, and nothing reads past the arg. jr_
+//             format_rec is the only reader, and it knows the layout.
+//
+// Same ring, same 128-entry bound, same overflow accounting as jr_event: a
+// full ring counts this as suppressed rather than overwriting an unflushed
+// entry, and the whole write runs under save_flags_cli/restore_flags for the
+// same interrupt-safety reason jr_event's does -- a caller reached from a
+// fault handler (rec_event's own callers include rec_fault) must not race
+// jr_flush's snapshot over jr_head/jr_count either.
+//
+// RETURNS 1 IF ACCEPTED, 0 IF DROPPED AS SUPPRESSED (MINOR 1's fix) -- a
+// caller that wants an honest "how many did I actually queue" (jr_pull_
+// range, for jr_recovered()) cannot get it from "how many did I attempt",
+// which is what a caller ignoring this return would be counting instead.
+fn jr_event_rec(uint64 flag, uint64 kind, uint64 code, uint64 arg) -> uint64 {
+    uint64 fl = save_flags_cli()
+    if jr_count >= JR_RING_CAP {
+        jr_supp = jr_supp + 1
+        restore_flags(fl)
+        return 0
+    }
+    uint64 e = JR_RING + jr_head * JR_ENT_SIZE
+    store64(e + JR_ENT_TICKS, jr_now())
+    store32(e + JR_ENT_SEV, JR_WARN | flag)
+    store32(e + JR_ENT_CODE, code)
+    jr_copy_sanitized(e + JR_ENT_SRC, "rec", 16)
+    store32(e + JR_ENT_TEXT, kind)
+    store64(e + JR_ENT_TEXT + 8, arg)
+    jr_head = (jr_head + 1) % JR_RING_CAP
+    jr_count = jr_count + 1
+    restore_flags(fl)
+    return 1
+}
+
+// Pull core/record.kr entries with sequence in [lo, hi] (inclusive) into the
+// journal ring via jr_event_rec, tagged with `flag`. Skips any slot that
+// does not currently hold the sequence it is asked for -- the
+// `rec_slot_holds` rule -- which is what makes it safe to call with a `lo`
+// computed from rec_slots() rather than from what the ring is actually still
+// holding: a lapped slot (overwritten by a later sequence since `lo` was
+// computed) is silently skipped rather than misread as data belonging to a
+// sequence it no longer holds.
+//
+// RETURNS THE LAST SEQUENCE IT ACTUALLY COVERED -- not a count. Every
+// sequence in [lo, that] was queued, skipped by kind, or absent from its
+// slot, so a caller may advance jr_rec_seen to it and no further. An empty
+// range (hi < lo) returns hi: everything at or below hi is covered by
+// definition. The count of RECOVERED-labelled entries queued, which
+// jr_start reports as jr_recovered(), is left in jr_pull_recovered rather
+// than returned, because one walk now has two answers and the stopping
+// point is the one every caller needs.
+//
+// IT STOPS AT THE FIRST ENTRY THE RING CANNOT TAKE (final wave, Important
+// 2). This function used to walk the whole range regardless, and its
+// callers advanced jr_rec_seen to the end of it -- so a gap larger than the
+// 128-slot ring lost everything past the first 128, counted as `suppressed`
+// and never walked again. Measured on x86_64 with log/recseq 300 behind:
+// `recovered 128, suppressed 172`, entry 0 and entry 127 in the file, 128
+// and 299 absent -- the ring kept the OLDEST 128 of the gap, which is the
+// wrong end for a crash investigation, and a live ERR raised before the
+// first flush never reached the file at all because the ring was already
+// full. On the handset a 215-entry lag left that boot's own bring-up record
+// (BEGONIA1, USB_*, TOUCH_UP and all five memclaim lines) out of its own
+// log. Stopping here instead means the walk resumes at exactly the entry it
+// could not take, after the next flush has drained the ring, and order is
+// preserved.
+//
+// A DEFERRED ENTRY IS NOT A SUPPRESSED ONE, which is why the ring is tested
+// BEFORE jr_event_rec rather than after it refuses: jr_event_rec counts a
+// refusal in jr_supp ("events dropped, gone for good"), and an entry this
+// walk will come back for is not dropped. The post-call check below is for
+// the one case the pre-check cannot cover -- an interrupt raising an event
+// between the two -- and it costs one over-count of jr_supp in a race no
+// caller in this kernel can currently stage.
+//
+// ONLY THE RECOVERED ONES ARE COUNTED (Task 4 round 2). Once the board sets
+// a boot boundary, one walk can queue both kinds, and jr_recovered() is
+// printed as "recovered N" next to the log. Counting this boot's own live
+// lines there made a boot that recovered nothing say `recovered 11`. With no
+// boundary set, every entry gets the caller's flag, so jr_start's count is
+// unchanged.
+//
+// MINOR 1's fix, still standing: the count follows jr_event_rec's own
+// return, not the number of entries the walk ATTEMPTED, so jr_recovered()
+// can never report a number jr_pending()/jr_suppressed() cannot account
+// for.
+//
+// UNSIGNED-SAFE FOR AN EMPTY RANGE: `hi < lo` (nothing to pull) is a false
+// loop condition on the first check, not a wraparound, because lo and hi are
+// compared directly rather than subtracted. `s - 1` on the refusal path
+// cannot underflow either: sequence 0 is never written, so every caller's
+// `lo` is at least 1 and the first `s` this loop can refuse is 1.
+fn jr_pull_range(uint64 flag, uint64 lo, uint64 hi) -> uint64 {
+    uint64 slots = rec_slots()
+    jr_pull_recovered = 0
+    uint64 s = lo
+    while s <= hi {
+        if rec_slot_holds(s) != 0 {
+            uint64 e = rec_entry(s % slots)
+            uint64 kind = load32(e + RE_KIND)
+            uint64 code = load32(e + RE_CODE)
+            uint64 arg  = load64(e + RE_ARG)
+            // MINOR 5's fix: RE-CHECKED, not just checked. rec_slot_holds
+            // above proved the slot held `s` at the START of this
+            // iteration; the three loads just above are not atomic with
+            // that check. A resumable writer that laps this exact slot in
+            // between (core/record.kr's rec_dump_tail carries the same
+            // re-check, with the same reasoning) would otherwise leave a
+            // torn read -- new fields under a confirmation that is now
+            // stale. Unreachable today -- record.kr's one writer runs under
+            // cli on a single CPU, and lapping this one slot needs 7936
+            // more events landing during three loads -- but the cost of
+            // ruling it out is two lines, so the premise no longer needs
+            // stating as an assumption anywhere that calls this.
+            if load64(e + RE_SEQ) == s {
+                // SKIPPED KINDS ARE PASSED OVER, NOT STOPPED AT. The caller
+                // still advances past s, so a skipped entry counts as seen.
+                if jr_rec_skipped(kind) == 0 {
+                    // THE LABEL COMES FROM THE SEQUENCE when the board said
+                    // where this boot starts, and from the caller otherwise.
+                    uint64 f = flag
+                    if jr_boot_seq_set != 0 {
+                        f = JR_REC_LIVE
+                        if s <= jr_boot_seq { f = JR_REC_RECOVERED }
+                    }
+                    // THE RING IS FULL: STOP, DO NOT DROP. See the header.
+                    if jr_count >= JR_RING_CAP { return s - 1 }
+                    uint64 took = jr_event_rec(f, kind, code, arg)
+                    if took == 0 { return s - 1 }
+                    if f == JR_REC_RECOVERED {
+                        jr_pull_recovered = jr_pull_recovered + 1
+                    }
+                }
+            }
+        }
+        s = s + 1
+    }
+    return hi
+}
+
+// How many record entries this journal would still copy if the ring had
+// room: the unskipped, slot-holding sequences above jr_rec_seen. `journal`
+// prints it as "to copy", next to "suppressed" and deliberately apart from
+// it -- the two numbers mean opposite things. A suppressed event is GONE
+// (jr_event found the ring full and refused it; nothing will ever write
+// it). An entry counted here is merely WAITING: jr_pull_range stopped at
+// it because the ring was full, and the walk resumes at it after the next
+// flush drains the ring.
+//
+// WALKED, NOT SUBTRACTED. `rec_seq_now() - jr_rec_seen` is one subtraction
+// and it is wrong on this handset: begonia skips its two telemetry kinds,
+// which are most of the sequence numbers a boot consumes, so the gap
+// overstates the work by an order of magnitude. This walks the same
+// predicate jr_pull_range does, bounded by the record's own ring
+// (rec_slots()), and it is called only by a shell command.
+fn jr_to_copy() -> uint64 {
+    if rec_region == 0 { return 0 }
+    uint64 now_seq = rec_seq_now()
+    uint64 slots = rec_slots()
+    uint64 s = jr_rec_seen + 1
+    uint64 floor = 0
+    if now_seq >= slots { floor = now_seq - slots + 1 }
+    if floor > s { s = floor }
+    uint64 n = 0
+    while s <= now_seq {
+        if rec_slot_holds(s) != 0 {
+            uint64 e = rec_entry(s % slots)
+            if load64(e + RE_SEQ) == s {
+                if jr_rec_skipped(load32(e + RE_KIND)) == 0 { n = n + 1 }
+            }
+        }
+        s = s + 1
+    }
+    return n
+}
+
+// The lowest sequence a first recovery should walk from: the sequence of the
+// JR_RING_CAP-th entry, counting back from now_seq, that holds its sequence
+// and is not a skipped kind. If fewer than that many exist at or above
+// `floor`, the answer is `floor` itself, so the whole record is walked.
+//
+// BOUNDED BY THE RECORD. `floor` is the record's own floor (now_seq - slots
+// + 1, or 0 before the ring has lapped), so the walk visits at most
+// rec_slots() sequences, once, at journal start. Sequence 0 is never
+// written, which is what stops the walk when floor is 0.
+fn jr_window_floor(uint64 floor, uint64 now_seq) -> uint64 {
+    uint64 slots = rec_slots()
+    uint64 n = 0
+    uint64 s = now_seq
+    while s >= floor && s != 0 {
+        if rec_slot_holds(s) != 0 {
+            uint64 e = rec_entry(s % slots)
+            if jr_rec_skipped(load32(e + RE_KIND)) == 0 {
+                n = n + 1
+                if n >= JR_RING_CAP { return s }
+            }
+        }
+        s = s - 1
+    }
+    return floor
+}
+
+// Zero-padded unsigned decimal: writes exactly `width` digits, or more if
+// `val` needs them -- this only ever pads, never truncates a value that does
+// not fit the width. std/cstr.kr's cstr_u64_dec has no padding form (only
+// cstr_u64_hex does, for a different alphabet), so the pad loop is small
+// enough to keep here rather than widen a std/ function for one caller.
+fn jr_dec_pad(uint64 dst, uint64 cap, uint64 val, uint64 width) -> uint64 {
+    u8[24] tmp_arr
+    uint64 tmp = tmp_arr
+    uint64 n = cstr_u64_dec(tmp, 24, val)
+    uint64 pad = 0
+    if width > n { pad = width - n }
+    uint64 total = pad + n
+    if cap > 0 {
+        if total > cap - 1 { total = cap - 1 }
+    }
+    uint64 i = 0
+    while i < pad {
+        if i < total { store8(dst + i, 48) }
+        i = i + 1
+    }
+    uint64 j = 0
+    while j < n {
+        uint64 pos = pad + j
+        if pos < total { store8(dst + pos, load8(tmp + j)) }
+        j = j + 1
+    }
+    store8(dst + total, 0)
+    return total
+}
+
+// The shared "+S.mmms " prefix, for both a real entry and the suppressed-count
+// line -- factored out so the two formatters cannot drift on how a tick count
+// becomes seconds and milliseconds. jr_hz == 0 (jr_start never ran) prints
+// "+0.000s " rather than dividing by zero; nothing calls this before jr_start
+// in practice, but a formatter must not be the thing that turns "no clock" into
+// a fault.
+fn jr_format_prefix(uint64 out, uint64 cap, uint64 ticks) -> uint64 {
+    store8(out, 0)
+    uint64 secs = 0
+    uint64 ms = 0
+    if jr_hz != 0 {
+        secs = ticks / jr_hz
+        ms = (ticks % jr_hz) * 1000 / jr_hz
+    }
+    u8[24] num_arr
+    uint64 num = num_arr
+    cstr_append(out, "+", cap)
+    cstr_u64_dec(num, 24, secs)
+    cstr_append(out, num, cap)
+    cstr_append(out, ".", cap)
+    jr_dec_pad(num, 24, ms, 3)
+    cstr_append(out, num, cap)
+    cstr_append(out, "s ", cap)
+    return cstr_len(out)
+}
+
+// A record-derived entry, rendered after jr_format_prefix has already
+// written the "+S.mmms " prefix into `out`. Two shapes, chosen by `recflag`:
+//
+//   recovered: WRN rec <code> recovered after reset: kind <kind> arg 0x<hex16>[ <ar_strerror(code)>]
+//   live:      WRN rec <code> kind <kind> arg 0x<hex16>[ <ar_strerror(code)>]
+//
+// The bracketed tail is present only when the entry's code is non-zero --
+// see the guard at the end of this function. A code of 0 means the entry is
+// a milestone and not a failure, and the line ends at the arg.
+//
+// See JR_BATCH's own comment for the exact byte count this shape is bounded
+// by, and jr_event_rec's comment for where `kind` and `arg` actually live in
+// the entry (the text field holds them as binary, not as a string -- this is
+// the one reader that knows that).
+fn jr_format_rec(uint64 entry, uint64 recflag, uint64 out, uint64 cap) -> uint64 {
+    cstr_append(out, "WRN rec ", cap)
+    uint64 code = load32(entry + JR_ENT_CODE)
+    u8[24] num_arr
+    uint64 num = num_arr
+    cstr_u64_dec(num, 24, code)
+    cstr_append(out, num, cap)
+    cstr_append(out, " ", cap)
+    if recflag == JR_REC_RECOVERED {
+        cstr_append(out, "recovered after reset: ", cap)
+    }
+    cstr_append(out, "kind ", cap)
+    uint64 kind = load32(entry + JR_ENT_TEXT)
+    cstr_u64_dec(num, 24, kind)
+    cstr_append(out, num, cap)
+    cstr_append(out, " arg 0x", cap)
+    uint64 arg = load64(entry + JR_ENT_TEXT + 8)
+    cstr_u64_hex(num, 24, arg, 16)
+    cstr_append(out, num, cap)
+    // THE MESSAGE ONLY WHEN THERE IS A CODE TO EXPLAIN -- core/record.kr's
+    // rec_dump_tail has carried this guard since it was written, and this
+    // formatter did not. Most record entries are milestones: kind 7's
+    // bring-up marks, kind 10's memclaim rows, anything that records THAT
+    // something happened rather than that it failed. Their code is 0, which
+    // is not an error, and ar_strerror(0) is "unknown error" -- so every
+    // such line ended in an explanation of a failure that did not occur.
+    // Measured on the handset: `WRN rec 0 kind 7 arg 0x... unknown error`.
+    // A log that invents a cause is worse than one that says nothing, and
+    // this file exists to be believed after a crash.
+    //
+    // THE SPACE IS INSIDE THE GUARD, so a code-0 line ends at the arg and
+    // not at a trailing blank. The JR_BATCH bound above is computed from
+    // the code != 0 case (the space plus the longest string), so it still
+    // bounds every line this can produce; the guard only ever shortens one.
+    if code != 0 {
+        cstr_append(out, " ", cap)
+        cstr_append(out, ar_strerror(code), cap)
+    }
+    cstr_append(out, "\n", cap)
+    return cstr_len(out)
+}
+
+// One ring entry, rendered as "+S.mmms SEV SRC CODE TEXT\n" -- e.g.
+// "+12.345s ERR wifi 196 tcp reset during sink\n". Returns the length written
+// (excluding the NUL, including the trailing newline).
+//
+// A RECORD-DERIVED ENTRY BRANCHES OFF FIRST. `sev` carries JR_REC_RECOVERED
+// or JR_REC_LIVE OR'd into JR_WARN for those entries (see jr_event_rec); an
+// ordinary entry never sets either bit, so the branch below is exact rather
+// than heuristic. jr_format_rec takes over entirely for that case -- its own
+// grammar has no SRC/CODE/TEXT fields in the sense the rest of this function
+// prints them.
+fn jr_format(uint64 entry, uint64 out, uint64 cap) -> uint64 {
+    uint64 ticks = load64(entry + JR_ENT_TICKS)
+    jr_format_prefix(out, cap, ticks)
+    uint64 sev = load32(entry + JR_ENT_SEV)
+    uint64 recflag = sev & (JR_REC_RECOVERED | JR_REC_LIVE)
+    if recflag != 0 {
+        return jr_format_rec(entry, recflag, out, cap)
+    }
+    uint64 sevword = "INF"
+    if sev == JR_WARN { sevword = "WRN" }
+    if sev == JR_ERR  { sevword = "ERR" }
+    cstr_append(out, sevword, cap)
+    cstr_append(out, " ", cap)
+    cstr_append(out, entry + JR_ENT_SRC, cap)
+    cstr_append(out, " ", cap)
+    u8[24] num_arr
+    uint64 num = num_arr
+    cstr_u64_dec(num, 24, load32(entry + JR_ENT_CODE))
+    cstr_append(out, num, cap)
+    cstr_append(out, " ", cap)
+    cstr_append(out, entry + JR_ENT_TEXT, cap)
+    cstr_append(out, "\n", cap)
+    return cstr_len(out)
+}
+
+// The one line an overflowing ring earns instead of the events it dropped.
+// Rendered in the journal's own grammar (source "journal", code 0) so a
+// reader of the file sees one consistent shape rather than a special case.
+fn jr_format_suppressed(uint64 out, uint64 cap, uint64 now, uint64 n) -> uint64 {
+    jr_format_prefix(out, cap, now)
+    cstr_append(out, "WRN journal 0 suppressed ", cap)
+    u8[24] num_arr
+    uint64 num = num_arr
+    cstr_u64_dec(num, 24, n)
+    cstr_append(out, num, cap)
+    cstr_append(out, " events\n", cap)
+    return cstr_len(out)
+}
+
+// Append `len` bytes at the current write offset of the open journal file.
+// Returns the bytes actually appended -- fs_write's own short count on the
+// E_FILE_MAX/E_NO_SPACE paths inside its write loop (core/arfs.kr, the
+// `file_bmap_alloc` break in fs_write's loop), or 0 when it fails outright
+// (fs_write's FS_ERR sentinel is a byte COUNT to no caller of this function,
+// so it is normalised to 0 here rather than handed out as a 64-bit count of
+// "-1").
+//
+// jr_off IS RESTORED ON ANYTHING SHORT OF THE FULL LENGTH, not just on total
+// failure. Bytes at [saved_off, saved_off+w) may already be durable on disk
+// either way -- a short count from the size-cap paths writes them for real,
+// and even the FS_ERR path can leave an earlier block of a multi-block write
+// durable before a later block in the same call fails. Advancing jr_off by a
+// short w, as an earlier version of this function did, leaves the NEXT
+// successful append start AFTER that torn fragment instead of over it: the
+// retry re-sends the whole pending batch, so the file ends up with a mangled
+// partial line followed by the same lines written again in full. Restoring
+// jr_off instead means the next successful append always starts from the
+// same offset the failed one did, overwriting the torn bytes with the
+// complete batch rather than appending after them -- each pending line ends
+// up in the file exactly once.
+fn jr_append(uint64 buf, uint64 len) -> uint64 {
+    uint64 saved_off = jr_off
+    uint64 w = fs_write(jr_ino, jr_off, buf, len)
+    if w == FS_ERR { w = 0 }
+    if w == len {
+        jr_off = jr_off + w
+        return w
+    }
+    jr_off = saved_off
+    return w
+}
+
+// "log/boot-" + n zero-padded to 6 digits + ".txt", into dst (cap bytes).
+// Returns the length written.
+fn jr_build_name(uint64 dst, uint64 cap, uint64 n) -> uint64 {
+    store8(dst, 0)
+    cstr_append(dst, "log/boot-", cap)
+    u8[24] num_arr
+    uint64 num = num_arr
+    jr_dec_pad(num, 24, n, 6)
+    cstr_append(dst, num, cap)
+    cstr_append(dst, ".txt", cap)
+    return cstr_len(dst)
+}
+
+// Open this boot's journal file. 1 = files open on the mounted fs and every
+// later jr_flush can write; 0 = RAM-only for this boot (no mounted fs, or any
+// step below failed) -- jr_event and jr_pending/jr_suppressed still work
+// either way, since the ring itself never touches storage.
+//
+// CALLING THIS TWICE WITHOUT A RESET IS A NO-OP, NOT A SECOND FILE. Every
+// later step below mutates state that is only safe to touch once per boot --
+// re-running it would consume a second counter value, publish a second
+// log/current, and (worse) clobber jr_ino/jr_off out from under a journal
+// that is already open and may have pending writes queued against it. Guard
+// first, before anything else runs.
+//
+// ORDER MATTERS. Ensure log/ exists, read+advance the boot counter, and
+// ROTATE -- right after the counter write-back durably succeeds, before this
+// boot's own file is even created. That ordering is deliberate and was the
+// opposite of an earlier draft's: rotation used to run last, on the argument
+// that a failure earlier should never delete a file this boot has not yet
+// replaced. That argument is true for a SINGLE failed boot, and wrong across
+// a run of them -- if creating THIS boot's file (or publishing log/current)
+// keeps failing while the counter write-back keeps succeeding, rotation
+// would never run at all for as long as that streak lasts, and the files it
+// should have retired during it are never cleaned up by a later success
+// either (a later rotation only ever looks at n-64 for the CURRENT n). Tying
+// rotation to the counter write instead of to this boot's own file succeeding
+// means retention keeps working even on a boot that cannot create its own
+// log.
+fn jr_start(uint64 now_ticks, uint64 hz) -> uint64 {
+    if jr_open != 0 { return 1 }
+
+    jr_hz = hz
+    jr_last_flush = now_ticks
+    jr_last_try = now_ticks
+    jr_last_ok = 1
+    jr_open = 0
+    jr_ino = 0
+    jr_off = 0
+    store8(JR_NAME, 0)
+
+    // MINOR 6 (fix round 2): EVERY branch below that leaves the journal
+    // RAM-only for this boot raises exactly one rec_event(REC_KIND_JOURNAL,
+    // E_JR_WRITE, 0) -- a boot whose journal could not start is exactly
+    // what the NEXT boot's recovery should report, and a reader of the
+    // crash record should not have to know which of jr_start's dozen or so
+    // failure points is the one that happens to tell it. Uniform even where
+    // the arg carries no useful detail (0, same as the read-based branches
+    // use for a lookup rather than a short count).
+    if fs_ready == 0 {
+        jr_wfail = jr_wfail + 1
+        rec_event(REC_KIND_JOURNAL, E_JR_WRITE, 0)
+        return 0
+    }
+
+    // "log" ALREADY EXISTS ON EVERY BOOT BUT THE FIRST, so it is LOOKED UP
+    // first and created only when the lookup says it is not there (MINOR 4
+    // of the final wave). The blind fs_mkdir this replaces was correct --
+    // E_EXISTS was tolerated -- and it was not free: core/arfs.kr's fs_mkdir
+    // allocates an inode, allocates and zeroes a data block, and writes both
+    // before dir_add discovers the name is taken and rolls all of it back.
+    // That is three device writes plus their rollback on every boot of a
+    // volume that has journalled before, against flash on the handset.
+    //
+    // A LOOKUP THAT FAILS FOR A REASON OTHER THAN E_NOENT IS A REAL FAILURE,
+    // the same rule log/counter's and log/recseq's lookups already follow: a
+    // device fault reading the root directory is not "log/ is missing", and
+    // creating the directory on top of a volume whose root could not be read
+    // is the last thing this should do.
+    if fs_resolve(1, "log") == 0 {
+        if ar_errno() != E_NOENT {
+            jr_wfail = jr_wfail + 1
+            rec_event(REC_KIND_JOURNAL, E_JR_WRITE, 0)
+            return 0
+        }
+        // E_EXISTS is still tolerated here: the lookup said absent, so a
+        // create that reports the name taken means something else made it
+        // in between, which is the outcome this wanted anyway.
+        if fs_mkdir(1, "log") == 0 {
+            if ar_errno() != E_EXISTS {
+                jr_wfail = jr_wfail + 1
+                rec_event(REC_KIND_JOURNAL, E_JR_WRITE, 0)
+                return 0
+            }
+        }
+    }
+
+    // log/counter: 8 bytes, little-endian u64, absent means 0 (the first
+    // boot ever to journal on this volume; a 0-byte file counts as absent,
+    // see the read below). A SHORT OR UNREADABLE counter is
+    // NOT the same as an absent one and must not be treated as one -- an
+    // absent file means "nothing has journaled here yet", a short read means
+    // "something is wrong with a file that does exist", and guessing 0 for
+    // the second case would silently start renumbering boots from 1 again on
+    // a volume that already has boot-000050.txt on it, next boot's rotation
+    // then deleting nothing (n <= 64) while 49 older files it should have
+    // retired stay forever. So: absent -> 0 and proceed; anything else that
+    // is not exactly 8 bytes -> RAM-only for this boot, counted, and
+    // reported once (never per retry, since jr_start runs once per boot).
+    uint64 counter = 0
+    uint64 cino = fs_resolve(1, "log/counter")
+    if cino == 0 {
+        if ar_errno() != E_NOENT {
+            jr_wfail = jr_wfail + 1
+            rec_event(REC_KIND_JOURNAL, E_JR_WRITE, 0)
+            return 0
+        }
+    } else {
+        u8[8] cbuf_arr
+        uint64 cbuf = cbuf_arr
+        uint64 got = fs_read(cino, 0, cbuf, 8)
+        // A 0-BYTE COUNTER IS ABSENT, NOT SHORT. A write-back below that
+        // fails on the counter's first-ever write (or a reset between
+        // fs_create and that write) leaves log/counter existing at 0
+        // bytes; reading that as "short" made every later boot RAM-only
+        // forever. Treating it as 0 is safe, and loses no numbering and
+        // reuses no boot name, because size 0 can only mean no counter write
+        // ever succeeded:
+        //   - a read FAULT is FS_ERR (all ones) from fs_read, never 0 -- 0
+        //     comes only from a file whose recorded size is 0;
+        //   - jr_start never truncates log/counter;
+        //   - an overwrite of an 8-byte counter keeps its size at 8, and
+        //     fs_write lands the data before the inode that records a new
+        //     size, so the size reaches 8 only after a first write landed.
+        // So no boot-NNNNNN.txt was ever named from this counter. NOT fixed
+        // by unlinking the counter when its write fails, instead: that
+        // unlink would also run when OVERWRITING an existing counter failed,
+        // losing a real value and renaming the next boot boot-000001 over a
+        // file that already exists (tests/jrtest.kr's counter-overwrite-
+        // fault-keeps-value). cino is reused below, never re-created.
+        if got == 0 { store64(cbuf, 0); got = 8 }
+        if got != 8 {
+            jr_wfail = jr_wfail + 1
+            rec_event(REC_KIND_JOURNAL, E_JR_WRITE, got)
+            return 0
+        }
+        counter = load64(cbuf)
+    }
+    uint64 n = counter + 1
+
+    if cino == 0 { cino = fs_create(1, "log/counter") }
+    if cino == 0 {
+        jr_wfail = jr_wfail + 1
+        rec_event(REC_KIND_JOURNAL, E_JR_WRITE, 0)
+        return 0
+    }
+    u8[8] wbuf_arr
+    uint64 wbuf = wbuf_arr
+    store64(wbuf, n)
+    if fs_write(cino, 0, wbuf, 8) != 8 {
+        jr_wfail = jr_wfail + 1
+        rec_event(REC_KIND_JOURNAL, E_JR_WRITE, 0)
+        return 0
+    }
+
+    // ROTATION, RIGHT HERE -- see the header comment on why this moved
+    // ahead of creating this boot's own file. Delete boot-(n-64) if it
+    // exists; one unlink per successful counter write is enough, because
+    // each one that gets this far advances n by exactly one. n is unsigned,
+    // so n - 64 would wrap rather than go negative without the guard.
+    if n > 64 {
+        u8[32] old_arr
+        uint64 old = old_arr
+        jr_build_name(old, 32, n - 64)
+        // BEST-EFFORT, BUT NO LONGER SILENT (MINOR 5 of the final wave).
+        // Absent is the ordinary case and not a failure -- the volume has
+        // fewer than 64 logs, or an operator removed one. Anything else is
+        // a real refusal (a directory of that name, a device fault), and it
+        // means retention has stopped working while every other part of the
+        // journal keeps reporting health. Counted in its own counter, which
+        // `journal` prints; see jr_rot_fail for why it is neither jr_wfail
+        // nor a 337.
+        if fs_unlink(1, old) == 0 {
+            if ar_errno() != E_NOENT { jr_rot_fail = jr_rot_fail + 1 }
+        }
+    }
+
+    jr_build_name(JR_NAME, 32, n)
+    uint64 fino = fs_create(1, JR_NAME)
+    if fino == 0 {
+        jr_wfail = jr_wfail + 1
+        rec_event(REC_KIND_JOURNAL, E_JR_WRITE, 0)
+        store8(JR_NAME, 0)
+        return 0
+    }
+
+    // log/current: truncated first (spec's own wording), then the name
+    // written fresh -- so a shorter new name never leaves a stale tail from a
+    // longer old one. Every name this function ever writes is the same
+    // length, so the truncate is defensive rather than load-bearing today.
+    uint64 curino = fs_resolve(1, "log/current")
+    if curino == 0 {
+        if ar_errno() != E_NOENT {
+            jr_wfail = jr_wfail + 1
+            rec_event(REC_KIND_JOURNAL, E_JR_WRITE, 0)
+            store8(JR_NAME, 0)
+            return 0
+        }
+        curino = fs_create(1, "log/current")
+    }
+    if curino == 0 {
+        jr_wfail = jr_wfail + 1
+        rec_event(REC_KIND_JOURNAL, E_JR_WRITE, 0)
+        store8(JR_NAME, 0)
+        return 0
+    }
+    if fs_truncate(curino) == 0 {
+        jr_wfail = jr_wfail + 1
+        rec_event(REC_KIND_JOURNAL, E_JR_WRITE, 0)
+        store8(JR_NAME, 0)
+        return 0
+    }
+    uint64 namelen = cstr_len(JR_NAME)
+    if fs_write(curino, 0, JR_NAME, namelen) != namelen {
+        jr_wfail = jr_wfail + 1
+        rec_event(REC_KIND_JOURNAL, E_JR_WRITE, 0)
+        store8(JR_NAME, 0)
+        return 0
+    }
+
+    // --- crash-record recovery: pull in what the last boot's ring left -----
+    //
+    // log/recseq holds the highest core/record.kr sequence number already
+    // turned into a journal line on THIS volume, so a boot that opens
+    // successfully never recovers the same record entry twice. ABSENT is
+    // production semantics, not a test artefact: it means "nothing has ever
+    // recovered here before", so this walk pulls the newest JR_RING_CAP
+    // entries the record still holds -- on a young machine, the whole ring.
+    // That is deliberate: the FIRST journaled boot on a volume is exactly
+    // the boot that should surface what the crash record carries, including
+    // a fault from before the journal existed on that volume at all. It is
+    // capped at one journal ring's worth (Task 4 round 1, see the walk
+    // below) because that is all the ring can queue, and anything older
+    // would only be counted as suppressed.
+    //
+    // A SHORT OR UNREADABLE recseq is NOT treated as absent, for the same
+    // reason log/counter's short-read guard above is not: guessing 0 would
+    // silently re-recover the whole ring on a volume that has already
+    // durably recovered past it, duplicating every entry still live in
+    // core/record.kr's ring into the log a second time. So: absent (or 0
+    // bytes, which can only mean no write ever landed -- see the read below)
+    // -> recover the newest ring's worth; anything else short of exactly 8 bytes
+    // -> the same rule Task 1 applies to log/counter -- RAM-only for this
+    // boot (this whole jr_start call fails, return 0), counted once, never
+    // per retry. THE RESOLVE-FAILS-FOR-A-REASON-OTHER-THAN-E_NOENT BRANCH
+    // BELOW IS TESTABLE, by counting log's directory reads with a
+    // never-firing arm and then aiming a real one at exactly the last of
+    // them -- see tests/jrtest.kr's "rq-res-*" row. An earlier version of
+    // this comment claimed it could not be isolated from log/counter's own
+    // identical branch; that claim was wrong, not merely conservative, and
+    // is removed rather than left to mislead the next reader.
+    //
+    // THE ON-DISK VALUE IS NOT ADVANCED HERE -- fixed after a real loss was
+    // reproduced (a failed first flush after a reset lost recovered
+    // entries for good; see jr_flush's own recseq-rewrite comment for the
+    // other half). jr_rec_seen (RAM) still advances to now_seq immediately,
+    // same as before: THIS boot's own live pull must not re-pull what it
+    // just queued into the ring. But the FILE is a different promise -- it
+    // is what the NEXT boot trusts -- and it must not claim coverage this
+    // boot has not yet made durable. If log/recseq already existed, it is
+    // left holding `last`, completely untouched here; jr_flush's own
+    // success path is the only thing that ever advances it now. If it was
+    // ABSENT, it still has to be CREATED here (jr_flush's later write needs
+    // an inode to write through), but it is seeded with `lo - 1` -- the
+    // sequence just below the lowest one this walk is about to recover, or
+    // last (0) if the walk recovers nothing -- so a reset before the first
+    // successful flush leaves the NEXT boot recovering the exact same range
+    // again, not skipping past it.
+    //
+    // TESTS MUST SEED log/recseq FIRST, via jr_seed_recseq_for_test() (see
+    // tests/jrtest.kr). Once this walk exists, a fresh ramdisk volume with
+    // no log/recseq recovers every crash-record entry already in the ring
+    // at the moment jr_start runs -- including this boot's own milestones
+    // and any earlier row's injected failures -- which is correct
+    // production behaviour but breaks every row written before this task
+    // existed, since those counted exact ring/pending lengths. Only jrtest's
+    // own recovery rows call jr_start without seeding first.
+    jr_recovered_cnt = 0
+    if rec_region != 0 {
+        uint64 last = 0
+        uint64 rino = fs_resolve(1, "log/recseq")
+        uint64 had_file = 1
+        if rino == 0 {
+            had_file = 0
+            if ar_errno() != E_NOENT {
+                jr_wfail = jr_wfail + 1
+                rec_event(REC_KIND_JOURNAL, E_JR_WRITE, 0)
+                store8(JR_NAME, 0)
+                return 0
+            }
+        } else {
+            u8[8] rcbuf_arr
+            uint64 rcbuf = rcbuf_arr
+            uint64 rgot = fs_read(rino, 0, rcbuf, 8)
+            // A 0-BYTE log/recseq IS ABSENT, NOT SHORT -- log/counter's rule
+            // above, for the same reason. A reset between the fs_create
+            // below and its first write leaves a 0-byte file the fs_unlink
+            // cleanup in the write-failure branch can never reach, and
+            // reading that as "short" made every later start RAM-only. Size
+            // 0 means no recseq write ever landed (fs_read faults are
+            // FS_ERR, not 0; nothing here truncates the file; every rewrite
+            // is an 8-byte overwrite at offset 0 that keeps the size at 8),
+            // so no coverage was ever claimed and recovering the whole ring
+            // can only duplicate, never skip. had_file = 0 takes the absent
+            // path -- recover from the floor, write lo - 1 -- but THROUGH
+            // THIS INODE: rino stays set, so that path does not call
+            // fs_create again, which would fail E_EXISTS on this very file.
+            if rgot == 0 {
+                had_file = 0
+            } else {
+                if rgot != 8 {
+                    jr_wfail = jr_wfail + 1
+                    rec_event(REC_KIND_JOURNAL, E_JR_WRITE, rgot)
+                    store8(JR_NAME, 0)
+                    return 0
+                }
+                last = load64(rcbuf)
+            }
+        }
+
+        uint64 slots = rec_slots()
+        uint64 now_seq = rec_seq_now()
+        // THE RECORD'S SEQUENCE CAN RESTART UNDER A LOG THAT REMEMBERS THE
+        // OLD ONE (Important 1 of the final wave). core/record.kr's rec_init
+        // sets rec_seq = 0 on a COLD or CLOBBERED region -- a real cold boot,
+        // or DRAM that did not hold -- while log/recseq on the volume still
+        // holds however far the last journalled boot got. `last` is then
+        // ABOVE now_seq, lo is above now_seq, the walk below copies nothing,
+        // jr_rec_seen is set past every entry this boot will ever write, and
+        // the boot journals none of its own record. The first flush then
+        // rewrites log/recseq with the new, low sequence, so the NEXT boot
+        // looks perfectly healthy and the lost boot leaves no trace. Measured
+        // on the handset on 2026-09-20: a cold boot into the flashed kernel
+        // reported a sequence far below the one the previous journalled boot
+        // had written.
+        //
+        // A RESTART IS TREATED EXACTLY LIKE AN ABSENT log/recseq: this volume's
+        // recorded coverage is about a numbering that no longer exists, so it
+        // says nothing about the entries now in the record. had_file = 0 takes
+        // the window floor (one journal ring's worth of copyable entries) and
+        // the durable `lo - 1` claim, through the inode that is already open.
+        //
+        // THE COMPLETE FIX IS AN EPOCH IN THE RECORD HEADER -- a value rec_init
+        // writes once per region initialisation and stores beside the sequence,
+        // which log/recseq would carry alongside `last` so that "the numbering
+        // restarted" is a comparison rather than an inference. This test cannot
+        // see a restart that lands ABOVE the old high-water mark (a long boot
+        // after a short one), and nothing here can. Plan 3 touches that header
+        // already; the epoch belongs there and not in a second header rewrite
+        // from this file.
+        if last > now_seq {
+            had_file = 0
+            last = 0
+        }
+        uint64 lo = last + 1
+        uint64 floor = 0
+        if now_seq >= slots { floor = now_seq - slots + 1 }
+        // A VOLUME THAT HAS NEVER RECOVERED STARTS ONE JOURNAL RING OF
+        // COPYABLE ENTRIES BACK, NOT AT THE RECORD'S FLOOR. The record holds
+        // 7936 slots and the journal ring holds JR_RING_CAP (128). Walking
+        // the whole record on a volume's first start queued 128 entries and
+        // counted the rest as suppressed. Measured on the handset:
+        // `suppressed 7808`, and a first log that was a ring's worth of
+        // months-old samples plus one line admitting the rest were dropped.
+        // Older history is left where it is -- in the crash record, where
+        // `rec tail` reads it -- and is neither queued nor counted. lo - 1
+        // below then records it as covered, so the next start does not walk
+        // it either.
+        //
+        // COUNTED IN ENTRIES THE JOURNAL WOULD COPY, NOT IN SEQUENCE NUMBERS
+        // (Task 4 round 2). Round 1 placed the window at now_seq - 127. With
+        // begonia's loop-log kinds skipped, 128 raw sequence numbers are about
+        // eight minutes of an idle boot, so an ERR from twenty minutes before
+        // the reset fell outside the window on a volume's first journalled
+        // start, while the window itself held almost nothing that would be
+        // copied. jr_window_floor walks back from now_seq and stops at the
+        // JR_RING_CAP-th entry that is not skipped.
+        //
+        // ONLY FOR had_file == 0. A volume with a log/recseq already says how
+        // far it got, and everything past that is this volume's own gap to
+        // fill. Capping it would drop entries the volume has never seen.
+        if had_file == 0 {
+            uint64 cap_floor = jr_window_floor(floor, now_seq)
+            if cap_floor > floor { floor = cap_floor }
+        }
+        if floor > lo { lo = floor }
+        // NOTHING THIS BOOT HAS ALREADY PULLED IS PULLED AGAIN, when the
+        // volume keeps a log/recseq. That file only advances on a successful
+        // flush, so it lags jr_rec_seen whenever entries were pulled into the
+        // ring and not yet written. The journal is then detached and started
+        // again (a hand `ufs mount rw` on the handset, a crypt unlock on
+        // x86_64), the ring still holds those entries, and walking from
+        // last + 1 queued each of them a second time. Walking from
+        // jr_rec_seen + 1 queues them once.
+        //
+        // NOT FOR A VOLUME WITHOUT ONE (had_file == 0). That is a reformat,
+        // or a volume that has never journalled, and kernel.kr's
+        // jr_restart_after_reformat documents the trade it makes there: the
+        // whole walk again, duplicates over a gap. The clamp would skip what
+        // this boot wrote into the file the reformat destroyed, so it stays
+        // off for that case.
+        //
+        // THE DURABLE CLAIM IS STILL lo - 1, not the clamped start, so a
+        // reset before this start's first flush re-recovers everything this
+        // volume has not made durable.
+        uint64 pull_lo = lo
+        if had_file != 0 {
+            if jr_rec_seen + 1 > pull_lo { pull_lo = jr_rec_seen + 1 }
+        }
+        // jr_rec_seen TAKES THE WALK'S OWN ANSWER, NOT now_seq (Important 2
+        // of the final wave). A recovery gap larger than the ring stops the
+        // walk at the first entry it could not queue; advancing to now_seq
+        // regardless is what used to drop everything past the ring's 128
+        // slots and then never walk it again. Stopping where the walk
+        // stopped leaves the rest for jr_flush's live pull, which runs on
+        // every flush point and resumes exactly here once the flush that
+        // follows has drained the ring.
+        uint64 pulled_to = jr_pull_range(JR_REC_RECOVERED, pull_lo, now_seq)
+        jr_recovered_cnt = jr_pull_recovered
+        jr_rec_seen = pulled_to
+
+        if had_file == 0 {
+            if rino == 0 {
+                rino = fs_create(1, "log/recseq")
+                if rino == 0 {
+                    jr_wfail = jr_wfail + 1
+                    rec_event(REC_KIND_JOURNAL, E_JR_WRITE, 0)
+                    store8(JR_NAME, 0)
+                    return 0
+                }
+            }
+            u8[8] rwbuf_arr
+            uint64 rwbuf = rwbuf_arr
+            store64(rwbuf, lo - 1)
+            if fs_write(rino, 0, rwbuf, 8) != 8 {
+                jr_wfail = jr_wfail + 1
+                rec_event(REC_KIND_JOURNAL, E_JR_WRITE, 0)
+                // CLEAN UP RATHER THAN LEAVE A 0-BYTE FILE BEHIND. fs_create
+                // just above already landed the dirent/inode even though
+                // this write failed. Since fix round 3 a 0-byte log/recseq
+                // reads as absent (see the read above), so this unlink is no
+                // longer what keeps later starts working -- that rule is,
+                // and it also covers the reset-mid-create case this unlink
+                // can never reach. Kept because it restores exactly the
+                // state this branch found ("recseq still holds its old
+                // value" for a file that did not exist means it still does
+                // not), which tests/jrtest.kr's recseq-write-fault-file-
+                // unchanged pins. Safe here, unlike an unlink of
+                // log/counter: this branch is reached only on the absent
+                // path, so there is never a real value to lose.
+                fs_unlink(1, "log/recseq")
+                store8(JR_NAME, 0)
+                return 0
+            }
+        }
+        jr_recseq_ino = rino
+    }
+
+    jr_ino = fino
+    jr_off = 0
+    jr_open = 1
+    return 1
+}
+
+// Let go of the files on the mounted volume, KEEPING THE RING. For a caller
+// whose volume is about to stop being the one jr_ino/jr_recseq_ino name: a
+// reformat (fstest, errtest, crypt format) or a lock (crypt lock). After this,
+// jr_flush is a no-op (jr_open == 0) and jr_event keeps queueing, so a later
+// jr_start on the new volume opens a new file and the entries raised in
+// between reach it.
+//
+// NOT jr_reset_for_test, which a production path must not use: it also wipes
+// the ring (entries not yet written would be lost), jr_supp and jr_wfail (the
+// diagnostic counters `journal` reports), and it is named for tests. Nothing
+// here is reachable from a flush: the callers are shell commands, and jr_busy
+// is only ever set inside jr_flush itself.
+//
+// WITHOUT THIS, a reformat leaves jr_ino naming an inode number on a volume
+// that no longer holds that file: jr_flush would write into whatever the new
+// filesystem later allocates under that number, and jr_start (a no-op while
+// jr_open is 1) could not move the journal to the new volume at all.
+fn jr_detach() {
+    jr_open = 0
+    jr_ino = 0
+    jr_off = 0
+    jr_recseq_ino = 0
+    store8(JR_NAME, 0)
+}
+
+// TEST-ONLY. Writes log/recseq = rec_seq_now(), creating log/ and the file
+// itself if either is missing. Exists so tests/jrtest.kr's rows written
+// before Task 2 existed -- which count exact ring/pending/flushed lengths
+// after a jr_start -- can keep doing that: without a seed, a jr_start on a
+// freshly formatted ramdisk volume has no log/recseq, so jr_start's own
+// recovery walk (see its header comment) treats the whole crash-record ring
+// as unrecovered and queues every entry already in it, including this same
+// boot's own milestones and every earlier row's injected failures. Called
+// before any jr_start whose row does not itself mean to exercise recovery.
+fn jr_seed_recseq_for_test() {
+    fs_mkdir(1, "log")
+    uint64 rino = fs_resolve(1, "log/recseq")
+    if rino == 0 { rino = fs_create(1, "log/recseq") }
+    if rino == 0 { return }
+    fs_truncate(rino)
+    u8[8] buf_arr
+    uint64 buf = buf_arr
+    store64(buf, rec_seq_now())
+    fs_write(rino, 0, buf, 8)
+}
+
+// Flush pending events to the current boot's file. Returns the number of
+// lines actually written this call (0 on every path that writes nothing,
+// including a failed append); never recurses -- nothing this function calls
+// (jr_format, jr_append, bd_flush, rec_event) calls back into jr_flush.
+//
+// THE AGE TEST USES "since the last flush that actually wrote", not each
+// entry's own timestamp -- this is a controller ruling: the brief's own
+// overflow-ring test row can only pass under this reading, not the literal
+// per-entry one, so the deviation stands and is recorded here rather than
+// silently. The two coincide for an entry added right after a flush -- the
+// common case, since jr_flush always drains every pending entry at once --
+// but they diverge when many flush-point calls in a row find nothing urgent:
+// an entry can sit in the ring for a while before this function is next
+// called with enough elapsed time to notice it. The practical consequence is
+// what the design actually promises: INFO-only traffic is flushed at least
+// once every ~2s of flush-point activity, and any single INFO event is
+// durable within ~2s of the flush point that would have caught it, not
+// within 2s of the exact tick it was raised. Tracking "time since the
+// journal last wrote" is also one counter instead of an age scan over the
+// ring on every call.
+//
+// THE STORM BOUND IS A DIFFERENT CLOCK, jr_last_try, NOT jr_last_flush --
+// and that split is the fix for a real bug, not a style choice. jr_last_flush
+// only advances on a WRITE THAT SUCCEEDED; a version of this function that
+// gated the storm bound on it too meant a device that fails every attempt
+// never advances the clock the bound is measured from, so `now - jr_last_
+// flush` keeps growing across repeated calls and stops being less than
+// hz/20 almost immediately -- the storm bound evaporates exactly when a
+// broken device most needs it, and every flush-point call (main loop, shell
+// idle wait -- as often as tens of times a second) turns into a real device
+// attempt plus a rec_event. jr_last_try moves on EVERY attempt, success or
+// not, so a persistent failure is throttled to one attempt per storm window
+// regardless of outcome. The bound itself is clamped to at least 1 tick
+// (jr_hz / 20 is 0 for any hz below 20, which would otherwise turn the bound
+// off entirely on a slow clock).
+//
+// ONE RECORD ENTRY PER FAILURE EPISODE, NOT PER ATTEMPT. jr_wfail still
+// counts every failed attempt (jr_write_failures() is a raw counter, and
+// nothing about the storm-bound fix changes that contract), but rec_event
+// only fires on a SUCCESS-TO-FAILURE TRANSITION (jr_last_ok was 1, is about
+// to become 0) -- so a device that stays broken for the rest of the boot
+// still costs the DRAM crash record exactly one entry, not one every hz/20
+// ticks for however long the failure lasts. jr_last_ok resets to 1 on the
+// next successful write, so a later, separate failure gets its own entry.
+// Between the storm-bound fix and this one: the first stops a broken device
+// from being RETRIED fast enough to flood the record, and the second stops
+// even a correctly-throttled retry stream from eventually flooding it anyway
+// given enough wall-clock time -- Task 2 recovers from this same 7936-slot
+// ring, and it needs entries from BEFORE the failure still in it.
+//
+// THE COMMIT IS SNAPSHOT-THEN-RETIRE, under interrupts off, for the same
+// reason jr_event's own update is (see that function's header comment): an
+// event raised by an interrupt or a fault handler WHILE this function is
+// formatting (interrupts are enabled for that part -- it is arbitrarily long
+// and must not hold them off) must not be silently dropped by a commit that
+// assumes nothing changed since formatting started. `n`/`supp`, not the live
+// jr_count/jr_supp, bound the format loop AND are what gets subtracted at
+// commit time -- an event added mid-flush lands after the snapshot's span and
+// is retired by the NEXT flush instead. jr_test_mid_flush exists because
+// staging that interleaving for real needs an interrupt or a fault handler
+// to land inside a specific few instructions of this function, which no test
+// harness here can arrange deterministically; it is the same idea as
+// core/record.kr's rec_abandon staging a writer that dies mid-write.
+fn jr_flush(uint64 now) -> uint64 {
+    if jr_open == 0 { return 0 }
+    if jr_busy != 0 { return 0 }
+    // BUSY, FROM HERE -- MINOR 4's fix. The live pull just below touches
+    // shared state (jr_rec_seen, and the ring via jr_pull_range/jr_event_rec)
+    // exactly as much as the format/append path further down does, so it
+    // needs the same re-entrancy guard; an earlier version set jr_busy only
+    // right before formatting, which left the pull itself unguarded. Every
+    // return path from here on clears it again -- there is no longer a
+    // "the guard covers most of the function" argument to make.
+    jr_busy = 1
+
+    // LIVE PULL, BEFORE THE STORM BOUND OR THE AGE DECISION -- a controller
+    // ruling, and it runs on every call that reaches this line, whether or
+    // not anything below ends up urgent. core/record.kr must not call this
+    // file (see this file's own header comment on why), so the journal is
+    // the side of the relationship that has to poll it; jr_flush is where
+    // every other flush-point call already lands, so it is where the poll
+    // goes rather than a new call anyone else has to remember to make.
+    //
+    // jr_rec_seen ADVANCES HERE, IMMEDIATELY -- NOT gated on the append a
+    // few lines down succeeding. That is deliberate, and it is the fix for
+    // a real duplicate-line bug rather than a simplification: a failed
+    // append leaves every pending entry exactly where it was (see below),
+    // including whatever this pull just queued, so those entries are
+    // already durably represented as ordinary ring state by the time this
+    // function returns. If jr_rec_seen stayed put until the append
+    // succeeded, the NEXT call's pull would see the same `rec_seq_now() >
+    // jr_rec_seen` gap and queue the SAME record entries a second time,
+    // duplicating them in the file once the retry finally lands. Advancing
+    // immediately is what makes "a retry re-pulls nothing twice" true; see
+    // the success path below for what this means for log/recseq ON DISK,
+    // which is a different, more conservative promise.
+    if rec_region != 0 {
+        uint64 pull_to = rec_seq_now()
+        if pull_to > jr_rec_seen {
+            // TEST HOOK (MINOR 4's proof): see jr_test_reenter's own
+            // declaration. Cleared before the recursive call, not after --
+            // the recursive call re-enters this same `if` and would loop
+            // forever checking a flag it had not yet cleared.
+            if jr_test_reenter != 0 {
+                jr_test_reenter = 0
+                jr_test_reenter_ret = jr_flush(now)
+            }
+            // ONLY AS FAR AS THE WALK ACTUALLY GOT (Important 2 of the
+            // final wave): a ring that fills mid-pull stops the walk, and
+            // this call's own append -- a few lines down -- is what makes
+            // room for the rest. The next flush point resumes at the entry
+            // this one could not take. Advancing to pull_to regardless is
+            // what used to lose everything past the ring's 128 slots.
+            jr_rec_seen = jr_pull_range(JR_REC_LIVE, jr_rec_seen + 1, pull_to)
+        }
+    }
+
+    uint64 bound = jr_hz / 20
+    if bound == 0 { bound = 1 }
+    if now - jr_last_try < bound { jr_busy = 0; return 0 }
+    if jr_count == 0 { jr_busy = 0; return 0 }
+
+    // THE SNAPSHOT ITSELF IS TAKEN WITH INTERRUPTS OFF. Every possible
+    // ordering against jr_event's own guarded update is harmless on its own
+    // (a concurrent jr_event either lands before this snapshot, in which
+    // case n/supp/start already include it, or after, in which case the
+    // next flush picks it up) -- but that argument takes three separate
+    // cases to make, one per field, and a reader should not have to redo it
+    // to trust that these three reads see one consistent moment rather than
+    // jr_event's update landing between two of them. Guarding it removes
+    // the argument's premise instead of relying on it.
+    uint64 fl0 = save_flags_cli()
+    uint64 n = jr_count
+    uint64 supp = jr_supp
+    uint64 start = jr_tail
+    restore_flags(fl0)
+
+    uint64 urgent = 0
+    uint64 i = start
+    uint64 k = 0
+    while k < n {
+        uint64 e = JR_RING + i * JR_ENT_SIZE
+        // MASKED, not compared raw: a record-derived entry's severity is
+        // JR_WARN OR'd with JR_REC_RECOVERED or JR_REC_LIVE (see
+        // jr_event_rec), and it must still read as WRN here -- a pulled
+        // record line is always worth an immediate flush, same as any other
+        // WRN. `& 0xFF` recovers the base severity for every entry, flagged
+        // or not: the two flag bits are 0x100 and 0x200, both above the
+        // byte the three severities (0/1/2) live in.
+        uint64 basesev = load32(e + JR_ENT_SEV) & 0xFF
+        if basesev == JR_WARN { urgent = 1 }
+        if basesev == JR_ERR  { urgent = 1 }
+        i = (i + 1) % JR_RING_CAP
+        k = k + 1
+    }
+    if urgent == 0 {
+        if now - jr_last_flush >= 2 * jr_hz { urgent = 1 }
+    }
+    if urgent == 0 { jr_busy = 0; return 0 }
+
+    jr_last_try = now
+    u8[200] line_arr
+    uint64 line = line_arr
+    uint64 pos = 0
+    uint64 lines = 0
+
+    // ONE APPEND. See JR_BATCH's own comment for the bound this relies on:
+    // 128 entries at up to 184 bytes (the longer of an ordinary line and a
+    // record-derived one) plus one suppressed line at up to 80 fits under
+    // JR_BATCH_CAP with margin, so there is no batch this ring can produce
+    // that needs a second fs_write.
+    i = start
+    k = 0
+    while k < n {
+        uint64 e = JR_RING + i * JR_ENT_SIZE
+        uint64 llen = jr_format(e, line, 200)
+        memcpy(JR_BATCH + pos, line, llen)
+        pos = pos + llen
+        lines = lines + 1
+        i = (i + 1) % JR_RING_CAP
+        k = k + 1
+    }
+    if supp > 0 {
+        uint64 slen = jr_format_suppressed(line, 200, now, supp)
+        memcpy(JR_BATCH + pos, line, slen)
+        pos = pos + slen
+        lines = lines + 1
+    }
+
+    // TEST HOOK (IMPORTANT 2's staging): see its own declaration. Fires
+    // exactly once, immediately before the append attempt, standing in for
+    // a record entry an interrupt or fault handler raises in the window
+    // between this call's own live pull (above) and its append -- the one
+    // interleaving the self-hide fix just below must not swallow, and the
+    // one no single-threaded test harness can otherwise arrange here.
+    if jr_test_pre_append_rec != 0 {
+        rec_event(9, 0, 0xFACE)
+        jr_test_pre_append_rec = 0
+    }
+
+    uint64 w = jr_append(JR_BATCH, pos)
+    if w != pos {
+        // THE JOURNAL DOES NOT JOURNAL THIS. See the header comment: a failed
+        // append goes to the DRAM crash record and a counter, never back
+        // through jr_event. Every pending entry is left exactly where it
+        // was -- head/tail/count/supp are untouched -- so the next flush
+        // point retries the same batch, from the same offset (jr_append
+        // restores it on any short count -- see that function's comment).
+        jr_wfail = jr_wfail + 1
+        if jr_last_ok != 0 {
+            // HIDE THIS ENTRY FROM THE NEXT CALL'S OWN LIVE PULL --
+            // CONDITIONALLY. IMPORTANT 2's fix. `pre`, read BEFORE this
+            // call's own rec_event, is compared against jr_rec_seen (which
+            // this call's live pull, above, already advanced to what it
+            // pulled). EQUAL means nothing has touched core/record.kr's
+            // ring since that pull, AND that the pull reached the end of
+            // its range -- a pull the full ring cut short (see
+            // jr_pull_range) leaves jr_rec_seen below `pre`, so this test
+            // is false and nothing is skipped, which is exactly right for
+            // entries that still have to be walked. Safe to advance
+            // jr_rec_seen past this
+            // call's own new 337 entry too, hiding it from the next pull
+            // exactly as before, so a failure-and-retry row's counts are
+            // not inflated by the journal re-discovering its own failure
+            // record.
+            //
+            // UNEQUAL means an interrupt or fault handler wrote a record
+            // entry in that exact window -- the pre-append test hook stages
+            // it, but on real hardware it is the entry this whole subsystem
+            // exists to not lose. An earlier version of this fix bumped
+            // jr_rec_seen to rec_seq_now() unconditionally, which hid THAT
+            // entry too, along with this call's own 337 -- both silently
+            // skipped by every future pull, gone for good rather than
+            // merely delayed. So: leave jr_rec_seen exactly where it is,
+            // and BOTH the interleaved entry and this call's own 337 are
+            // pulled normally on the next call. An occasional visible "rec
+            // 337 kind 11" about the journal's own retry, one call later
+            // than usual, is a far smaller cost than silently losing
+            // whatever the interleaved writer raised.
+            //
+            // THE WHOLE READ-THEN-COMPARE RUNS UNDER CLI so a THIRD writer
+            // cannot land between reading `pre` and deciding whether to
+            // bump -- the same reason jr_event's own ring update does.
+            // rec_event (-> rec_write) takes its own nested save_flags_cli/
+            // restore_flags inside this one; that composes correctly
+            // because restore_flags always restores to what its OWN save
+            // captured, which here is "interrupts already off".
+            uint64 flh = save_flags_cli()
+            uint64 pre = rec_seq_now()
+            rec_event(REC_KIND_JOURNAL, E_JR_WRITE, w)
+            if pre == jr_rec_seen { jr_rec_seen = rec_seq_now() }
+            restore_flags(flh)
+            jr_last_ok = 0
+        }
+        jr_busy = 0
+        return 0
+    }
+
+    bd_flush()
+
+    // log/recseq NOW REFLECTS jr_rec_seen, because this append -- the one
+    // that just durably succeeded -- is the "successful append that
+    // included them" ruling 5 asks for: jr_rec_seen was set to the record
+    // sequence pulled as of the top of this call, and every entry up to
+    // that point is now part of `pos`, which just landed on the device via
+    // jr_append. A live pull that found nothing new leaves jr_rec_seen
+    // unchanged, so this write is idempotent rather than wasteful on an
+    // ordinary flush with no record traffic behind it.
+    //
+    // MINOR 2's fix: THIS WRITE'S OWN FAILURE IS NOW HANDLED, not ignored.
+    // The consequence of it failing is DUPLICATES, NEVER LOSS -- the lines
+    // this call just appended to the boot log ARE durable, bd_flush() above
+    // already covers them. What failed is only the bookkeeping file that
+    // records how far recovery has reached; left at its old value, the NEXT
+    // boot's recovery walk re-recovers the SAME range and writes the SAME
+    // lines again, under a new "recovered after reset" line -- a duplicate,
+    // not a gap. Counted the same way the main append's failure is (jr_
+    // wfail, one 337 per episode), but on its OWN gate, jr_recseq_last_ok,
+    // rather than reusing jr_last_ok.
+    //
+    // ON ITS OWN GATE BECAUSE SHARING jr_last_ok IS OBSERVABLY WRONG, in
+    // both directions. An earlier version of this comment claimed sharing
+    // was harmless and that no row could tell the two apart; a review
+    // disproved that, and both directions now have a row that goes red
+    // under the shared-gate mutant (this branch reading and clearing
+    // jr_last_ok instead of jr_recseq_last_ok):
+    //   - TOO MANY: this section runs before the success path's closing
+    //     jr_last_ok = 1, so a shared gate closed by one recseq failure is
+    //     reopened by that same call's end, and the NEXT call's recseq
+    //     failure raises a second 337 for what is one episode --
+    //     tests/jrtest.kr's rqw3-one-record-entry-total.
+    //   - TOO FEW: a failed main append leaves jr_last_ok = 0. The next
+    //     flush's append succeeds, but this section runs before that call's
+    //     closing reset, so a recseq failure here would find the shared gate
+    //     still closed and raise nothing -- a real, separate failure never
+    //     reported. tests/jrtest.kr's rqg-recseq-337-after-append-episode.
+    // Two failure sources (different block, different moment) reported
+    // through the same 337 need two episode gates.
+    if rec_region != 0 && jr_recseq_ino != 0 {
+        u8[8] rsw_arr
+        uint64 rsw = rsw_arr
+        store64(rsw, jr_rec_seen)
+        if fs_write(jr_recseq_ino, 0, rsw, 8) != 8 {
+            jr_wfail = jr_wfail + 1
+            if jr_recseq_last_ok != 0 {
+                rec_event(REC_KIND_JOURNAL, E_JR_WRITE, 0)
+                jr_recseq_last_ok = 0
+            }
+        } else {
+            jr_recseq_last_ok = 1
+        }
+    }
+
+    // TEST HOOK: see its own declaration and this function's header comment.
+    // Fires between the device write finishing and the commit below, so a
+    // row can assert the commit only retires what it formatted.
+    if jr_test_mid_flush != 0 {
+        jr_event(JR_INFO, "test", 0, "mid-flush")
+        jr_test_mid_flush = 0
+    }
+
+    uint64 fl = save_flags_cli()
+    jr_tail = (jr_tail + n) % JR_RING_CAP
+    jr_count = jr_count - n
+    jr_supp = jr_supp - supp
+    restore_flags(fl)
+    jr_last_flush = now
+    jr_last_ok = 1
+    jr_busy = 0
+    return lines
+}
+
+// WHERE `journal <n>` SHOULD START READING: the offset of the first byte of
+// the last `want` lines of the open file, or 0 when the file holds fewer
+// than that many. Returns FS_ERR if a read of the file fails, which the
+// caller reports the way it reports any other read failure -- there is no
+// offset that means "it went wrong", and 0 would silently print the whole
+// file instead of saying so.
+//
+// ONE COPY, TWO SHELLS (MINOR 2 of the final wave). kernel.kr's cmd_journal
+// and begonia.kr's beg_cmd_journal each carried this walk, forty lines
+// apart in two files, with the same off-by-one to get right twice: the last
+// byte's own newline TERMINATES the last line and is not a boundary between
+// two, so `i + 1 != size` excludes it and `journal 1` shows one line rather
+// than none. A board's `journal` differs in how it prints bytes (CR before
+// LF on a raw handset terminal, a TX drain per window), not in how it
+// counts lines backwards.
+//
+// WALKED BACKWARDS IN 512-BYTE WINDOWS rather than read whole: a boot log
+// is kilobytes and this runs on a kernel stack.
+fn jr_tail_start(uint64 ino, uint64 size, uint64 want) -> uint64 {
+    if want == 0 { return 0 }
+    u8[512] tbuf_arr
+    uint64 tbuf = tbuf_arr
+    uint64 seen = 0
+    uint64 found = 0
+    uint64 start = 0
+    uint64 hi = size
+    while hi > 0 && found == 0 {
+        uint64 lo = 0
+        if hi > 512 { lo = hi - 512 }
+        uint64 r = fs_read(ino, lo, tbuf, hi - lo)
+        if r != hi - lo { return FS_ERR }
+        uint64 i = hi
+        while i > lo && found == 0 {
+            i = i - 1
+            if i + 1 != size {
+                if load8(tbuf + (i - lo)) == 10 {
+                    seen = seen + 1
+                    if seen == want { start = i + 1  found = 1 }
+                }
+            }
+        }
+        hi = lo
+    }
+    return start
+}
+
+fn jr_pending() -> uint64 { return jr_count }
+fn jr_suppressed() -> uint64 { return jr_supp }
+fn jr_write_failures() -> uint64 { return jr_wfail }
+fn jr_rotation_failures() -> uint64 { return jr_rot_fail }
+
+fn jr_current_name() -> uint64 {
+    if jr_open == 0 { return "" }
+    return JR_NAME
+}
+
+// Entries jr_start's own recovery walk queued THIS boot -- see that
+// function's header comment. Does not count entries the live pull inside
+// jr_flush queues during the boot; those were never "recovered after
+// reset", so they were never counted here.
+fn jr_recovered() -> uint64 { return jr_recovered_cnt }

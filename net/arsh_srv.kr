@@ -1,0 +1,723 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// net/arsh_srv.kr — the inbound half: a shell onto THIS machine, over ARSH.
+//
+// WHY THIS EXISTS, and it is not symmetry with the client. Every instrument on
+// the handset answers by PRINTING: `hlog`, `jr`, `mtu3 d`, `rec tail`,
+// `version`. So every one of them lives behind the console, and the console is
+// a single USB cable. When that cable is the thing in question -- wedged, or
+// merely being asked wrongly, which has happened and cost more than a wedge
+// would have -- there is no way to find out which. A second way in is how you
+// tell a broken machine from a broken question.
+//
+// ---------------------------------------------------------------------------
+// WHAT THE DESIGN DOC SAID, AND WHY THIS IS NOT A REVERSAL OF IT.
+//
+// docs/ARSH.md deferred the server behind process isolation: "a remote shell
+// into one flat address space with no process model is not a boundary". That is
+// correct about what it was about -- running ARBITRARY PROGRAMS. This server
+// runs none. It feeds the BUILT-IN command dispatcher, which is the same
+// surface the USB cable already offers, unauthenticated, to anyone who plugs
+// in. Nothing here can load an image, and `arsh_srv_exec` is the only path from
+// the wire to the shell.
+//
+// WHAT GENUINELY CHANGES IS REACH, and that is what the authentication is for.
+// A cable needs hands on the device; a network does not. So: the host key
+// proves the handset to the client, ONE auth record proves the client to the
+// handset before anything else is honoured, and the allow-list is a file on the
+// volume that must name the client's public key. An empty or unreadable list
+// refuses everybody -- the same direction ARX signing takes, and for the same
+// reason: "the file was not there" is what a wrong path looks like, and it must
+// never be the configuration that lets anybody in.
+// ---------------------------------------------------------------------------
+//
+// IT IS A STATE MACHINE AND NOT A LOOP, because this shell is PUSHED. Commands
+// arrive one character at a time from the main event loop; a handler that loops
+// has already left the place where input arrives, and a server that blocked on
+// accept would stop the watchdog being fed. So every step is a poll that
+// returns promptly, driven from the same place as fb_promote_poll and
+// beg_netboot_poll.
+//
+// ONE CONNECTION, BECAUSE net/tcp.kr HAS ONE CONTROL BLOCK. A listener is
+// consumed by the first peer that connects. That also means the handset is
+// EITHER listening OR dialling out, never both -- so the reporter runs first
+// and this takes the socket afterwards, and `arsh_srv_stop` exists so anything
+// that needs to dial can have it back.
+//
+// NO ARCH IMPORT HERE, the same rule core/journal.kr states: sys_ticks() and
+// the block layer come from whichever ENTRY imported this file.
+
+// --- errors -------------------------------------------------------------------
+// docs/ERRORS.md 367-370.
+static uint64 E_ASRV_LISTEN   = 367
+static uint64 E_ASRV_HANDSHAKE = 368
+static uint64 E_ASRV_AUTH     = 369
+static uint64 E_ASRV_PROTO    = 370
+
+// --- state --------------------------------------------------------------------
+static uint64 ASRV_OFF     = 0   // not listening
+static uint64 ASRV_LISTEN  = 1   // waiting for a peer
+static uint64 ASRV_KEX     = 2   // peer connected, reading its ephemeral key
+static uint64 ASRV_AUTH    = 3   // handshake done, waiting for the auth record
+static uint64 ASRV_READY   = 4   // authenticated, waiting for a request
+static uint64 ASRV_DONE    = 5   // finished with this peer, about to re-listen
+
+// HOW LONG AN UNAUTHENTICATED PEER MAY HOLD THE ONLY CONTROL BLOCK THIS BOARD
+// HAS. Generous for a handshake -- an X25519 exchange and an Ed25519 signature
+// across a home network is well under a second -- and short enough that a peer
+// which connects and says nothing cannot deny the service for the rest of the
+// boot. It is the cheapest denial available against a listener with one socket,
+// so it is the one worth bounding.
+static uint64 ASRV_DEADLINE = 10
+
+// HOW LONG A SESSION MAY SAY NOTHING BEFORE IT IS ASSUMED GONE.
+//
+// This used to be "for ever", and that was defensible while every command was
+// its own connection: the socket was held for about a second at a time. It is
+// not defensible now that a session survives a command, because net/tcp.kr has
+// ONE control block -- a peer that vanishes without a CLOSE holds the only
+// socket this board has, and the handset is off the network until it reboots.
+//
+// MEASURED, NOT ASSUMED: a client frozen mid-session left the server in
+// ASRV_READY and a second client could not connect at all. The abrupt case is
+// fine -- a killed client's host sends a FIN and the socket comes back -- but
+// out of radio range there is no FIN, and nothing was ever going to arrive.
+//
+// 120 SECONDS AGAINST THE CLIENT'S 30. `arsh` sends a WINCH as a heartbeat
+// while it sits at its prompt, so a session with somebody at the keyboard
+// never goes quiet for this long; three heartbeats have to go missing before
+// the socket is taken back. A one-shot command never comes close.
+static uint64 ASRV_IDLE = 120
+
+// When the last record arrived, or the last command finished. Refreshed in
+// BOTH places on purpose: a command that runs longer than ASRV_IDLE -- a
+// crypto suite, a long compile -- sends nothing while it works, and would
+// otherwise have its session dropped the instant it succeeded.
+static uint64 as_seen = 0
+// THE TICK RATE IS THE BOARD'S, PASSED IN. This file names no board: sys_ticks()
+// comes from whichever entry imported it, and its rate is not something a
+// protocol binding can know. Writing BEG_HL_HZ here would have compiled and
+// tied a network file to one handset -- and worse, it would have been a
+// deadline that silently meant something different on the next board.
+static uint64 as_hz = 1
+
+static uint64 AS_CAP = 8192
+static u8[8192] as_wire
+static u8[8192] as_pt
+static u8[8192] as_tx
+static u8[112]  as_ctx
+static u8[128]  as_reply
+static u8[32]   as_cepk
+static u8[2048] as_pump
+
+static uint64 as_state   = 0
+static uint64 as_port    = 0
+static uint64 as_t0      = 0
+static uint64 as_sessions = 0
+static uint64 as_refused  = 0
+// PROTOCOL REFUSALS COUNTED SEPARATELY FROM AUTH ONES, because they mean
+// different things and a single number would hide both. `refused` is "somebody
+// tried to get in and could not"; this is "a peer that was already in sent
+// something the parser would not take" -- a malformed record, an opcode only a
+// server may send, a length past the buffer, a tag that did not verify.
+//
+// FOUND BY FUZZING THE HANDSET, 2026-09-25. Ten hostile records were sent from
+// a real client over the radio; every one was correctly refused and the server
+// survived all of them -- and NOT ONE left a trace. Counters unchanged, journal
+// silent. A peer that authenticates and then hammers the parser was invisible,
+// which is the shape of attack this server is most likely to meet.
+static uint64 as_proto    = 0
+static uint64 as_execs    = 0
+
+fn arsh_srv_state() -> uint64    { return as_state }
+fn arsh_srv_port() -> uint64     { return as_port }
+fn arsh_srv_sessions() -> uint64 { return as_sessions }
+fn arsh_srv_refused() -> uint64  { return as_refused }
+fn arsh_srv_proto_errs() -> uint64 { return as_proto }
+fn arsh_srv_execs() -> uint64    { return as_execs }
+fn arsh_srv_ctx() -> uint64      { return as_ctx }
+fn arsh_srv_running() -> uint64 {
+    if as_state == ASRV_OFF { return 0 }
+    return 1
+}
+
+// --- the host key and the allow-list ------------------------------------------
+//
+// THE HOST SECRET NEVER LEAVES THIS FILE'S STATIC. It is read from the volume
+// once at start and kept here; nothing returns it and nothing prints it. The
+// PUBLIC half is printable, and has to be -- a client pins it.
+static u8[32] AS_HOST_SK
+static u8[32] AS_HOST_PK
+static uint64 as_key_set = 0
+fn arsh_srv_host_pk() -> uint64 { return AS_HOST_PK }
+fn arsh_srv_key_set() -> uint64 { return as_key_set }
+
+fn arsh_srv_set_host_key(uint64 sk32) {
+    uint64 i = 0
+    while i < 32 { store8(AS_HOST_SK + i, load8(sk32 + i))  i = i + 1 }
+    ed_publickey(AS_HOST_PK, AS_HOST_SK)
+    as_key_set = 1
+}
+
+// A flat allow-list, like arshcli's and for the same reasons: this is a handful
+// of machines, not a PKI.
+static uint64 AS_TRUST_MAX = 8
+static u8[256] AS_TRUST
+static uint64 as_trust_n = 0
+fn arsh_srv_trust_count() -> uint64 { return as_trust_n }
+fn arsh_srv_trust_clear() { as_trust_n = 0 }
+
+fn arsh_srv_trust_add(uint64 pk32) -> uint64 {
+    if as_trust_n >= AS_TRUST_MAX { return 0 }
+    uint64 i = 0
+    while i < 32 { store8(AS_TRUST + as_trust_n * 32 + i, load8(pk32 + i))  i = i + 1 }
+    as_trust_n = as_trust_n + 1
+    return 1
+}
+
+fn arsh_srv_trust_has(uint64 pk32) -> uint64 {
+    uint64 i = 0
+    while i < as_trust_n {
+        if arsh_eq(AS_TRUST + i * 32, pk32, 32) != 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// --- starting and stopping ----------------------------------------------------
+//
+// REFUSES TO START WITHOUT A KEY AND WITHOUT A LIST, and says which. A server
+// listening with an empty allow-list would be harmless -- it refuses everyone --
+// but it would also be a service running for no reason, and an operator who
+// thinks they have a shell and does not is worse off than one who was told.
+fn arsh_srv_start(uint64 port, uint64 hz) -> uint64 {
+    if as_key_set == 0 { return ar_set_err(E_ASRV_LISTEN) }
+    if as_trust_n == 0 { return ar_set_err(E_ASRV_AUTH) }
+    if hz == 0 { return ar_set_err(E_ASRV_LISTEN) }
+    if tcp_listen(port) == 0 { return ar_set_err(E_ASRV_LISTEN) }
+    as_hz = hz
+    as_port = port
+    as_state = ASRV_LISTEN
+    return 1
+}
+
+fn arsh_srv_stop() {
+    if as_state == ASRV_OFF { return }
+    tcp_close(100)
+    as_state = ASRV_OFF
+}
+
+// --- yielding the socket, because there is only one -------------------------
+//
+// net/tcp.kr HAS ONE CONTROL BLOCK. A listener occupies it, so once this server
+// is up, tcp_connect returns E_TCP_BUSY and EVERY outbound command on the
+// machine fails -- the diagnostic report, `net get`, `net arsh`. That is not a
+// theoretical ceiling; it is what the board does the moment the server starts,
+// and it was reachable the day this landed.
+//
+// A LIVE SESSION REFUSES RATHER THAN YIELDS, and that asymmetry is the whole
+// point. The obvious implementation stops the server and restarts it after, and
+// it is wrong in a way that is hard to see: the outbound command may BE a
+// command from the remote client, run through this very socket. Yielding would
+// close the connection the caller is speaking on, so the reply it is waiting
+// for could never arrive and the session would die with no explanation at
+// either end. A refusal is a sentence the caller actually receives.
+//
+// AN IDLE LISTENER YIELDS FREELY. Nothing is lost: it goes back to listening
+// afterwards, and a peer that arrives during the gap sees a closed port and
+// retries, which is what a closed port is for.
+fn arsh_srv_busy() -> uint64 {
+    if as_state == ASRV_OFF { return 0 }
+    if as_state == ASRV_LISTEN { return 0 }
+    return 1
+}
+
+static uint64 as_yielded = 0
+fn arsh_srv_yielded() -> uint64 { return as_yielded }
+
+// 1 the socket is yours, 0 a session is live and you may not have it.
+fn arsh_srv_yield() -> uint64 {
+    if as_state == ASRV_OFF { return 1 }
+    if arsh_srv_busy() != 0 { return 0 }
+    arsh_srv_stop()
+    as_yielded = 1
+    return 1
+}
+
+fn arsh_srv_resume() {
+    if as_yielded == 0 { return }
+    as_yielded = 0
+    // THE PORT AND THE TICK RATE ARE THE ONES IT HAD. Nothing re-reads the
+    // files: the host key and the allow-list are already in this file's
+    // statics, and re-reading them here would let a volume that has gone away
+    // silently disarm a server that was running.
+    if arsh_srv_start(as_port, as_hz) == 0 {
+        jr_event(JR_ERR, "arshsrv", ar_errno(), "could not take the socket back after an outbound command")
+    }
+}
+
+// Back to listening after a peer is finished with, so one dead session does not
+// end the service for the rest of the boot.
+// ONE RECORDER, so the states that can hit a protocol fault cannot drift into
+// counting it differently. The code comes from ar_errno() at the moment of the
+// failure, which is the only point that knows which one it was.
+fn arsh_srv_proto_fault(uint64 why) {
+    as_proto = as_proto + 1
+    jr_event(JR_WARN, "arshsrv", E_ASRV_PROTO, why)
+}
+
+fn arsh_srv_relisten() {
+    tcp_close(100)
+    if tcp_listen(as_port) == 0 {
+        as_state = ASRV_OFF
+        return
+    }
+    as_state = ASRV_LISTEN
+}
+
+// --- records, from the server's side ------------------------------------------
+//
+// A MIRROR OF arsh_tcp_try_recv AND NOT A SHARE OF IT. Three fields differ and
+// every one of them matters: the direction passed to arsh_open (records here
+// come FROM a client), the direction passed to arsh_ch_allowed (so an EXIT or a
+// STDERR arriving from a client is refused rather than acted on), and the
+// buffers, because a handset that is serving may also have been a client and
+// the two must not share a receive position. Parameterising one function on
+// "which end am I" would put that decision at every call site instead of once.
+static uint64 as_opcode = 0
+static uint64 as_paylen = 0
+fn arsh_srv_opcode() -> uint64  { return as_opcode }
+fn arsh_srv_payload() -> uint64 { return as_pt + 1 }
+fn arsh_srv_paylen() -> uint64  { return as_paylen }
+
+// --- the PUT sink -------------------------------------------------------------
+//
+// A file push (arsh_ch_put) lands its bytes in a buffer the BOARD registers --
+// begonia points this at the upload staging buffer, the same place USB `upload`
+// fills, so a wireless push is run by exactly the same separate shell commands
+// a USB one is (`runup`, `kstage`), and this file names no board. The push only
+// ever lands bytes; nothing here runs them. No sink registered means no PUT:
+// the default is to refuse, so a board that never wired it cannot be pushed to.
+//
+// THE SEAM IS THE SAME AS EXEC'S: this file accumulates the bytes and, when the
+// declared length has all arrived, `arsh_srv_poll` returns 2 so the board can
+// finalise -- write the length header, checksum, and answer -- with the board
+// code and the checksum that live over there. Nothing here runs or interprets
+// the bytes; it only gathers them into a buffer whose address it was handed.
+//
+// AND IT RETURNS 3 THE INSTANT A PUT IS ACCEPTED, before the first byte lands.
+// The push overwrites the same staging buffer a completed image lives in, so a
+// record vouching for that image must be torn down BEFORE it is half-overwritten
+// -- an interrupted push that left the old record standing would let `run` or
+// `kstage` trust a buffer that is neither the old image nor a whole new one. The
+// board clears its staging record on 3; this file cannot, it holds no board
+// state. 3 carries no bytes: the header has been validated, nothing is written.
+static uint64 ASRV_PUT     = 6   // authenticated, receiving a file push
+// AFTER A PUT HEADER IS REFUSED, NOT BACK TO READY. The client streams the file
+// immediately behind the header -- it cannot wait a round trip for a verdict on
+// every push without halving throughput -- so by the time its own poll notices
+// the refusal, several data records are already in flight. Landing those in
+// READY reads each one as a malformed record (a PUT whose payload is not the
+// 16-byte header), counts a protocol fault, and tears the session down: an
+// operator who pushed a too-big file, or to a board with no sink, is logged as
+// a peer hammering the parser. So a refused header parks here instead and
+// swallows the leftover PUT records until the client's CLOSE, faulting nothing.
+static uint64 ASRV_PUT_DRAIN = 7  // header refused; swallowing the client's in-flight data
+static uint64 as_put_base  = 0   // where bytes land, 0 = no sink, refuse PUT
+static uint64 as_put_cap   = 0
+static uint64 as_put_len   = 0   // declared by the header
+static uint64 as_put_got   = 0
+static uint64 as_put_fnv   = 0   // the fnv1a the client claims; the board checks it
+static uint64 as_puts      = 0   // pushes fully RECEIVED (not verified), for the status line
+fn arsh_srv_set_put_buf(uint64 base, uint64 cap) { as_put_base = base  as_put_cap = cap }
+fn arsh_srv_put_len() -> uint64 { return as_put_len }
+fn arsh_srv_put_fnv() -> uint64 { return as_put_fnv }
+fn arsh_srv_puts() -> uint64    { return as_puts }
+fn arsh_srv_le64(uint64 p) -> uint64 {
+    uint64 v = 0
+    uint64 i = 0
+    while i < 8 { v = v | (load8(p + i) << (i * 8))  i = i + 1 }
+    return v
+}
+
+// 1 a record is ready, 0 nothing yet, 2 the session is over (ar_errno says).
+fn arsh_srv_try_recv() -> uint64 {
+    as_opcode = 0
+    as_paylen = 0
+    net_poll(as_pump, 2048)
+    tcp_tick()
+    // CONSUME-AND-DISCARD, NOT A RUNNING OFFSET. The receive buffer is linear
+    // and 2 MiB; a running as_rx_pos never freed it, so once a file push crossed
+    // 2 MiB the advertised window shut and the transfer wedged. Every complete
+    // record is discarded here (and the 32-byte KEX above), so the window
+    // reopens and a multi-megabyte push flows. Reads always start at the base;
+    // a partial record simply stays there until the rest arrives.
+    uint64 have = tcp_total_rx()
+    if have < 4 {
+        if tcp_state_of() == TCP_CLOSED { ar_set_err(E_ASRV_PROTO)  return 2 }
+        if tcp_saw_fin() != 0 { ar_set_err(E_ASRV_PROTO)  return 2 }
+        return 0
+    }
+    uint64 base = tcp_rx_base()
+    uint64 ptlen = (load8(base + 0) << 24) | (load8(base + 1) << 16)
+                 | (load8(base + 2) << 8)  |  load8(base + 3)
+    if ptlen == 0 { ar_set_err(E_ASRV_PROTO)  return 2 }
+    // REFUSED ON SIZE BEFORE A BYTE IS COPIED. The length prefix is
+    // authenticated -- it is the AAD -- but authentication happens after the
+    // bytes are in the buffer, so a declared length larger than the buffer has
+    // to be caught by size alone or it is a write past the end. This is the one
+    // field an unauthenticated peer controls.
+    if ptlen + 20 > AS_CAP { ar_set_err(E_ASRV_PROTO)  return 2 }
+    if have < ptlen + 20 {
+        if tcp_state_of() == TCP_CLOSED { ar_set_err(E_ASRV_PROTO)  return 2 }
+        if tcp_saw_fin() != 0 { ar_set_err(E_ASRV_PROTO)  return 2 }
+        return 0
+    }
+    uint64 i = 0
+    while i < ptlen + 20 { store8(as_wire + i, load8(base + i))  i = i + 1 }
+    tcp_rx_discard(ptlen + 20)
+    uint64 n = arsh_open(as_ctx, 1, as_wire, ptlen + 20, as_pt, AS_CAP)
+    if n == 0 { ar_set_err(E_ASRV_PROTO)  return 2 }
+    as_opcode = load8(as_pt)
+    as_paylen = n - 1
+    // THE DIRECTION RULE, FROM THE OTHER SIDE. This end is a SERVER, so a
+    // record claiming to be an EXIT or a STDERR did not come from a client and
+    // is refused rather than interpreted.
+    if arsh_ch_allowed(as_opcode, 1) == 0 { ar_set_err(E_ASRV_PROTO)  return 2 }
+    return 1
+}
+
+fn arsh_srv_send(uint64 opcode, uint64 buf, uint64 len) -> uint64 {
+    if len + 21 > AS_CAP { return ar_set_err(E_ASRV_PROTO) }
+    store8(as_tx, opcode)
+    uint64 i = 0
+    while i < len { store8(as_tx + 1 + i, load8(buf + i))  i = i + 1 }
+    uint64 out = arsh_seal(as_ctx, 0, as_tx, len + 1, as_wire, AS_CAP)
+    if out == 0 { return ar_set_err(E_ASRV_PROTO) }
+    if tcp_send(as_wire, out, ARSH_T_TIMEOUT) == 0 { return ar_set_err(E_ASRV_PROTO) }
+    return 1
+}
+
+// --- the poll -----------------------------------------------------------------
+//
+// ONE PASS OF THE STATE MACHINE, called from the main loop. Every branch
+// returns promptly; nothing here waits for a peer.
+//
+// THE EXEC IS THE ONE THING THAT DOES NOT. Running a command is the caller's
+// business -- it needs the dispatcher and the capture sink, which live on the
+// board -- so this returns 1 to say "an EXEC has arrived and is in
+// arsh_srv_payload()" and the caller answers with arsh_srv_reply(). That split
+// is what keeps this file free of anything board-specific, and it is why the
+// rate hooks can bracket the command rather than the whole server.
+//
+// RETURNS: 0 nothing happened, 1 an EXEC is waiting for the caller, 2 a file
+// PUT has fully arrived in the registered buffer and the caller must finalise it
+// (write the length header, checksum against arsh_srv_put_fnv(), and answer),
+// 3 a PUT was just accepted and the caller must invalidate any staging record
+// that vouches for the buffer BEFORE the first byte lands (see the sink
+// comment above). 3 carries no bytes; 2 comes later, once the push completes.
+fn arsh_srv_poll() -> uint64 {
+    if as_state == ASRV_OFF { return 0 }
+
+    if as_state == ASRV_LISTEN {
+        uint64 a = tcp_accept_poll(as_pump, 2048)
+        if a == 2 { arsh_srv_relisten()  return 0 }
+        if a == 0 { return 0 }
+        // A PEER. The clock starts here: everything from the ephemeral key to
+        // the auth record has to arrive inside ASRV_DEADLINE, or a connection
+        // that opens and says nothing holds the only control block this board
+        // has for the rest of the boot.
+        as_t0 = sys_ticks()
+        as_state = ASRV_KEX
+        return 0
+    }
+
+    // THE DEADLINE APPLIES TO EVERY STATE BUT LISTEN, READY AND PUT. Listening
+    // is free and may go on for ever; a session that has authenticated may sit
+    // idle as long as its operator likes; and a PUT is an authenticated client
+    // streaming a file that can be many megabytes -- it legitimately outlives
+    // ASRV_DEADLINE, and it only ever entered PUT from READY, so the peer is
+    // already proven. What must not sit is the gap between connecting and
+    // proving who you are, because that is the window an unauthenticated peer
+    // can hold open.
+    if as_state != ASRV_READY && as_state != ASRV_PUT && as_state != ASRV_PUT_DRAIN {
+        if sys_ticks() - as_t0 > ASRV_DEADLINE * as_hz {
+            as_refused = as_refused + 1
+            jr_event(JR_WARN, "arshsrv", E_ASRV_AUTH, "a peer connected and did not authenticate in time")
+            arsh_srv_relisten()
+            return 0
+        }
+    }
+
+    if as_state == ASRV_KEX {
+        net_poll(as_pump, 2048)
+        tcp_tick()
+        if tcp_total_rx() < 32 { return 0 }
+        uint64 base = tcp_rx_base()
+        uint64 i = 0
+        while i < 32 { store8(as_cepk + i, load8(base + i))  i = i + 1 }
+        tcp_rx_discard(32)
+        if arsh_server_accept(as_ctx, AS_HOST_SK, as_cepk, as_reply) == 0 {
+            as_refused = as_refused + 1
+            jr_event(JR_WARN, "arshsrv", E_ASRV_HANDSHAKE, "a peer's key exchange was refused")
+            arsh_srv_relisten()
+            return 0
+        }
+        if tcp_send(as_reply, arsh_reply_len(), ARSH_T_TIMEOUT) == 0 {
+            arsh_srv_relisten()
+            return 0
+        }
+        as_state = ASRV_AUTH
+        return 0
+    }
+
+    if as_state == ASRV_AUTH {
+        uint64 r = arsh_srv_try_recv()
+        if r == 0 { return 0 }
+        if r == 2 {
+            arsh_srv_proto_fault("a malformed record before the auth")
+            arsh_srv_relisten()
+            return 0
+        }
+        // EXACTLY ONE RECORD, AND IT MUST BE THE AUTH. Not "read until an auth
+        // turns up": a peer that sends an EXEC first and an AUTH second must be
+        // refused, or "before anything else is honoured" is aspiration rather
+        // than fact.
+        if as_opcode != arsh_ch_auth() {
+            as_refused = as_refused + 1
+            jr_event(JR_WARN, "arshsrv", E_ASRV_AUTH, "the first record was not an auth")
+            arsh_srv_relisten()
+            return 0
+        }
+        // ONE REFUSAL FOR A BAD SIGNATURE AND FOR AN UNLISTED KEY. Telling them
+        // apart tells whoever is trying which half they got right, and the
+        // remedy is the same either way: present a key this handset was told to
+        // accept.
+        if arsh_auth_check(as_pt + 1, as_paylen, as_ctx) == 0 {
+            as_refused = as_refused + 1
+            jr_event(JR_WARN, "arshsrv", E_ASRV_AUTH, "a client signature did not verify")
+            arsh_srv_relisten()
+            return 0
+        }
+        if arsh_srv_trust_has(arsh_auth_key(as_pt + 1)) == 0 {
+            as_refused = as_refused + 1
+            jr_event(JR_WARN, "arshsrv", E_ASRV_AUTH, "a client key is not in the allow-list")
+            arsh_srv_relisten()
+            return 0
+        }
+        as_sessions = as_sessions + 1
+        as_state = ASRV_READY
+        as_seen = sys_ticks()
+        jr_event(JR_INFO, "arshsrv", 0, "a client authenticated")
+        return 0
+    }
+
+    if as_state == ASRV_READY {
+        // THE IDLE CHECK GOES BEFORE THE READ, so a session whose peer has
+        // gone is reclaimed even though nothing will ever arrive to trigger it.
+        if sys_ticks() - as_seen > ASRV_IDLE * as_hz {
+            jr_event(JR_WARN, "arshsrv", 0, "a session went quiet and the socket was taken back")
+            arsh_srv_relisten()
+            return 0
+        }
+        uint64 r2 = arsh_srv_try_recv()
+        if r2 == 0 { return 0 }
+        // A record of ANY kind is proof the peer is still there -- including
+        // the WINCH `arsh` sends as a heartbeat, which READY otherwise ignores.
+        as_seen = sys_ticks()
+        if r2 == 2 {
+            // A CUT SESSION LANDS HERE TOO, and is reported the same way on
+            // purpose. From this end they are the same event: the peer owed a
+            // CLOSE record and did not send one, so a finished session and a
+            // severed one cannot be told apart -- which is precisely why the
+            // CLOSE record exists, and why its absence is worth a line.
+            arsh_srv_proto_fault("a session ended without a close, or sent a record that would not open")
+            arsh_srv_relisten()
+            return 0
+        }
+        if as_opcode == arsh_ch_close() { arsh_srv_relisten()  return 0 }
+        if as_opcode == arsh_ch_exec() {
+            as_execs = as_execs + 1
+            return 1
+        }
+        // EXEC_PTY IS REFUSED BY NAME. There is no pty here and no line
+        // discipline to make one out of; answering it as if it were an EXEC
+        // would give a client an interactive session that does not echo and
+        // whose stderr is silently merged, which is worse than being told no.
+        if as_opcode == arsh_ch_exec_pty() {
+            arsh_srv_send(arsh_ch_stderr(), "this server has no pty -- send EXEC", 35)
+            arsh_srv_reply_done(1)
+            return 0
+        }
+        // A FILE PUSH. The first PUT record is the 16-byte header [u64 len][u64
+        // fnv]; the records after it (also PUT, told apart by the state) are the
+        // bytes. Refused outright if no board wired a sink, and refused with a
+        // reason if the length is zero or past the buffer -- the one field the
+        // peer controls, checked before a byte is taken.
+        if as_opcode == arsh_ch_put() {
+            if as_put_base == 0 {
+                arsh_srv_refuse_put("this server takes no file push", 30)
+                return 0
+            }
+            if as_paylen != arsh_ch_put_hdr_len() {
+                arsh_srv_proto_fault("a PUT header of the wrong size")
+                arsh_srv_relisten()
+                return 0
+            }
+            uint64 hl = arsh_srv_le64(arsh_srv_payload())
+            uint64 hf = arsh_srv_le64(arsh_srv_payload() + 8)
+            if hl == 0 {
+                arsh_srv_refuse_put("empty file push", 15)
+                return 0
+            }
+            if hl > as_put_cap {
+                arsh_srv_refuse_put("file push too big for the buffer", 32)
+                return 0
+            }
+            as_put_len = hl
+            as_put_fnv = hf
+            as_put_got = 0
+            as_state = ASRV_PUT
+            // 3, NOT 0: the board must invalidate its staging record before the
+            // first byte overwrites the buffer. See the poll contract above.
+            return 3
+        }
+        // DATA before an EXEC is a client that has lost track of the session.
+        // WINCH is meaningless without a pty. Both are ignored rather than
+        // fatal: neither is an attack and neither can be acted on.
+        return 0
+    }
+    if as_state == ASRV_PUT {
+        if sys_ticks() - as_seen > ASRV_IDLE * as_hz {
+            jr_event(JR_WARN, "arshsrv", 0, "a file push went quiet and the socket was taken back")
+            arsh_srv_relisten()
+            return 0
+        }
+        uint64 rp = arsh_srv_try_recv()
+        if rp == 0 { return 0 }
+        as_seen = sys_ticks()
+        if rp == 2 {
+            arsh_srv_proto_fault("a file push ended without completing")
+            arsh_srv_relisten()
+            return 0
+        }
+        // A CLOSE abandons the push. Nothing has been run and the record was
+        // cleared before the first byte, so there is nothing to undo.
+        if as_opcode == arsh_ch_close() { arsh_srv_relisten()  return 0 }
+        if as_opcode != arsh_ch_put() {
+            arsh_srv_proto_fault("a non-PUT record during a file push")
+            arsh_srv_relisten()
+            return 0
+        }
+        // A DATA CHUNK. It must not overrun the declared length -- the buffer is
+        // sized to as_put_cap and the declared length was already bounded by it,
+        // but a peer that sends MORE than it declared is refused rather than
+        // wrapped or clamped.
+        if as_put_got + as_paylen > as_put_len {
+            arsh_srv_proto_fault("a file push overran its declared length")
+            arsh_srv_relisten()
+            return 0
+        }
+        uint64 j = 0
+        while j < as_paylen {
+            store8(as_put_base + as_put_got + j, load8(arsh_srv_payload() + j))
+            j = j + 1
+        }
+        as_put_got = as_put_got + as_paylen
+        // All of it arrived: hand the board the finalise (length header, fnv
+        // check, answer). The board code and the checksum live over there.
+        if as_put_got >= as_put_len { as_puts = as_puts + 1  return 2 }
+        return 0
+    }
+    if as_state == ASRV_PUT_DRAIN {
+        // SWALLOWING WHAT THE CLIENT SENT BEFORE IT HEARD THE REFUSAL. The
+        // reason and the EXIT are already on the wire; a well-behaved client
+        // (arshcli polls the socket between chunks) stops within a round trip
+        // and sends its CLOSE, so this parks only for the few records that were
+        // already in flight. Its idle clock is as_seen, refreshed on entry, and
+        // the pre-auth deadline exempts it -- but it is bounded: ASRV_IDLE with
+        // nothing arriving, or a CLOSE, ends it. Records here are NOT faulted
+        // and NOT counted against the parser: a refused header is an operator's
+        // mistake, not an attack, and the whole point of this state is that it
+        // stops looking like one.
+        if sys_ticks() - as_seen > ASRV_IDLE * as_hz {
+            jr_event(JR_WARN, "arshsrv", 0, "a refused push went quiet and the socket was taken back")
+            arsh_srv_relisten()
+            return 0
+        }
+        uint64 rdn = arsh_srv_try_recv()
+        if rdn == 0 { return 0 }
+        as_seen = sys_ticks()
+        // rdn == 2 is the session ending (a CLOSE the record layer saw, or the
+        // peer gone); either way the drain is over. A CLOSE opcode is the clean
+        // case and lands here too. Anything else -- the leftover PUT data -- is
+        // swallowed silently and we keep draining.
+        if rdn == 2 { arsh_srv_relisten()  return 0 }
+        if as_opcode == arsh_ch_close() { arsh_srv_relisten()  return 0 }
+        return 0
+    }
+    return 0
+}
+
+// Finish a request: the caller sends its output with arsh_srv_out(), then calls
+// this with the status.
+//
+// EXIT, AND THEN THE SESSION STAYS OPEN. This used to send CLOSE and relisten
+// here, which was correct and which made every command its own TCP connection
+// and its own handshake -- X25519, two Ed25519 operations and a round trip, per
+// line. `arsh`'s prompt inherited exactly that: it reconnected for each command,
+// which is a prompt bolted onto a one-shot rather than a session.
+//
+// ASRV_READY ALREADY LOOPS, so returning to it is the whole of what an
+// interactive session needed on this side. The state is set explicitly rather
+// than left alone: it is already READY on every path that reaches here, and
+// writing it down is what stops that from being a fact a future edit can
+// quietly break.
+//
+// AN EXIT IS STILL SENT AND STILL COMES FIRST. A command whose result nobody
+// can state is a failure to the client, which is why the record exists; what
+// changed is only that it is no longer the end of the conversation.
+//
+// THE CLIENT ENDS THE SESSION. READY answers a CLOSE record by relistening, and
+// a peer that vanishes without one lands in the proto-fault path that already
+// existed for exactly that. Nothing new can hold the socket either: the
+// deadline above deliberately exempts READY, because a peer that has proved who
+// it is may already sit idle as long as its operator likes.
+fn arsh_srv_reply_done(uint64 status) {
+    u8[1] sb_arr
+    uint64 sb = sb_arr
+    store8(sb, status & 255)
+    arsh_srv_send(arsh_ch_exit(), sb, 1)
+    as_state = ASRV_READY
+    as_seen = sys_ticks()
+}
+
+// A PUT header refused with a reason, then PARKED IN DRAIN rather than READY.
+// The stderr carries the reason, the EXIT status is 1, and the session moves to
+// ASRV_PUT_DRAIN so the data records already on their way behind the header are
+// swallowed instead of faulted. as_seen is refreshed so the drain runs on its
+// own idle clock, not a stale one. NOT arsh_srv_reply_done: that returns to
+// READY, which is the whole bug -- see ASRV_PUT_DRAIN.
+fn arsh_srv_refuse_put(uint64 msg, uint64 len) {
+    u8[1] sb_arr
+    uint64 sb = sb_arr
+    store8(sb, 1)
+    arsh_srv_send(arsh_ch_stderr(), msg, len)
+    arsh_srv_send(arsh_ch_exit(), sb, 1)
+    as_state = ASRV_PUT_DRAIN
+    as_seen = sys_ticks()
+}
+
+fn arsh_srv_out(uint64 buf, uint64 len) -> uint64 {
+    // CHUNKED FROM THE BUFFER'S OWN CAPACITY rather than a literal, the same
+    // reason the reporter derives its chunk: a number kept in step by hand with
+    // AS_CAP is a number that will one day disagree with it.
+    uint64 chunk = AS_CAP - 32
+    uint64 off = 0
+    while off < len {
+        uint64 n = len - off
+        if n > chunk { n = chunk }
+        if arsh_srv_send(arsh_ch_data(), buf + off, n) == 0 { return 0 }
+        off = off + n
+    }
+    return 1
+}

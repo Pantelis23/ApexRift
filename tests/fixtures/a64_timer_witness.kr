@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_timer_witness.kr — does an interrupt actually arrive?
+//
+// WHAT THIS IS FOR. tools/a64emu.kr has no interrupt controller and no timer,
+// so `tests/arm64_preempt.kr` -- which does exercise both, under QEMU with
+// `gic-version=3` -- cannot run there at all. That witness also drops to EL0
+// and kills a spinning program, which is a much larger thing to emulate. This
+// fixture is the interrupt half on its own: the smallest image that can tell
+// "an IRQ was delivered" from "nothing happened", so the emulator can be built
+// against something before EL0 is attempted.
+//
+// EVERY LINE OF OUTPUT IS DETERMINISTIC, AND THAT IS A HARD CONSTRAINT, NOT A
+// STYLE CHOICE. emu-vs-qemu.sh compares the two transcripts BYTE FOR BYTE. A
+// tick count cannot be printed: QEMU counts wall-clock time and a64emu advances
+// CNTVCT with executed instructions, so the numbers will differ on every run
+// and would fail the comparison while both sides were working perfectly.
+//
+// So this prints OUTCOMES, never counts. "at least three ticks arrived" is the
+// same answer on both machines; "seventeen ticks arrived" is not. The one count
+// that IS printable is the spurious count, because zero is the only correct
+// value on either.
+//
+// WHY THREE TICKS AND NOT ONE. One tick can be delivered by an interrupt that
+// was already pending before the timer was ever programmed -- a stale PPI, or a
+// controller asserting on enable. Three ticks require the timer to be RE-ARMED
+// and to fire again, which is the part that proves a running timer rather than
+// a single latched event.
+//
+// WHY THE SPIN HAS A CEILING. If interrupts never arrive this must end and say
+// so, not hang until the harness kills it -- a killed run and a failed run look
+// identical in a log, which is the ambiguity a64emu exists to remove.
+
+// THIRTEEN IMPORTS FOR A TIMER TEST, AND THAT IS A REAL COUPLING, NOT A
+// CEREMONY. arch/arm64/a64_gic.kr's IRQ dispatch calls prog_tick() and
+// svc_proc_exit(PROG_EXIT_OVERRUN) directly -- the preemption POLICY is wired
+// into the interrupt controller driver -- so importing the GIC drags in
+// core/arxsvc.kr and its whole chain: the heap, the arena, a block device, the
+// filesystem and the ARX loader. None of that is used here.
+//
+// Worth stating rather than hiding behind a shorter list: a GIC driver that
+// cannot be linked without the program loader is harder to test than one that
+// takes the tick hook from outside, and this tree already has the idiom for
+// that seam (core/blockdev.kr's _no* variants). Not changed here, because
+// touching shared code to make a test shorter is the wrong trade -- but it is
+// why this fixture mirrors tests/arm64_preempt.kr's import list exactly.
+import "../../arch/arm64/arm64_heap.kr"
+import "../../std/uart_pl011.kr"
+import "../../std/cstr.kr"
+import "../../core/heap_core.kr"
+import "../../core/arena.kr"
+import "../../core/blockdev.kr"
+import "../../core/blockdev_noufs.kr"
+import "../../core/blockdev_ram.kr"
+import "../../core/blockdev_novirtio.kr"
+import "../../core/errno.kr"
+import "../../core/arfs.kr"
+import "../../core/fsjournal.kr"
+import "../../core/arx.kr"
+import "../../core/arxsvc.kr"
+import "../../arch/arm64/arxsvc_a64.kr"
+import "../../arch/arm64/a64_vectors.kr"
+import "../../arch/arm64/mmu_arm64.kr"
+import "../../arch/arm64/a64_svc.kr"
+import "../../arch/arm64/a64_gic.kr"
+
+static u8[32] NB
+static u8[32] HB
+static u8[8] ONEC
+fn putc(uint64 c) { store8(ONEC, c)  write(1, ONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+fn dec(uint64 v) { uint64 n = fmt_uint(NB, v)  write(1, NB, n) }
+fn put_hex(uint64 v) { cstr_u64_hex0x(HB, 32, v, 8)  puts(HB) }
+@builtin_override
+fn print(uint64 v) -> uint64 { dec(v)  return 0 }
+
+fn a64_fault_after_report() {
+    putsn("TIMER DONE")
+    while 1 { }
+}
+
+static uint64 fails = 0
+fn row(uint64 name, uint64 ok) {
+    if ok != 0 { puts("PASS ") } else { puts("FAIL ")  fails = fails + 1 }
+    putsn(name)
+}
+
+// QEMU virt's GICv3. The same two addresses tests/arm64_preempt.kr uses, and
+// the reason that test asks for `gic-version=3` explicitly: `-M virt` defaults
+// to a GICv2 whose CPU interface is MMIO and shares nothing with this driver,
+// and begonia's MT6785 is a GICv3 -- so gating the default would gate a driver
+// the handset never runs.
+static uint64 VIRT_GICD = 0x8000000
+static uint64 VIRT_GICR = 0x80a0000
+
+fn main() -> uint64 {
+    pl011_init()
+    putsn("=== arm64 generic timer + GICv3 ===")
+    row("vectors-installed", a64_vectors_init() != 0)
+    row("running at EL1", a64_current_el() == 1)
+
+    row("gic-init", a64_gic_init(VIRT_GICD, VIRT_GICR) != 0)
+    row("gic-ready", a64_gic_ready() != 0)
+
+    // AND THE IRQ VECTOR ENTRY, WHICH a64_vectors_init DOES NOT INSTALL.
+    // Discovered by running this rather than by reading it: with vectors up and
+    // the timer firing, QEMU delivered the interrupt straight into the generic
+    // fault reporter -- "current EL, SPx, IRQ ... EC=0x00000000 unknown reason"
+    // -- and halted. The default vector entry reports and stops, which is right
+    // for an unexpected exception and wrong for an expected interrupt.
+    // a64_irq_install patches entries 5 and 9 to branch to a64_irq_dispatch.
+    row("irq-vectors-installed", a64_irq_install() != 0)
+
+    // 100 Hz, the same rate the preempt witness uses.
+    row("timer-start", a64_timer_start(100) != 0)
+
+    // Nothing can arrive until the mask comes off, so a tick counted before
+    // this line would mean the counter is being incremented by something other
+    // than an interrupt.
+    row("no ticks before unmask", a64_ticks_v() == 0)
+    a64_irq_unmask()
+
+    uint64 spins = 0
+    while a64_ticks_v() < 3 {
+        spins = spins + 1
+        if spins > 400000000 { spins = 0  break }
+    }
+    row("three timer interrupts delivered", a64_ticks_v() >= 3)
+
+    // 1023 is the controller saying it had nothing to give. A run full of them
+    // means the PPI is enabled and the timer is not -- and the tick rows could
+    // still pass on whatever else fired, which is why this is separate.
+    puts("  spurious ")  dec(a64_spurious_v())  nl()
+    row("no spurious interrupts", a64_spurious_v() == 0)
+
+    // Masking must stop them. Without this row, a controller that delivers
+    // regardless of PSTATE.I would pass everything above.
+    //
+    // THE WAIT IS ON THE TIMER'S OWN STATUS BIT, NOT A SPIN COUNT. A fixed
+    // spin has to be long enough to span a tick period on the slowest machine,
+    // and 2,000,000 iterations -- the first version -- costs several million
+    // emulated instructions, which overruns the step budget the gate uses and
+    // shows up as a transcript difference while both sides are working.
+    // CNTP_CTL.ISTATUS goes high when the comparator fires whether or not the
+    // interrupt is allowed through, so waiting for it proves the timer really
+    // expired while masked, and costs one interval instead of a guess.
+    a64_irq_mask()
+    uint64 before = a64_ticks_v()
+    uint64 waited = 0
+    while (a64_cntp_ctl_get() & 4) == 0 {
+        waited = waited + 1
+        if waited > 40000000 { waited = 0  break }
+    }
+    row("the timer expired while masked", (a64_cntp_ctl_get() & 4) != 0)
+    row("masking stops delivery", a64_ticks_v() == before)
+
+    a64_timer_stop()
+    puts("fails: ")  dec(fails)  nl()
+    if fails == 0 { putsn("TIMER OK") }
+    putsn("TIMER DONE")
+    while 1 { }
+    return 0
+}
+
+// core/arx.kr asks the embedder for kernel memory when it is loading a MODULE.
+// This harness never loads one -- it has no kernel heap to put one in -- so the
+// refusal is the honest answer rather than a bump allocator that would make a
+// module look loadable here and not on a real machine.
+fn arx_mod_alloc(uint64 _n) -> uint64 { return 0 }
+fn arx_mod_free(uint64 _p) { }

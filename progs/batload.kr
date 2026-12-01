@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// progs/batload.kr — a controlled CPU load, as a program rather than a loop.
+//
+// WHAT IT IS FOR. The battery reading is voltage only, and a cell under load
+// sits below its resting voltage by current times internal resistance. How far
+// below is the one number that would let the percentage be corrected, and
+// nothing on this handset measures current. What CAN be done is to apply a load
+// this side controls and watch the voltage move -- which turns "reads low under
+// load" from a caveat into a measurement.
+//
+// WHY A PROGRAM AND NOT A LOOP IN THE SHELL. The first version of this test
+// used the backlight: `bl 1` against `bl 100`, which moved the rail by about
+// 53 mV. That works as a proof of liveness and is poor as an instrument. The
+// backlight is one fixed step with no dial on it, it loads a different rail
+// from the one the SoC runs on, and it cannot be made to look like the work
+// this machine actually does. A program can: it is CPU load, it is the same
+// path a real workload takes -- ARX container, loader, services table -- and
+// its duration is an argument.
+//
+// THE DURATION IS WALL-CLOCK, NOT AN ITERATION COUNT, and that is not a
+// preference. This board turned its caches on partway through bring-up and
+// every iteration-calibrated delay in the tree broke on the same day: the same
+// loop ran four times faster and every "wait 10 ms" became 2.5. A burn measured
+// against time_ns is right on both sides of that change.
+import "../std/cstr.kr"
+
+// THE TRAP, NOT THE TABLE. This program runs at EL0, where the services table
+// is kernel memory and reading a slot faults before any call happens. x8 carries
+// the service number and x0-x2 the arguments, the same convention every other
+// EL0 program here uses.
+fn svc0(uint64 n) -> uint64 {
+    uint64 r = 0
+    asm { "svc #0" } in(n -> x8) out(x0 -> r)
+    return r
+}
+fn svc2(uint64 n, uint64 a1, uint64 a2) -> uint64 {
+    uint64 r = 0
+    asm { "svc #0" } in(n -> x8, a1 -> x0, a2 -> x1) out(x0 -> r)
+    return r
+}
+
+@builtin_override
+fn write(uint64 fd, uint64 buf, uint64 len) -> uint64 { return svc2(1, buf, len) }
+@builtin_override
+fn time_ns() -> uint64 { return svc0(11) }
+fn cmdline() -> uint64 { return svc0(10) }
+
+// The inner loop, and it is arithmetic with a carried dependency on purpose.
+// A loop whose result is never used is a loop a compiler is entitled to delete,
+// and a burn that got deleted would report a sag of zero and read as "load does
+// not affect the voltage" -- the wrong conclusion, arrived at confidently. Each
+// step needs the previous one, so the chain cannot be reordered away either.
+static uint64 burn_acc = 1
+fn burn_chunk() {
+    uint64 a = burn_acc
+    uint64 i = 0
+    while i < 4096 {
+        a = a * 6364136223846793005 + 1442695040888963407
+        a = a ^ (a >> 29)
+        i = i + 1
+    }
+    burn_acc = a
+}
+
+static u8[32] NB
+
+// The argument is ignored: at EL0 it is a kernel pointer, and the table check
+// this used to do would fault before it could reject anything.
+@export
+fn _start(uint64 _services) -> uint64 {
+    return main()
+}
+
+fn main() -> uint64 {
+    uint64 ms = 40
+    uint64 cl = cmdline()
+    if cl != 0 {
+        if load8(cl) != 0 {
+            uint64 v = cstr_parse_u64(cl, 0)
+            if v != 0 { ms = v }
+        }
+    }
+    // Clamped, because this runs with the watchdog disabled and the caller is a
+    // shell command that a typo reaches. 5000 ms is well inside the 31 s the
+    // watchdog would otherwise allow, and a burn longer than that is not
+    // measuring anything a shorter one does not.
+    if ms > 5000 { ms = 5000 }
+
+    uint64 t0 = time_ns()
+    // NO TIME BASE, NO BURN. time_ns returning 0 twice means CNTFRQ_EL0 read 0
+    // and there is no counter; spinning on a comparison that can never become
+    // true would hang the phone with the watchdog off, which is the one failure
+    // this file must not have.
+    if t0 == 0 { return 2 }
+    uint64 want = ms * 1000000
+    uint64 chunks = 0
+    while time_ns() - t0 < want {
+        burn_chunk()
+        chunks = chunks + 1
+    }
+    uint64 el = (time_ns() - t0) / 1000000
+
+    write(1, "batload ", 8)
+    uint64 n1 = fmt_uint(NB, el)
+    write(1, NB, n1)
+    write(1, " ms, chunks ", 12)
+    uint64 n2 = fmt_uint(NB, chunks)
+    write(1, NB, n2)
+    write(1, "\n", 1)
+    // Returned so the accumulator is observably used all the way out.
+    return burn_acc & 1
+}

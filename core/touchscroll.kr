@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/touchscroll.kr -- a finger dragged up or down, as lines of scrollback.
+//
+// WHAT IT IS FOR. The handset's console has 240 lines of scrollback and, until
+// this, no way for a finger to reach them: Page Up and Page Down exist only as
+// escape sequences, and the on-screen keyboard has no such keys. A phone's
+// answer is a drag, so a drag in the text area moves the view.
+//
+// THE DIRECTION IS A PHONE'S. Dragging DOWN pulls the text down with the
+// finger, which brings OLDER lines into view: "back". Dragging up returns
+// toward the live page: "forward".
+//
+// PIXELS ACCUMULATE, AND ONLY WHOLE ROWS MOVE. The view moves by lines and a
+// touch controller reports a few pixels at a time, so a slow drag has to add up
+// rather than round each sample to zero -- and a finger that is only resting
+// on the glass, jittering a pixel either way, must cancel out rather than creep
+// the view in one direction. Opposite movements are netted against each other
+// before anything is emitted.
+//
+// PORTABLE ON PURPOSE. No board, no framebuffer, no touch controller: samples
+// in, rows out. That is what lets tstest run under QEMU on both architectures,
+// where no finger will ever touch anything.
+
+static uint64 TS_BACK = 1
+static uint64 TS_FWD  = 2
+
+static uint64 ts_active   = 0
+static uint64 ts_last     = 0
+static uint64 ts_row_px   = 32
+static uint64 ts_px_back  = 0
+static uint64 ts_px_fwd   = 0
+static uint64 ts_dir_v    = 0
+
+fn ts_is_active() -> uint64 { return ts_active }
+// The direction of the rows the last ts_move returned: TS_BACK or TS_FWD.
+fn ts_dir() -> uint64 { return ts_dir_v }
+
+// A finger came down at `y`. `row_px` is the height of one line on this screen.
+fn ts_begin(uint64 y, uint64 row_px) {
+    ts_active = 1
+    ts_last = y
+    ts_row_px = row_px
+    if ts_row_px == 0 { ts_row_px = 1 }
+    ts_px_back = 0
+    ts_px_fwd = 0
+    ts_dir_v = 0
+}
+
+// The partial row is forgotten by the next ts_begin, which zeroes it; a finger
+// that is up moves nothing, which is all this has to guarantee.
+fn ts_end() {
+    ts_active = 0
+}
+
+// The finger is now at `y`. Returns how many whole rows to move, with ts_dir()
+// saying which way, or 0.
+fn ts_move(uint64 y) -> uint64 {
+    if ts_active == 0 { return 0 }
+    if y > ts_last { ts_px_back = ts_px_back + (y - ts_last) }
+    else { ts_px_fwd = ts_px_fwd + (ts_last - y) }
+    ts_last = y
+    if ts_px_back >= ts_px_fwd {
+        ts_px_back = ts_px_back - ts_px_fwd
+        ts_px_fwd = 0
+    } else {
+        ts_px_fwd = ts_px_fwd - ts_px_back
+        ts_px_back = 0
+    }
+    if ts_px_back >= ts_row_px {
+        uint64 n = ts_px_back / ts_row_px
+        ts_px_back = ts_px_back - n * ts_row_px
+        ts_dir_v = TS_BACK
+        return n
+    }
+    if ts_px_fwd >= ts_row_px {
+        uint64 m = ts_px_fwd / ts_row_px
+        ts_px_fwd = ts_px_fwd - m * ts_row_px
+        ts_dir_v = TS_FWD
+        return m
+    }
+    return 0
+}
+
+// --- self-test, callable from any shell ----------------------------------------
+static uint64 ts_t_pass = 0
+static uint64 ts_t_fail = 0
+fn ts_expect(uint64 got, uint64 want) {
+    if got == want { ts_t_pass = ts_t_pass + 1 } else { ts_t_fail = ts_t_fail + 1 }
+}
+fn ts_selftest_passed() -> uint64 { return ts_t_pass }
+
+// Returns the number of failed cases.
+fn ts_selftest() -> uint64 {
+    ts_t_pass = 0
+    ts_t_fail = 0
+
+    // No finger, no movement.
+    ts_end()
+    ts_expect(ts_move(500), 0)
+
+    // A drag DOWN of exactly one row is one row BACK.
+    ts_begin(100, 32)
+    ts_expect(ts_move(132), 1)
+    ts_expect(ts_dir(), TS_BACK)
+
+    // A slow drag adds up: 10 px at a time, a row on the fourth sample.
+    ts_begin(100, 32)
+    ts_expect(ts_move(110), 0)
+    ts_expect(ts_move(120), 0)
+    ts_expect(ts_move(130), 0)
+    ts_expect(ts_move(140), 1)
+    // ...and the 8 px left over carry into the next row, not lost.
+    ts_expect(ts_move(164), 1)
+
+    // A fast drag moves several rows at once, UP means FORWARD.
+    ts_begin(1000, 32)
+    ts_expect(ts_move(900), 3)
+    ts_expect(ts_dir(), TS_FWD)
+
+    // JITTER CANCELS. A resting finger wobbling 3 px either way, many times,
+    // must never add up to a row in either direction.
+    ts_begin(400, 32)
+    uint64 i = 0
+    uint64 moved = 0
+    while i < 40 {
+        moved = moved + ts_move(403)
+        moved = moved + ts_move(400)
+        i = i + 1
+    }
+    ts_expect(moved, 0)
+
+    // A reversal nets out first: down 20, up 40 is 20 px forward, not a row
+    // back followed by nothing.
+    ts_begin(400, 32)
+    ts_expect(ts_move(420), 0)
+    ts_expect(ts_move(380), 0)
+    ts_expect(ts_move(368), 1)
+    ts_expect(ts_dir(), TS_FWD)
+
+    // Lifting forgets the partial row: a new drag starts from nothing.
+    ts_begin(100, 32)
+    ts_expect(ts_move(130), 0)
+    ts_end()
+    ts_begin(100, 32)
+    ts_expect(ts_move(102), 0)
+    ts_expect(ts_move(131), 0)
+    ts_expect(ts_move(132), 1)
+
+    ts_end()
+    return ts_t_fail
+}
+
+// The shell command both boards call: `tstest`.
+static u8[24] TS_NUM
+fn ts_report() {
+    uint64 fails = ts_selftest()
+    puts("tstest: ")
+    cstr_u64_dec(TS_NUM, 24, ts_t_pass)
+    puts(TS_NUM)
+    puts(" passed, ")
+    cstr_u64_dec(TS_NUM, 24, fails)
+    puts(TS_NUM)
+    puts(" failed\n")
+    if fails == 0 { puts("TSTEST OK\n") } else { puts("TSTEST FAILED\n") }
+}

@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/virtio_blk.kr — a virtio-blk backend, so a volume can outlive a reboot.
+//
+// WHY LEGACY AND NOT MODERN VIRTIO. virtio 1.0 puts its registers behind PCI
+// capabilities: you walk the capability list to find four separate structures,
+// each in its own BAR at its own offset. The legacy (0.9.5) transport puts all
+// of them at fixed offsets in a single I/O BAR, and QEMU's virtio-blk-pci is a
+// TRANSITIONAL device -- it answers to both, and reports PCI device id 0x1001
+// when it does. So the legacy path is a smaller driver against the same
+// hardware, and it is the one written here. A modern-only device (id 0x1042,
+// which is what `disable-legacy=on` produces) will simply not be found, and
+// bd_init falls back to the ramdisk rather than half-initialising.
+//
+// POLLED, NO INTERRUPTS, ONE REQUEST IN FLIGHT. This kernel takes no device
+// interrupts for storage, and a filesystem call is synchronous all the way up:
+// fs_read wants the block before it returns. So each request uses the same
+// three descriptors, notifies, and spins on the used ring. That costs
+// throughput and buys the entire class of races an interrupt path would have.
+//
+// Credited, not copied: the register offsets, the split-virtqueue layout and
+// the request format are the OASIS VIRTIO 1.1 specification, appendix "Legacy
+// Interfaces", plus the virtio-blk device chapter.
+import "../std/pci.kr"
+import "../std/x86.kr"
+
+// Transitional virtio-blk. 0x1AF4 is Red Hat's vendor id; 0x1001 is the legacy
+// block device id (modern-only would be 0x1042 and is deliberately not matched
+// -- see the header).
+static uint64 VBLK_VENDOR = 0x1AF4
+static uint64 VBLK_DEVICE = 0x1001
+
+// Legacy I/O BAR register offsets.
+static uint64 VP_HOST_FEATURES  = 0x00
+static uint64 VP_GUEST_FEATURES = 0x04
+static uint64 VP_QUEUE_PFN      = 0x08
+static uint64 VP_QUEUE_NUM      = 0x0C
+static uint64 VP_QUEUE_SEL      = 0x0E
+static uint64 VP_QUEUE_NOTIFY   = 0x10
+static uint64 VP_STATUS         = 0x12
+static uint64 VP_ISR            = 0x13
+static uint64 VP_CONFIG         = 0x14
+
+static uint64 VP_S_ACK    = 1
+static uint64 VP_S_DRIVER = 2
+static uint64 VP_S_DRVOK  = 4
+static uint64 VP_S_FAILED = 128
+
+// VIRTIO_BLK_F_FLUSH. Negotiated when offered, because a persistent backend
+// whose flush is a no-op is a persistent backend that loses data on power
+// loss -- the exact property bd_flush exists to provide. If the device does
+// not offer it, vblk_flush says so rather than pretending.
+static uint64 VBLK_F_FLUSH = 512          // bit 9
+
+static uint64 VBLK_T_IN    = 0
+static uint64 VBLK_T_OUT   = 1
+static uint64 VBLK_T_FLUSH = 4
+
+// Descriptor flags.
+static uint64 VRING_NEXT  = 1
+static uint64 VRING_WRITE = 2             // device writes, i.e. we are reading
+
+static uint64 VBLK_SECTOR = 512
+static uint64 VBLK_SPB    = 8             // 4096-byte blocks / 512-byte sectors
+
+static uint64 vblk_io      = 0            // I/O BAR base, 0 = not present
+static uint64 vblk_qsize   = 0
+static uint64 vblk_desc    = 0
+static uint64 vblk_avail   = 0
+static uint64 vblk_used    = 0
+static uint64 vblk_hdr     = 0            // 16-byte request header
+static uint64 vblk_status  = 0            // 1-byte completion status
+static uint64 vblk_sectors = 0            // device capacity, in 512B sectors
+static uint64 vblk_lastused = 0
+static uint64 vblk_has_flush = 0
+
+fn vblk_present() -> uint64  { return vblk_io }
+fn vblk_capacity() -> uint64 { return vblk_sectors }
+fn vblk_has_flush_v() -> uint64 { return vblk_has_flush }
+
+fn vp_r32(uint64 off) -> uint64 { return inl(vblk_io + off) }
+fn vp_w32(uint64 off, uint64 v) { outl(vblk_io + off, v) }
+fn vp_r16(uint64 off) -> uint64 { return inw(vblk_io + off) }
+fn vp_w16(uint64 off, uint64 v) { outw(vblk_io + off, v) }
+fn vp_r8(uint64 off)  -> uint64 { return inb(vblk_io + off) }
+fn vp_w8(uint64 off, uint64 v)  { outb(vblk_io + off, v) }
+
+// The split virtqueue, laid out exactly as the legacy transport requires: the
+// descriptor table and available ring packed together, then the used ring on
+// the next 4096-byte boundary. The device is told ONE address -- the page frame
+// number of the whole thing -- and derives the rest from that layout, so
+// getting this wrong produces a device that reads its rings out of the middle
+// of our descriptors rather than an error.
+fn vblk_avail_off(uint64 q) -> uint64 { return q * 16 }
+fn vblk_used_off(uint64 q) -> uint64 {
+    uint64 a = q * 16 + 6 + q * 2
+    return (a + 4095) & 0xFFFFFFFFFFFFF000
+}
+fn vblk_ring_bytes(uint64 q) -> uint64 { return vblk_used_off(q) + 6 + q * 8 }
+
+// Bring the device up, returning capacity in 512-byte sectors, or 0.
+//
+// THE ORDER IS THE SPEC'S AND IS NOT NEGOTIABLE: reset, ACKNOWLEDGE, DRIVER,
+// negotiate features, set up the queue, DRIVER_OK. A device told DRIVER_OK
+// before its queue address is written may start reading a queue that does not
+// exist yet.
+fn vblk_init() -> uint64 {
+    vblk_io = 0
+    uint64 bdf = pci_find_device(VBLK_VENDOR, VBLK_DEVICE)
+    if bdf == 0xFFFFFFFF { return 0 }
+    uint64 bus  = pci_bdf_bus(bdf)
+    uint64 slot = pci_bdf_dev(bdf)
+    uint64 func = pci_bdf_fn(bdf)
+
+    // BAR0 MUST BE AN I/O BAR. On a transitional device it is; on a
+    // modern-only one BAR0 is memory and every inl() below would read the
+    // wrong space and return 0xFFFFFFFF, which is indistinguishable from a
+    // device that is simply broken. Refuse instead.
+    if pci_bar_is_io(bus, slot, func, 0) == 0 { return 0 }
+    uint64 io = pci_bar(bus, slot, func, 0)
+    if io == 0 { return 0 }
+    pci_enable_device(bus, slot, func)
+    vblk_io = io
+
+    vp_w8(VP_STATUS, 0)                            // reset
+    vp_w8(VP_STATUS, VP_S_ACK)
+    vp_w8(VP_STATUS, VP_S_ACK | VP_S_DRIVER)
+
+    uint64 host = vp_r32(VP_HOST_FEATURES)
+    uint64 want = 0
+    vblk_has_flush = 0
+    if (host & VBLK_F_FLUSH) != 0 {
+        want = want | VBLK_F_FLUSH
+        vblk_has_flush = 1
+    }
+    vp_w32(VP_GUEST_FEATURES, want)
+
+    // Capacity first, because a device reporting zero sectors is not worth
+    // building a queue for. The legacy config space is little-endian at
+    // VP_CONFIG; capacity is the first field, 64 bits.
+    uint64 lo = vp_r32(VP_CONFIG)
+    uint64 hi = vp_r32(VP_CONFIG + 4)
+    vblk_sectors = (hi << 32) | lo
+    if vblk_sectors == 0 {
+        vp_w8(VP_STATUS, VP_S_FAILED)
+        vblk_io = 0
+        return 0
+    }
+
+    vp_w16(VP_QUEUE_SEL, 0)
+    uint64 q = vp_r16(VP_QUEUE_NUM)
+    // LEGACY CANNOT SHRINK A QUEUE. QUEUE_NUM is read-only here -- the size is
+    // whatever the device says -- so a queue too large to allocate is a reason
+    // to decline the device, not to negotiate.
+    if q == 0 { vp_w8(VP_STATUS, VP_S_FAILED)  vblk_io = 0  return 0 }
+    if q > 1024 { vp_w8(VP_STATUS, VP_S_FAILED)  vblk_io = 0  return 0 }
+    vblk_qsize = q
+
+    uint64 bytes = vblk_ring_bytes(q)
+    // Aligned by hand out of a slack allocation, the way e1000.kr does it --
+    // std/mem.kr's alloc_aligned is not in the kernel's import set and pulling
+    // it in for one call would widen that set for everything.
+    uint64 raw = alloc(bytes + 4096)
+    if raw == 0 { vp_w8(VP_STATUS, VP_S_FAILED)  vblk_io = 0  return 0 }
+    uint64 ring = (raw + 4095) & 0xFFFFFFFFFFFFF000
+    memset(ring, 0, bytes)
+    vblk_desc  = ring
+    vblk_avail = ring + vblk_avail_off(q)
+    vblk_used  = ring + vblk_used_off(q)
+
+    // The header and status byte are DMA targets too, so they get their own
+    // allocation rather than sharing a caller's stack: the device writes the
+    // status byte whenever it finishes, which may be after an impatient caller
+    // has returned.
+    uint64 hraw = alloc(128)
+    if hraw == 0 { vp_w8(VP_STATUS, VP_S_FAILED)  vblk_io = 0  return 0 }
+    vblk_hdr    = (hraw + 63) & 0xFFFFFFFFFFFFFFC0
+    vblk_status = vblk_hdr + 16
+
+    // ApexRift identity-maps the low 4 GiB, so the virtual address IS the
+    // physical one -- the same assumption e1000.kr documents and relies on. A
+    // ring above 4 GiB would need a real translation and the PFN field could
+    // not express it anyway.
+    vp_w32(VP_QUEUE_PFN, ring >> 12)
+    vblk_lastused = load16(vblk_used + 2)
+
+    vp_w8(VP_STATUS, VP_S_ACK | VP_S_DRIVER | VP_S_DRVOK)
+    return vblk_sectors
+}
+
+// One request, start to finish. `type` is VBLK_T_*, `sector` the 512-byte LBA,
+// `buf` the data (ignored for FLUSH). Returns 1 on success.
+//
+// Descriptor 0 is the header, 1 the data, 2 the status byte, every time. With a
+// single request in flight there is nothing to allocate and nothing to free,
+// and the chain is rebuilt rather than reused so a previous request's flags can
+// never leak into this one.
+fn vblk_request(uint64 rtype, uint64 sector, uint64 buf, uint64 len) -> uint64 {
+    if vblk_io == 0 { return 0 }
+
+    store32(vblk_hdr + 0, rtype)
+    store32(vblk_hdr + 4, 0)
+    store64(vblk_hdr + 8, sector)
+    store8(vblk_status, 0xFF)                      // poison: the device must write it
+
+    store64(vblk_desc + 0, vblk_hdr)
+    store32(vblk_desc + 8, 16)
+    store16(vblk_desc + 12, VRING_NEXT)
+    store16(vblk_desc + 14, 1)
+
+    if len != 0 {
+        store64(vblk_desc + 16, buf)
+        store32(vblk_desc + 24, len)
+        // WRITE means the DEVICE writes: set for a read, clear for a write.
+        // Backwards here and the device politely overwrites the data it was
+        // asked to store.
+        uint64 f = VRING_NEXT
+        if rtype == VBLK_T_IN { f = f | VRING_WRITE }
+        store16(vblk_desc + 28, f)
+        store16(vblk_desc + 30, 2)
+        store64(vblk_desc + 32, vblk_status)
+        store32(vblk_desc + 40, 1)
+        store16(vblk_desc + 44, VRING_WRITE)
+        store16(vblk_desc + 46, 0)
+    } else {
+        store64(vblk_desc + 16, vblk_status)
+        store32(vblk_desc + 24, 1)
+        store16(vblk_desc + 28, VRING_WRITE)
+        store16(vblk_desc + 30, 0)
+    }
+
+    // Publish the head, then the index. The device may look the instant the
+    // index moves, so the ring entry has to be there first.
+    uint64 ai = load16(vblk_avail + 2)
+    store16(vblk_avail + 4 + (ai % vblk_qsize) * 2, 0)
+    store16(vblk_avail + 2, (ai + 1) & 0xFFFF)
+
+    vp_w16(VP_QUEUE_NOTIFY, 0)
+
+    // Spin for completion. BOUNDED, because an unbounded wait on a device that
+    // never answers is a kernel that never returns, on a machine with no
+    // watchdog and no console but this one.
+    uint64 spins = 0
+    while spins < 100000000 {
+        if load16(vblk_used + 2) != vblk_lastused {
+            vblk_lastused = load16(vblk_used + 2)
+            uint64 st = load8(vblk_status)
+            if st == 0 { return 1 }
+            return 0
+        }
+        spins = spins + 1
+    }
+    return 0
+}
+
+// --- the blockdev-shaped half ------------------------------------------------
+//
+// blockdev.kr speaks in 4096-byte blocks; virtio-blk speaks in 512-byte
+// sectors. One block is eight sectors and the conversion lives here rather than
+// leaking upward, so the seam above stays in one unit.
+
+fn vblk_blocks() -> uint64 { return vblk_sectors / VBLK_SPB }
+
+fn vblk_in_range(uint64 n) -> uint64 {
+    if vblk_io == 0 { return 0 }
+    if n >= vblk_blocks() { return 0 }
+    return 1
+}
+
+fn vblk_read(uint64 n, uint64 buf) -> uint64 {
+    if vblk_io == 0 {
+        if buf != 0 { memset(buf, 0, BLOCK_SIZE) }
+        return ar_set_err(E_BD_NODEV)
+    }
+    if vblk_in_range(n) == 0 {
+        if buf != 0 { memset(buf, 0, BLOCK_SIZE) }
+        return ar_set_err(E_BD_RANGE)
+    }
+    if vblk_request(VBLK_T_IN, n * VBLK_SPB, buf, BLOCK_SIZE) == 0 {
+        // ZEROED ON FAILURE, like the ramdisk backend and for the same reason:
+        // a caller that ignores the return value must not parse the previous
+        // block as this one.
+        if buf != 0 { memset(buf, 0, BLOCK_SIZE) }
+        return ar_set_err(E_BD_IO_READ)
+    }
+    ar_clear_ok()
+    return 1
+}
+
+fn vblk_write(uint64 n, uint64 buf) -> uint64 {
+    if vblk_io == 0 { return ar_set_err(E_BD_NODEV) }
+    if vblk_in_range(n) == 0 { return ar_set_err(E_BD_RANGE) }
+    if vblk_request(VBLK_T_OUT, n * VBLK_SPB, buf, BLOCK_SIZE) == 0 {
+        return ar_set_err(E_BD_IO_WRITE)
+    }
+    ar_clear_ok()
+    return 1
+}
+
+// A zeroed block is a written block. There is no discard here: virtio-blk has
+// one (VIRTIO_BLK_T_DISCARD, behind its own feature bit) but it is ADVISORY --
+// the device may leave the old contents readable -- and a "zero" that might not
+// zero is worse than a slow one that does.
+static u8[4096] VBLK_ZEROS
+fn vblk_zero(uint64 n) -> uint64 {
+    if vblk_io == 0 { return ar_set_err(E_BD_NODEV) }
+    if vblk_in_range(n) == 0 { return ar_set_err(E_BD_RANGE) }
+    memset(VBLK_ZEROS, 0, BLOCK_SIZE)
+    return vblk_write(n, VBLK_ZEROS)
+}
+
+// Durable against power loss -- and unlike the ramdisk, here that is true.
+//
+// A DEVICE THAT DID NOT OFFER VIRTIO_BLK_F_FLUSH IS REPORTED, NOT PAPERED OVER.
+// Returning success from a flush that cannot flush is the same lie the ramdisk
+// backend is at least honest about, and it would be believed here because this
+// backend is meant to be persistent.
+fn vblk_flush() -> uint64 {
+    if vblk_io == 0 { return ar_set_err(E_BD_NODEV) }
+    if vblk_has_flush == 0 { return ar_set_err(E_BD_FLUSH) }
+    if vblk_request(VBLK_T_FLUSH, 0, 0, 0) == 0 { return ar_set_err(E_BD_FLUSH) }
+    ar_clear_ok()
+    return 1
+}

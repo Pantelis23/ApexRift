@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// gopcon.kr — a text console on the UEFI GOP framebuffer.
+//
+// Without this, ApexRift on real hardware boots and shows NOTHING. Under UEFI
+// there is no VGA text mode (that is CSM emulation, the thing we left behind)
+// and no ramfb (a QEMU device), and this project's machines have no usable
+// serial port. The GOP framebuffer is the only output that exists.
+//
+// A SHADOW GRID IN RAM, and the framebuffer is WRITE-ONLY. GOP memory is a PCI
+// BAR: writes are posted and reasonably quick, reads are round trips and are
+// not. Scrolling by moving framebuffer rows would read every pixel it moves --
+// the same mistake the VGA scroll made, where 1.21 M accesses cost 4.6 s. Here
+// the grid shifts in RAM and the screen is redrawn from it, so scrolling never
+// reads the framebuffer at all.
+
+static uint64 gc_active = 0
+static uint64 gc_fb     = 0        // the std/fb.kr descriptor
+static uint64 gc_cols   = 0
+static uint64 gc_rows   = 0
+static uint64 gc_cx     = 0
+static uint64 gc_cy     = 0
+static uint64 gc_chars  = 0        // cols * rows bytes
+static uint64 gc_fg     = 0
+static uint64 GC_BG     = 0x00101418
+static uint64 GC_FG     = 0x00C8D0D8
+
+// 8x16 glyphs, matching std/font.kr.
+static uint64 GC_CW = 8
+static uint64 GC_CH = 16
+
+fn gopcon_active() -> uint64 { return gc_active }
+
+fn gopcon_init() -> uint64 {
+    if uefi_is_active() == 0 { return 0 }
+    uint64 base = uefi_fb_base()
+    if base == 0 { return 0 }
+    uint64 w = uefi_fb_width()
+    uint64 h = uefi_fb_height()
+    if w < 320 { return 0 }
+    if h < 200 { return 0 }
+    // Stride is in BYTES here; GOP reports PIXELS per scan line, and conflating
+    // them skews every row by a constant -- the failure looks like a corrupted
+    // font rather than a geometry bug.
+    gc_fb = fb_init(base, w, h, uefi_fb_stride() * 4, 32)
+    font_init()
+    gc_cols = w / GC_CW
+    gc_rows = h / GC_CH
+    gc_chars = alloc(gc_cols * gc_rows)
+    if gc_chars == 0 { return 0 }
+    memset(gc_chars, 32, gc_cols * gc_rows)
+    gc_fg = GC_FG
+    gc_cx = 0
+    gc_cy = 0
+    fb_fill(gc_fb, GC_BG)
+    gc_active = 1
+    return 1
+}
+
+fn gopcon_cell(uint64 r, uint64 c) -> uint64 {
+    return gc_chars + r * gc_cols + c
+}
+
+fn gopcon_draw_cell(uint64 r, uint64 c) {
+    uint64 ch = load8(gopcon_cell(r, c))
+    uint64 x = c * GC_CW
+    uint64 y = r * GC_CH
+    fb_rect(gc_fb, x, y, GC_CW, GC_CH, GC_BG)
+    if ch != 32 { fb_char(gc_fb, x, y, ch, gc_fg) }
+}
+
+// Redraw everything from the shadow grid. Write-only: no framebuffer reads.
+fn gopcon_repaint() {
+    uint64 r = 0
+    while r < gc_rows {
+        uint64 c = 0
+        while c < gc_cols {
+            if load8(gopcon_cell(r, c)) != 32 {
+                fb_char(gc_fb, c * GC_CW, r * GC_CH, load8(gopcon_cell(r, c)), gc_fg)
+            }
+            c = c + 1
+        }
+        r = r + 1
+    }
+}
+
+fn gopcon_scroll() {
+    // Shift the GRID, which is ordinary RAM, then repaint. The alternative --
+    // moving framebuffer rows -- reads back every pixel it moves across a bus
+    // where reads are the expensive direction.
+    uint64 n = (gc_rows - 1) * gc_cols
+    memcpy(gc_chars, gc_chars + gc_cols, n)
+    memset(gc_chars + n, 32, gc_cols)
+    fb_fill(gc_fb, GC_BG)
+    gopcon_repaint()
+}
+
+fn gopcon_newline() {
+    gc_cx = 0
+    gc_cy = gc_cy + 1
+    if gc_cy >= gc_rows {
+        gopcon_scroll()
+        gc_cy = gc_rows - 1
+    }
+}
+
+// Cursor moves that touch no cell: see backend_cursor_left in kernel.kr for
+// why the line editor needs them. Clamped to the row; nothing here wraps.
+fn gopcon_cursor_left(uint64 n) {
+    if n > gc_cx { gc_cx = 0 } else { gc_cx = gc_cx - n }
+}
+fn gopcon_cursor_right(uint64 n) {
+    gc_cx = gc_cx + n
+    if gc_cols != 0 { if gc_cx > gc_cols - 1 { gc_cx = gc_cols - 1 } }
+}
+
+fn gopcon_putc(uint64 ch) {
+    if gc_active == 0 { return }
+    if ch == 10 { gopcon_newline(); return }
+    if ch == 13 { gc_cx = 0; return }
+    if ch == 8 {
+        if gc_cx > 0 {
+            gc_cx = gc_cx - 1
+            store8(gopcon_cell(gc_cy, gc_cx), 32)
+            gopcon_draw_cell(gc_cy, gc_cx)
+        }
+        return
+    }
+    if ch == 9 {
+        // One space at a time so wrapping and scrolling live in one place.
+        uint64 n = 8 - (gc_cx % 8)
+        uint64 i = 0
+        while i < n {
+            gopcon_putc(32)
+            i = i + 1
+        }
+        return
+    }
+    if ch < 32 { return }
+    if gc_cx >= gc_cols { gopcon_newline() }
+    store8(gopcon_cell(gc_cy, gc_cx), ch)
+    // Draw just this glyph. A full repaint per character would be ~4000 glyphs
+    // for one keystroke; the scroll path is the only one that needs all of them.
+    fb_char(gc_fb, gc_cx * GC_CW, gc_cy * GC_CH, ch, gc_fg)
+    gc_cx = gc_cx + 1
+}
+
+fn gopcon_set_fg(uint64 color) { gc_fg = color }
+
+fn gopcon_clear() {
+    if gc_active == 0 { return }
+    memset(gc_chars, 32, gc_cols * gc_rows)
+    gc_cx = 0
+    gc_cy = 0
+    fb_fill(gc_fb, GC_BG)
+}
+
+fn gopcon_cols() -> uint64 { return gc_cols }
+fn gopcon_rows() -> uint64 { return gc_rows }
+
+// Release the framebuffer to another owner (the window manager).
+//
+// NOT a reset: the shadow grid and geometry are left intact, because standing
+// down is about who WRITES to the scanout, not about forgetting what was on it.
+// What changes is gopcon_active(), which is what the console routing in
+// backend_putc_visible tests -- so after this call text goes to the desktop's
+// terminal grid instead of being painted over it.
+fn gopcon_stand_down() {
+    gc_active = 0
+}

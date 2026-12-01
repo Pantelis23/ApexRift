@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// ccm.kr — AES-CCM, RFC 3610 / NIST SP 800-38C. The cipher under WPA2's CCMP.
+//
+// CCM is CTR for confidentiality and CBC-MAC for integrity, over the SAME key.
+// That is unusual -- reusing one key for two purposes is normally a mistake --
+// and it is safe here only because the two constructions are domain-separated
+// by the flags byte at the head of every block they encrypt. It is also why
+// this file needs no inverse cipher: both halves only ever call AES forward.
+//
+// DECRYPTION VERIFIES BEFORE IT RETURNS PLAINTEXT, and that ordering is the
+// whole security property. CCM is not authenticated-then-encrypted; the MAC
+// covers the plaintext, so a receiver must decrypt, recompute and compare, and
+// hand back nothing if the comparison fails. Returning "here is the plaintext,
+// also the MAC was wrong" is how padding-oracle-shaped bugs get built.
+//
+// THE COMPARISON IS CONSTANT-TIME. A byte-by-byte early return leaks how many
+// bytes matched, which over enough forged frames recovers a valid MAC. The
+// difference is accumulated with OR and tested once.
+//
+// PARAMETERS. CCMP fixes M = 8 (an 8-byte MIC), L = 2 (a 2-byte length field,
+// so a 13-byte nonce), which is what this implements. M is a parameter because
+// RFC 3610's own vectors use both 8 and 10, and testing against those is worth
+// more than hardcoding.
+
+import "aes.kr"
+
+static u8[176] CCM_EK
+static u8[16]  CCM_B          // the CBC-MAC chain
+static u8[16]  CCM_A          // the CTR block
+static u8[16]  CCM_S          // keystream / encrypted MAC
+static u8[16]  CCM_T          // the tag under construction
+
+// One CBC-MAC step: XOR a block into the chain and encrypt.
+fn ccm_mac_block(u64 blk) {
+    u64 i = 0
+    while i < 16 { store8(CCM_B + i, load8(CCM_B + i) ^ load8(blk + i))  i = i + 1 }
+    aes128_encrypt_block(CCM_EK, CCM_B, CCM_B)
+}
+
+// Build A_i in CCM_A: flags = L-1 = 1, then the 13-byte nonce, then a 2-byte
+// big-endian counter.
+fn ccm_ctr_block(u64 nonce, u64 ctr) {
+    store8(CCM_A + 0, 1)
+    u64 i = 0
+    while i < 13 { store8(CCM_A + 1 + i, load8(nonce + i))  i = i + 1 }
+    store8(CCM_A + 14, (ctr >> 8) & 0xFF)
+    store8(CCM_A + 15, ctr & 0xFF)
+}
+
+// The CBC-MAC over B0, the AAD and the payload. Leaves the raw tag in CCM_T.
+fn ccm_compute_mac(u64 nonce, u64 aad, u64 aadlen, u64 msg, u64 msglen, u64 maclen) {
+    u64 i = 0
+    while i < 16 { store8(CCM_B + i, 0)  i = i + 1 }
+
+    // B0: flags || nonce || length.
+    //
+    // The flags byte is 64*(AAD present) + 8*((M-2)/2) + (L-1). For CCMP with
+    // AAD and M = 8 that is 64 + 24 + 1 = 0x59. Getting any field of it wrong
+    // yields a MAC that is stable and rejected by every peer.
+    u64 flags = 1
+    if maclen > 2 { flags = flags + ((maclen - 2) / 2) * 8 }
+    if aadlen > 0 { flags = flags + 64 }
+    store8(CCM_B + 0, flags)
+    i = 0
+    while i < 13 { store8(CCM_B + 1 + i, load8(nonce + i))  i = i + 1 }
+    store8(CCM_B + 14, (msglen >> 8) & 0xFF)
+    store8(CCM_B + 15, msglen & 0xFF)
+    aes128_encrypt_block(CCM_EK, CCM_B, CCM_B)
+
+    // The AAD, length-prefixed then zero-padded to a block boundary. Only the
+    // short encoding is implemented -- lengths below 2^16 - 2^8 -- which covers
+    // every 802.11 header this will ever see.
+    if aadlen > 0 {
+        u8[16] pad
+        u64 pp = pad
+        u64 fed = 0
+        u64 first = 1
+        while fed < aadlen {
+            u64 k = 0
+            while k < 16 { store8(pp + k, 0)  k = k + 1 }
+            u64 off = 0
+            if first != 0 {
+                store8(pp + 0, (aadlen >> 8) & 0xFF)
+                store8(pp + 1, aadlen & 0xFF)
+                off = 2
+                first = 0
+            }
+            u64 take = 16 - off
+            if aadlen - fed < take { take = aadlen - fed }
+            k = 0
+            while k < take { store8(pp + off + k, load8(aad + fed + k))  k = k + 1 }
+            ccm_mac_block(pp)
+            fed = fed + take
+        }
+    }
+
+    // The payload, zero-padded to a block boundary.
+    if msglen > 0 {
+        u8[16] pad2
+        u64 pq = pad2
+        u64 done = 0
+        while done < msglen {
+            u64 k = 0
+            while k < 16 { store8(pq + k, 0)  k = k + 1 }
+            u64 take = 16
+            if msglen - done < take { take = msglen - done }
+            k = 0
+            while k < take { store8(pq + k, load8(msg + done + k))  k = k + 1 }
+            ccm_mac_block(pq)
+            done = done + take
+        }
+    }
+
+    i = 0
+    while i < 16 { store8(CCM_T + i, load8(CCM_B + i))  i = i + 1 }
+}
+
+// CTR over the payload, starting at counter 1. Counter 0 is reserved for the
+// tag, which is why the payload keystream starts at A_1.
+fn ccm_ctr_crypt(u64 nonce, u64 src, u64 dst, u64 n) {
+    u64 done = 0
+    u64 ctr = 1
+    while done < n {
+        ccm_ctr_block(nonce, ctr)
+        aes128_encrypt_block(CCM_EK, CCM_A, CCM_S)
+        u64 take = 16
+        if n - done < take { take = n - done }
+        u64 k = 0
+        while k < take {
+            store8(dst + done + k, load8(src + done + k) ^ load8(CCM_S + k))
+            k = k + 1
+        }
+        done = done + take
+        ctr = ctr + 1
+    }
+}
+
+// Encrypt: `out` takes msglen bytes of ciphertext, `mac` takes maclen bytes.
+// Returns 1, or 0 if AES could not initialise.
+fn ccm_encrypt(u64 key, u64 nonce, u64 aad, u64 aadlen, u64 msg, u64 msglen,
+               u64 out, u64 mac, u64 maclen) -> uint64 {
+    if aes128_expand(key, CCM_EK) == 0 { return 0 }
+    ccm_compute_mac(nonce, aad, aadlen, msg, msglen, maclen)
+    // The tag is encrypted with A_0, and only then truncated to maclen.
+    ccm_ctr_block(nonce, 0)
+    aes128_encrypt_block(CCM_EK, CCM_A, CCM_S)
+    u64 i = 0
+    while i < maclen { store8(mac + i, load8(CCM_T + i) ^ load8(CCM_S + i))  i = i + 1 }
+    ccm_ctr_crypt(nonce, msg, out, msglen)
+    return 1
+}
+
+// Decrypt and VERIFY. Returns 1 only if the MAC matched; `out` is left
+// untouched on failure, so a caller that ignores the return value still cannot
+// accidentally use forged plaintext.
+fn ccm_decrypt(u64 key, u64 nonce, u64 aad, u64 aadlen, u64 ct, u64 ctlen,
+               u64 mac, u64 maclen, u64 out) -> uint64 {
+    if aes128_expand(key, CCM_EK) == 0 { return 0 }
+    // Recover the plaintext into a scratch buffer first: the MAC is computed
+    // over PLAINTEXT, so it cannot be checked before decrypting, and the result
+    // must not reach the caller until it has been.
+    u8[256] plain
+    u64 pp = plain
+    if ctlen > 256 { return 0 }
+    ccm_ctr_crypt(nonce, ct, pp, ctlen)
+    ccm_compute_mac(nonce, aad, aadlen, pp, ctlen, maclen)
+    ccm_ctr_block(nonce, 0)
+    aes128_encrypt_block(CCM_EK, CCM_A, CCM_S)
+
+    // CONSTANT TIME. Accumulate every difference, then test once -- an early
+    // return would leak the number of matching bytes.
+    u64 diff = 0
+    u64 i = 0
+    while i < maclen {
+        diff = diff | (load8(CCM_T + i) ^ load8(CCM_S + i) ^ load8(mac + i))
+        i = i + 1
+    }
+    if diff != 0 { return 0 }
+    i = 0
+    while i < ctlen { store8(out + i, load8(pp + i))  i = i + 1 }
+    return 1
+}

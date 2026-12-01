@@ -1,0 +1,928 @@
+# E460 line 0
+font "Test Face"
+em 1000
+metrics bottom -1000 descender -210 xheight 500 cap 700 ascender 740 top 1000
+pen 90 round round
+
+# 460 fixture: 305 coverage codepoints, each adv 2000 + use box. At 32 px each is 64 x 64 px = 1 KiB,
+# so the 32 px bitmap area passes 256 KiB (offset / 4 above u16); 16 and 24 px do not. Generated once, checked in.
+
+part box
+  stroke M 45 -955 L 1955 -955 L 1955 955 L 45 955 Z
+end
+
+glyph U+0020 adv 2000
+  use box
+end
+glyph U+0021 adv 2000
+  use box
+end
+glyph U+0022 adv 2000
+  use box
+end
+glyph U+0023 adv 2000
+  use box
+end
+glyph U+0024 adv 2000
+  use box
+end
+glyph U+0025 adv 2000
+  use box
+end
+glyph U+0026 adv 2000
+  use box
+end
+glyph U+0027 adv 2000
+  use box
+end
+glyph U+0028 adv 2000
+  use box
+end
+glyph U+0029 adv 2000
+  use box
+end
+glyph U+002A adv 2000
+  use box
+end
+glyph U+002B adv 2000
+  use box
+end
+glyph U+002C adv 2000
+  use box
+end
+glyph U+002D adv 2000
+  use box
+end
+glyph U+002E adv 2000
+  use box
+end
+glyph U+002F adv 2000
+  use box
+end
+glyph U+0030 adv 2000
+  use box
+end
+glyph U+0031 adv 2000
+  use box
+end
+glyph U+0032 adv 2000
+  use box
+end
+glyph U+0033 adv 2000
+  use box
+end
+glyph U+0034 adv 2000
+  use box
+end
+glyph U+0035 adv 2000
+  use box
+end
+glyph U+0036 adv 2000
+  use box
+end
+glyph U+0037 adv 2000
+  use box
+end
+glyph U+0038 adv 2000
+  use box
+end
+glyph U+0039 adv 2000
+  use box
+end
+glyph U+003A adv 2000
+  use box
+end
+glyph U+003B adv 2000
+  use box
+end
+glyph U+003C adv 2000
+  use box
+end
+glyph U+003D adv 2000
+  use box
+end
+glyph U+003E adv 2000
+  use box
+end
+glyph U+003F adv 2000
+  use box
+end
+glyph U+0040 adv 2000
+  use box
+end
+glyph U+0041 adv 2000
+  use box
+end
+glyph U+0042 adv 2000
+  use box
+end
+glyph U+0043 adv 2000
+  use box
+end
+glyph U+0044 adv 2000
+  use box
+end
+glyph U+0045 adv 2000
+  use box
+end
+glyph U+0046 adv 2000
+  use box
+end
+glyph U+0047 adv 2000
+  use box
+end
+glyph U+0048 adv 2000
+  use box
+end
+glyph U+0049 adv 2000
+  use box
+end
+glyph U+004A adv 2000
+  use box
+end
+glyph U+004B adv 2000
+  use box
+end
+glyph U+004C adv 2000
+  use box
+end
+glyph U+004D adv 2000
+  use box
+end
+glyph U+004E adv 2000
+  use box
+end
+glyph U+004F adv 2000
+  use box
+end
+glyph U+0050 adv 2000
+  use box
+end
+glyph U+0051 adv 2000
+  use box
+end
+glyph U+0052 adv 2000
+  use box
+end
+glyph U+0053 adv 2000
+  use box
+end
+glyph U+0054 adv 2000
+  use box
+end
+glyph U+0055 adv 2000
+  use box
+end
+glyph U+0056 adv 2000
+  use box
+end
+glyph U+0057 adv 2000
+  use box
+end
+glyph U+0058 adv 2000
+  use box
+end
+glyph U+0059 adv 2000
+  use box
+end
+glyph U+005A adv 2000
+  use box
+end
+glyph U+005B adv 2000
+  use box
+end
+glyph U+005C adv 2000
+  use box
+end
+glyph U+005D adv 2000
+  use box
+end
+glyph U+005E adv 2000
+  use box
+end
+glyph U+005F adv 2000
+  use box
+end
+glyph U+0060 adv 2000
+  use box
+end
+glyph U+0061 adv 2000
+  use box
+end
+glyph U+0062 adv 2000
+  use box
+end
+glyph U+0063 adv 2000
+  use box
+end
+glyph U+0064 adv 2000
+  use box
+end
+glyph U+0065 adv 2000
+  use box
+end
+glyph U+0066 adv 2000
+  use box
+end
+glyph U+0067 adv 2000
+  use box
+end
+glyph U+0068 adv 2000
+  use box
+end
+glyph U+0069 adv 2000
+  use box
+end
+glyph U+006A adv 2000
+  use box
+end
+glyph U+006B adv 2000
+  use box
+end
+glyph U+006C adv 2000
+  use box
+end
+glyph U+006D adv 2000
+  use box
+end
+glyph U+006E adv 2000
+  use box
+end
+glyph U+006F adv 2000
+  use box
+end
+glyph U+0070 adv 2000
+  use box
+end
+glyph U+0071 adv 2000
+  use box
+end
+glyph U+0072 adv 2000
+  use box
+end
+glyph U+0073 adv 2000
+  use box
+end
+glyph U+0074 adv 2000
+  use box
+end
+glyph U+0075 adv 2000
+  use box
+end
+glyph U+0076 adv 2000
+  use box
+end
+glyph U+0077 adv 2000
+  use box
+end
+glyph U+0078 adv 2000
+  use box
+end
+glyph U+0079 adv 2000
+  use box
+end
+glyph U+007A adv 2000
+  use box
+end
+glyph U+007B adv 2000
+  use box
+end
+glyph U+007C adv 2000
+  use box
+end
+glyph U+007D adv 2000
+  use box
+end
+glyph U+007E adv 2000
+  use box
+end
+glyph U+00A0 adv 2000
+  use box
+end
+glyph U+00A1 adv 2000
+  use box
+end
+glyph U+00A2 adv 2000
+  use box
+end
+glyph U+00A3 adv 2000
+  use box
+end
+glyph U+00A4 adv 2000
+  use box
+end
+glyph U+00A5 adv 2000
+  use box
+end
+glyph U+00A6 adv 2000
+  use box
+end
+glyph U+00A7 adv 2000
+  use box
+end
+glyph U+00A8 adv 2000
+  use box
+end
+glyph U+00A9 adv 2000
+  use box
+end
+glyph U+00AA adv 2000
+  use box
+end
+glyph U+00AB adv 2000
+  use box
+end
+glyph U+00AC adv 2000
+  use box
+end
+glyph U+00AD adv 2000
+  use box
+end
+glyph U+00AE adv 2000
+  use box
+end
+glyph U+00AF adv 2000
+  use box
+end
+glyph U+00B0 adv 2000
+  use box
+end
+glyph U+00B1 adv 2000
+  use box
+end
+glyph U+00B2 adv 2000
+  use box
+end
+glyph U+00B3 adv 2000
+  use box
+end
+glyph U+00B4 adv 2000
+  use box
+end
+glyph U+00B5 adv 2000
+  use box
+end
+glyph U+00B6 adv 2000
+  use box
+end
+glyph U+00B7 adv 2000
+  use box
+end
+glyph U+00B8 adv 2000
+  use box
+end
+glyph U+00B9 adv 2000
+  use box
+end
+glyph U+00BA adv 2000
+  use box
+end
+glyph U+00BB adv 2000
+  use box
+end
+glyph U+00BC adv 2000
+  use box
+end
+glyph U+00BD adv 2000
+  use box
+end
+glyph U+00BE adv 2000
+  use box
+end
+glyph U+00BF adv 2000
+  use box
+end
+glyph U+00C0 adv 2000
+  use box
+end
+glyph U+00C1 adv 2000
+  use box
+end
+glyph U+00C2 adv 2000
+  use box
+end
+glyph U+00C3 adv 2000
+  use box
+end
+glyph U+00C4 adv 2000
+  use box
+end
+glyph U+00C5 adv 2000
+  use box
+end
+glyph U+00C6 adv 2000
+  use box
+end
+glyph U+00C7 adv 2000
+  use box
+end
+glyph U+00C8 adv 2000
+  use box
+end
+glyph U+00C9 adv 2000
+  use box
+end
+glyph U+00CA adv 2000
+  use box
+end
+glyph U+00CB adv 2000
+  use box
+end
+glyph U+00CC adv 2000
+  use box
+end
+glyph U+00CD adv 2000
+  use box
+end
+glyph U+00CE adv 2000
+  use box
+end
+glyph U+00CF adv 2000
+  use box
+end
+glyph U+00D0 adv 2000
+  use box
+end
+glyph U+00D1 adv 2000
+  use box
+end
+glyph U+00D2 adv 2000
+  use box
+end
+glyph U+00D3 adv 2000
+  use box
+end
+glyph U+00D4 adv 2000
+  use box
+end
+glyph U+00D5 adv 2000
+  use box
+end
+glyph U+00D6 adv 2000
+  use box
+end
+glyph U+00D7 adv 2000
+  use box
+end
+glyph U+00D8 adv 2000
+  use box
+end
+glyph U+00D9 adv 2000
+  use box
+end
+glyph U+00DA adv 2000
+  use box
+end
+glyph U+00DB adv 2000
+  use box
+end
+glyph U+00DC adv 2000
+  use box
+end
+glyph U+00DD adv 2000
+  use box
+end
+glyph U+00DE adv 2000
+  use box
+end
+glyph U+00DF adv 2000
+  use box
+end
+glyph U+00E0 adv 2000
+  use box
+end
+glyph U+00E1 adv 2000
+  use box
+end
+glyph U+00E2 adv 2000
+  use box
+end
+glyph U+00E3 adv 2000
+  use box
+end
+glyph U+00E4 adv 2000
+  use box
+end
+glyph U+00E5 adv 2000
+  use box
+end
+glyph U+00E6 adv 2000
+  use box
+end
+glyph U+00E7 adv 2000
+  use box
+end
+glyph U+00E8 adv 2000
+  use box
+end
+glyph U+00E9 adv 2000
+  use box
+end
+glyph U+00EA adv 2000
+  use box
+end
+glyph U+00EB adv 2000
+  use box
+end
+glyph U+00EC adv 2000
+  use box
+end
+glyph U+00ED adv 2000
+  use box
+end
+glyph U+00EE adv 2000
+  use box
+end
+glyph U+00EF adv 2000
+  use box
+end
+glyph U+00F0 adv 2000
+  use box
+end
+glyph U+00F1 adv 2000
+  use box
+end
+glyph U+00F2 adv 2000
+  use box
+end
+glyph U+00F3 adv 2000
+  use box
+end
+glyph U+00F4 adv 2000
+  use box
+end
+glyph U+00F5 adv 2000
+  use box
+end
+glyph U+00F6 adv 2000
+  use box
+end
+glyph U+00F7 adv 2000
+  use box
+end
+glyph U+00F8 adv 2000
+  use box
+end
+glyph U+00F9 adv 2000
+  use box
+end
+glyph U+00FA adv 2000
+  use box
+end
+glyph U+00FB adv 2000
+  use box
+end
+glyph U+00FC adv 2000
+  use box
+end
+glyph U+00FD adv 2000
+  use box
+end
+glyph U+00FE adv 2000
+  use box
+end
+glyph U+00FF adv 2000
+  use box
+end
+glyph U+0100 adv 2000
+  use box
+end
+glyph U+0101 adv 2000
+  use box
+end
+glyph U+0102 adv 2000
+  use box
+end
+glyph U+0103 adv 2000
+  use box
+end
+glyph U+0104 adv 2000
+  use box
+end
+glyph U+0105 adv 2000
+  use box
+end
+glyph U+0106 adv 2000
+  use box
+end
+glyph U+0107 adv 2000
+  use box
+end
+glyph U+0108 adv 2000
+  use box
+end
+glyph U+0109 adv 2000
+  use box
+end
+glyph U+010A adv 2000
+  use box
+end
+glyph U+010B adv 2000
+  use box
+end
+glyph U+010C adv 2000
+  use box
+end
+glyph U+010D adv 2000
+  use box
+end
+glyph U+010E adv 2000
+  use box
+end
+glyph U+010F adv 2000
+  use box
+end
+glyph U+0110 adv 2000
+  use box
+end
+glyph U+0111 adv 2000
+  use box
+end
+glyph U+0112 adv 2000
+  use box
+end
+glyph U+0113 adv 2000
+  use box
+end
+glyph U+0114 adv 2000
+  use box
+end
+glyph U+0115 adv 2000
+  use box
+end
+glyph U+0116 adv 2000
+  use box
+end
+glyph U+0117 adv 2000
+  use box
+end
+glyph U+0118 adv 2000
+  use box
+end
+glyph U+0119 adv 2000
+  use box
+end
+glyph U+011A adv 2000
+  use box
+end
+glyph U+011B adv 2000
+  use box
+end
+glyph U+011C adv 2000
+  use box
+end
+glyph U+011D adv 2000
+  use box
+end
+glyph U+011E adv 2000
+  use box
+end
+glyph U+011F adv 2000
+  use box
+end
+glyph U+0120 adv 2000
+  use box
+end
+glyph U+0121 adv 2000
+  use box
+end
+glyph U+0122 adv 2000
+  use box
+end
+glyph U+0123 adv 2000
+  use box
+end
+glyph U+0124 adv 2000
+  use box
+end
+glyph U+0125 adv 2000
+  use box
+end
+glyph U+0126 adv 2000
+  use box
+end
+glyph U+0127 adv 2000
+  use box
+end
+glyph U+0128 adv 2000
+  use box
+end
+glyph U+0129 adv 2000
+  use box
+end
+glyph U+012A adv 2000
+  use box
+end
+glyph U+012B adv 2000
+  use box
+end
+glyph U+012C adv 2000
+  use box
+end
+glyph U+012D adv 2000
+  use box
+end
+glyph U+012E adv 2000
+  use box
+end
+glyph U+012F adv 2000
+  use box
+end
+glyph U+0130 adv 2000
+  use box
+end
+glyph U+0131 adv 2000
+  use box
+end
+glyph U+0132 adv 2000
+  use box
+end
+glyph U+0133 adv 2000
+  use box
+end
+glyph U+0134 adv 2000
+  use box
+end
+glyph U+0135 adv 2000
+  use box
+end
+glyph U+0136 adv 2000
+  use box
+end
+glyph U+0137 adv 2000
+  use box
+end
+glyph U+0138 adv 2000
+  use box
+end
+glyph U+0139 adv 2000
+  use box
+end
+glyph U+013A adv 2000
+  use box
+end
+glyph U+013B adv 2000
+  use box
+end
+glyph U+013C adv 2000
+  use box
+end
+glyph U+013D adv 2000
+  use box
+end
+glyph U+013E adv 2000
+  use box
+end
+glyph U+013F adv 2000
+  use box
+end
+glyph U+0140 adv 2000
+  use box
+end
+glyph U+0141 adv 2000
+  use box
+end
+glyph U+0142 adv 2000
+  use box
+end
+glyph U+0143 adv 2000
+  use box
+end
+glyph U+0144 adv 2000
+  use box
+end
+glyph U+0145 adv 2000
+  use box
+end
+glyph U+0146 adv 2000
+  use box
+end
+glyph U+0147 adv 2000
+  use box
+end
+glyph U+0148 adv 2000
+  use box
+end
+glyph U+0149 adv 2000
+  use box
+end
+glyph U+014A adv 2000
+  use box
+end
+glyph U+014B adv 2000
+  use box
+end
+glyph U+014C adv 2000
+  use box
+end
+glyph U+014D adv 2000
+  use box
+end
+glyph U+014E adv 2000
+  use box
+end
+glyph U+014F adv 2000
+  use box
+end
+glyph U+0150 adv 2000
+  use box
+end
+glyph U+0151 adv 2000
+  use box
+end
+glyph U+0152 adv 2000
+  use box
+end
+glyph U+0153 adv 2000
+  use box
+end
+glyph U+0154 adv 2000
+  use box
+end
+glyph U+0155 adv 2000
+  use box
+end
+glyph U+0156 adv 2000
+  use box
+end
+glyph U+0157 adv 2000
+  use box
+end
+glyph U+0158 adv 2000
+  use box
+end
+glyph U+0159 adv 2000
+  use box
+end
+glyph U+015A adv 2000
+  use box
+end
+glyph U+015B adv 2000
+  use box
+end
+glyph U+015C adv 2000
+  use box
+end
+glyph U+015D adv 2000
+  use box
+end
+glyph U+015E adv 2000
+  use box
+end
+glyph U+015F adv 2000
+  use box
+end
+glyph U+0160 adv 2000
+  use box
+end
+glyph U+0161 adv 2000
+  use box
+end
+glyph U+0162 adv 2000
+  use box
+end
+glyph U+0163 adv 2000
+  use box
+end
+glyph U+0164 adv 2000
+  use box
+end
+glyph U+0165 adv 2000
+  use box
+end
+glyph U+0166 adv 2000
+  use box
+end
+glyph U+0167 adv 2000
+  use box
+end
+glyph U+0168 adv 2000
+  use box
+end
+glyph U+0169 adv 2000
+  use box
+end
+glyph U+016A adv 2000
+  use box
+end
+glyph U+016B adv 2000
+  use box
+end
+glyph U+016C adv 2000
+  use box
+end
+glyph U+016D adv 2000
+  use box
+end
+glyph U+016E adv 2000
+  use box
+end
+glyph U+016F adv 2000
+  use box
+end
+glyph U+0170 adv 2000
+  use box
+end
+glyph U+0171 adv 2000
+  use box
+end

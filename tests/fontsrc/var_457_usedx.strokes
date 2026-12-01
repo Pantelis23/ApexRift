@@ -1,0 +1,11 @@
+# E457 line 10
+font "Test Face"
+em 1000
+metrics bottom -250 descender -210 xheight 500 cap 700 ascender 740 top 960
+pen 90 round round
+part p
+  stroke M 100 100 L 200 200
+end
+glyph U+0041 adv 600
+  use p dx 1000
+end

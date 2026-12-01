@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// ed25519test.kr — the guest prints, tools/ed25519_ref.py judges.
+//
+// No expected values here. The references are RFC 8032 s7.1 and
+// python-cryptography, and both live outside this file.
+
+fn ed_hex(uint64 p, uint64 n) {
+    uint64 i = 0
+    while i < n { put_hex2(load8(p + i)); i = i + 1 }
+    nl()
+}
+
+fn ed_setb(uint64 p, uint64 s, uint64 n) {
+    uint64 i = 0
+    while i < n { store8(p + i, load8(s + i)); i = i + 1 }
+}
+
+fn cmd_ed25519test() {
+    u8[32] sk
+    u8[32] pk
+    u8[64] sig
+    u8[32] msg
+    uint64 psk = sk
+    uint64 ppk = pk
+    uint64 ps = sig
+    uint64 pm = msg
+
+    // --- RFC 8032 s7.1 TEST 1: empty message ------------------------------------
+    uint64 SK1 = "\x9d\x61\xb1\x9d\xef\xfd\x5a\x60\xba\x84\x4a\xf4\x92\xec\x2c\xc4\x44\x49\xc5\x69\x7b\x32\x69\x19\x70\x3b\xac\x03\x1c\xae\x7f\x60"
+    ed_setb(psk, SK1, 32)
+    ed_publickey(ppk, psk)
+    puts("ed25519 pk1: "); ed_hex(ppk, 32)
+    ed_sign(ps, psk, pm, 0)
+    puts("ed25519 sig1: "); ed_hex(ps, 64)
+    puts("ed25519 ver1: "); print(ed_verify(ppk, pm, 0, ps)); nl()
+
+    // --- TEST 2: one-byte message 0x72 ------------------------------------------
+    uint64 SK2 = "\x4c\xcd\x08\x9b\x28\xff\x96\xda\x9d\xb6\xc3\x46\xec\x11\x4e\x0f\x5b\x8a\x31\x9f\x35\xab\xa6\x24\xda\x8c\xf6\xed\x4f\xb8\xa6\xfb"
+    ed_setb(psk, SK2, 32)
+    store8(pm, 0x72)
+    ed_publickey(ppk, psk)
+    puts("ed25519 pk2: "); ed_hex(ppk, 32)
+    ed_sign(ps, psk, pm, 1)
+    puts("ed25519 sig2: "); ed_hex(ps, 64)
+    puts("ed25519 ver2: "); print(ed_verify(ppk, pm, 1, ps)); nl()
+
+    // --- TEST 3: two-byte message 0xaf82 ----------------------------------------
+    uint64 SK3 = "\xc5\xaa\x8d\xf4\x3f\x9f\x83\x7b\xed\xb7\x44\x2f\x31\xdc\xb7\xb1\x66\xd3\x85\x35\x07\x6f\x09\x4b\x85\xce\x3a\x2e\x0b\x44\x58\xf7"
+    ed_setb(psk, SK3, 32)
+    store8(pm, 0xaf)
+    store8(pm + 1, 0x82)
+    ed_publickey(ppk, psk)
+    puts("ed25519 pk3: "); ed_hex(ppk, 32)
+    ed_sign(ps, psk, pm, 2)
+    puts("ed25519 sig3: "); ed_hex(ps, 64)
+    puts("ed25519 ver3: "); print(ed_verify(ppk, pm, 2, ps)); nl()
+
+    // --- VERIFICATION MUST REFUSE ------------------------------------------------
+    //
+    // Every row above tests acceptance, and a verifier that returns 1 unconditionally
+    // passes all of them. These five are the rejections RFC 8032 s5.1.7 requires, and
+    // each targets a different check: the message binding, R, S, the public key, and
+    // the canonicality of S.
+    puts("ed25519 rej_msg: ")
+    store8(pm, 0xff)
+    print(ed_verify(ppk, pm, 2, ps)); nl()
+    store8(pm, 0xaf)
+
+    puts("ed25519 rej_R: ")
+    store8(ps, load8(ps) ^ 1)
+    print(ed_verify(ppk, pm, 2, ps)); nl()
+    store8(ps, load8(ps) ^ 1)
+
+    puts("ed25519 rej_S: ")
+    store8(ps + 63, load8(ps + 63) ^ 1)
+    print(ed_verify(ppk, pm, 2, ps)); nl()
+    store8(ps + 63, load8(ps + 63) ^ 1)
+
+    puts("ed25519 rej_pk: ")
+    store8(ppk, load8(ppk) ^ 1)
+    print(ed_verify(ppk, pm, 2, ps)); nl()
+    store8(ppk, load8(ppk) ^ 1)
+
+    // MALLEABILITY: S + L, not S = L.
+    //
+    // The first version of this row used S = L exactly, and it did NOT isolate the
+    // check it was written for: L is congruent to 0, so S*B becomes the identity, the
+    // curve equation fails, and verify rejects for a completely different reason. Two
+    // mutations proved it -- deleting the S < L test entirely still passed. S + L is
+    // congruent to S, so the curve equation STILL HOLDS and only the canonicality
+    // check can reject it. That is exactly the forgery the check exists to stop:
+    // given one valid signature, produce a second that also verifies.
+    puts("ed25519 rej_SplusL: ")
+    u8[64] mal
+    uint64 pmal = mal
+    ed_setb(pmal, ps, 64)
+    uint64 carry = 0
+    uint64 i = 0
+    while i < 32 {
+        uint64 sum = load8(pmal + 32 + i) + ed_l_limb(i) + carry
+        store8(pmal + 32 + i, sum & 0xFF)
+        carry = sum >> 8
+        i = i + 1
+    }
+    print(ed_verify(ppk, pm, 2, pmal)); nl()
+
+    // And the signature that WAS valid still is, so the rejections above are not
+    // simply a verifier that broke.
+    puts("ed25519 still_ok: "); print(ed_verify(ppk, pm, 2, ps)); nl()
+
+    // --- decoding must reject bad public keys ------------------------------------
+    //
+    // Both of these were unreachable by the rows above: mutations that deleted the
+    // canonicality check and the off-curve check both survived, because flipping one
+    // bit of a valid key usually lands on another valid curve point.
+
+    // y = p. Non-canonical: p and 0 are the same field element, so accepting this
+    // would give one point two encodings and break signature uniqueness.
+    u8[32] badpk
+    uint64 pbad = badpk
+    i = 0
+    while i < 32 { store8(pbad + i, 0xFF); i = i + 1 }
+    store8(pbad, 0xED)
+    store8(pbad + 31, 0x7F)
+    puts("ed25519 rej_noncanon: "); print(ed_verify(pbad, pm, 2, ps)); nl()
+
+    // y = 2, which has no square root -- not a point on the curve at all.
+    i = 0
+    while i < 32 { store8(pbad + i, 0); i = i + 1 }
+    store8(pbad, 2)
+    puts("ed25519 rej_offcurve: "); print(ed_verify(pbad, pm, 2, ps)); nl()
+
+    // --- decode and the scalar bound, called DIRECTLY ----------------------------
+    //
+    // Three mutations survived every end-to-end row above, and they share one cause:
+    // each deletes a check that is REDUNDANT WITH A LATER ONE. An off-curve public key
+    // fails the curve equation anyway; S == L reduces to zero so the equation fails
+    // too. So verify still returns 0 and the row still passes, while the specific
+    // guard is gone.
+    //
+    // That is not a reason to delete the guards -- they are what make the failure a
+    // clean rejection instead of a computation on a meaningless point, and the
+    // redundancy disappears the moment either side is refactored. It IS a reason to
+    // test them where they live.
+    u64[40] dp
+    uint64 pdp = dp
+    puts("ed25519 dec_offcurve: "); print(ed_decode(pdp, pbad)); nl()
+    i = 0
+    while i < 32 { store8(pbad + i, 0xFF); i = i + 1 }
+    store8(pbad, 0xED)
+    store8(pbad + 31, 0x7F)
+    puts("ed25519 dec_noncanon: "); print(ed_decode(pdp, pbad)); nl()
+    puts("ed25519 dec_valid: "); print(ed_decode(pdp, ppk)); nl()
+
+    // S < L at its two boundaries. L itself must be refused; L-1 accepted.
+    u8[32] sc
+    uint64 psc = sc
+    i = 0
+    while i < 32 { store8(psc + i, ed_l_limb(i)); i = i + 1 }
+    puts("ed25519 ltl_l: "); print(ed_sc_lt_l(psc)); nl()
+    store8(psc, load8(psc) - 1)
+    puts("ed25519 ltl_lm1: "); print(ed_sc_lt_l(psc)); nl()
+
+    // --- projective equality, directly -------------------------------------------
+    //
+    // ed_equal compares X1*Z2 == X2*Z1 AND Y1*Z2 == Y2*Z1. A version that checked only
+    // X passed every row above, because a wrong signature differs in both coordinates.
+    // (x, -y) is on the curve and shares X with (x, y), so it is the case that
+    // separates them.
+    u64[40] Pb
+    u64[40] Pn
+    uint64 pPb = Pb
+    uint64 pPn = Pn
+    ed_base(pPb)
+    ed_copy(pPn, pPb)
+    f25_neg(ed_Y(pPn), ed_Y(pPb))
+    f25_neg(ed_T(pPn), ed_T(pPb))
+    puts("ed25519 eq_self: "); print(ed_equal(pPb, pPb)); nl()
+    puts("ed25519 eq_negy: "); print(ed_equal(pPb, pPn)); nl()
+
+    // --- scalar arithmetic, separately -------------------------------------------
+    //
+    // A wrong mod-L reduction can still produce signatures that verify against
+    // themselves, so the reduction is checked on its own against values the model
+    // computed: L-1 and 2^512-1 are the two that a sloppy implementation gets wrong.
+    u8[64] big
+    u8[32] red
+    uint64 pbig = big
+    uint64 pred = red
+    i = 0
+    while i < 64 { store8(pbig + i, 0xFF); i = i + 1 }
+    ed_sc_reduce(pred, pbig)
+    puts("ed25519 red_ff: "); ed_hex(pred, 32)
+
+    i = 0
+    while i < 64 { store8(pbig + i, 0); i = i + 1 }
+    i = 0
+    while i < 32 { store8(pbig + i, ed_l_limb(i)); i = i + 1 }
+    store8(pbig, load8(pbig) - 1)
+    ed_sc_reduce(pred, pbig)
+    puts("ed25519 red_lm1: "); ed_hex(pred, 32)
+
+    // L itself must reduce to zero.
+    i = 0
+    while i < 32 { store8(pbig + i, ed_l_limb(i)); i = i + 1 }
+    ed_sc_reduce(pred, pbig)
+    puts("ed25519 red_l: "); ed_hex(pred, 32)
+
+    putsn("ED25519TEST DONE")
+}

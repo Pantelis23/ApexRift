@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// modtest.kr -- the loadable-module gate.
+//
+// SEPARATE FROM core/module.kr BECAUSE ITS FIXTURE IS AN x86_64 MODULE. The
+// loader is portable and both entries import it; this is not, and putting it
+// beside the loader made boards/begonia fail to build the moment the board
+// gained insmod. The same split core/record.kr was taken apart to make.
+//
+// An arm64 module would need its own fixture, built by the same generator with
+// --arch=arm64. There is no point until the handset has a module worth loading.
+
+// --- the gate -----------------------------------------------------------------
+//
+// modtest loads a REAL krc-produced module out of RAM, uses it, and unloads it.
+// A hand-built payload could show the loader validates, copies and enters; it
+// could not show that a module still works at an address the compiler never
+// saw, and a module leans on that harder than a program does. This one reads
+// its services table through a static, takes fn_addr of two of its own
+// functions, hands both to the kernel, and is called back through them long
+// after its init returned -- every one of those a position-independent
+// reference the loader has to have got right.
+static uint64 MOD_TEST_BUF_LEN = 8704
+
+// Reject a module container whose byte at `off` has been changed, and require
+// one specific code. Re-checksums, so the row tests ITS OWN condition rather
+// than tripping the checksum first -- the same contract arx_reject has.
+fn mod_reject(uint64 buf, uint64 off, uint64 width, uint64 val, uint64 code, uint64 label) -> uint64 {
+    uint64 n = mod_e2e_build(buf)
+    if width == 1 { store8(buf + off, val) }
+    if width == 2 { store16(buf + off, val) }
+    if width == 4 { store32(buf + off, val) }
+    if width == 8 { store64(buf + off, val) }
+    store64(buf + 48, 0)
+    store64(buf + 48, arx_checksum(buf, n))
+    ar_set_err(0xDEAD)
+    uint64 r = mod_load_image(buf, n)
+    uint64 ok = 1
+    if x_assert(r >= MOD_MAX, label) == 0 { ok = 0 }
+    if x_assert(ar_errno() == code, label) == 0 { ok = 0 }
+    return ok
+}
+
+fn modtest() -> uint64 {
+    uint64 ok = 1
+    // THE BUFFERS MUST FIT WHAT WILL BE WRITTEN INTO THEM, checked rather than
+    // assumed, because getting this wrong is silent. A fixture builder memsets
+    // and stores its full length with no idea how much was allocated for it,
+    // and this suite once allocated 4608 bytes for an 8200-byte one -- 3592
+    // bytes into the next heap block, on every run, passing for as long as
+    // nobody read the victim again. MOD_TEST_BUF_LEN is a literal by choice -- the
+    // claim here that "KernRift will not const-fold a static" was false (G7) -- and
+    // this assertion is what keeps it honest either way.
+    if x_assert(MOD_TEST_BUF_LEN >= MOD_E2E_LEN, "test-buffer-fits-the-module") == 0 { ok = 0 }
+    if x_assert(MOD_TEST_BUF_LEN >= MOD_BAD_LEN, "test-buffer-fits-badmod") == 0 { ok = 0 }
+    if x_assert(MOD_TEST_BUF_LEN >= MOD_SIGNED_LEN, "test-buffer-fits-the-signed-module") == 0 { ok = 0 }
+    if x_assert(MOD_TEST_BUF_LEN >= MOD_NOTLAST_LEN, "test-buffer-fits-the-notlast-module") == 0 { ok = 0 }
+    uint64 buf = alloc(MOD_TEST_BUF_LEN)
+
+    // -- SIGNATURES, FIRST, WHILE ENFORCEMENT IS STILL AT ITS DEFAULT ---------
+    //
+    // Every row after this section loads a HAND-BUILT container, and no runtime
+    // can sign one: there is no private key in the kernel and there must not be.
+    // So enforcement is turned off below and turned back on at the end, and
+    // these rows run first, against the shipped default, so the default itself
+    // is what is being tested rather than whatever the suite last set.
+    if x_assert(mod_sig_required_v() == 1, "modules-require-a-signature-by-default") == 0 { ok = 0 }
+    if x_assert(arxsig_keys_count() == 0, "no-key-is-trusted-out-of-the-box") == 0 { ok = 0 }
+
+    // The unsigned container the rest of this suite uses, offered while
+    // enforcement is on. THE SAME BYTES that load successfully further down --
+    // the only thing that changes is whether a signature is required.
+    uint64 nu = mod_e2e_build(buf)
+    ar_set_err(0)
+    if x_assert(mod_load_image(buf, nu) == MOD_MAX, "unsigned-module-refused") == 0 { ok = 0 }
+    if x_assert(ar_errno() == 314, "unsigned-module-code-314") == 0 { ok = 0 }
+
+    // TRUST A KEY BEFORE THE UNKNOWN-SIGNER VECTOR. With an EMPTY ring,
+    // arxsig_find loops zero times and returns "not found" whatever its
+    // comparison does -- so the row would pass on a build whose key id check was
+    // deleted. Mutation testing said exactly that: the mutant survived until the
+    // ring had a key in it that the container was NOT signed with.
+    u8[32] sigpub
+    uint64 psp = sigpub
+    mod_sig_pub_build(psp)
+    if x_assert(arxsig_trust(psp) == 1, "test-key-trusted") == 0 { ok = 0 }
+
+    // Signed by a DIFFERENT key, with a trusted key on the ring. NOT the same
+    // answer as a bad signature, and the codes say so.
+    uint64 nk = mod_otherkey_build(buf)
+    ar_set_err(0)
+    if x_assert(mod_load_image(buf, nk) == MOD_MAX, "module-signed-by-unknown-key-refused") == 0 { ok = 0 }
+    if x_assert(ar_errno() == 312, "unknown-signer-code-312") == 0 { ok = 0 }
+
+    uint64 ns = mod_signed_build(buf)
+    ar_set_err(0)
+    uint64 si = mod_load_image(buf, ns)
+    if x_assert(si < MOD_MAX, "signed-module-loads") == 0 { ok = 0 }
+    // BY NAME, NOT BY SLOT. mod_unload takes the module's name -- passing the
+    // index silently finds nothing and reports E_MOD_NOT_LOADED, which reads
+    // like a missing module rather than a wrong argument.
+    if si < MOD_MAX {
+        if x_assert(mod_unload("gatemod"), "signed-module-unloads") == 0 { ok = 0 }
+    }
+    if x_assert(mod_count_v() == 0, "signed-module-left-nothing-loaded") == 0 { ok = 0 }
+
+    // AND TRUSTING THE SECOND KEY MAKES THE SAME CONTAINER LOAD. The row above
+    // shows an unknown signer refused; this shows the key id SELECTED a key
+    // rather than merely failing to find one -- a verifier that ignored the id
+    // and tried the first key on the ring would fail this, because the container
+    // is not signed with it.
+    u8[32] sigpub2
+    uint64 psp2 = sigpub2
+    mod_sig_pub_other_build(psp2)
+    if x_assert(arxsig_trust(psp2) == 1, "second-key-trusted") == 0 { ok = 0 }
+    uint64 nk2 = mod_otherkey_build(buf)
+    ar_set_err(0)
+    uint64 oi = mod_load_image(buf, nk2)
+    if x_assert(oi < MOD_MAX, "module-signed-by-the-second-key-loads") == 0 { ok = 0 }
+    if oi < MOD_MAX {
+        if x_assert(mod_unload("gatemod"), "second-signer-module-unloads") == 0 { ok = 0 }
+    }
+
+    // ONE BYTE FLIPPED IN THE PAYLOAD, AFTER SIGNING. It is inside a segment
+    // rather than the header, so nothing earlier in the loader can object and
+    // the signature is the only thing that can refuse it.
+    uint64 nt = mod_tampered_build(buf)
+    ar_set_err(0)
+    if x_assert(mod_load_image(buf, nt) == MOD_MAX, "tampered-module-refused") == 0 { ok = 0 }
+    if x_assert(ar_errno() == 313, "tampered-module-code-313") == 0 { ok = 0 }
+
+    // A BUILD WITH NO VERIFIER MUST NOT CALL A SIGNED FILE VERIFIED. core/arx.kr
+    // takes its verifier by installation, so a harness that never installs one
+    // has to refuse rather than wave the signature through. Reached by
+    // uninstalling it, which is the only way this branch is observable at all.
+    arx_sig_install(0)
+    uint64 nv = mod_signed_build(buf)
+    ar_set_err(0)
+    if x_assert(mod_load_image(buf, nv) == MOD_MAX, "no-verifier-refuses-a-signed-file") == 0 { ok = 0 }
+    if x_assert(ar_errno() == 313, "no-verifier-code-313") == 0 { ok = 0 }
+    arx_sig_install(fn_addr("arxsig_verify"))
+
+    // The signature must END the file. One byte appended after signing: the
+    // signature itself still verifies, so only the placement rule can refuse it.
+    uint64 nl2 = mod_notlast_build(buf)
+    ar_set_err(0)
+    if x_assert(mod_load_image(buf, nl2) == MOD_MAX, "signature-not-last-refused") == 0 { ok = 0 }
+    if x_assert(ar_errno() == 311, "signature-not-last-code-311") == 0 { ok = 0 }
+
+    uint64 nb2 = mod_badsize_build(buf)
+    ar_set_err(0)
+    if x_assert(mod_load_image(buf, nb2) == MOD_MAX, "signature-wrong-size-refused") == 0 { ok = 0 }
+    if x_assert(ar_errno() == 311, "signature-wrong-size-code-311") == 0 { ok = 0 }
+
+    // -- and now the format rows, which cannot be signed ----------------------
+    mod_sig_require(0)
+    uint64 n = mod_e2e_build(buf)
+
+    // -- a real module, loaded, used and unloaded
+    ar_set_err(0xDEAD)
+    uint64 i = mod_load_image(buf, n)
+    if x_assert(i < MOD_MAX, "mod-load-ok") == 0 { ok = 0 }
+    if x_assert(ar_errno() == 0xDEAD, "mod-load-sets-no-code") == 0 { ok = 0 }
+    if i < MOD_MAX {
+        // THE NAME COMES FROM MODINFO, not from the filename -- there was no
+        // filename. This is the field the loader read before entering anything.
+        if x_assert(cstr_eq(mod_name_at(i), "gatemod"), "mod-name-from-modinfo") == 0 { ok = 0 }
+        if x_assert(mod_abi_at(i) == MOD_ABI, "mod-abi-recorded") == 0 { ok = 0 }
+        if x_assert(mod_ver_at(i) == MOD_E2E_VERSION, "mod-version-recorded") == 0 { ok = 0 }
+        if x_assert(mod_count_v() == 1, "mod-count-one") == 0 { ok = 0 }
+        // The image is page-aligned because align is 4096 and the loader rounds
+        // up; a module that is not would have every ADRP pair wrong on arm64.
+        if x_assert((mod_base_at(i) & 4095) == 0, "mod-base-page-aligned") == 0 { ok = 0 }
+        // IT MUST BE UNLOADABLE, and that is a property of the descriptor the
+        // module returned rather than of the loader. A zero here would mean the
+        // fn_addr in its init resolved to nothing.
+        if x_assert(mod_exit_at(i) != 0, "mod-exit-fn-recorded") == 0 { ok = 0 }
+        if x_assert(mod_ptr_in_image(i, mod_exit_at(i), 1), "mod-exit-inside-image") == 0 { ok = 0 }
+
+        // -- the command it registered, called through the kernel's dispatch
+        u8[8] rcell
+        uint64 rc = rcell
+        store64(rc, 0)
+        if x_assert(mod_dispatch("gatemod", "", rc), "mod-command-registered") == 0 { ok = 0 }
+        // THE RETURN VALUE IS THE MODULE'S OWN COUNTER, so this is evidence the
+        // module's code ran and its statics are where it thinks they are --
+        // not merely that a pointer was callable.
+        if x_assert(load64(rc) == MOD_E2E_FIRST_CALL, "mod-command-ran") == 0 { ok = 0 }
+        store64(rc, 0)
+        mod_dispatch("gatemod", "", rc)
+        if x_assert(load64(rc) == MOD_E2E_FIRST_CALL + 1, "mod-command-keeps-state") == 0 { ok = 0 }
+        // A NAME NOBODY REGISTERED IS NOT DISPATCHED. Without this row the
+        // dispatch could return 1 for everything and both rows above would
+        // still pass.
+        store64(rc, 0)
+        if x_assert(mod_dispatch("notacommand", "", rc) == 0, "mod-dispatch-only-registered") == 0 { ok = 0 }
+
+        // -- the same module twice is refused, by name
+        ar_set_err(0xDEAD)
+        uint64 dup = mod_load_image(buf, n)
+        if x_assert(dup >= MOD_MAX, "mod-duplicate-refused") == 0 { ok = 0 }
+        if x_assert(ar_errno() == E_MOD_DUPLICATE, "mod-duplicate-code") == 0 { ok = 0 }
+        // AND THE REFUSAL LEFT THE LIVE MODULE ALONE. A refusal that tore down
+        // the module it collided with would be far worse than the duplicate.
+        if x_assert(mod_count_v() == 1, "mod-duplicate-kept-the-original") == 0 { ok = 0 }
+        store64(rc, 0)
+        if x_assert(mod_dispatch("gatemod", "", rc), "mod-duplicate-kept-its-command") == 0 { ok = 0 }
+
+        // -- A SECOND MODULE, SO OWNERSHIP IS NOT SLOT 0 BY COINCIDENCE.
+        //
+        // The mutant that credits every registered command to module 0 SURVIVED
+        // this suite, because the only module in it was module 0 and the wrong
+        // answer was also the right one. So a renamed copy is loaded alongside:
+        // it lands in slot 1, and its command's owner has to say so.
+        //
+        // Renaming is a byte patch rather than a second fixture. "gatemod"
+        // appears twice in the container -- once in MODINFO, once as the
+        // literal the module's init hands to register_command -- and both must
+        // change or the second module collides with the first's command and its
+        // init refuses. Same length, so only the last byte moves.
+        uint64 buf2 = alloc(MOD_TEST_BUF_LEN)
+        uint64 n2 = mod_e2e_build(buf2)
+        uint64 patched = 0
+        uint64 q = 0
+        while q + 8 <= n2 {
+            if load8(buf2 + q) == 103 {                 // 'g'
+                if cstr_eq(buf2 + q, "gatemod") != 0 {
+                    store8(buf2 + q + 6, 90)            // 'd' -> 'Z'
+                    patched = patched + 1
+                }
+            }
+            q = q + 1
+        }
+        // BOTH copies, or the test is measuring something else: one patched
+        // name means either MODINFO or the command literal was missed.
+        if x_assert(patched == 2, "two-copies-of-the-name-patched") == 0 { ok = 0 }
+        store64(buf2 + 48, 0)
+        store64(buf2 + 48, arx_checksum(buf2, n2))
+        ar_set_err(0xDEAD)
+        uint64 j2 = mod_load_image(buf2, n2)
+        if x_assert(j2 < MOD_MAX, "second-module-loads") == 0 { ok = 0 }
+        if x_assert(j2 != i, "second-module-gets-its-own-slot") == 0 { ok = 0 }
+        if j2 < MOD_MAX {
+            if x_assert(cstr_eq(mod_name_at(j2), "gatemoZ"), "second-module-name") == 0 { ok = 0 }
+            if x_assert(mod_count_v() == 2, "two-modules-counted") == 0 { ok = 0 }
+            // THE OWNER IS THE SECOND SLOT, which is the whole reason this
+            // module exists. Read back from the registry rather than assumed.
+            uint64 owner_ok = 0
+            uint64 t = 0
+            while t < MODCMD_MAX {
+                if modcmd_is_used(t) != 0 {
+                    if cstr_eq(modcmd_name_at(t), "gatemoZ") != 0 {
+                        if modcmd_owner_at(t) == j2 { owner_ok = 1 }
+                    }
+                }
+                t = t + 1
+            }
+            if x_assert(owner_ok, "second-module-command-owned-by-it") == 0 { ok = 0 }
+            // AND UNLOADING IT TAKES ONLY ITS OWN COMMAND. A withdrawal keyed on
+            // the wrong owner would take the first module's with it.
+            if x_assert(mod_unload("gatemoZ"), "second-module-unloads") == 0 { ok = 0 }
+            store64(rc, 0)
+            if x_assert(mod_dispatch("gatemoZ", "", rc) == 0, "its-command-went") == 0 { ok = 0 }
+            store64(rc, 0)
+            if x_assert(mod_dispatch("gatemod", "", rc), "the-first-module-kept-its-own") == 0 { ok = 0 }
+        }
+        dealloc(buf2)
+
+        // -- unload
+        ar_set_err(0xDEAD)
+        if x_assert(mod_unload("gatemod"), "mod-unload-ok") == 0 { ok = 0 }
+        if x_assert(mod_count_v() == 0, "mod-unload-count-zero") == 0 { ok = 0 }
+        // THE COMMAND MUST BE GONE. This is the row that matters most on this
+        // path: a command left in the table points at memory the allocator has
+        // handed back, and the next insmod reuses it.
+        store64(rc, 0)
+        if x_assert(mod_dispatch("gatemod", "", rc) == 0, "mod-unload-withdrew-command") == 0 { ok = 0 }
+        if x_assert(mod_find("gatemod") >= MOD_MAX, "mod-unload-forgot-name") == 0 { ok = 0 }
+    }
+
+    // -- unloading something that is not loaded
+    ar_set_err(0xDEAD)
+    if x_assert(mod_unload("nosuchmodule") == 0, "mod-unload-unknown-refused") == 0 { ok = 0 }
+    if x_assert(ar_errno() == E_MOD_NOT_LOADED, "mod-unload-unknown-code") == 0 { ok = 0 }
+
+    // -- THE TWO DIRECTIONS OF THE MODULE FLAG, which is the check that keeps
+    //    untrusted code out of kernel privilege. A program offered to insmod
+    //    and a module offered to run must BOTH be refused, with codes that say
+    //    which mistake was made.
+    // ARX_E2E_LEN, NOT A NUMBER TYPED HERE. This said alloc(4608), sized from a
+    // stale figure in a comment, while the fixture is 8200 bytes -- so
+    // arx_e2e_build memset and wrote 3592 bytes past the end of the block, into
+    // whatever the heap had put next, on every single run.
+    //
+    // IT DID NOT FAIL WHERE IT HAPPENED. modtest passed for as long as the
+    // corrupted neighbour was something nobody read again; adding one module to
+    // the suite moved the victim and turned it into a #PF three blocks later,
+    // and adding two unrelated statics moved it back and made the fault vanish.
+    // A bug that disappears when you look at it is a bug in what you allocated.
+    uint64 pbuf = alloc(ARX_E2E_LEN)
+    uint64 pn = arx_e2e_build(pbuf)
+    ar_set_err(0xDEAD)
+    if x_assert(mod_load_image(pbuf, pn) >= MOD_MAX, "program-is-not-a-module") == 0 { ok = 0 }
+    if x_assert(ar_errno() == E_MOD_NOT_MODULE, "program-is-not-a-module-code") == 0 { ok = 0 }
+    dealloc(pbuf)
+
+    ar_set_err(0xDEAD)
+    arx_set_want_module(0)
+    if x_assert(arx_load_image(buf, n) == 0, "module-is-not-a-program") == 0 { ok = 0 }
+    if x_assert(ar_errno() == E_MOD_IS_MODULE, "module-is-not-a-program-code") == 0 { ok = 0 }
+
+    // -- every MODINFO rejection, one code each.
+    //
+    // The offsets are the format's: the header is 64 bytes, the two-entry
+    // directory runs to 112, the segment table to 192, and MODINFO's fixed part
+    // begins there -- abi at 192, version at 200, reserved at 208, the name at
+    // 216. Directory entry 1 is at 88, and within it kind is at +0, flags at
+    // +4, off at +8 and SIZE AT +16 -- so entry 1's size field is at 104.
+    //
+    // 96 IS ITS OFFSET FIELD, AND TWO ROWS BELOW USED TO WRITE THERE while
+    // their labels said "size". They passed: a MODINFO pointed somewhere absurd
+    // and a MODINFO sized absurdly both raise E_MOD_MODINFO_RANGE, so the wrong
+    // field produced the right code and the rows proved nothing about size.
+    // Only the unterminated-name row, which needs a specific size to work,
+    // failed and exposed it. Both fields are now tested, at their own offsets.
+    if mod_reject(buf, 192, 8, 2, E_MOD_ABI, "reject-abi-mismatch") == 0 { ok = 0 }
+    if mod_reject(buf, 192, 8, 0, E_MOD_ABI, "reject-abi-zero") == 0 { ok = 0 }
+    if mod_reject(buf, 208, 8, 1, E_MOD_MODINFO_RANGE, "reject-modinfo-reserved") == 0 { ok = 0 }
+    // The name's first byte zeroed: a module with an empty name cannot be
+    // listed or unloaded, so it is refused rather than given a placeholder.
+    if mod_reject(buf, 216, 1, 0, E_MOD_NAME, "reject-name-empty") == 0 { ok = 0 }
+    // A table too small to hold the fixed part and a one-character name.
+    if mod_reject(buf, 104, 8, 24, E_MOD_MODINFO_RANGE, "reject-modinfo-too-small") == 0 { ok = 0 }
+    // A table whose declared SIZE runs past the end of the file.
+    if mod_reject(buf, 104, 8, 999999, E_MOD_MODINFO_RANGE, "reject-modinfo-size-past-eof") == 0 { ok = 0 }
+    // ...and one whose declared OFFSET does. Same code, different field, and
+    // both are worth a row: they are the two halves of the one range_ok call,
+    // and its own comment in arx.kr explains why either alone is insufficient.
+    if mod_reject(buf, 96, 8, 999999, E_MOD_MODINFO_RANGE, "reject-modinfo-off-past-eof") == 0 { ok = 0 }
+    // AND A NAME THAT NEVER TERMINATES. The table is resized to exactly the
+    // fixed part plus 64 name bytes, none of which is a NUL -- so a loader that
+    // scanned for a zero would walk out of the table. 24 + 64 = 88.
+    uint64 nn = mod_e2e_build(buf)
+    store64(buf + 104, 88)
+    uint64 z = 0
+    while z < 64 { store8(buf + 216 + z, 65)  z = z + 1 }
+    store64(buf + 48, 0)
+    store64(buf + 48, arx_checksum(buf, nn))
+    ar_set_err(0xDEAD)
+    if x_assert(mod_load_image(buf, nn) >= MOD_MAX, "reject-name-unterminated") == 0 { ok = 0 }
+    if x_assert(ar_errno() == E_MOD_NAME, "reject-name-unterminated-code") == 0 { ok = 0 }
+
+    // -- MODINFO removed entirely: the table count drops to one, so the file is
+    //    a module by its flags with nothing saying what ABI it wants.
+    nn = mod_e2e_build(buf)
+    store32(buf + 12, 1)
+    store64(buf + 72, 88)            // the segment table moves back to 88...
+    memcpy(buf + 88, buf + 112, 80)  // ...and its two entries with it
+    store64(buf + 48, 0)
+    store64(buf + 48, arx_checksum(buf, nn))
+    ar_set_err(0xDEAD)
+    if x_assert(mod_load_image(buf, nn) >= MOD_MAX, "reject-no-modinfo") == 0 { ok = 0 }
+    if x_assert(ar_errno() == E_MOD_NO_MODINFO, "reject-no-modinfo-code") == 0 { ok = 0 }
+
+    // -- A MODULE THAT MISBEHAVES AFTER IT HAS BEEN ENTERED.
+    //
+    // Every check past the entry -- the descriptor bounds, and the teardown of
+    // a module already marked live -- is unreachable from a module that
+    // BEHAVES, and mutants against both SURVIVED this suite until badmod
+    // existed. Nothing here had ever got that far.
+    //
+    // Its init returns an address that is canonical and UNMAPPED, which is
+    // stronger than a merely wrong pointer. The loader makes two checks on a
+    // descriptor -- the fixed 32 bytes lie inside the image, then the size read
+    // from them does too -- and a readable-but-wrong pointer is caught by the
+    // second alone, so it cannot tell the two apart. The first check's whole
+    // job is to make the read that follows it safe, and only a pointer that
+    // cannot be read demonstrates that. See tools/gen-modtest-fixture.sh.
+    uint64 bbuf = alloc(MOD_TEST_BUF_LEN)
+    uint64 bn = mod_bad_build(bbuf)
+    ar_set_err(0xDEAD)
+    uint64 bres = mod_load_image(bbuf, bn)
+    if x_assert(bres >= MOD_MAX, "bad-descriptor-refused") == 0 { ok = 0 }
+    uint64 bcode = ar_errno()
+    if x_assert(bcode == E_MOD_DESC_RANGE, "bad-descriptor-code") == 0 { ok = 0 }
+    // AND THE PARTIAL LOAD WAS UNDONE. This module reached mod_used = 1 before
+    // it was refused -- the earlier rejections never do -- so this is the only
+    // row that can see a refusal path forgetting to release the slot.
+    uint64 bl = 0
+    uint64 bk = 0
+    while bk < MOD_MAX {
+        if mod_is_used(bk) != 0 { bl = bl + 1 }
+        bk = bk + 1
+    }
+    if x_assert(bl == 0, "bad-descriptor-released-its-slot") == 0 { ok = 0 }
+    if x_assert(mod_find("badmod") >= MOD_MAX, "bad-descriptor-forgot-its-name") == 0 { ok = 0 }
+    dealloc(bbuf)
+
+    // -- NOTHING LEAKED. Every refusal above allocated an image and had to give
+    //    it back; a registry with a used slot after all of that is a module the
+    //    machine will report and can never unload.
+    uint64 live = 0
+    uint64 k = 0
+    while k < MOD_MAX {
+        if mod_is_used(k) != 0 { live = live + 1 }
+        k = k + 1
+    }
+    if x_assert(live == 0, "no-module-left-loaded") == 0 { ok = 0 }
+    if x_assert(mod_count_v() == 0, "no-module-counted") == 0 { ok = 0 }
+    uint64 cmds = 0
+    k = 0
+    while k < MODCMD_MAX {
+        if modcmd_is_used(k) != 0 { cmds = cmds + 1 }
+        k = k + 1
+    }
+    if x_assert(cmds == 0, "no-command-left-registered") == 0 { ok = 0 }
+
+    puts("ar_mm_protect calls ")  put_u64(mm_prot_calls_v())
+    puts(" split failures ")       put_u64(mm_prot_fail_v())
+    nl()
+    if x_assert(mm_prot_fail_v() == 0, "no-page-table-exhaustion") == 0 { ok = 0 }
+    // PUT IT BACK. A suite that left enforcement off would disarm every later
+    // session in the same boot, and `insmod` from the shell afterwards would
+    // silently stop checking -- the exact shape of a test that makes the system
+    // less safe than it ships.
+    mod_sig_require(1)
+    if x_assert(mod_sig_required_v() == 1, "enforcement-restored") == 0 { ok = 0 }
+    arxsig_forget_all()
+    dealloc(buf)
+    return ok
+}

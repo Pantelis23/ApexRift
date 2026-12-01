@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// roughtime.kr -- Ed25519-signed time over UDP.
+//
+// WHY THIS EXISTS. Certificate expiry became a security boundary the day the CA
+// path started being used for real, and this machine's clock is the CMOS RTC
+// with the image's build date as a floor. That is enough to refuse an obviously
+// wrong time and NOT enough to stop a machine whose RTC has been set backwards
+// INSIDE a certificate's validity window -- which is the attack: an expired
+// certificate looks current again.
+//
+// AND IT DOES NOT NEED TLS TO BOOTSTRAP THE TIME TLS NEEDS. That is the whole
+// reason Roughtime is shaped the way it is: the response is a plain UDP
+// datagram carrying an Ed25519 signature, so verifying it needs no handshake,
+// no certificate chain and no clock. docs/CRYPTO.md called it "the upgrade path,
+// not an alternative" to the RTC floor, and this is that upgrade.
+//
+// WRITTEN AGAINST A MODEL THAT WAS CHECKED AGAINST A REAL SERVER FIRST.
+// tools/roughtime_model.py implements this protocol in Python and verifies a
+// live response end to end -- delegation, response signature, Merkle root and
+// the delegation window. That mattered immediately: the model's first version
+// truncated the Merkle hashes to 32 bytes, both signatures still verified, the
+// delegation still checked out, and ONLY THE ROOT DISAGREED. A tree built at
+// the wrong width produces a perfectly well-formed value that matches nothing,
+// and nothing inside an implementation that agrees with itself can see it.
+// THE HASHES ARE FULL SHA-512, SIXTY-FOUR BYTES.
+//
+// WHAT IS VERIFIED, IN ORDER, AND WHY EACH ONE IS LOAD-BEARING:
+//
+//   1. CERT's signature, under the server's LONG-TERM key -- the only key an
+//      operator pins. It delegates to a short-lived one.
+//   2. SREP's signature, under the DELEGATED key from DELE. Checking it under
+//      the long-term key instead would reject every honest response.
+//   3. The Merkle root, recomputed from OUR nonce. Without this the signature
+//      is over somebody else's request and a replay is indistinguishable from
+//      a fresh answer -- which is the entire point of sending a nonce.
+//   4. MIDP inside [MINT, MAXT]. A delegation that does not cover the time it
+//      is being used to assert is a signature over a claim the long-term key
+//      never authorised.
+//
+// ONE SERVER IS NOT A CLOCK. Roughtime's real guarantee is that a lying server
+// can be PROVED to have lied, by showing its signed response beside another's.
+// This client verifies one response and keeps the numbers; cross-checking
+// several is the operator's job and the reason more than one server ships.
+
+static uint64 E_RT_SHORT    = 375
+static uint64 E_RT_TAGS     = 376
+static uint64 E_RT_SIG      = 377
+static uint64 E_RT_MERKLE   = 378
+static uint64 E_RT_WINDOW   = 379
+
+// Tags are four bytes read as a LITTLE-ENDIAN u32, and messages sort their tags
+// by that number rather than lexically. Computed rather than spelled: a wrong
+// constant here reads as "the server sent no such tag".
+static uint64 RT_SIG   = 0x00474953           // "SIG\0"
+static uint64 RT_NONC  = 0x434E4F4E           // "NONC"
+static uint64 RT_PATH  = 0x48544150           // "PATH"
+static uint64 RT_SREP  = 0x50455253           // "SREP"
+static uint64 RT_CERT  = 0x54524543           // "CERT"
+static uint64 RT_INDX  = 0x58444E49           // "INDX"
+static uint64 RT_DELE  = 0x454C4544           // "DELE"
+static uint64 RT_PUBK  = 0x4B425550           // "PUBK"
+static uint64 RT_MINT  = 0x544E494D           // "MINT"
+static uint64 RT_MAXT  = 0x5458414D           // "MAXT"
+static uint64 RT_MIDP  = 0x5044494D           // "MIDP"
+static uint64 RT_RADI  = 0x49444152           // "RADI"
+static uint64 RT_ROOT  = 0x544F4F52           // "ROOT"
+static uint64 RT_PADF  = 0xFF444150           // "PAD\xff"
+
+// A REQUEST MUST BE AT LEAST 1024 BYTES, and that is not a formality: a short
+// request with a large reply is a UDP reflection amplifier, and servers refuse
+// one. The padding is what buys the right to ask.
+static uint64 RT_REQ_MIN = 1024
+static uint64 RT_NONCE_LEN = 64
+static uint64 RT_HASH_LEN = 64
+
+static u8[1280] rt_req
+static u8[64] rt_nonce
+static u8[64] rt_h
+// ONE JOIN BUFFER FOR BOTH SIGNATURES. ed_verify takes a CONTIGUOUS message,
+// and both Roughtime signatures are over a context string followed by a nested
+// message -- so each has to be assembled somewhere. 1024 is far above the
+// largest SREP or DELE a server sends and is bounds-checked at both uses: a
+// message that does not fit is refused rather than truncated, because a
+// truncated message is one a signature verifies over the wrong bytes.
+static u8[1024] rt_ctxbuf
+static uint64 RT_CTXBUF_CAP = 1024
+
+static uint64 rt_midp = 0
+static uint64 rt_radi = 0
+static uint64 rt_mint = 0
+static uint64 rt_maxt = 0
+
+fn rt_midpoint_us() -> uint64 { return rt_midp }
+fn rt_radius_us()   -> uint64 { return rt_radi }
+fn rt_dele_min()    -> uint64 { return rt_mint }
+fn rt_dele_max()    -> uint64 { return rt_maxt }
+
+fn rt_le32(uint64 p) -> uint64 {
+    return load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16) | (load8(p + 3) << 24)
+}
+
+fn rt_le64(uint64 p) -> uint64 {
+    return rt_le32(p) | (rt_le32(p + 4) << 32)
+}
+
+fn rt_st32(uint64 p, uint64 v) {
+    store8(p, v & 255)
+    store8(p + 1, (v >> 8) & 255)
+    store8(p + 2, (v >> 16) & 255)
+    store8(p + 3, (v >> 24) & 255)
+}
+
+// Find `tag` in the message at [msg, msg+len). Writes the value's address and
+// length through out_p/out_l. Returns 1 if found.
+//
+// EVERY BOUND IS CHECKED BECAUSE NOTHING HAS BEEN VERIFIED YET. These are bytes
+// off the network, read before a single signature has been examined, so a
+// length field that points past the buffer must be a refusal and not a read.
+fn rt_find(uint64 msg, uint64 len, uint64 tag, uint64 out_p, uint64 out_l) -> uint64 {
+    if len < 4 { return 0 }
+    uint64 n = rt_le32(msg)
+    if n == 0 { return 0 }
+    if n > 256 { return 0 }
+    // header = count + (n-1) offsets + n tags
+    uint64 hdr = 4 + (n - 1) * 4 + n * 4
+    if len < hdr { return 0 }
+    uint64 vals = msg + hdr
+    uint64 vlen = len - hdr
+    uint64 i = 0
+    while i < n {
+        if rt_le32(msg + 4 + (n - 1) * 4 + i * 4) == tag {
+            uint64 start = 0
+            if i > 0 { start = rt_le32(msg + 4 + (i - 1) * 4) }
+            uint64 end = vlen
+            if i + 1 < n { end = rt_le32(msg + 4 + i * 4) }
+            if start > end { return 0 }
+            if end > vlen { return 0 }
+            store64(out_p, vals + start)
+            store64(out_l, end - start)
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// Build the request into rt_req. Two tags, NONC and PAD, sorted by tag number:
+// NONC is 0x434E4F4E and PAD is 0xFF444150, so NONC comes first.
+fn rt_build_request(uint64 nonce) -> uint64 {
+    uint64 padlen = RT_REQ_MIN - (4 + 4 + 8 + RT_NONCE_LEN)
+    uint64 p = rt_req
+    rt_st32(p, 2)                              // two tags
+    rt_st32(p + 4, RT_NONCE_LEN)               // offset of the second value
+    rt_st32(p + 8, RT_NONC)
+    rt_st32(p + 12, RT_PADF)
+    uint64 i = 0
+    while i < RT_NONCE_LEN {
+        store8(p + 16 + i, load8(nonce + i))
+        i = i + 1
+    }
+    uint64 j = 0
+    while j < padlen {
+        store8(p + 16 + RT_NONCE_LEN + j, 0)
+        j = j + 1
+    }
+    return 16 + RT_NONCE_LEN + padlen
+}
+
+// SHA-512 over a one-byte prefix and the data, which is what separates a leaf
+// from an interior node. Without the prefix an interior node could be presented
+// as a leaf, and the tree would prove nothing.
+fn rt_hash2(uint64 prefix, uint64 a, uint64 alen, uint64 b, uint64 blen, uint64 out) {
+    u8[216] ctx
+    uint64 c = ctx
+    u8[1] pb
+    store8(pb, prefix)
+    sha512_init(c)
+    sha512_update(c, pb, 1)
+    sha512_update(c, a, alen)
+    if blen != 0 { sha512_update(c, b, blen) }
+    sha512_final(c, out)
+}
+
+// Verify a response in [reply, reply+rlen) against the nonce we sent and the
+// server's long-term public key. Returns 1 and leaves the numbers readable.
+fn rt_verify(uint64 reply, uint64 rlen, uint64 nonce, uint64 pubkey) -> uint64 {
+    rt_midp = 0
+    rt_radi = 0
+    rt_mint = 0
+    rt_maxt = 0
+    if rlen < 16 { return ar_set_err(E_RT_SHORT) }
+
+    u64[1] sp
+    u64[1] sl
+    u64[1] cp
+    u64[1] cl
+    u64[1] rp
+    u64[1] rl
+    u64[1] ip
+    u64[1] il
+    u64[1] pp
+    u64[1] pl
+    if rt_find(reply, rlen, RT_SIG, sp, sl) == 0 { return ar_set_err(E_RT_TAGS) }
+    if rt_find(reply, rlen, RT_CERT, cp, cl) == 0 { return ar_set_err(E_RT_TAGS) }
+    if rt_find(reply, rlen, RT_SREP, rp, rl) == 0 { return ar_set_err(E_RT_TAGS) }
+    if rt_find(reply, rlen, RT_INDX, ip, il) == 0 { return ar_set_err(E_RT_TAGS) }
+    if rt_find(reply, rlen, RT_PATH, pp, pl) == 0 { return ar_set_err(E_RT_TAGS) }
+    if load64(sl) != 64 { return ar_set_err(E_RT_TAGS) }
+    if load64(il) != 4 { return ar_set_err(E_RT_TAGS) }
+
+    // --- 1. the delegation, under the LONG-TERM key -------------------------
+    u64[1] dp
+    u64[1] dl
+    u64[1] csp
+    u64[1] csl
+    if rt_find(load64(cp), load64(cl), RT_DELE, dp, dl) == 0 { return ar_set_err(E_RT_TAGS) }
+    if rt_find(load64(cp), load64(cl), RT_SIG, csp, csl) == 0 { return ar_set_err(E_RT_TAGS) }
+    if load64(csl) != 64 { return ar_set_err(E_RT_TAGS) }
+    // "RoughTime v1 delegation signature--" is THIRTY-FIVE characters -- it
+    // ends in TWO dashes -- and the context is that plus a NUL, so 36 bytes.
+    // Counting it as 35 writes the terminator over the second dash and signs a
+    // different string: both this and the response signature then fail, and the
+    // failure looks exactly like a bad server rather than a miscount. Measured,
+    // after the verifier refused six valid vectors and accepted none.
+    uint64 cctx = "RoughTime v1 delegation signature--"
+    uint64 clen2 = 36
+    if load64(dl) + clen2 > RT_CTXBUF_CAP { return ar_set_err(E_RT_TAGS) }
+    uint64 k = 0
+    while k < 35 { store8(rt_ctxbuf + k, load8(cctx + k))  k = k + 1 }
+    store8(rt_ctxbuf + 35, 0)
+    uint64 m = 0
+    while m < load64(dl) { store8(rt_ctxbuf + clen2 + m, load8(load64(dp) + m))  m = m + 1 }
+    if ed_verify(pubkey, rt_ctxbuf, clen2 + load64(dl), load64(csp)) == 0 {
+        return ar_set_err(E_RT_SIG)
+    }
+
+    u64[1] mnp
+    u64[1] mnl
+    u64[1] mxp
+    u64[1] mxl
+    u64[1] kp
+    u64[1] kl
+    if rt_find(load64(dp), load64(dl), RT_MINT, mnp, mnl) == 0 { return ar_set_err(E_RT_TAGS) }
+    if rt_find(load64(dp), load64(dl), RT_MAXT, mxp, mxl) == 0 { return ar_set_err(E_RT_TAGS) }
+    if rt_find(load64(dp), load64(dl), RT_PUBK, kp, kl) == 0 { return ar_set_err(E_RT_TAGS) }
+    if load64(mnl) != 8 { return ar_set_err(E_RT_TAGS) }
+    if load64(mxl) != 8 { return ar_set_err(E_RT_TAGS) }
+    if load64(kl) != 32 { return ar_set_err(E_RT_TAGS) }
+
+    // --- 2. the response, under the DELEGATED key ---------------------------
+    // "RoughTime v1 response signature" is thirty-one characters, and the
+    // context is that plus a NUL: 32 bytes. A DIFFERENT length from the
+    // delegation context above, which is why each is spelled out rather than
+    // shared.
+    uint64 rctx = "RoughTime v1 response signature"
+    uint64 rlen2 = 32
+    if load64(rl) + rlen2 > RT_CTXBUF_CAP { return ar_set_err(E_RT_TAGS) }
+    uint64 q = 0
+    while q < 31 { store8(rt_ctxbuf + q, load8(rctx + q))  q = q + 1 }
+    store8(rt_ctxbuf + 31, 0)
+    uint64 z = 0
+    while z < load64(rl) { store8(rt_ctxbuf + rlen2 + z, load8(load64(rp) + z))  z = z + 1 }
+    if ed_verify(load64(kp), rt_ctxbuf, rlen2 + load64(rl), load64(sp)) == 0 {
+        return ar_set_err(E_RT_SIG)
+    }
+
+    u64[1] mdp
+    u64[1] mdl
+    u64[1] rdp
+    u64[1] rdl
+    u64[1] rtp
+    u64[1] rtl
+    if rt_find(load64(rp), load64(rl), RT_MIDP, mdp, mdl) == 0 { return ar_set_err(E_RT_TAGS) }
+    if rt_find(load64(rp), load64(rl), RT_RADI, rdp, rdl) == 0 { return ar_set_err(E_RT_TAGS) }
+    if rt_find(load64(rp), load64(rl), RT_ROOT, rtp, rtl) == 0 { return ar_set_err(E_RT_TAGS) }
+    if load64(mdl) != 8 { return ar_set_err(E_RT_TAGS) }
+    if load64(rdl) != 4 { return ar_set_err(E_RT_TAGS) }
+    if load64(rtl) != RT_HASH_LEN { return ar_set_err(E_RT_TAGS) }
+
+    // --- 3. our nonce is in the tree the server signed ----------------------
+    uint64 idx = rt_le32(load64(ip))
+    uint64 plen = load64(pl)
+    if (plen % RT_HASH_LEN) != 0 { return ar_set_err(E_RT_MERKLE) }
+    rt_hash2(0, nonce, RT_NONCE_LEN, 0, 0, rt_h)
+    uint64 step = 0
+    while step * RT_HASH_LEN < plen {
+        uint64 sib = load64(pp) + step * RT_HASH_LEN
+        u8[64] tmp
+        uint64 t = tmp
+        uint64 b = 0
+        while b < RT_HASH_LEN { store8(t + b, load8(rt_h + b))  b = b + 1 }
+        // THE BIT OF `idx` CHOOSES THE SIDE. Swapped, the walk produces a
+        // well-formed hash that equals the real root only by accident.
+        if ((idx >> step) & 1) != 0 {
+            rt_hash2(1, sib, RT_HASH_LEN, t, RT_HASH_LEN, rt_h)
+        } else {
+            rt_hash2(1, t, RT_HASH_LEN, sib, RT_HASH_LEN, rt_h)
+        }
+        step = step + 1
+    }
+    uint64 c2 = 0
+    while c2 < RT_HASH_LEN {
+        if load8(rt_h + c2) != load8(load64(rtp) + c2) { return ar_set_err(E_RT_MERKLE) }
+        c2 = c2 + 1
+    }
+
+    // --- 4. the delegation covers the moment it asserts ---------------------
+    uint64 midp = rt_le64(load64(mdp))
+    uint64 mint = rt_le64(load64(mnp))
+    uint64 maxt = rt_le64(load64(mxp))
+    if midp < mint { return ar_set_err(E_RT_WINDOW) }
+    if midp > maxt { return ar_set_err(E_RT_WINDOW) }
+
+    rt_midp = midp
+    rt_radi = rt_le32(load64(rdp))
+    rt_mint = mint
+    rt_maxt = maxt
+    return 1
+}
+
+// Ask `ip`:`port` for the time, verifying under `pubkey` (32 bytes).
+//
+// THE NONCE IS FROM THE SYSTEM RNG AND IS NOT OPTIONAL. It is the only thing
+// that makes the answer about THIS request; a fixed nonce turns every response
+// into a replayable recording of whatever the time was when it was captured.
+fn rt_query(uint64 ip, uint64 port, uint64 pubkey, uint64 timeout_ticks) -> uint64 {
+    if rng_bytes(rt_nonce, RT_NONCE_LEN) == 0 { return 0 }
+    uint64 rlen = rt_build_request(rt_nonce)
+    udp_bind(40000 + rng_below(20000))
+    uint64 got = udp_exchange(ip, port, rt_req, rlen, timeout_ticks, timeout_ticks / 2)
+    if got == 0 { udp_unbind()  return 0 }
+    uint64 n = udp_reply_len()
+    uint64 r = rt_verify(udp_rx_base(), n, rt_nonce, pubkey)
+    udp_forget()
+    udp_unbind()
+    return r
+}

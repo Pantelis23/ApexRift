@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arm64_remote_prog.kr -- an EL0 program on another core, its services served
+// by this one.
+//
+// WHAT IS CHECKED. On the handset the KernRift compiler now runs on a Cortex-A76
+// while the boot core serves its console, file and memory calls
+// (arch/arm64/a64_smp.kr, "a program on a secondary core"). That run is the
+// proof on hardware; this is what can be gated on every change, under QEMU with
+// the MMU on, a GICv3 and the timer running:
+//
+//   A  a program on core 1 writes to the console and allocates (forwarded),
+//      reads the clock (served locally), and exits with what the console call
+//      returned -- so a forwarded result that did not come back is a wrong exit
+//      code, not a hang
+//   C  a program on core 1 that executes an undefined instruction is killed
+//      THERE, its fault is reported HERE, and core 1 runs A again afterwards
+//   D  a page that ran on core 1 is made non-executable by this core, and core
+//      1 must refuse it: revoked permissions must not stay cached over there
+//   B  a program that spins on core 2 while this core's tick budget is ten ticks
+//      is NOT killed by this core's timer. The kill unwinds to the launcher's
+//      stack pointer, and for a program on another core that pointer is on the
+//      other core's stack: without the guard, this core would jump into it.
+//      Last, because nothing ends that program.
+//
+// The programs are hand-assembled EL0 code in the arena, encodings checked
+// against llvm-mc. Output goes to the PL011 through putc on THIS core -- which
+// is itself part of A: the console call ran here, where the UART is.
+import "../arch/arm64/arm64_heap.kr"
+import "../std/uart_pl011.kr"
+import "../std/cstr.kr"
+import "../core/heap_core.kr"
+import "../core/arena.kr"
+import "../core/blockdev.kr"
+import "../core/blockdev_noufs.kr"
+import "../core/blockdev_ram.kr"
+import "../core/blockdev_novirtio.kr"
+import "../core/errno.kr"
+import "../core/arfs.kr"
+import "../core/fsjournal.kr"
+import "../core/arx.kr"
+import "../core/arxsvc.kr"
+import "../arch/arm64/arxsvc_a64.kr"
+import "../arch/arm64/a64_vectors.kr"
+import "../arch/arm64/mmu_arm64.kr"
+import "../arch/arm64/a64_svc.kr"
+import "../arch/arm64/a64_gic.kr"
+import "../arch/arm64/a64_smp.kr"
+
+@builtin_override
+fn alloc(uint64 n) -> uint64 {
+    uint64 want = (n + 15) & 0xFFFFFFFFFFFFFFF0
+    if want > A64_HEAP_LEN - a64_bump {
+        uint64 m = "remote: heap exhausted\n"
+        write(1, m, str_len(m))
+        while 1 { }
+    }
+    uint64 p = A64_HEAP_BASE + a64_bump
+    a64_bump = a64_bump + want
+    return p
+}
+@builtin_override
+fn dealloc(uint64 _p) { }
+
+static uint64 A64_ARENA_BASE = 0x50000000
+static uint64 A64_ARENA_LEN  = 4194304
+fn ar_mm_set_nx(uint64 base, uint64 len) -> uint64 { return mmu_el0_protect(base, len, 1, 0) }
+fn ar_mm_sync_icache(uint64 base, uint64 len) { a64_vec_sync_icache(base, len) }
+fn ar_mm_protect(uint64 b, uint64 l, uint64 w, uint64 x) -> uint64 { return mmu_el0_protect(b, l, w, x) }
+fn arx_host_arch() -> uint64 { return 1 }
+static uint64 fs_ready = 0
+static uint64 rec_events = 0
+fn rec_event(uint64 _k, uint64 _c, uint64 _a) { rec_events = rec_events + 1 }
+
+static u8[32] NB
+static u8[32] HB
+static u8[8] ONEC
+fn putc(uint64 c) { store8(ONEC, c)  write(1, ONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+fn a64_dec(uint64 v) { uint64 n = fmt_uint(NB, v)  write(1, NB, n) }
+fn put_hex(uint64 v) { cstr_u64_hex0x(HB, 32, v, 8)  puts(HB) }
+@builtin_override
+fn print(uint64 v) -> uint64 { a64_dec(v)  return 0 }
+fn a64_fault_after_report() { putsn("REMOTE DONE")  while 1 { } }
+
+static uint64 fails = 0
+fn row(uint64 name, uint64 ok) {
+    if ok != 0 { puts("PASS ") } else { puts("FAIL ")  fails = fails + 1 }
+    putsn(name)
+}
+
+static uint64 VIRT_GICD = 0x8000000
+static uint64 VIRT_GICR = 0x80a0000
+
+// MOVZ / MOVK into x0, by the A64 formula (checked against llvm-mc):
+// movz x0, #imm        = 0xD2800000 | imm << 5
+// movk x0, #imm, lsl 16 = 0xF2A00000 | imm << 5
+// movk x0, #imm, lsl 32 = 0xF2C00000 | imm << 5
+fn emit_x0(uint64 p, uint64 v) {
+    store32(p,     0xD2800000 | ((v & 0xFFFF) << 5))
+    store32(p + 4, 0xF2A00000 | (((v >> 16) & 0xFFFF) << 5))
+    store32(p + 8, 0xF2C00000 | (((v >> 32) & 0xFFFF) << 5))
+}
+
+// A: con_write(msg, 17) ; x19 = result ; mem_alloc(64) ; x20 = result ;
+//    time_ns ; exit(x19)
+fn build_talker() -> uint64 {
+    uint64 blk = arena_alloc(256)
+    if blk == 0 { return 0 }
+    uint64 p = (blk + 3) & 0xFFFFFFFFFFFFFFFC
+    uint64 msg = p + 128
+    cstr_copy(msg, "hello from core 1", 32)     // 17 bytes
+    emit_x0(p, msg)
+    store32(p + 12, 0xD2800221)     // movz x1, #17
+    store32(p + 16, 0xD2800028)     // movz x8, #1   con_write
+    store32(p + 20, 0xD4000001)     // svc #0
+    store32(p + 24, 0xAA0003F3)     // mov x19, x0
+    store32(p + 28, 0xD2800800)     // movz x0, #64
+    store32(p + 32, 0xD28000E8)     // movz x8, #7   mem_alloc
+    store32(p + 36, 0xD4000001)     // svc #0
+    store32(p + 40, 0xAA0003F4)     // mov x20, x0
+    store32(p + 44, 0xD2800168)     // movz x8, #11  time_ns
+    store32(p + 48, 0xD4000001)     // svc #0
+    store32(p + 52, 0xAA1303E0)     // mov x0, x19
+    store32(p + 56, 0xD2800128)     // movz x8, #9   exit
+    store32(p + 60, 0xD4000001)     // svc #0
+    store32(p + 64, 0x14000000)     // b .
+    a64_vec_sync_icache(p, 68)
+    return p
+}
+
+// C: an undefined instruction.
+fn build_faulter() -> uint64 {
+    uint64 blk = arena_alloc(64)
+    if blk == 0 { return 0 }
+    uint64 p = (blk + 3) & 0xFFFFFFFFFFFFFFFC
+    store32(p, 0x00000000)
+    a64_vec_sync_icache(p, 4)
+    return p
+}
+
+// B: `b .`
+fn build_spinner() -> uint64 {
+    uint64 blk = arena_alloc(64)
+    if blk == 0 { return 0 }
+    uint64 p = (blk + 3) & 0xFFFFFFFFFFFFFFFC
+    store32(p, 0x14000000)
+    a64_vec_sync_icache(p, 4)
+    return p
+}
+
+static u8[64] JOB
+
+// Run `entry` on the core in `slot` and serve it until it returns. Returns the
+// exit code, or 0xDEAD if the core faulted in the kernel or ran out of time.
+fn run_on(uint64 slot, uint64 entry) -> uint64 {
+    if a64_smp_prog_begin(slot) != 0 { return 0xDEAD }
+    store64(JOB, entry)
+    store64(JOB + 8, 0)
+    store64(JOB + 16, svc_stack_top())
+    store64(JOB + 24, 0)
+    if a64_smp_post(slot, fn_addr("a64_smp_el0_job"), JOB) != 0 { a64_smp_prog_end()  return 0xDEAD }
+    uint64 spins = 0
+    loop {
+        if a64_smp_busy(slot) == 0 { break }
+        if a64_smp_fault_vector(slot) != 0 { break }
+        a64_smp_mb_serve()
+        spins = spins + 1
+        if spins > 400000000 { break }
+    }
+    a64_smp_prog_end()
+    if a64_smp_busy(slot) != 0 { return 0xDEAD }
+    return load64(JOB + 24)
+}
+
+fn wait_arrival(uint64 slot) -> uint64 {
+    uint64 spins = 0
+    loop {
+        if a64_smp_seen(slot) != 0 { return 1 }
+        if spins > 20000000 { return 0 }
+        spins = spins + 1
+    }
+}
+
+fn main() -> uint64 {
+    pl011_init()
+    putsn("=== a program on another core ===")
+    row("vectors-installed", a64_vectors_init() != 0)
+    mmu_setup()
+    row("mmu-on", (a64_sctlr() & 1) != 0)
+    row("el0-window", mmu_el0_window(A64_ARENA_BASE, A64_ARENA_LEN) != 0)
+    ar_arena_base = A64_ARENA_BASE
+    ar_arena_len  = A64_ARENA_LEN
+    arena_heap_init()
+    svc_init()
+    svc_stack_init()
+    row("gic-init", a64_gic_init(VIRT_GICD, VIRT_GICR) != 0)
+    row("irq-vectors-installed", a64_irq_install() != 0)
+    row("timer-start", a64_timer_start(100) != 0)
+    a64_irq_unmask()
+
+    a64_psci_use_hvc(1)
+    a64_smp_set_region(0x48000000)
+    a64_smp_set_gic(VIRT_GICR)
+    row("core 1 started", a64_smp_start(1, 1) == 0)
+    row("core 2 started", a64_smp_start(2, 2) == 0)
+    row("core 1 arrived", wait_arrival(1) != 0)
+    row("core 2 arrived", wait_arrival(2) != 0)
+
+    // --- A ---------------------------------------------------------------------
+    uint64 t = build_talker()
+    uint64 rc = run_on(1, t)
+    nl()
+    puts("  talker exit ")  put_hex(rc)
+    puts("  forwarded ")  a64_dec(a64_smp_mb_calls_v())  nl()
+    row("a program on core 1 exits with the console call's result", rc == 17)
+    row("its console write and its allocation were forwarded", a64_smp_mb_calls_v() == 2)
+
+    // --- C ---------------------------------------------------------------------
+    uint64 f = build_faulter()
+    uint64 frc = run_on(1, f)
+    puts("  faulter exit ")  put_hex(frc)  nl()
+    // The kill notice is printed HERE, by the core with the console. The core
+    // that ran the program prints nothing; `killed-marker` is counted in the
+    // gate to prove exactly one copy appeared, from this line.
+    if frc >= FAULT_EXIT_BASE { a64_fault_killed() }
+    row("a fault on core 1 kills the program with the fault's exit code", frc == FAULT_EXIT_BASE)
+    row("the kernel on core 1 did not fault", a64_smp_fault_vector(1) == 0)
+    uint64 rc2 = run_on(1, build_talker())
+    nl()
+    row("core 1 runs a program again after one was killed", rc2 == 17)
+
+    // --- D: a stale translation on the program's core -------------------------
+    //
+    // The boot core rewrites page permissions for each program and flushes ITS
+    // TLB; the program's core shares the tables and not the TLB. So: page P holds
+    // code and is executable, and a program at P runs on core 1 -- which caches
+    // "P is executable" there. The boot core then makes P non-executable. The
+    // same program on core 1 must now be KILLED. Without the flush a64_smp_el0_job
+    // does first, core 1 still has P as executable and runs it: permissions this
+    // core revoked still apply over there.
+    //
+    // THIS DIRECTION AND NOT THE OTHER. The first version made a non-executable
+    // page executable and expected it to run, and the no-flush mutation
+    // survived: QEMU treats a permission MISMATCH as a miss and walks the tables
+    // again, so a stale entry that is too strict corrects itself under emulation
+    // (on silicon it would not). A stale entry that is too PERMISSIVE is kept.
+    uint64 pblk = arena_alloc(16384)
+    uint64 page = (pblk + 4095) & 0xFFFFFFFFFFFFF000
+    store32(page,      0xD2800AA0)          // movz x0, #0x55
+    store32(page + 4,  0xD2800128)          // movz x8, #9
+    store32(page + 8,  0xD4000001)          // svc #0
+    store32(page + 12, 0x14000000)          // b .
+    a64_vec_sync_icache(page, 16)
+    row("page-rx", mmu_el0_protect(page, 4096, 0, 1) != 0)
+    uint64 xrc = run_on(1, page)
+    puts("  exec-page exit ")  put_hex(xrc)  nl()
+    row("an executable page runs on core 1", xrc == 0x55)
+    row("page-nx", mmu_el0_protect(page, 4096, 1, 0) != 0)
+    uint64 nrc = run_on(1, page)
+    puts("  revoked-page exit ")  put_hex(nrc)  nl()
+    if nrc >= FAULT_EXIT_BASE { a64_fault_killed() }
+    row("the same page made non-executable is refused on core 1", nrc == FAULT_EXIT_BASE + 0x20)
+
+    // --- B ---------------------------------------------------------------------
+    prog_budget_set(10)
+    uint64 o0 = prog_overruns_v()
+    if a64_smp_prog_begin(2) != 0 { row("core 2 takes the spinner", 0) }
+    store64(JOB, build_spinner())
+    store64(JOB + 8, 0)
+    store64(JOB + 16, svc_stack_top())
+    store64(JOB + 24, 0)
+    a64_smp_post(2, fn_addr("a64_smp_el0_job"), JOB)
+    uint64 k0 = a64_ticks_v()
+    uint64 spins = 0
+    while spins < 400000000 {
+        if a64_ticks_v() - k0 >= 40 { spins = 400000000 } else { spins = spins + 1 }
+    }
+    puts("  ticks while it spun ")  a64_dec(a64_ticks_v() - k0)  nl()
+    row("the timer kept running here", a64_ticks_v() - k0 >= 40)
+    row("this core's tick did not kill a program on core 2", prog_overruns_v() == o0)
+    row("and the program is still running there", a64_smp_busy(2) != 0)
+
+    puts("fails: ")  a64_dec(fails)  nl()
+    if fails == 0 { putsn("REMOTE OK") }
+    putsn("REMOTE DONE")
+    while 1 { }
+    return 0
+}
+
+fn arx_mod_alloc(uint64 _n) -> uint64 { return 0 }
+fn arx_mod_free(uint64 _p) { }

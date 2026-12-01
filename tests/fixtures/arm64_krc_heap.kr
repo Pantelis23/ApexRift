@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arm64_krc_heap.kr — heap and arena geometry for tests/arm64_krc.kr.
+//
+// SEPARATE FOR THE SAME SCOPING REASON arch/arm64/arm64_heap.kr is:
+// core/blockdev_ram.kr sizes its ramdisk from `ar_heap_len`, a static, and a
+// static must be declared before use -- so the entry cannot define it above its
+// own `import "blockdev_ram.kr"`. It has to arrive through an earlier import.
+//
+// THE NUMBERS ARE DRIVEN BY krc, not chosen. It peaks near 42 MB of allocation
+// compiling anything real, and on this path every one of those allocations goes
+// through svc_mem_alloc into the ARENA -- not the kernel heap. So the arena is
+// the one that has to be large and the heap only has to hold the harness, the
+// ramdisk, and one copy of the container.
+//
+// QEMU virt puts RAM at 0x40000000; `-m 1024` makes the top 0x80000000.
+//
+//   0x40080000  the image (~1 MB)
+//   0x42000000  kernel heap, 64 MiB  -> 0x46000000
+//               (the ramdisk is ar_heap_len/4 = 16 MiB out of this)
+//   0x48000000  arena, 512 MiB       -> 0x68000000
+//   0x70000000  the krc.arx blob     ) loaded by QEMU's generic loader,
+//   0x71000000  the source blob      ) each behind an 8-byte length
+static uint64 A64_HEAP_BASE = 0x42000000
+static uint64 A64_HEAP_LEN  = 67108864         // 64 MiB (64 * 1024 * 1024 folds too -- see docs/KERNRIFT_GAPS.md G7)
+static uint64 ar_heap_len   = 67108864         // must equal A64_HEAP_LEN
+static uint64 a64_bump      = 0
+
+static uint64 A64_ARENA_BASE = 0x48000000
+static uint64 A64_ARENA_LEN  = 536870912       // 512 MiB
+
+// SELF-DESCRIBING BLOBS. Each is an 8-byte little-endian length followed by the
+// bytes. Deriving the container's length from its own header instead would work
+// and would couple this harness to the ARX layout for no reason; the source
+// blob has no header to derive anything from at all.
+static uint64 BLOB_KRC = 0x70000000
+static uint64 BLOB_SRC = 0x71000000
+// THE HOST'S ANSWER, so the guest checks itself instead of a human comparing
+// two numbers by eye. 8 bytes of expected length, 8 of expected FNV-1a.
+static uint64 BLOB_WANT = 0x72000000

@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/blockdev_ufs.kr — ArFS on the handset's own storage.
+//
+// The layer between core/blockdev.kr's three primitives and ufs.kr's SCSI. It
+// is short, and almost all of it is refusals.
+//
+// ---------------------------------------------------------------------------
+// WHAT THIS FILE IS ACTUALLY FOR: NOT BEING ABLE TO ADDRESS THE WHOLE DISK.
+//
+// The device is 119 GiB of the owner's phone. On it, at known offsets, are the
+// bootloader, the TEE, the modem firmware, the DRM keys in `nvram` and
+// `protect1`, and the partition table that says where they all are. `ufs.kr`
+// can read and (once told how) write any of them, because it speaks absolute
+// LBAs -- that is the right shape for a driver and the wrong shape for anything
+// above it.
+//
+// So this layer does not forward an LBA. It forwards a partition-relative
+// index, and there is no argument anywhere in its API that can carry an
+// absolute one. Block n means `bdufs_first + n`, bounded by the partition's
+// own length, and the bound is checked on every single call rather than at
+// init -- an init-time check protects the first access and nothing after it.
+//
+// The partition is `userdata`, nominated by the owner as the expendable one.
+// It is found BY NAME IN THE GPT, not by a compiled-in offset. A hardcoded
+// 0x1d2800000 would be right on this handset and catastrophically wrong on any
+// other, and the failure would be silent: the write would succeed, into
+// whatever occupies that offset on that device.
+//
+// ---------------------------------------------------------------------------
+// READ-ONLY UNTIL SOMEBODY SAYS OTHERWISE.
+//
+// bdufs_rw starts 0 and every write path checks it. This is not a placeholder
+// for a feature that is missing -- ufs.kr could be taught WRITE(10) in an hour.
+// It is there because the read path's correctness is the thing that establishes
+// the write path is aimed at the right blocks, and until reads have been
+// checked against something this tree did not produce, "the writes went where I
+// meant" is an assumption and not a measurement.
+//
+// ---------------------------------------------------------------------------
+// WHY bd_init DOES NOT SELECT THIS BACKEND AUTOMATICALLY.
+//
+// blockdev.kr's bd_init prefers virtio over the ramdisk and says why: choosing
+// RAM while a real disk is present discards every write at power-off. That
+// argument does not carry over here, and the difference is worth stating.
+//
+// `userdata` is not an ArFS volume. On a provisioned handset it holds Android's
+// F2FS; on THIS one it reads as zeros, because it has been wiped and never
+// reformatted -- measured, after the first version of the mount command
+// asserted F2FS and found none. Either way it is not ArFS, so an auto-selected
+// UFS backend would take boot_fs_bring_up straight to E_FS_NOT_ARFS -- the one
+// mount refusal whose documented remedy is to format.
+//
+// With the read-only latch engaged that format is refused and the phone boots
+// with no filesystem at all. With the latch open it would format `userdata`
+// during boot, before any human saw a prompt. Neither is a defensible default,
+// and the zeros make the second one WORSE rather than better: a partition that
+// looks empty is the easiest one to destroy something on by accident, because
+// nothing about reading it back suggests anything was lost.
+//
+// So selection is explicit: `ufs mount` from the shell. When ArFS has a region
+// of its own inside `userdata` and the write path has been proven, that is the
+// point to revisit this -- not before.
+
+// Error codes 252-255 — the UFS block backend. See docs/ERRORS.md.
+static uint64 E_BD_UFS_GPT    = 252
+static uint64 E_BD_UFS_NOPART = 253
+static uint64 E_BD_UFS_LOCKED = 254
+static uint64 E_BD_UFS_BLKSZ  = 255
+
+// The bulk-storage LUN. 0 and 1 are the 4 MiB boot LUNs; measured, not assumed
+// -- `ufs scsi 0` reports 1024 blocks, which is the `sda` rooted MIUI showed.
+static uint64 BDUFS_LUN = 2
+
+static uint64 bdufs_first  = 0   // absolute LBA of the partition's block 0
+static uint64 bdufs_count  = 0   // blocks in the partition; 0 means not ready
+static uint64 bdufs_rw     = 0   // the write latch. 0 = reads only.
+static uint64 bdufs_clamped = 0  // 1 if the partition is larger than ArFS can address
+fn bdufs_clamped_v() -> uint64 { return bdufs_clamped }
+
+fn bdufs_blocks() -> uint64    { return bdufs_count }
+fn bdufs_present() -> uint64   { if bdufs_count != 0 { return 1 }  return 0 }
+fn bdufs_writable() -> uint64  { return bdufs_rw }
+fn bdufs_first_lba() -> uint64 { return bdufs_first }
+
+// Bring the controller up, read the partition table, and confine to `userdata`.
+// Returns the block count, or 0 with a code set.
+//
+// EVERY FAILURE HERE LEAVES bdufs_count AT 0, which is what bdufs_present and
+// the range check both read. A partial init cannot leave the backend addressing
+// something plausible-looking: if the GPT walk fails after the capacity read
+// succeeded, `first` may hold a stale value, and `count` being 0 makes every
+// index out of range regardless.
+fn bdufs_init() -> uint64 {
+    bdufs_count = 0
+    bdufs_rw    = 0
+    if ufs_present() == 0 { ar_set_err(E_BD_NODEV)  return 0 }
+    if ufs_bring_up() == 0 { ar_set_err(E_BD_NOT_READY)  return 0 }
+    if ufs_read_capacity(BDUFS_LUN) == 0 { ar_set_err(E_BD_IO_READ)  return 0 }
+
+    // THE BLOCK SIZES HAPPEN TO MATCH AND THAT IS NOT A DESIGN. ArFS's
+    // BLOCK_SIZE is 4096 and this device's logical block is 4096, so the
+    // mapping is 1:1 with no translation. On a device reporting 512 it would
+    // not be, and a 1:1 map would then address one eighth of the partition
+    // while looking entirely healthy -- so this is checked, not assumed.
+    if ufs_blk_size_v() != BLOCK_SIZE { ar_set_err(E_BD_UFS_BLKSZ)  return 0 }
+
+    if ufs_gpt_read_header(BDUFS_LUN) == 0 { ar_set_err(E_BD_UFS_GPT)  return 0 }
+    if ufs_gpt_read_entries(BDUFS_LUN) == 0 { ar_set_err(E_BD_UFS_GPT)  return 0 }
+    uint64 e = ufs_gpt_find("userdata")
+    if e == 0xFFFFFFFFFFFFFFFF { ar_set_err(E_BD_UFS_NOPART)  return 0 }
+
+    uint64 f = ufs_ent_first_lba(e)
+    uint64 l = ufs_ent_last_lba(e)
+    // A GPT with last < first is corrupt. Believing it would make the
+    // subtraction below wrap to an enormous count and unconfine the backend
+    // completely -- the exact failure this file exists to prevent, arriving
+    // through arithmetic rather than through a bad argument.
+    if l < f { ar_set_err(E_BD_UFS_GPT)  return 0 }
+    if f == 0 { ar_set_err(E_BD_UFS_GPT)  return 0 }
+
+    bdufs_first = f
+    bdufs_count = l - f + 1
+
+    // CLAMPED TO 128 MiB -- now a DELIBERATE SAFETY CONFINEMENT, not an ArFS
+    // limit. ArFS gained a multi-block bitmap (core/arfs.kr fs_layout /
+    // bmp_load_for), so it can address a volume of any size: bmp_set no longer
+    // refuses bit 32768, and a `userdata`-sized 29,325,304-block volume would
+    // format and mount coherently. The clamp STAYS ON PURPOSE -- it NARROWS THE
+    // WRITE WINDOW below (bdufs_first..bdufs_first+bdufs_count), so a stray write
+    // can only ever touch the first 128 MiB of the owner's partition, which is a
+    // safety property this backend chose to keep while writes to real storage
+    // are new. LIFTING IT IS A SEPARATE DECISION (it widens what a bug can reach
+    // and what a format overwrites); when it is lifted, drop the `> cap` clamp
+    // and ArFS will use the whole partition on its own.
+    uint64 cap = BLOCK_SIZE * 8
+    bdufs_clamped = 0
+    if bdufs_count > cap {
+        bdufs_clamped = 1
+        bdufs_count = cap
+    }
+    // Register the driver's own window over the SAME range. Two independent
+    // confinements: this layer cannot express an LBA outside the partition, and
+    // the driver refuses one even if handed it. See ufs.kr's STAGE 5 header for
+    // why one is not enough.
+    ufs_write_window_set(bdufs_first, bdufs_count)
+    return bdufs_count
+}
+
+// Open the write latch. SEPARATE FROM INIT ON PURPOSE: bringing the backend up
+// and permitting writes to it are different decisions, and a caller that wants
+// to read has no reason to take the second one. Refuses when there is no
+// backend, so the latch can never be open over a partition that was not found.
+fn bdufs_unlock() -> uint64 {
+    if bdufs_count == 0 { return ar_set_err(E_BD_NODEV) }
+    bdufs_rw = 1
+    return 1
+}
+fn bdufs_lock() { bdufs_rw = 0 }
+
+// The one place a partition-relative index becomes an absolute LBA. Returns 0
+// for out of range, and 0 is not a legal answer -- `userdata` never starts at
+// LBA 0, which bdufs_init refuses outright, so the sentinel cannot collide with
+// a real address.
+fn bdufs_lba(uint64 n) -> uint64 {
+    if bdufs_count == 0 { return 0 }
+    if n >= bdufs_count { return 0 }
+    return bdufs_first + n
+}
+
+fn bdufs_read(uint64 n, uint64 buf) -> uint64 {
+    if buf != 0 { memset(buf, 0, BLOCK_SIZE) }
+    if bdufs_count == 0 { return ar_set_err(E_BD_NODEV) }
+    uint64 lba = bdufs_lba(n)
+    if lba == 0 { return ar_set_err(E_BD_RANGE) }
+    if buf == 0 { return ar_set_err(E_BD_DMA) }
+    if ufs_read10(BDUFS_LUN, lba, 1, BLOCK_SIZE) == 0 { return ar_set_err(E_BD_IO_READ) }
+    // The controller DMAs into its own window; the caller's buffer is wherever
+    // the FS put it, so this copy is not avoidable without teaching ufs.kr to
+    // aim the PRDT at arbitrary memory. That is a later change and it needs the
+    // caller's buffer to be in the Device-nGnRE mapping to be safe.
+    memcpy(buf, ufs_buf(), BLOCK_SIZE)
+    return 1
+}
+
+// The write paths. Both refuse twice: once for the latch and once for the
+// range. The latch is checked FIRST so a locked backend reports being locked
+// rather than reporting a range error for a block it would have refused anyway
+// -- an operator debugging a bad index should not be told the index is the
+// problem when it is not.
+fn bdufs_write(uint64 n, uint64 buf) -> uint64 {
+    if bdufs_count == 0 { return ar_set_err(E_BD_NODEV) }
+    if bdufs_rw == 0 { return ar_set_err(E_BD_UFS_LOCKED) }
+    uint64 lba = bdufs_lba(n)
+    if lba == 0 { return ar_set_err(E_BD_RANGE) }
+    if buf == 0 { return ar_set_err(E_BD_DMA) }
+    // Into the DMA window first. ufs_scsi aims the PRDT at UFS_DATA_BUF, and
+    // the caller's buffer is wherever the filesystem put it.
+    memcpy(ufs_buf(), buf, BLOCK_SIZE)
+    if ufs_write10(BDUFS_LUN, lba, 1, BLOCK_SIZE) == 0 { return ar_set_err(E_BD_IO_WRITE) }
+    return 1
+}
+fn bdufs_zero(uint64 n) -> uint64 {
+    if bdufs_count == 0 { return ar_set_err(E_BD_NODEV) }
+    if bdufs_rw == 0 { return ar_set_err(E_BD_UFS_LOCKED) }
+    uint64 lba = bdufs_lba(n)
+    if lba == 0 { return ar_set_err(E_BD_RANGE) }
+    memset(ufs_buf(), 0, BLOCK_SIZE)
+    if ufs_write10(BDUFS_LUN, lba, 1, BLOCK_SIZE) == 0 { return ar_set_err(E_BD_IO_WRITE) }
+    return 1
+}
+
+// Nothing is cached above the controller, and nothing has been written, so
+// there is nothing to force out. This returns success rather than E_BD_NODEV
+// because the statement "everything previously written is durable" is TRUE of
+// a backend that has written nothing -- and blockdev.kr's callers order their
+// metadata against this call's return, so a failure here would abort writes
+// that never needed flushing. When WRITE(10) lands this becomes SYNCHRONIZE
+// CACHE(10) and stops being trivially true.
+fn bdufs_flush() -> uint64 {
+    if bdufs_count == 0 { return ar_set_err(E_BD_NODEV) }
+    // SYNCHRONIZE CACHE. On a read-only backend there is nothing outstanding
+    // and this is trivially true; with the latch open it is the difference
+    // between surviving a reboot and surviving a clean shutdown, which is the
+    // whole property blockdev.kr's callers order their metadata against.
+    if bdufs_rw == 0 { return 1 }
+    if ufs_sync_cache(BDUFS_LUN) == 0 { return ar_set_err(E_BD_FLUSH) }
+    return 1
+}

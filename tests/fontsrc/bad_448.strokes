@@ -1,0 +1,7 @@
+# E448 line 5
+font "Test Face"
+em 1000
+metrics bottom -250 descender -210 xheight 500 cap 700 ascender 740 top 960
+glyph U+0041 adv 640
+  stroke M 50 0 L 320 700
+end

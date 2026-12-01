@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/health.kr — the boot's own verdict on itself.
+//
+// A board registers checks by id; this module polls them through the entry's
+// hl_board_eval(id), turns a check still undecided at its deadline into a
+// FAIL, and when nothing is pending computes one verdict: GOOD (every check
+// passed), BAD (any failed), UNKNOWN (none failed, something could not judge --
+// or nothing was registered, since a table with no checks judged nothing).
+// The verdict is handed once to hl_board_verdict(v); what to DO about it is the
+// board's business, bounded by hl_should_act. Every transition is journaled.
+//
+// "ONCE PER BOOT" HAS ONE EXCEPTION, AND IT IS tests/hltest.kr. The self-test
+// resets and re-arms the table for each of its scenarios, so the hook fires
+// once per scenario and once more when the entry restores a live table
+// afterwards. Any entry whose hl_board_verdict ACTS -- begonia's clears the
+// kstage latch and the boot-attempt counter -- must therefore either not import
+// that file or gate the hook on hl_test_mode. See cmd_hltest in kernel.kr.
+//
+// NO ARCH IMPORT AND NO BOARD IMPORT: hl_board_eval / hl_board_verdict come
+// from whichever entry imported this file, the same split core/record.kr uses
+// for its four arch primitives.
+//
+// See docs/superpowers/specs/2026-09-15-kernel-self-diagnosis-design.md.
+
+static uint64 HL_PENDING = 0
+static uint64 HL_PASS    = 1
+static uint64 HL_FAIL    = 2
+static uint64 HL_UNKNOWN = 3
+static uint64 HV_NONE    = 0
+static uint64 HV_GOOD    = 1
+static uint64 HV_BAD     = 2
+static uint64 HV_UNKNOWN = 3
+
+static uint64 E_HL_DEADLINE   = 343
+static uint64 E_HL_TABLE_FULL = 344
+// RAISED BY A BOARD, DECLARED HERE. Nothing in this file names E_HL_REENTRY --
+// begonia's re-entry guard does, at the top of its main, long before any check
+// exists. It lives beside the other two so every health code has one home and
+// a reader of this file sees the whole set; E_HL_CUSTODY below arrived the same
+// way, and board_begonia.kr does not name it either.
+static uint64 E_HL_REENTRY    = 345
+// THE SAME ARRANGEMENT, ONE LAYER FURTHER OUT. The watchdog custody gate lives
+// in board_begonia.kr, which imports NOTHING -- not this file, not the record,
+// not the journal -- because test-arm64.sh compiles every standalone importer
+// of it on its own, and one of them (begonia_r1probe.kr) has no health module
+// in its world at all. So the gate names no code: it calls the entry's
+// wdt_custody_starved(span) hook, and begonia.kr's hook is what raises this.
+static uint64 E_HL_CUSTODY    = 346
+
+static uint64 HL_CAP  = 8
+static uint64 HL_ENT  = 48
+static uint64 HL_E_ID = 0
+static uint64 HL_E_ST = 8
+static uint64 HL_E_DL = 16
+static uint64 HL_E_AT = 24
+static uint64 HL_E_NM = 32
+// DERIVED, NOT 384. An array SIZE is a folded constant expression -- it always was,
+// and `static u8[HL_CAP * HL_ENT]` compiles on the pinned compiler (measured). The
+// comment on hl_reset_for_test below used to say this declaration "must stay a
+// literal (this compiler does not const-fold a static initialiser)", which was
+// false twice over: sizes fold, and so do scalar initialisers
+// (docs/KERNRIFT_GAPS.md G7). It called the literal "the bug waiting for the first
+// person to raise the cap", and that hazard is now gone rather than documented:
+// raising HL_CAP resizes the table.
+static u8[HL_CAP * HL_ENT] HL_TAB
+static uint64 hl_n       = 0
+static uint64 hl_hz      = 0
+static uint64 hl_armed   = 0
+static uint64 hl_t0      = 0
+static uint64 hl_v       = 0
+static uint64 hl_busy    = 0
+
+fn hl_ent(uint64 i) -> uint64 { return HL_TAB + i * HL_ENT }
+
+// HL_CAP * HL_ENT, NOT 384, and now the DECLARATION says the same thing -- see the
+// note on HL_TAB above. A zeroing loop that stopped at a literal 384 while the cap
+// grew would leave the new entries' tails holding whatever the last table left
+// there; with both the size and this bound derived from the same two constants,
+// there is no second place to forget. The multiply is ordinary runtime arithmetic
+// and costs one instruction once per reset.
+fn hl_reset_for_test() {
+    uint64 i = 0
+    while i < HL_CAP * HL_ENT { store8(HL_TAB + i, 0)  i = i + 1 }
+    hl_n = 0
+    hl_hz = 0
+    hl_armed = 0
+    hl_t0 = 0
+    hl_v = HV_NONE
+    hl_busy = 0
+}
+
+fn hl_start(uint64 hz) {
+    hl_reset_for_test()
+    hl_hz = hz
+}
+
+fn hl_add(uint64 id, uint64 name, uint64 deadline_secs) -> uint64 {
+    if hl_n >= HL_CAP {
+        ar_set_err(E_HL_TABLE_FULL)
+        jr_event(JR_ERR, "health", E_HL_TABLE_FULL, name)
+        return 0
+    }
+    uint64 e = hl_ent(hl_n)
+    store64(e + HL_E_ID, id)
+    store64(e + HL_E_ST, HL_PENDING)
+    store64(e + HL_E_DL, deadline_secs)
+    store64(e + HL_E_AT, 0)
+    cstr_copy(e + HL_E_NM, name, 16)
+    hl_n = hl_n + 1
+    return 1
+}
+
+fn hl_arm(uint64 now) {
+    hl_t0 = now
+    hl_armed = 1
+}
+
+fn hl_resolve(uint64 e, uint64 st, uint64 code, uint64 now) {
+    store64(e + HL_E_ST, st)
+    store64(e + HL_E_AT, now - hl_t0)
+    if st == HL_PASS    { jr_event(JR_INFO, "health", 0, e + HL_E_NM) }
+    if st == HL_UNKNOWN { jr_event(JR_WARN, "health", 0, e + HL_E_NM) }
+    if st == HL_FAIL    { jr_event(JR_ERR,  "health", code, e + HL_E_NM) }
+}
+
+fn hl_poll(uint64 now) -> uint64 {
+    if hl_armed == 0 { return hl_v }
+    if hl_busy != 0 { return hl_v }
+    hl_busy = 1
+    uint64 pending = 0
+    uint64 failed = 0
+    uint64 unknown = 0
+    uint64 i = 0
+    while i < hl_n {
+        uint64 e = hl_ent(i)
+        if load64(e + HL_E_ST) == HL_PENDING {
+            uint64 st = hl_board_eval(load64(e + HL_E_ID))
+            if st != HL_PENDING {
+                hl_resolve(e, st, 0, now)
+            } else if hl_hz == 0 {
+                // NO CLOCK, NO DEADLINE -- AND NO JUDGEMENT. hl_start(0) is a
+                // board saying its timer never ran: a deadline can never pass,
+                // so waiting would mean no verdict, ever, and the board's clears
+                // hang off the verdict. Undecided becomes UNKNOWN at once.
+                hl_resolve(e, HL_UNKNOWN, 0, now)
+            } else {
+                if now - hl_t0 >= load64(e + HL_E_DL) * hl_hz {
+                    ar_set_err(E_HL_DEADLINE)
+                    hl_resolve(e, HL_FAIL, E_HL_DEADLINE, now)
+                }
+            }
+        }
+        uint64 s = load64(e + HL_E_ST)
+        if s == HL_PENDING { pending = pending + 1 }
+        if s == HL_FAIL    { failed = failed + 1 }
+        if s == HL_UNKNOWN { unknown = unknown + 1 }
+        i = i + 1
+    }
+    if pending == 0 && hl_v == HV_NONE {
+        uint64 v = HV_GOOD
+        if unknown != 0 || hl_n == 0 { v = HV_UNKNOWN }
+        if failed != 0 { v = HV_BAD }
+        hl_v = v
+        if v == HV_GOOD    { jr_event(JR_INFO, "health", 0, "verdict GOOD") }
+        if v == HV_UNKNOWN { jr_event(JR_WARN, "health", 0, "verdict UNKNOWN") }
+        if v == HV_BAD     { jr_event(JR_ERR,  "health", 0, "verdict BAD") }
+        hl_board_verdict(v)
+    }
+    hl_busy = 0
+    return hl_v
+}
+
+fn hl_verdict() -> uint64 { return hl_v }
+fn hl_count() -> uint64 { return hl_n }
+fn hl_id(uint64 i) -> uint64 { return load64(hl_ent(i) + HL_E_ID) }
+fn hl_name(uint64 i) -> uint64 { return hl_ent(i) + HL_E_NM }
+fn hl_state(uint64 i) -> uint64 { return load64(hl_ent(i) + HL_E_ST) }
+fn hl_deadline_secs(uint64 i) -> uint64 { return load64(hl_ent(i) + HL_E_DL) }
+fn hl_resolved_at(uint64 i) -> uint64 { return load64(hl_ent(i) + HL_E_AT) }
+
+fn hl_state_word(uint64 s) -> uint64 {
+    if s == HL_PASS    { return "pass" }
+    if s == HL_FAIL    { return "FAIL" }
+    if s == HL_UNKNOWN { return "unknown" }
+    return "pending"
+}
+fn hl_verdict_word(uint64 v) -> uint64 {
+    if v == HV_GOOD    { return "GOOD" }
+    if v == HV_BAD     { return "BAD" }
+    if v == HV_UNKNOWN { return "UNKNOWN" }
+    return "none yet"
+}
+
+// ONLY A JUMPED KERNEL ACTS, and only on BAD, and never under a hold. The
+// flashed kernel is what every reset lands in: F acting on its own BAD would
+// reset into F, forever.
+fn hl_should_act(uint64 v, uint64 jumped, uint64 hold) -> uint64 {
+    if v != HV_BAD { return 0 }
+    if jumped == 0 { return 0 }
+    if hold != 0 { return 0 }
+    return 1
+}

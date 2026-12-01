@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tests/fixtures/a64_vec_witness.kr -- does arch/arm64/a64_vectors.kr work?
+//
+// UNDER QEMU FIRST, AND NOT AS A CONVENIENCE. A wrong vector table on the
+// handset means every subsequent fault jumps somewhere arbitrary, and the
+// symptom is the silent park the table exists to remove -- indistinguishable
+// from the bug being investigated. Here a mistake costs fifteen seconds.
+//
+// The witness proves four things, in order, because each depends on the last:
+//
+//   1. the table installs and VBAR_EL1 reads back the address written;
+//   2. a DELIBERATE fault is TAKEN rather than parking the core -- the whole
+//      point, and the thing that cannot be shown any other way;
+//   3. the recorded ESR/ELR/FAR describe THAT fault and not some other: the
+//      exception class is a data abort at the same EL, and FAR_EL1 holds the
+//      exact address the test touched;
+//   4. the vector INDEX is right -- a table whose sixteen entries all worked
+//      would still be wrong if it reported the wrong one, and the index is the
+//      only field the hardware does not hand over in a register.
+//
+// The fault is a load from an address with no translation. Under `qemu-system-
+// aarch64 -M virt` the MMU is off, so an unmapped address does not fault -- see
+// tests/arm64_selftest.kr's header, which records the same discovery about
+// alignment checking. What DOES fault with the MMU off is an access outside the
+// physical address map, and 0x0000_0000_DEAD_0000 is in the middle of QEMU
+// virt's PCIE hole with nothing behind it.
+
+import "../../std/uart_pl011.kr"
+import "../../std/cstr.kr"
+import "../../arch/arm64/a64_vectors.kr"
+
+fn puts(uint64 p) { write(1, p, str_len(p)) }
+fn nl() { pl011_putc(10) }
+
+static u8[40] WH
+fn put_hex(uint64 v) {
+    puts("0x")
+    uint64 i = 0
+    while i < 16 {
+        uint64 nyb = (v >> (60 - i * 4)) & 15
+        if nyb < 10 { pl011_putc(48 + nyb) } else { pl011_putc(87 + nyb) }
+        i = i + 1
+    }
+}
+
+// The report leaves through a synchronous PL011 write, so by the time this is
+// called every byte is already on the wire. Nothing to flush, nothing to wait
+// for -- and saying so is the point of an empty hook.
+fn a64_fault_after_report() { }
+
+static uint64 w_pass = 0
+static uint64 w_fail = 0
+fn row(uint64 ok, uint64 label) {
+    if ok != 0 { puts("  PASS: ")  w_pass = w_pass + 1 }
+    else { puts("  FAIL: ")  w_fail = w_fail + 1 }
+    puts(label)  nl()
+}
+fn row_hex(uint64 ok, uint64 label, uint64 v) {
+    if ok != 0 { puts("  PASS: ")  w_pass = w_pass + 1 }
+    else { puts("  FAIL: ")  w_fail = w_fail + 1 }
+    puts(label)  puts(" (")  put_hex(v)  puts(")")  nl()
+}
+
+// The address the fault will touch. A static so the expected FAR can be
+// compared against the same value the load used, rather than against a literal
+// repeated in two places.
+static uint64 W_BADADDR = 0xDEAD0000
+
+fn main() {
+    puts("=== a64 vectors witness ===")  nl()
+
+    a64_st_vbar(WH)
+    row_hex(load64(WH) == 0, "VBAR_EL1 starts at 0 -- nothing was installed", load64(WH))
+
+    uint64 base = a64_vectors_init()
+    row_hex(base != 0, "a64_vectors_init installed a table", base)
+    row(( base & 2047 ) == 0, "the table is 2048-byte aligned as VBAR_EL1 requires")
+    a64_st_vbar(WH)
+    row_hex(load64(WH) == base, "VBAR_EL1 reads back the address written", load64(WH))
+    row(a64_vectors_installed() != 0, "and the module agrees it is installed")
+
+    // The entries are data until the CPU fetches them; check the words are the
+    // two instructions intended before trusting the CPU to run one.
+    uint64 e4 = base + 4 * 128
+    row_hex(load32(e4) == a64_enc_movz_x0(4), "entry 4 begins with movz x0, #4", load32(e4))
+    row_hex((load32(e4 + 4) & 0xFC000000) == 0x14000000, "and continues with an unconditional b",
+            load32(e4 + 4))
+
+    row(a64_fault_seen() == 0, "no exception has been taken yet")
+
+    puts("  ---- taking a deliberate data abort ----")  nl()
+    // NOT `loop { }` AFTERWARDS: if the handler ever returns, execution must
+    // reach the rows below and they will say so, rather than hanging and
+    // looking like the fault was never taken.
+    uint64 junk = load64(W_BADADDR)
+    puts("  (the load returned ")  put_hex(junk)
+    puts(" -- it did NOT fault, so this platform tolerates it)")  nl()
+
+    puts("=== witness reached the end WITHOUT faulting ===")  nl()
+    puts("    that is not a pass: the fault path is unproven")  nl()
+    while 1 { }
+}

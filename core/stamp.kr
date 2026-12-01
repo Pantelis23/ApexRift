@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/stamp.kr — the sentinel search: find a fixed marker inside a buffer and
+// hand back WHERE it is, never what it hashes to.
+//
+// st_find(buf, len, out) walks [buf, buf+len) looking for st_sentinel(),
+// requires EXACTLY ONE occurrence, and on success writes the match's offset
+// and length to out (two u64 words). Zero occurrences and more than one are
+// DIFFERENT failures with DIFFERENT codes: "no stamp" and "which of two
+// copies" have different remedies, and a scan that silently took the first of
+// two would prefer whichever copy the linker happened to place lowest.
+//
+// NO HASH HERE, AND NONE IS COMING. There is no shared FNV in core/ today:
+// core/handoff.kr's ho_fnv1a, core/arx.kr's inline copy, kernel.kr's inline
+// copy and boards/begonia/begonia.kr's beg_fnv1a are four separate
+// implementations already. A fifth one living here, whose value would have to
+// equal beg_stamp_id() by coincidence of constants, is a divergence class this
+// module declines to create. st_find hands back a POSITION; the caller hashes
+// whatever it finds there with its own FNV.
+//
+// THE SENTINEL IS A FUNCTION, NOT A STATIC. `static uint64 X = "literal"` does
+// not store the literal's address in this compiler -- tools/krc_shim.kr found the
+// same thing the hard way. TWO PARTS OF THAT HAVE SINCE CHANGED, measured on the
+// pinned compiler: a static initialised from a string literal is now a hard ERROR
+// ("a string literal cannot initialise a static or const") rather than something
+// that reads back 0, and it is NOT "the same limitation that stops a static
+// initialiser from const-folding" -- scalar initialisers fold (G7). The conclusion
+// stands on its own: returning the literal from a function is the working form
+// ar_build_stamp() already uses, so st_sentinel() does the same.
+//
+// A NEW, BEGONIA-SPECIFIC SENTINEL -- NOT `ARSTAMP:`. kernel.kr already
+// contains that literal (`ar_build_stamp`), and the begonia image carries
+// roughly 3.5 MB of embedded KernRift source; the day ApexRift's own sources
+// sit inside that image too, reusing ARSTAMP: makes a collision certain. Eight
+// bytes, the same length as ARSTAMP: for the same reason it has one: fixed
+// length makes a scan simple and a binary patch (a future step, not this one)
+// straightforward.
+//
+// See docs/superpowers/plans/2026-09-22-staged-swaps.md, Task 1.
+
+static uint64 E_ST_ABSENT    = 347
+static uint64 E_ST_DUPLICATE = 348
+
+static uint64 ST_SENT_LEN = 8
+
+// THE SENTINEL IS ASSEMBLED AT RUN TIME, NOT WRITTEN AS A LITERAL, and the
+// reason is the same one this file already gives for fixtures: a literal lands
+// in the image's string pool. For a fixture that is untidy. For the SENTINEL
+// it is fatal -- the moment a board imports this module, its image contains
+// the marker twice (this constant, and the build stamp the marker is supposed
+// to locate), and st_find answers E_ST_DUPLICATE on the image it was written
+// to search. Measured on the first begonia build that imported this module:
+// `APXSTMP:` at 0xe39b8 (this constant) and at 0xfac32 (the stamp).
+//
+// Assembling the eight bytes into a static buffer means no contiguous copy of
+// them exists anywhere in the image except the one the build script writes.
+static u8[8] ST_SENT_BUF
+static uint64 st_sent_ready = 0
+
+fn st_sentinel() -> uint64 {
+    if st_sent_ready == 0 {
+        store8(ST_SENT_BUF + 0, 65)    // A
+        store8(ST_SENT_BUF + 1, 80)    // P
+        store8(ST_SENT_BUF + 2, 88)    // X
+        store8(ST_SENT_BUF + 3, 83)    // S
+        store8(ST_SENT_BUF + 4, 84)    // T
+        store8(ST_SENT_BUF + 5, 77)    // M
+        store8(ST_SENT_BUF + 6, 80)    // P
+        store8(ST_SENT_BUF + 7, 58)    // :
+        st_sent_ready = 1
+    }
+    return ST_SENT_BUF
+}
+
+// Byte-for-byte equality of two spans of length n. A helper rather than
+// inlined into st_find so the one place that decides "is this a match" has one
+// name, and a mutant that weakens it (comparing fewer than n bytes) has one
+// place to land.
+fn st_bytes_eq(uint64 a, uint64 b, uint64 n) -> uint64 {
+    uint64 k = 0
+    while k < n {
+        if load8(a + k) != load8(b + k) { return 0 }
+        k = k + 1
+    }
+    return 1
+}
+
+// st_find(buf, len, out) -> 1 on exactly one match (out[0] = its offset from
+// buf, out[8] = its length, always ST_SENT_LEN), 0 otherwise with ar_errno()
+// set to E_ST_ABSENT (no match) or E_ST_DUPLICATE (more than one).
+//
+// THE SCAN NEVER STOPS AT THE FIRST HIT. Breaking out as soon as one match is
+// found would make the duplicate case invisible -- exactly the silent
+// prefer-the-lowest-copy bug this module exists to refuse -- so every
+// candidate offset is checked and the count decides the answer, not the first
+// success.
+fn st_find(uint64 buf, uint64 len, uint64 out) -> uint64 {
+    uint64 slen = ST_SENT_LEN
+    uint64 sent = st_sentinel()
+    uint64 hits = 0
+    uint64 pos = 0
+    if len >= slen {
+        uint64 last = len - slen
+        uint64 i = 0
+        while i <= last {
+            if st_bytes_eq(buf + i, sent, slen) != 0 {
+                pos = i
+                hits = hits + 1
+            }
+            i = i + 1
+        }
+    }
+    if hits == 0 {
+        ar_set_err(E_ST_ABSENT)
+        return 0
+    }
+    if hits > 1 {
+        ar_set_err(E_ST_DUPLICATE)
+        return 0
+    }
+    store64(out + 0, pos)
+    store64(out + 8, slen)
+    return 1
+}

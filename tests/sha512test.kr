@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// sha512test.kr — the guest prints, tools/sha512_ref.py judges.
+//
+// No expected digests in this file, for the same reason as x25519test.kr: a hash
+// compared against a constant sitting beside it proves only that nobody edited both.
+
+fn s5_fill(uint64 p, uint64 n, uint64 byte) {
+    uint64 i = 0
+    while i < n { store8(p + i, byte); i = i + 1 }
+}
+
+fn s5_show(uint64 label, uint64 msg, uint64 len) {
+    u8[64] d
+    uint64 pd = d
+    sha512_hash(msg, len, pd)
+    puts(label)
+    uint64 i = 0
+    while i < 64 { put_hex2(load8(pd + i)); i = i + 1 }
+    nl()
+}
+
+fn cmd_sha512test() {
+    u8[320] buf
+    uint64 pb = buf
+
+    s5_show("sha512 empty: ", pb, 0)
+
+    uint64 ABC = "abc"
+    s5_show("sha512 abc: ", ABC, 3)
+
+    uint64 ALPHA = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+    s5_show("sha512 alpha: ", ALPHA, 64)
+
+    // THE PADDING BOUNDARIES. The 0x80 marker plus a 16-byte length trailer needs
+    // 17 bytes, so 112 is the largest buffered length that still fits one block and
+    // 113 forces a second. An off-by-one here hashes short messages correctly and
+    // fails only in this window, which is why every length in it is checked.
+    s5_fill(pb, 300, 97)                    // 'a'
+    s5_show("sha512 len111: ", pb, 111)
+    s5_show("sha512 len112: ", pb, 112)
+    s5_show("sha512 len113: ", pb, 113)
+    s5_show("sha512 len127: ", pb, 127)
+    s5_show("sha512 len128: ", pb, 128)
+    s5_show("sha512 len129: ", pb, 129)
+    s5_show("sha512 len200: ", pb, 200)
+
+    // THE INCREMENTAL PATH, fed in awkward chunk sizes. sha512_hash exercises
+    // update() exactly once; this is what checks that a partial block is topped up
+    // correctly across calls, which is a different code path and the one Ed25519
+    // will actually use when it hashes a prefix followed by a message.
+    uint64 i = 0
+    while i < 300 { store8(pb + i, i & 0xFF); i = i + 1 }
+    u8[216] ctx
+    uint64 c = ctx
+    u8[64] dig
+    uint64 pdg = dig
+    sha512_init(c)
+    sha512_update(c, pb, 1)                 // 1 byte
+    sha512_update(c, pb + 1, 126)           // crosses the 128 boundary
+    sha512_update(c, pb + 127, 0)           // a zero-length update must be a no-op
+    sha512_update(c, pb + 127, 173)         // the rest
+    sha512_final(c, pdg)
+    puts("sha512 chunked: ")
+    i = 0
+    while i < 64 { put_hex2(load8(pdg + i)); i = i + 1 }
+    nl()
+
+    putsn("SHA512TEST DONE")
+}

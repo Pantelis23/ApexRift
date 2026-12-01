@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// sha1test.kr — the guest prints, tools/sha1_ref.py judges.
+//
+// No expected digests in this file, for the same reason as sha512test.kr: a
+// hash compared against a constant sitting beside it proves only that nobody
+// edited both.
+
+fn s1_fill(uint64 p, uint64 n, uint64 byte) {
+    uint64 i = 0
+    while i < n { store8(p + i, byte); i = i + 1 }
+}
+
+fn s1_show(uint64 label, uint64 msg, uint64 len) {
+    u8[32] d
+    uint64 pd = d
+    sha1(msg, len, pd)
+    puts(label)
+    uint64 i = 0
+    while i < 20 { put_hex2(load8(pd + i)); i = i + 1 }
+    nl()
+}
+
+fn cmd_sha1test() {
+    u8[320] buf
+    uint64 pb = buf
+
+    s1_show("sha1 empty: ", pb, 0)
+
+    uint64 ABC = "abc"
+    s1_show("sha1 abc: ", ABC, 3)
+
+    uint64 ALPHA = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    s1_show("sha1 alpha: ", ALPHA, 56)
+
+    // THE PADDING BOUNDARY. The 0x80 marker plus an 8-byte length trailer needs
+    // 9 bytes, so 55 is the largest message that still fits one block and 56 is
+    // the first that forces a second. An off-by-one here hashes short messages
+    // correctly and fails only in this window.
+    s1_fill(pb, 300, 97)                    // 'a'
+    s1_show("sha1 len55: ", pb, 55)
+    s1_show("sha1 len56: ", pb, 56)
+    s1_show("sha1 len57: ", pb, 57)
+    s1_show("sha1 len63: ", pb, 63)
+    s1_show("sha1 len64: ", pb, 64)
+    s1_show("sha1 len65: ", pb, 65)
+    s1_show("sha1 len200: ", pb, 200)
+
+    // THE INCREMENTAL PATH, in awkward chunk sizes. sha1() calls update once;
+    // this is what checks that a partial block is topped up correctly across
+    // calls. PBKDF2 hashes a passphrase then a salt then a counter as separate
+    // updates, so this is the path WPA2 actually uses.
+    u8[128] ctx
+    uint64 pc = ctx
+    sha1_init(pc)
+    uint64 off = 0
+    uint64 chunk = 1
+    while off < 200 {
+        uint64 n = chunk
+        if off + n > 200 { n = 200 - off }
+        sha1_update(pc, pb + off, n)
+        off = off + n
+        chunk = chunk + 6
+        if chunk > 70 { chunk = 1 }
+    }
+    u8[32] d2
+    uint64 pd2 = d2
+    sha1_final(pc, pd2)
+    puts("sha1 chunked: ")
+    uint64 i = 0
+    while i < 20 { put_hex2(load8(pd2 + i)); i = i + 1 }
+    nl()
+
+    putsn("SHA1TEST DONE")
+}

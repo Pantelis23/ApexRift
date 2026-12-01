@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// begonia_fbwrite.kr — did the framebuffer stores actually happen?
+//
+// THE GAP THIS CLOSES. begonia_display.kr painted the framebuffer and then held,
+// and the panel did not change. I read that as "the writes landed somewhere
+// invisible". But a data abort on the very first store looks IDENTICAL from
+// outside: there are no exception vectors installed, so a fault parks the CPU
+// exactly the way the intended hold loop does. The experiment could not tell
+// "wrote 25 MB, nothing appeared" from "faulted immediately".
+//
+// WHAT IS ALREADY ESTABLISHED, so this does not re-test it:
+//   * our code runs -- begonia_probe.kr spun and PSCI-reset, and the phone cycled
+//   * the address is right -- rooted Android reports
+//     /proc/device-tree/chosen/atag,videolfb-fb_base_l = 0x7E605000 and
+//     vramSize = 0x17E8000, both exactly what this tree hardcodes
+//   * the region is right -- mblock-15-framebuffer is 0x7D9B0000 + 0x2250000, and
+//     scanout base 0x7E39B3B0 through +0x17E8000 sits entirely inside it
+//   * the panel is VIDEO mode, not command mode -- the DISP driver logs
+//     "dsi stop: brust mode(vdo mode lcm)" and "cmd/video mode=1", so the
+//     controller scans DRAM continuously and a correct write MUST become visible
+//
+// THE SIGNAL. Fill the framebuffer, then PSCI SYSTEM_RESET -- the one output
+// channel already proven to work on this handset.
+//
+//   phone reboot-cycles -> ALL 25 MB of stores completed without faulting.
+//                          The writes are landing and something else is eating
+//                          them: EMI MPU protection on a `no-map` carveout, or
+//                          the controller scanning a different buffer than the
+//                          one LK advertised.
+//   splash hangs        -> the fill FAULTED. The bootloader's mapping does not
+//                          permit these stores, and the fix is our own page
+//                          tables -- which is what phone-os-project's working
+//                          configuration had, mapping this region Device-nGnRE.
+//
+// Either answer eliminates half the remaining search space, which no amount of
+// staring at the panel can do.
+//
+// THIS ONE BOOT-LOOPS ON PURPOSE. That is the cost of using reset as the output.
+// The spin between the fill and the reset is there to leave a window to catch
+// fastboot: hold Power ~10 s, then Volume-Down + Power.
+
+static uint64 FB_BASE     = 0x7E605000        // confirmed from rooted Android
+static uint64 FB_SCANOUT  = 0x269C50          // calibrated on this panel
+static uint64 FB_BYTES    = 0x17E8000         // confirmed vramSize
+static uint64 FB_COLOR    = 0x0000C0C0        // teal, if it ever shows
+
+// PSCI_SYSTEM_RESET via smc. Words encoded from the ARMv8-A spec and verified
+// both directions with llvm-mc; begonia's DTB says /psci method = "smc".
+fn psci_system_reset() {
+    asm {
+        "movz x0, #0x0009";
+        "movk x0, #0x8400, lsl #16";
+        "smc #0"
+    } clobbers(x0, x1, x2, x3)
+}
+
+fn spin() {
+    uint64 o = 0
+    while o < 4000 {
+        uint64 i = 0
+        while i < 250000 { i = i + 1 }
+        o = o + 1
+    }
+}
+
+fn main() -> uint64 {
+    // NO CACHE FIDDLING, and no watchdog write either. Both are stores to places
+    // whose accessibility is exactly what is in question, and either could fault
+    // before the framebuffer is ever touched -- which would make a hang mean
+    // something different again. This image does the one thing it is measuring.
+    uint64 base = FB_BASE - FB_SCANOUT
+    uint64 words = FB_BYTES / 4
+    uint64 i = 0
+    while i < words {
+        store32(base + i * 4, FB_COLOR)
+        i = i + 1
+    }
+    asm { "dsb sy" }
+
+    // Reaching here at all is the result. The spin only widens the fastboot
+    // window; the reset is the message.
+    spin()
+    psci_system_reset()
+    while 1 { }
+    return 0
+}

@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arm64_el0_isolation.kr — does EL0 actually keep a program out of the kernel?
+//
+// WHAT WAS MISSING, AND IT WAS NOT THE PRIVILEGE LEVEL. tests/arm64_svcprog.kr
+// has run programs at EL0 since the SVC gate landed, and every row it asserts
+// passes -- but it runs with TRANSLATION OFF. With no MMU there are no access
+// permissions, so an EL0 program could read and write this kernel's text, its
+// stack, and the filesystem's working set exactly as freely as an EL1 one. The
+// privilege level was real and the isolation was zero, and nothing said so.
+//
+// So this witness turns the MMU on FIRST and then asks the only two questions
+// that matter:
+//
+//   1. can a program at EL0 touch the memory it was given?
+//   2. is it stopped -- and is the machine still alive -- when it reaches for
+//      memory it was not?
+//
+// THE SECOND QUESTION HAS TWO HALVES AND BOTH ARE FAILURES. A program that
+// scribbles the kernel is the obvious one. A program that faults and takes the
+// kernel down with it is the other, and it is the one that makes isolation
+// worthless in practice: the MMU contained the access and the machine died of
+// it anyway. The violator row below checks the exit code, and every row AFTER
+// it checks that there was still something running to print them.
+//
+// THE PROGRAMS ARE BUILT AS INSTRUCTIONS IN THE ARENA rather than loaded from
+// ARX containers, because a filesystem is not part of what is under test and a
+// load failure would read as an isolation result. Every encoding below was
+// checked against llvm-mc rather than derived by hand -- this tree has shipped a
+// wrong instruction constant that assembled to something plausible before.
+import "../arch/arm64/arm64_heap.kr"
+import "../std/uart_pl011.kr"
+import "../std/cstr.kr"
+import "../core/heap_core.kr"
+import "../core/arena.kr"
+import "../core/blockdev.kr"
+import "../core/blockdev_noufs.kr"
+import "../core/blockdev_ram.kr"
+import "../core/blockdev_novirtio.kr"
+import "../core/errno.kr"
+import "../core/arfs.kr"
+import "../core/fsjournal.kr"
+import "../core/arx.kr"
+import "../core/arxsvc.kr"
+import "../arch/arm64/arxsvc_a64.kr"
+import "../arch/arm64/a64_vectors.kr"
+import "../arch/arm64/mmu_arm64.kr"
+import "../arch/arm64/a64_svc.kr"
+
+@builtin_override
+fn alloc(uint64 n) -> uint64 {
+    uint64 want = (n + 15) & 0xFFFFFFFFFFFFFFF0
+    if want > A64_HEAP_LEN - a64_bump {
+        uint64 m = "el0iso: heap exhausted\n"
+        write(1, m, str_len(m))
+        while 1 { }
+    }
+    uint64 p = A64_HEAP_BASE + a64_bump
+    a64_bump = a64_bump + want
+    return p
+}
+@builtin_override
+fn dealloc(uint64 _p) { }
+
+// THE ARENA IS THE WINDOW, and its address is chosen for that: 0x50000000 is
+// 2 MiB aligned and 4 MiB long, so it is exactly two L2 blocks and needs no
+// table splitting. It is also far from this image (0x40080000) and its stack,
+// which is what makes "the kernel" a distinct region to be refused.
+static uint64 A64_ARENA_BASE = 0x50000000
+static uint64 A64_ARENA_LEN  = 4194304
+fn ar_mm_set_nx(uint64 _base, uint64 _len) -> uint64 { return 1 }
+fn ar_mm_sync_icache(uint64 base, uint64 len) { a64_vec_sync_icache(base, len) }
+fn ar_mm_protect(uint64 _base, uint64 _len, uint64 _w, uint64 _x) -> uint64 { return 1 }
+fn arx_host_arch() -> uint64 { return 1 }
+static uint64 fs_ready = 0
+
+// EMBEDDER-SUPPLIED, like arena_alloc. core/arena.kr and the service layer both
+// record refusals through this; counted rather than discarded so a row can
+// assert that nothing here was refused for a reason nobody looked at.
+static uint64 rec_events = 0
+fn rec_event(uint64 _kind, uint64 _code, uint64 _arg) {
+    rec_events = rec_events + 1
+}
+
+static u8[32] NB
+static u8[32] HB
+static u8[8] ONEC
+fn putc(uint64 c) { store8(ONEC, c)  write(1, ONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+fn a64_dec(uint64 v) { uint64 n = fmt_uint(NB, v)  write(1, NB, n) }
+fn put_hex(uint64 v) { cstr_u64_hex0x(HB, 32, v, 8)  puts(HB) }
+@builtin_override
+fn print(uint64 v) -> uint64 { a64_dec(v)  return 0 }
+
+// REACHED ONLY BY AN EL1 FAULT. An EL0 fault is handled by a64_svc_dispatch,
+// which kills the program and returns to the launcher without coming here -- so
+// arriving here means the KERNEL faulted, and there is nothing left to test.
+fn a64_fault_after_report() {
+    putsn("EL0ISO DONE")
+    while 1 { }
+}
+
+static uint64 fails = 0
+fn row(uint64 name, uint64 ok) {
+    if ok != 0 { puts("PASS ") } else { puts("FAIL ")  fails = fails + 1 }
+    putsn(name)
+}
+
+// --- the two programs ---------------------------------------------------------
+//
+// Both are entered with the launcher's `arg` in x0 and exit through svc #0 with
+// service 9. Encodings verified against llvm-mc.
+
+// Writes 0xBEEF through the pointer it was handed, then exits 0x55.
+fn build_writer() -> uint64 {
+    uint64 blk = arena_alloc(64)
+    if blk == 0 { return 0 }
+    uint64 p = (blk + 3) & 0xFFFFFFFFFFFFFFFC
+    store32(p,      0xD297DDE1)   // movz x1, #0xBEEF
+    store32(p + 4,  0xF9000001)   // str  x1, [x0]
+    store32(p + 8,  0xD2800AA0)   // movz x0, #0x55
+    store32(p + 12, 0xD2800128)   // movz x8, #9      -- exit
+    store32(p + 16, 0xD4000001)   // svc  #0
+    store32(p + 20, 0x14000000)   // b    .
+    a64_vec_sync_icache(p, 24)
+    return p
+}
+
+// READS through the pointer it was handed, then exits 0x66. Handed a kernel
+// address, the load must fault before the exit can ever run -- so an exit code
+// of 0x66 is precisely the proof that isolation did NOT happen.
+fn build_reader() -> uint64 {
+    uint64 blk = arena_alloc(64)
+    if blk == 0 { return 0 }
+    uint64 p = (blk + 3) & 0xFFFFFFFFFFFFFFFC
+    store32(p,      0xF9400001)   // ldr  x1, [x0]
+    store32(p + 4,  0xD2800CC0)   // movz x0, #0x66
+    store32(p + 8,  0xD2800128)   // movz x8, #9
+    store32(p + 12, 0xD4000001)   // svc  #0
+    store32(p + 16, 0x14000000)   // b    .
+    a64_vec_sync_icache(p, 20)
+    return p
+}
+
+// One launch of the writer: allocate its cell and its code, run it, and read the
+// cell back BEFORE anything else allocates. Returns the exit code and leaves the
+// value the program stored in last_cell_value.
+static uint64 last_cell_value = 0
+fn run_writer() -> uint64 {
+    uint64 cell = arena_alloc(64)
+    if cell == 0 { return 0 }
+    store64(cell, 0)
+    uint64 w = build_writer()
+    if w == 0 { return 0 }
+    uint64 rc = a64_el0_run(w, svc_stack_top(), cell)
+    last_cell_value = load64(cell)
+    return rc
+}
+
+// --- W^X inside the program's own window --------------------------------------
+//
+// The window grants the whole arena EL0 read/write/execute, which separates a
+// program from the kernel and does not separate a program's code from its data.
+// mmu_el0_protect splits 2 MiB blocks to 4 KiB pages so it can. These two build
+// the same shape core/arx.kr produces for a real ARX: one page of instructions
+// marked read-only + executable, one page of data marked writable + no-execute.
+
+// A page-aligned page of the arena. arena_alloc has no alignment guarantee, so
+// two pages are taken and the boundary inside them is used.
+fn arena_page() -> uint64 {
+    uint64 b = arena_alloc(8192)
+    if b == 0 { return 0 }
+    return (b + 4095) & 0xFFFFFFFFFFFFF000
+}
+
+// movz x0, #0x77 / movz x8, #9 / svc #0 / b .  -- exits 0x77 and touches nothing.
+fn build_exiter(uint64 p) {
+    store32(p,      0xD2800EE0)
+    store32(p + 4,  0xD2800128)
+    store32(p + 8,  0xD4000001)
+    store32(p + 12, 0x14000000)
+    a64_vec_sync_icache(p, 16)
+}
+
+// EC 0x20 is "Instruction Abort from a LOWER Exception level" -- the fault a
+// program takes fetching from a page it may not execute. 0x21 is the same abort
+// taken WITHOUT a change of level, exactly as 0x24 and 0x25 split the data
+// abort; this row asserted 0x21 first and the handset said 0x20, which is the
+// arm64 encoding doing what it documents and not what was assumed.
+//
+// The pair 0x20/0x24 is what makes W^X two properties rather than one: a test
+// checking only the data abort would pass over a kernel that had marked every
+// page writable and executable.
+static uint64 EC_INSN_ABORT_LOWER = 0x20
+
+// EC 0x24 is "Data Abort from a lower Exception level". FAULT_EXIT_BASE is what
+// separates a program that died of one from a program that returned 0x24.
+static uint64 EC_DATA_ABORT_LOWER = 0x24
+
+fn main() -> uint64 {
+    pl011_init()
+    putsn("=== EL0 isolation on arm64 ===")
+
+    row("vectors-installed", a64_vectors_init() != 0)
+    row("running at EL1", a64_current_el() == 1)
+
+    // TRANSLATION ON BEFORE ANYTHING ELSE. Without it every row below passes
+    // for the wrong reason: AP bits in a table nothing consults deny nothing.
+    mmu_setup()
+    row("mmu-on (SCTLR.M)", (a64_sctlr() & 1) != 0)
+    row("mmu_ap_fix is 0 at EL1", mmu_ap_fix() == 0)
+
+    // --- the window, and everything it must refuse ---------------------------
+    row("refuse-unaligned-base", mmu_el0_window(0x50001000, 0x200000) == 0)
+    row("refuse-unaligned-len",  mmu_el0_window(0x50000000, 0x1000) == 0)
+    row("refuse-below-l2-range", mmu_el0_window(0x30000000, 0x200000) == 0)
+    row("refuse-above-l2-range", mmu_el0_window(0x80000000, 0x200000) == 0)
+    row("refuse-length-overrun", mmu_el0_window(0x50000000, 0x40000000) == 0)
+    // AN ABSURD LENGTH, and it is a separate row because the one above does not
+    // actually exercise the range check. 0x40000000 of blocks runs off the end
+    // of the L2 into the framebuffer's Device entries, so the ATTRIBUTE check
+    // refuses it first and the range check could be deleted without that row
+    // noticing -- which a mutant demonstrated. This length is large enough that
+    // the walk would read gigabytes past the table before finding anything to
+    // object to, so only the range check can stop it.
+    row("refuse-absurd-length", mmu_el0_window(0x50000000, 0xFFFFFFFFFFE00000) == 0)
+    // 0x7F000000 is L2 index 504, past the framebuffer window at 492: a Device
+    // mapping. Granting one would hand a program the display controller.
+    row("refuse-device-block",   mmu_el0_window(0x7F000000, 0x200000) == 0)
+    // Block 0 contains this image, and fn_addr proves it rather than assuming.
+    // THE KERNEL'S BLOCK IS DERIVED, NOT ASSUMED, and the first version of this
+    // witness assumed and was wrong. It hardcoded 0x40000000 as "the block with
+    // the kernel in it" on the strength of --load-addr=0x40080000 -- but QEMU
+    // places an arm64 Image at a 2 MiB boundary of its own choosing and put this
+    // one at 0x40200000, so the row demanded a refusal over a block that
+    // genuinely held no kernel. The guard was right and the test was wrong; a
+    // test that names an address is a test that can be wrong about it.
+    uint64 kfn = fn_addr("mmu_el0_window")
+    uint64 kblock = kfn & 0xFFFFFFFFFFE00000
+    puts("  this function is at ")  put_hex(kfn)
+    puts(" -- its 2 MiB block is ")  put_hex(kblock)  nl()
+    // It must really be code: a prologue, not a plausible number.
+    row("kernel-text-is-really-there", load32(kfn) != 0)
+    row("kernel-block-is-not-the-window", kblock != A64_ARENA_BASE)
+    row("refuse-kernel-text",    mmu_el0_window(kblock, 0x200000) == 0)
+
+    // NOTHING ABOVE MAY HAVE OPENED ANYTHING. A refusal that retagged the first
+    // block before deciding to refuse is the failure this row exists for.
+    row("refusals-changed-nothing", (mmu_l2_entry(0x50000000) & 0x40) == 0)
+
+    row("open-window", mmu_el0_window(A64_ARENA_BASE, A64_ARENA_LEN) != 0)
+    // READ THE DESCRIPTOR BACK. A function returning 1 is not a mapping.
+    row("window-block-0-open",  (mmu_l2_entry(0x50000000) & 0x40) != 0)
+    row("window-block-1-open",  (mmu_l2_entry(0x50200000) & 0x40) != 0)
+    row("beyond-window-closed", (mmu_l2_entry(0x50400000) & 0x40) == 0)
+    row("kernel-text-closed",   (mmu_l2_entry(kblock) & 0x40) == 0)
+
+    ar_arena_base = A64_ARENA_BASE
+    ar_arena_len  = A64_ARENA_LEN
+    arena_heap_init()
+    row("arena-ready", arena_largest_free() != 0)
+    svc_init()
+    svc_stack_init()
+
+    // --- 1. a program touching its own memory --------------------------------
+    //
+    // EVERYTHING IS ALLOCATED FRESH PER RUN. a64_el0_run ends in
+    // svc_arena_reclaim, which frees every arena block the program's launch
+    // allocated -- so a cell allocated once and reused across two runs is a
+    // use-after-free, and writing to it corrupts the allocator's own free list.
+    // The first version of this witness did exactly that and the SECOND program
+    // it launched executed garbage at 0x50200010. The result read back
+    // correctly, which is what made it look fine.
+    uint64 wrc = run_writer()
+    puts("  writer exit ")  put_hex(wrc)  nl()
+    row("writer-exited-0x55", wrc == 0x55)
+    row("writer-store-landed", last_cell_value == 0xBEEF)
+
+    // --- 2. a program reaching for the kernel --------------------------------
+    //
+    // Handed this image's own load address. Outside the window, so the load
+    // must abort at EL0 before the program's own exit can run.
+    uint64 rprog = build_reader()
+    row("reader-built", rprog != 0)
+    uint64 kaddr = fn_addr("main")
+    uint64 rrc = a64_el0_run(rprog, svc_stack_top(), kaddr)
+    puts("  reader exit ")  put_hex(rrc)  nl()
+    row("reader-did-NOT-reach-its-exit", rrc != 0x66)
+    row("reader-killed-by-data-abort", rrc == 0xF000 + EC_DATA_ABORT_LOWER)
+
+    // --- 3. the kernel is still here -----------------------------------------
+    //
+    // These rows are the containment half, and they are checked by EXISTING at
+    // all: reaching them means the fault above killed one program rather than
+    // the machine. The load repeats the address the program was refused, from
+    // EL1, where it is perfectly legal -- so the memory was always there and it
+    // was the permission that stopped the program, not a missing mapping.
+    row("kernel-survived-the-kill", 1)
+    row("kernel-can-read-what-el0-could-not", load64(kaddr) != 0)
+    uint64 w2rc = run_writer()
+    row("still-runs-programs-after-a-kill", w2rc == 0x55)
+    row("and-they-still-work", last_cell_value == 0xBEEF)
+
+    // --- 4. W^X: a program may not write its own code ------------------------
+    uint64 tpage = arena_page()
+    row("text-page-allocated", tpage != 0)
+    build_exiter(tpage)
+    // Read-only and executable, which is what an ARX text segment gets.
+    row("protect-text-rx", mmu_el0_protect(tpage, 4096, 0, 1) != 0)
+    // THE DESCRIPTOR, READ THROUGH THE LEAF. Reading the L2 entry of a split
+    // block returns a table descriptor whose low bits the walker ignores.
+    uint64 tleaf = mmu_leaf_entry(tpage)
+    puts("  text leaf ")  put_hex(tleaf)  nl()
+    row("text-is-a-4k-page", (tleaf & 3) == 3)
+    row("text-is-read-only", (tleaf & 0x80) != 0)
+    row("text-is-el0-executable", (tleaf & 0x0040000000000000) == 0)
+    row("text-is-el1-no-execute", (tleaf & 0x0020000000000000) != 0)
+    row("text-still-el0-reachable", (tleaf & 0x40) != 0)
+    // It still RUNS: read-only is not unreachable.
+    uint64 trc = a64_el0_run(tpage, svc_stack_top(), 0)
+    puts("  ro-text program exit ")  put_hex(trc)  nl()
+    row("read-only-text-still-executes", trc == 0x77)
+    // And a program writing to it is killed.
+    uint64 wp = build_writer()
+    uint64 wprc = a64_el0_run(wp, svc_stack_top(), tpage)
+    puts("  writer-into-text exit ")  put_hex(wprc)  nl()
+    row("write-to-own-text-refused", wprc != 0x55)
+    row("write-to-own-text-is-data-abort", wprc == 0xF000 + EC_DATA_ABORT_LOWER)
+    // RESTORED BEFORE THE ALLOCATOR CAN REUSE IT, which is not housekeeping.
+    // AArch64 has no "EL0 read-only, EL1 read-write" encoding -- AP=0b11 is
+    // read-only for BOTH -- so a page left protected is a page the kernel's own
+    // free list cannot be written into. arena_free does exactly that on the next
+    // reclaim, and the first version of this witness skipped the restore and
+    // hung the machine at EL1 with no report. core/arx.kr does not have that bug:
+    // arx_release calls ar_mm_protect(base, len, 1, 1) before arena_free for
+    // this precise reason, and that call now has teeth on this architecture.
+    row("text-restored-rw", mmu_el0_protect(tpage, 4096, 1, 1) != 0)
+
+    // --- 5. W^X: a program may not execute its own data ----------------------
+    uint64 dpage = arena_page()
+    row("data-page-allocated", dpage != 0)
+    build_exiter(dpage)
+    row("protect-data-rw-nx", mmu_el0_protect(dpage, 4096, 1, 0) != 0)
+    uint64 dleaf = mmu_leaf_entry(dpage)
+    puts("  data leaf ")  put_hex(dleaf)  nl()
+    row("data-is-writable", (dleaf & 0x80) == 0)
+    row("data-is-el0-no-execute", (dleaf & 0x0040000000000000) != 0)
+    uint64 drc = a64_el0_run(dpage, svc_stack_top(), 0)
+    puts("  exec-from-data exit ")  put_hex(drc)  nl()
+    row("execute-own-data-refused", drc != 0x77)
+    row("execute-own-data-is-insn-abort", drc == 0xF000 + EC_INSN_ABORT_LOWER)
+    row("data-restored-rwx", mmu_el0_protect(dpage, 4096, 1, 1) != 0)
+
+    puts("  W^X tables used ")  a64_dec(mmu_l3_tables_used())  nl()
+    row("split-really-happened", mmu_l3_tables_used() != 0)
+
+    puts("fails: ")  a64_dec(fails)  nl()
+    if fails == 0 { putsn("EL0ISO OK") }
+    putsn("EL0ISO DONE")
+    while 1 { }
+    return 0
+}
+
+// core/arx.kr asks the embedder for kernel memory when it is loading a MODULE.
+// This harness never loads one -- it has no kernel heap to put one in -- so the
+// refusal is the honest answer rather than a bump allocator that would make a
+// module look loadable here and not on a real machine.
+fn arx_mod_alloc(uint64 _n) -> uint64 { return 0 }
+fn arx_mod_free(uint64 _p) { }

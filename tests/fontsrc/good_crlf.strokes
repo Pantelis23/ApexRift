@@ -1,0 +1,21 @@
+font "Test Face"
+em 1000
+metrics bottom -250 descender -210 xheight 500 cap 700 ascender 740 top 960
+pen 90 round round
+const capdy 200
+
+part bar
+  stroke M 100 300 L 540 300
+end
+
+glyph U+0041 adv 640
+  stroke M 50 100 L 320 600 L 590 100
+  use bar
+end
+
+glyph U+0391 = U+0041
+
+glyph U+0042 adv 600 # B
+  stroke M 100 100 L 100 600
+  dot 300 @capdy
+end

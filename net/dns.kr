@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// dns.kr — resolve a name to an address. A records, over UDP, one question.
+//
+// SCOPE: no EDNS, no TCP fallback for truncated answers, no DNSSEC, no reverse
+// lookups, no AAAA. It asks one question and reads the answers, following
+// CNAMEs that the same response happens to contain. Answers ARE cached, in
+// net/dns_cache.kr, and there are up to four upstreams with failover -- both
+// below, both deliberately outside the parser.
+//
+// THE PART THAT IS ACTUALLY HARD is not the query, it is the NAME COMPRESSION
+// in the reply. A name may end with a two-byte pointer to an earlier offset in
+// the message, and the target may itself end in a pointer. That is what makes
+// a DNS parser a place where a malformed packet turns into an infinite loop or
+// a read past the end of the buffer, and it is why every walk here is bounded
+// and every offset is checked against the message length before it is followed.
+static uint64 DNS_TYPE_A    = 1
+static uint64 DNS_TYPE_CNAME = 5
+static uint64 DNS_CLASS_IN  = 1
+static uint64 DNS_MAX_JUMPS = 16          // a pointer chain longer than this is a loop
+
+static uint64 E_DNS_NO_REPLY   = 204
+static uint64 E_DNS_MALFORMED  = 205
+static uint64 E_DNS_NAME_ERROR = 206
+static uint64 E_DNS_NO_ADDRESS = 207
+static uint64 E_DNS_TRUNCATED  = 208
+
+// QEMU's user-mode network puts a resolver at 10.0.2.3. Like the rest of the
+// addresses here that is a default, not a discovery -- `resolve <name> <ip>`
+// and `dns upstream <ip>` set it.
+//
+// UP TO FOUR UPSTREAMS, TRIED IN ORDER. From the AOS stub design: an upstream
+// that stops answering should cost one timeout, not every lookup from then on.
+// Entry 0 is the primary and is what dns_set_server writes, so every existing
+// caller keeps working and a configured secondary is not silently dropped when
+// somebody sets the primary.
+static uint64 DNS_UP_N = 4
+static u8[16] dns_upstreams
+static uint64 dns_up_count = 1
+static uint64 dns_up_used = 0            // which one answered the last lookup
+static uint64 dns_up_fails = 0           // upstream attempts that produced nothing
+static uint64 dns_server = 0x0A000203
+// Settable so a test can point at a resolver that is not on port 53 -- a gate
+// that needs root to bind 53 is a gate that does not run.
+static uint64 dns_port = 53
+// Whether the last answer came from the cache. Exposed because a resolver
+// that is quietly answering from a stale table looks exactly like a fast one.
+static uint64 dns_cached_answer = 0
+static uint64 dns_last_ip = 0
+static uint64 dns_last_ttl = 0
+
+fn dns_server_of() -> uint64 { return dns_server }
+fn dns_set_server(uint64 v) { dns_server = v }
+
+// Upstream n. Entry 0 IS dns_server rather than a copy of it: two places
+// holding the primary is two places to forget to update, and the one that gets
+// forgotten is the one the query actually goes to.
+fn dns_upstream(uint64 i) -> uint64 {
+    if i == 0 { return dns_server }
+    return net_get32(dns_upstreams + i * 4)
+}
+fn dns_upstream_count() -> uint64 { return dns_up_count }
+fn dns_upstream_used() -> uint64 { return dns_up_used }
+fn dns_upstream_fails() -> uint64 { return dns_up_fails }
+
+// Returns 1 if added. A duplicate is refused rather than stored: a list of the
+// same address four times is a failover that fails over to itself.
+fn dns_upstream_add(uint64 ip) -> uint64 {
+    if ip == 0 { return 0 }
+    if dns_up_count >= DNS_UP_N { return 0 }
+    uint64 i = 0
+    while i < dns_up_count {
+        if dns_upstream(i) == ip { return 0 }
+        i = i + 1
+    }
+    net_put32(dns_upstreams + dns_up_count * 4, ip)
+    dns_up_count = dns_up_count + 1
+    return 1
+}
+
+fn dns_upstream_clear() {
+    dns_up_count = 1
+    dns_up_used = 0
+    dns_up_fails = 0
+}
+fn dns_port_of() -> uint64 { return dns_port }
+fn dns_set_port(uint64 v) { dns_port = v }
+fn dns_result() -> uint64 { return dns_last_ip }
+fn dns_ttl() -> uint64 { return dns_last_ttl }
+fn dns_was_cached() -> uint64 { return dns_cached_answer }
+
+// Write a name in wire form: each label prefixed by its length, terminated by a
+// zero byte. Returns bytes written, or 0 if the name will not fit the rules.
+fn dns_put_name(uint64 out, uint64 cap, uint64 name) -> uint64 {
+    uint64 w = 0
+    uint64 i = 0
+    while 1 == 1 {
+        // Measure the next label.
+        uint64 n = 0
+        while load8(name + i + n) != 0 {
+            if load8(name + i + n) == 46 { break }
+            n = n + 1
+        }
+        // A LABEL IS AT MOST 63 BYTES, because the top two bits of the length
+        // byte are the compression marker. A longer one does not truncate, it
+        // becomes a pointer to somewhere arbitrary.
+        if n > 63 { return 0 }
+        if n == 0 {
+            if load8(name + i) == 46 { return 0 }      // an empty label
+            break
+        }
+        if (w + n + 1) >= cap { return 0 }
+        store8(out + w, n)
+        w = w + 1
+        uint64 k = 0
+        while k < n {
+            store8(out + w + k, load8(name + i + k))
+            k = k + 1
+        }
+        w = w + n
+        i = i + n
+        if load8(name + i) == 0 { break }
+        i = i + 1                                       // skip the dot
+    }
+    if w >= cap { return 0 }
+    store8(out + w, 0)
+    return w + 1
+}
+
+// Walk a name at `off`, returning the offset just past it IN THE MESSAGE.
+//
+// A name that ends in a pointer occupies two bytes here however long the name
+// it names is -- so the return value is the position to continue parsing from,
+// which is not the same as where the name finished being read. Conflating the
+// two walks the parser into the middle of a record.
+fn dns_skip_name(uint64 msg, uint64 len, uint64 off) -> uint64 {
+    uint64 i = off
+    while i < len {
+        uint64 b = load8(msg + i)
+        if b == 0 { return i + 1 }
+        if (b & 0xC0) == 0xC0 {
+            // A pointer is two bytes, and whatever it points at is somebody
+            // else's problem: the record continues after the pointer.
+            if (i + 1) >= len { return 0 }
+            return i + 2
+        }
+        if b > 63 { return 0 }
+        i = i + 1 + b
+    }
+    return 0
+}
+
+// Does the name at `off` equal `want`? Follows compression pointers, bounded.
+fn dns_name_eq(uint64 msg, uint64 len, uint64 off, uint64 want) -> uint64 {
+    uint64 i = off
+    uint64 w = 0
+    uint64 jumps = 0
+    while i < len {
+        uint64 b = load8(msg + i)
+        if b == 0 {
+            if load8(want + w) == 0 { return 1 }
+            return 0
+        }
+        if (b & 0xC0) == 0xC0 {
+            if (i + 1) >= len { return 0 }
+            // BOUNDED, and this is the whole reason the counter exists: a
+            // message whose pointer chain forms a cycle would otherwise spin
+            // here forever, and it costs an attacker one packet to build.
+            jumps = jumps + 1
+            if jumps > DNS_MAX_JUMPS { return 0 }
+            uint64 t = ((b & 0x3F) << 8) | load8(msg + i + 1)
+            if t >= len { return 0 }
+            i = t
+            continue
+        }
+        if b > 63 { return 0 }
+        if w != 0 {
+            if load8(want + w) != 46 { return 0 }
+            w = w + 1
+        }
+        uint64 k = 0
+        while k < b {
+            uint64 a = load8(msg + i + 1 + k)
+            uint64 c = load8(want + w + k)
+            if a >= 65 { if a <= 90 { a = a + 32 } }
+            if c >= 65 { if c <= 90 { c = c + 32 } }
+            if a != c { return 0 }
+            k = k + 1
+        }
+        w = w + b
+        i = i + 1 + b
+    }
+    return 0
+}
+
+// Ask for `name`. Returns 1 and sets dns_result() on success.
+fn dns_resolve(uint64 name, uint64 timeout_ticks) -> uint64 {
+    dns_last_ip = 0
+    dns_last_ttl = 0
+
+    // THE CACHE IS CONSULTED BEFORE ANYTHING TOUCHES THE NETWORK, and a cached
+    // "no such name" is an answer too -- resolving a name that does not exist
+    // costs a full timeout every time otherwise, which is the slowest thing a
+    // resolver can do and it does it for the failures.
+    uint64 hit = dns_cache_lookup(name)
+    if hit == 1 {
+        uint64 ci = dns_cache_find(name)
+        dns_last_ip = dns_cache_ip(ci)
+        // The REMAINING lifetime, not the one it was stored with -- see
+        // dns_cache_remaining.
+        dns_last_ttl = dns_cache_remaining(ci)
+        dns_cached_answer = 1
+        return 1
+    }
+    if hit == 2 {
+        dns_cached_answer = 1
+        return ar_set_err(E_DNS_NAME_ERROR)
+    }
+    dns_cached_answer = 0
+
+    uint64 q = alloc(512)
+    if q == 0 { return 0 }
+    memset(q, 0, 512)
+    net_put16(q + 2, 0x0100)        // standard query, recursion desired
+    net_put16(q + 4, 1)             // one question
+    net_put16(q + 6, 0)
+    net_put16(q + 8, 0)
+    net_put16(q + 10, 0)
+    uint64 n = dns_put_name(q + 12, 500, name)
+    if n == 0 { dealloc(q); return ar_set_err(E_DNS_MALFORMED) }
+    net_put16(q + 12 + n, DNS_TYPE_A)
+    net_put16(q + 14 + n, DNS_CLASS_IN)
+    uint64 qlen = 16 + n
+
+    uint64 att = 0
+    while att < dns_up_count {
+        // A NEW ID AND A NEW SOURCE PORT PER ATTEMPT. Reusing them across
+        // upstreams widens the window an off-path answer has to land in from one
+        // timeout to all of them, and it is the retry -- the thing added to make
+        // the resolver more robust -- that would have widened it.
+        //
+        // RANDOM, not sequential. The transaction id and the source port are the
+        // only two things an off-path attacker must guess to answer before the
+        // real resolver does, and a counter hands over one of them. Together they
+        // are about 32 bits -- assuming rng.kr had a real source, which
+        // rng_quality() will say plainly.
+        uint64 id = rng_u64() & 0xFFFF
+        net_put16(q + 0, id)
+        udp_bind(40000 + rng_below(20000))
+        uint64 ok = udp_exchange(dns_upstream(att), dns_port, q, qlen, timeout_ticks, 100)
+        if ok == 0 {
+            udp_unbind()
+            dns_up_fails = dns_up_fails + 1
+            ar_set_err(E_DNS_NO_REPLY)
+            att = att + 1
+        } else {
+            uint64 m = udp_rx_base()
+            uint64 len = udp_reply_len()
+            udp_unbind()
+            if dns_parse(m, len, id, name) != 0 {
+                dns_up_used = att
+                dealloc(q)
+                dns_cache_put(name, dns_last_ip, dns_last_ttl, 0)
+                return 1
+            }
+            // ONLY A TRANSPORT-SHAPED FAILURE IS WORTH ANOTHER UPSTREAM. A
+            // NAME ERROR is an answer -- asking a second resolver until one of
+            // them likes the name is shopping for the reply you wanted, and it
+            // turns one resolver's NXDOMAIN into a suggestion. TRUNCATED is an
+            // answer too, and a bigger one: the remedy is TCP, which does not
+            // exist here, and no other upstream will send it smaller.
+            if ar_errno() == E_DNS_MALFORMED {
+                dns_up_fails = dns_up_fails + 1
+                att = att + 1
+            } else {
+                att = dns_up_count
+            }
+        }
+    }
+
+    dealloc(q)
+    // A cached NXDOMAIN, for the fixed short lifetime dns_cache.kr explains.
+    if ar_errno() == E_DNS_NAME_ERROR { dns_cache_put(name, 0, 0, 1) }
+    return 0
+}
+
+// Everything a reply can be, including everything a hostile one can be.
+fn dns_parse(uint64 m, uint64 len, uint64 id, uint64 name) -> uint64 {
+    dns_last_ip = 0
+    dns_last_ttl = 0
+    if len < 12 { return ar_set_err(E_DNS_MALFORMED) }
+
+    // THE TRANSACTION ID MUST MATCH. Without this any datagram that reaches the
+    // bound port is taken for the answer -- which is precisely how off-path
+    // cache poisoning works, and it is one check.
+    if net_get16(m + 0) != id { return ar_set_err(E_DNS_MALFORMED) }
+
+    uint64 flags = net_get16(m + 2)
+    if (flags & 0x8000) == 0 { return ar_set_err(E_DNS_MALFORMED) }   // not a response
+    // Truncated answers are refused rather than parsed: the records that would
+    // matter may be the ones that were cut off, and there is no TCP fallback
+    // here to go and fetch them properly.
+    if (flags & 0x0200) != 0 { return ar_set_err(E_DNS_TRUNCATED) }
+    uint64 rcode = flags & 0x000F
+    if rcode == 3 { return ar_set_err(E_DNS_NAME_ERROR) }
+    if rcode != 0 { return ar_set_err(E_DNS_MALFORMED) }
+
+    uint64 qdcount = net_get16(m + 4)
+    uint64 ancount = net_get16(m + 6)
+    uint64 off = 12
+
+    // Skip the question section, and check it is the question we asked. A
+    // resolver echoing a different name is answering something else.
+    uint64 qi = 0
+    while qi < qdcount {
+        if qi == 0 {
+            if dns_name_eq(m, len, off, name) == 0 { return ar_set_err(E_DNS_MALFORMED) }
+        }
+        off = dns_skip_name(m, len, off)
+        if off == 0 { return ar_set_err(E_DNS_MALFORMED) }
+        if (off + 4) > len { return ar_set_err(E_DNS_MALFORMED) }
+        off = off + 4
+        qi = qi + 1
+    }
+
+    // Walk the answers. A CNAME chain is followed by matching against the name
+    // the previous record pointed to -- but only within this message, because
+    // asking again is a second query and this one has a bounded job.
+    uint64 ai = 0
+    while ai < ancount {
+        uint64 name_at = off
+        off = dns_skip_name(m, len, off)
+        if off == 0 { return ar_set_err(E_DNS_MALFORMED) }
+        if (off + 10) > len { return ar_set_err(E_DNS_MALFORMED) }
+        uint64 rtype  = net_get16(m + off)
+        uint64 rclass = net_get16(m + off + 2)
+        uint64 ttl    = net_get32(m + off + 4)
+        uint64 rdlen  = net_get16(m + off + 8)
+        off = off + 10
+        if (off + rdlen) > len { return ar_set_err(E_DNS_MALFORMED) }
+        if rclass == DNS_CLASS_IN {
+            if rtype == DNS_TYPE_A {
+                // AN A RECORD IS EXACTLY FOUR BYTES. Anything else is not an
+                // address, whatever the type field claims.
+                if rdlen == 4 {
+                    dns_last_ip = net_get32(m + off)
+                    dns_last_ttl = ttl
+                    return 1
+                }
+            }
+        }
+        off = off + rdlen
+        ai = ai + 1
+    }
+    return ar_set_err(E_DNS_NO_ADDRESS)
+}

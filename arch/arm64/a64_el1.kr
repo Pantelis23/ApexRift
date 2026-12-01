@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arch/arm64/a64_el1.kr — drop an EL2 kernel to EL1.
+//
+// WHY A KERNEL WOULD WANT TO GO DOWN A LEVEL, which is the opposite of the
+// usual direction and needs justifying.
+//
+// begonia's bootloader leaves us at EL2 with HCR_EL2.E2H = 0. Everything works
+// there -- the MMU is configured through the EL2 registers, faults arrive on
+// VBAR_EL2 -- and arch/arm64/mmu_arm64.kr and a64_vectors.kr are EL-aware
+// precisely so it can. What does NOT work there is running a program
+// unprivileged, and the reason is structural rather than missing code:
+//
+//   * EL0 always translates through the EL1&0 regime (TTBR0_EL1, TCR_EL1,
+//     SCTLR_EL1) -- never the EL2 one, whatever the kernel is using.
+//   * An exception from EL0 goes to EL1 unless HCR_EL2.TGE is set.
+//   * But TGE = 1 with E2H = 0 makes SCTLR_EL1.M behave as 0, so EL0 runs
+//     with NO TRANSLATION AT ALL.
+//
+// So at EL2 with E2H = 0 you may have EL0 exceptions arriving at EL2, or EL0
+// memory translation, but not both. Isolation needs both: the AP bits that
+// separate a program from the kernel live in the tables the second one uses.
+//
+// AND AP IS WORSE THAN THAT AT EL2. mmu_arm64.kr's mmu_ap_fix exists because
+// AP[1] is RES1 in the EL2 and EL3 regimes -- there is no unprivileged level
+// under them to deny, so the bit that would deny it is architecturally
+// meaningless. A kernel at EL2 cannot express "kernel-only" in its own tables.
+//
+// DROPPING TO EL1 REMOVES ALL OF IT AT ONCE. The EL1&0 regime is the one every
+// other machine in this project already uses: QEMU virt enters at EL1, the
+// arm64 gate proves the whole EL0 path there, and mmu_ap_fix becomes a no-op
+// because AP means what it says. The phone stops being a special case.
+//
+// ---------------------------------------------------------------------------
+// WHAT THE TRANSITION HAS TO SET, and why each one is not optional.
+//
+//   HCR_EL2.RW    EL1 is AArch64. Clear, the CPU takes EL1 as AArch32 and the
+//                 first instruction after the eret is decoded as ARM or Thumb.
+//   CNTHCTL_EL2   bits 0 and 1: EL1 and EL0 may read the physical counter and
+//                 use the timer. Without them every CNTVCT_EL0 read below traps
+//                 -- and every delay in this tree is time-based, on purpose.
+//   CNTVOFF_EL2   the virtual counter offset. Whatever the bootloader left is
+//                 subtracted from every CNTVCT_EL0 read at EL1, so a non-zero
+//                 value skews every delay by that amount, silently.
+//   SP_EL1        EL1h uses SP_EL1, and the eret lands with it. Unset, the
+//                 kernel resumes on a stack pointer of zero.
+//   ELR_EL2       where to resume: the caller's return address.
+//   SPSR_EL2      0x3C5 -- mode 0101 is EL1h, and DAIF set masks interrupts
+//                 across the transition. This board polls, so they stay masked
+//                 harmlessly; unmasking is a decision for whoever wires an IRQ.
+//
+// THE MMU DOES NOT SURVIVE THE TRANSITION and the caller must expect that.
+// Translation at EL1 is governed by SCTLR_EL1.M, which is 0 here, so execution
+// continues UNMAPPED -- flat, Device-nGnRnE, exactly as this board ran before
+// the MMU work. That is correct but slow, and the DMA window's attributes are
+// gone with it. Call mmu_setup() again afterwards: it is EL-aware and will
+// program the EL1 registers this time.
+
+@naked
+fn a64_drop_to_el1() {
+    asm { "movz x0, #0x8000, lsl #16" }   // HCR_EL2.RW (bit 31)
+    asm { "msr hcr_el2, x0" }
+    asm { "movz x0, #3" }                 // CNTHCTL_EL2.EL1PCTEN | EL1PCEN
+    asm { "msr cnthctl_el2, x0" }
+    asm { "movz x0, #0" }
+    asm { "msr cntvoff_el2, x0" }
+    asm { "mov x0, sp" }
+    asm { "msr sp_el1, x0" }
+    asm { "msr elr_el2, x30" }            // resume at the caller
+    asm { "movz x0, #0x3C5" }             // EL1h, DAIF masked
+    asm { "msr spsr_el2, x0" }
+    asm { "eret" }
+}

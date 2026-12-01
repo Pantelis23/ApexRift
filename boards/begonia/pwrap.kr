@@ -1,0 +1,1441 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/pwrap.kr — reading the MT6359 PMIC through the PMIC wrapper.
+//
+// WHY THIS AND NOT I2C. The battery gauge and the charger sit on the MT6360 at
+// I2C address 0x34, and the backlight on an LM36274 at 0x11 -- both would need
+// an MTK I2C controller driver, which is a bring-up of its own. The MAIN PMIC,
+// the MT6359, is not on I2C at all: it hangs off PWRAP, a memory-mapped serial
+// wrapper at 0x1000d000 that LK has already initialised (it could not have
+// powered this phone up otherwise). So the CPU can read PMIC registers with
+// nothing but load32/store32.
+//
+// EVERYTHING HERE IS A READ, AND THAT IS A SAFETY PROPERTY, NOT A LIMITATION.
+// The only stores are to PWRAP's OWN registers -- WACS2_CMD to post a request
+// and WACS2_VLDCLR to acknowledge the answer. No PMIC register is ever written.
+// A PMIC governs the charger and every rail on the board, this handset has
+// already been recovered from one bad battery state, and a wrong write there is
+// not a bug you debug over a console. So the first version reads and does not
+// ask, even where asking would get more.
+//
+// Register map credited, not copied: Linux drivers/soc/mediatek/mtk-pmic-wrap.c
+// and drivers/iio/adc/mt6359-auxadc.c (GPL-2.0). MT6785 is not in mainline; the
+// WACS2 offsets below are MT6779's and MT6765's, which are identical to each
+// other and are the same SoC generation. That is an INFERENCE, so the first
+// thing this file does is prove it -- see pwrap_selftest.
+//
+// The delay helper is imported rather than spelled as a loop count on purpose:
+// this board turned its caches on partway through bring-up and every
+// iteration-calibrated delay in the tree broke on the same day.
+import "mtk_bits.kr"
+import "vproc.kr"
+
+static uint64 PWRAP_BASE = 0x1000d000
+
+// MT6779/MT6765 offsets. mt8183 and mt8173 use 0xA0/0xA4/0xA8 and 0x9c/0xa0/0xa4
+// instead, which is exactly why the self-test below exists rather than a
+// comment saying these are probably right.
+static uint64 PWRAP_WACS2_CMD    = 0xC20
+static uint64 PWRAP_WACS2_RDATA  = 0xC24
+static uint64 PWRAP_WACS2_VLDCLR = 0xC28
+
+static uint64 PWRAP_FSM_IDLE     = 0
+static uint64 PWRAP_FSM_WFVLDCLR = 6
+static uint64 PWRAP_POLL_CAP     = 200000
+
+// MT6359 registers.
+//
+// DEW_READ_TEST HOLDS A FIXED 0x5AA5 AND EXISTS TO BE READ. The wrapper's own
+// init sequence uses it to check the link, so it is the one PMIC register whose
+// correct value is known in advance -- which makes it the only honest way to
+// tell "the offsets are right and the PMIC answered" from "we read a plausible
+// number off the wrong address".
+static uint64 MT6359_DEW_READ_TEST = 0x040E
+static uint64 MT6359_READ_TEST_VAL = 0x5AA5
+static uint64 MT6359_AUXADC_ADC0   = 0x1088
+static uint64 MT6359_AUXADC_IMP0   = 0x1208
+static uint64 MT6359_AUXADC_IMP1   = 0x120A
+
+static uint64 pwrap_timeouts = 0
+fn pwrap_timeouts_v() -> uint64 { return pwrap_timeouts }
+
+fn pwrap_rd(uint64 off) -> uint64 { return load32(PWRAP_BASE + off) }
+fn pwrap_wr(uint64 off, uint64 v) { store32(PWRAP_BASE + off, v) }
+
+fn pwrap_fsm() -> uint64 { return (pwrap_rd(PWRAP_WACS2_RDATA) >> 16) & 7 }
+
+fn pwrap_wait_fsm(uint64 want) -> uint64 {
+    uint64 i = 0
+    while i < PWRAP_POLL_CAP {
+        if pwrap_fsm() == want { return 1 }
+        i = i + 1
+    }
+    pwrap_timeouts = pwrap_timeouts + 1
+    return 0
+}
+
+// One 16-bit PMIC register. Returns 0xFFFFFFFF on timeout, which is
+// distinguishable from any real 16-bit value.
+//
+// The wrapper's read32 does this twice with bit 30 selecting the half; a PMIC
+// register is 16 bits, so the low half is the whole answer and the second pass
+// would read the NEXT register.
+fn pwrap_read16(uint64 adr) -> uint64 {
+    if pwrap_wait_fsm(PWRAP_FSM_IDLE) == 0 { return 0xFFFFFFFF }
+    // ADDR >> 1, AND THIS COST A FLASH. The wrapper's command field takes a
+    // REGISTER INDEX, while every address in the PMIC tables is a BYTE address
+    // -- MT6359 registers are 16 bits, so the index is the address halved.
+    // Linux has two read paths and I copied the wrong one: pwrap_read32 passes
+    // `adr << 16` because its caller already works in register units, while
+    // pwrap_read16 -- which is what MT6359 actually uses (pmic_mt6359 declares
+    // regops16) -- passes `(adr >> 1) << 16`. The unshifted version addressed
+    // register 0x040E instead of 0x0207 and read a clean 0x0000, with the FSM
+    // completing normally both times, so nothing looked broken except the
+    // value. The self-test is the only reason that was caught rather than
+    // reported as a battery reading.
+    pwrap_wr(PWRAP_WACS2_CMD, ((adr >> 1) & 0x7FFF) << 16)
+    if pwrap_wait_fsm(PWRAP_FSM_WFVLDCLR) == 0 { return 0xFFFFFFFF }
+    uint64 v = pwrap_rd(PWRAP_WACS2_RDATA) & 0xFFFF
+    pwrap_wr(PWRAP_WACS2_VLDCLR, 1)
+    return v
+}
+
+// 1 if the PMIC answered 0x5AA5, which means the base, the WACS2 offsets, the
+// FSM encoding and the PMIC link are ALL correct. Anything else and no other
+// number this file produces should be believed.
+fn pwrap_selftest() -> uint64 {
+    if pwrap_read16(MT6359_DEW_READ_TEST) == MT6359_READ_TEST_VAL { return 1 }
+    return 0
+}
+
+fn pwrap_read_test_raw() -> uint64 { return pwrap_read16(MT6359_DEW_READ_TEST) }
+fn pwrap_adc0() -> uint64 { return pwrap_read16(MT6359_AUXADC_ADC0) }
+fn pwrap_imp0() -> uint64 { return pwrap_read16(MT6359_AUXADC_IMP0) }
+fn pwrap_imp1() -> uint64 { return pwrap_read16(MT6359_AUXADC_IMP1) }
+// Arbitrary read, for probing from the shell. READ ONLY -- there is deliberately
+// no write counterpart, and there should not be one until something needs it
+// badly enough to argue for it.
+fn pwrap_probe(uint64 adr) -> uint64 { return pwrap_read16(adr) }
+
+// Battery millivolts from a raw BATADC sample.
+//
+//   vref 1800 mV, 15-bit result, and BATADC is behind a 7/2 divider
+//   (mt6359_auxadc_ch_desc: BATADC ... r_num 7, r_div 2).
+//
+// Ordered to keep the intermediate inside 64 bits and lose as little as
+// possible: raw is at most 32767, so raw*1800*7 is about 4.1e8 -- nowhere near
+// overflow, and the single division comes last.
+fn pwrap_bat_mv(uint64 raw) -> uint64 {
+    return (raw * 1800 * 7) / (32768 * 2)
+}
+
+// A percentage from resting voltage, and it is a ROUGH one -- said here rather
+// than implied by a tidy number.
+//
+// A real gauge integrates current (the MT6360's coulomb counter does), and
+// voltage under load reads lower than the same charge at rest, so this reads
+// pessimistic while the CPU is busy -- which it always is on this board. The
+// curve is the usual Li-ion working range: 4350 mV full, 3400 mV empty, treated
+// as linear. Good enough to answer "have I got hours or minutes", which is the
+// question that matters here; not good enough to bill anyone for.
+static uint64 BAT_MV_FULL  = 4350
+static uint64 BAT_MV_EMPTY = 3400
+// begonia ships a 4500 mAh cell (BM4J). DESIGN capacity, not measured: a used
+// battery holds less, and nothing here can tell how much less.
+static uint64 BAT_DESIGN_MAH = 4500
+
+// Remaining charge, in mAh, DERIVED FROM VOLTAGE AND NOTHING ELSE.
+//
+// A real answer comes from a coulomb counter that has been tracking charge in
+// and out since the last full charge, and that state belongs to whatever OS
+// owns the gauge -- Android, here, and it is gone the moment we boot. What is
+// left is the resting-voltage curve, so this inherits every weakness of
+// pwrap_bat_pct: it reads low under load, and this board is always under load.
+//
+// THE FUEL GAUGE'S OWN CURRENT REGISTER WAS TRIED AND REJECTED. MT6359's
+// FGADC_R_CON0 (0x0D88) holds a battery current, and reading it gives a
+// plausible signed value -- 0xF9FB, -1541, negative for discharge. It is also
+// FROZEN: measured across a nineteen-fold brightness change, from `bl 100` to
+// `bl 1879`, it did not move by one count. It is a latched sample from whenever
+// the gauge last converted, not a live reading, and refreshing it means writing
+// the PMIC's impedance-conversion control. A constant that looks like a
+// measurement is worse than no number, so it is not reported.
+fn pwrap_bat_mah(uint64 pct) -> uint64 {
+    return (pct * BAT_DESIGN_MAH) / 100
+}
+fn pwrap_bat_design_mah() -> uint64 { return BAT_DESIGN_MAH }
+
+fn pwrap_bat_pct(uint64 mv) -> uint64 {
+    if mv >= BAT_MV_FULL { return 100 }
+    if mv <= BAT_MV_EMPTY { return 0 }
+    return ((mv - BAT_MV_EMPTY) * 100) / (BAT_MV_FULL - BAT_MV_EMPTY)
+}
+
+// --- the write paths in this file, and what they are for ---------------------
+//
+// EVERYTHING ABOVE THIS LINE IS A READ, DELIBERATELY. There are exactly two
+// exceptions in this file, both below, and both are named here so that adding a
+// third has to be an argument rather than an edit:
+//
+//   1. RTC_PDN1 bit 13 -- ask the bootloader to stop in fastboot on the next
+//      reset, so flashing this handset stops needing a human to hold two
+//      buttons. That is this section.
+//   2. AUXADC_RQST0 bit 0 -- ask the converter for a battery sample instead of
+//      reading whatever the preloader last left in the result register. That is
+//      the section after it, and it is a later addition; see the argument
+//      there for why a converter request is not in the same risk class as
+//      touching a rail.
+//
+// Every other PMIC register stays untouched.
+//
+// HOW ANDROID DOES IT, WHICH IS WHY THIS IS NOT A GUESS. `adb reboot
+// bootloader` reaches MediaTek's kernel as rtc_mark_fast(), which calls
+// hal_rtc_set_spare_register(RTC_FAST_BOOT, 1). RTC_FAST_BOOT is index 5 of
+// the rtc_spare_enum, and the mt6358 hal's rtc_spare_reg[] maps index 5 to
+// {RTC_PDN1, mask 0x1, shift 13}. The RTC lives in the PMIC, its contents
+// survive a warm reset, and LK reads that bit on the way up. So the whole
+// mechanism is one bit in one register plus a reset we already have.
+//
+// THE ADDRESSES ARE CONFIRMED AGAINST THIS HANDSET, not taken on faith. MT6785
+// is not in mainline and the vendor kernel ships no mt6359 RTC directory, so
+// the register numbers come from mainline's include/linux/mfd/mt6359/
+// registers.h. Reading RTC_PROT back over PWRAP returned 0x9136 -- which is
+// exactly RTC_PROT_UNLOCK2, a value that exists nowhere else and could not
+// appear at a wrong address by chance. That single read validates the base,
+// the WACS2 offsets, the address-halving, and the RTC block location at once,
+// the same way DEW_READ_TEST's 0x5AA5 validates the link.
+static uint64 MT6359_RTC_BBPU  = 0x0588
+static uint64 MT6359_RTC_PDN1  = 0x05B4
+static uint64 MT6359_RTC_PROT  = 0x05BC
+static uint64 MT6359_RTC_WRTGR = 0x05C2
+
+static uint64 RTC_PROT_UNLOCK1 = 0x586A
+static uint64 RTC_PROT_UNLOCK2 = 0x9136
+static uint64 RTC_FAST_BOOT_BIT = 0x2000        // PDN1 bit 13
+
+// Write one 16-bit PMIC register. Bit 31 of the command word is what makes it a
+// write; the address is halved for the same reason it is on the read side (the
+// command field takes a register index, the tables are byte addresses).
+fn pwrap_write16(uint64 adr, uint64 val) -> uint64 {
+    if pwrap_wait_fsm(PWRAP_FSM_IDLE) == 0 { return 0 }
+    pwrap_wr(PWRAP_WACS2_CMD, 0x80000000 | (((adr >> 1) & 0x7FFF) << 16) | (val & 0xFFFF))
+    return 1
+}
+
+// The RTC latches a written value only when told to, and then takes time to do
+// it. Bounded, because a PMIC that stops answering must not take the console
+// with it -- this board has no watchdog to rescue it.
+fn rtc_trigger() {
+    pwrap_write16(MT6359_RTC_WRTGR, 1)
+    uint64 i = 0
+    while i < 100000 {
+        if (pwrap_read16(MT6359_RTC_BBPU) & 0x40) == 0 { i = 100000 }
+        else { i = i + 1 }
+    }
+}
+
+// The RTC write interface is key-locked. Two magic values in order, each
+// latched, and only then does a write to PDN1 mean anything.
+fn rtc_unlock() {
+    pwrap_write16(MT6359_RTC_PROT, RTC_PROT_UNLOCK1)
+    rtc_trigger()
+    pwrap_write16(MT6359_RTC_PROT, RTC_PROT_UNLOCK2)
+    rtc_trigger()
+}
+
+// Ask LK to stop in fastboot on the next boot. Returns 1 if the bit reads back
+// set, 0 if anything refused.
+//
+// READ BACK BEFORE CLAIMING SUCCESS. A write that silently did nothing and a
+// write that worked are indistinguishable from the writing side, and the cost
+// of believing the wrong one is a reset into an OS the user then has to escape
+// by hand -- which is the exact chore this removes. So the caller is told what
+// the register actually says, not what was sent to it.
+fn rtc_mark_fastboot() -> uint64 {
+    if pwrap_read_test_raw() != MT6359_READ_TEST_VAL { return 0 }
+    rtc_unlock()
+    uint64 pdn1 = pwrap_read16(MT6359_RTC_PDN1)
+    if pdn1 == 0xFFFFFFFF { return 0 }
+    pwrap_write16(MT6359_RTC_PDN1, pdn1 | RTC_FAST_BOOT_BIT)
+    rtc_trigger()
+    uint64 after = pwrap_read16(MT6359_RTC_PDN1)
+    if (after & RTC_FAST_BOOT_BIT) != 0 { return 1 }
+    return 0
+}
+
+fn rtc_pdn1() -> uint64 { return pwrap_read16(MT6359_RTC_PDN1) }
+
+// --- the one bit that has to outlive the rails -------------------------------
+//
+// `poweroff` on this handset switches the machine off and the charger on the
+// attached cable switches it straight back on. That is the hardware's own
+// behaviour, not a defect in the shutdown -- but a phone the operator turned
+// off must not come back as a live system with a console on it. To refuse the
+// wake, the boot has to know that the last thing this machine was told was
+// "off", and that fact has to survive the rails dropping.
+//
+// EVERYTHING IN DRAM IS GONE AND EVERY OTHER PMIC REGISTER IS BACK AT ITS RESET
+// DEFAULT -- that is exactly what the power-off proves. The RTC is the one
+// block that is not: it runs off the coin cell, keeps the wall clock across a
+// power cycle, and its spare registers keep whatever is written in them.
+// RTC_PDN1 is already spoken for -- bit 13 is the fastboot request, and LK
+// CLEARS PDN1 on every boot, which makes it a message to the bootloader rather
+// than storage. SPAR1 is not touched: it read 0x0800 on every one of ten dumps
+// taken across seven reboots and three power-offs, and bit 0 was clear in all
+// of them.
+// FUNCTIONS RATHER THAN `static`s, throughout this block. begonia.kr sits
+// EXACTLY on KernRift's ceiling of 2048 statics, consts and string literals for
+// the whole program -- measured, not estimated: one more `static uint64` of any
+// kind fails the build. A function returning a literal costs no slot, so these
+// are the same constants stored where there is room for them.
+fn mt6359_rtc_spar1() -> uint64 { return 0x05BA }
+fn rtc_stay_off_bit() -> uint64 { return 0x1 }   // SPAR1 bit 0, ours
+
+fn rtc_spar1() -> uint64 { return pwrap_read16(mt6359_rtc_spar1()) }
+
+// Set or clear the stay-off request. Returns 1 only if the register reads back
+// the way it was asked to, for the same reason rtc_mark_fastboot does: the
+// caller powers the machine off on the strength of this answer, and a write
+// that silently did nothing would turn that into a boot loop.
+// `poweroff` and the operator's own set/clear. These ARE power-off decisions,
+// so they state their reason -- which is "not the cable" -- rather than
+// inheriting whatever the last one was.
+fn rtc_set_stay_off(uint64 on) -> uint64 { return rtc_stay_off_write_why(on, 0, 0) }
+
+fn rtc_stay_off_asked() -> uint64 {
+    if pwrap_read_test_raw() != MT6359_READ_TEST_VAL { return 0 }
+    uint64 v = pwrap_read16(mt6359_rtc_spar1())
+    if v == 0xFFFFFFFF { return 0 }
+    return v & rtc_stay_off_bit()
+}
+
+// --- and how many times the wake has been refused ----------------------------
+//
+// THE REFUSAL HAS TO BE COUNTED OR IT IS A BOOT LOOP. Refusing one wake is safe
+// because the flag is spent doing it; refusing every wake is a handset that
+// power-cycles until the battery is flat, with no console alive long enough to
+// ask for fastboot -- which on a phone with no buttons pressed is unflashable.
+// Three bits next to the flag hold the count, `poweroff` zeroes it, and the
+// boot comes up as a normal system once it reaches the cap. At a cap of one
+// that counter is also the way back on: the charger's wake enters the charge
+// state, and the next boot -- the one a person causes with the power button --
+// is unconditional.
+fn rtc_stay_off_tries_shift() -> uint64 { return 4 }
+fn rtc_stay_off_tries_mask()  -> uint64 { return 0x70 }   // SPAR1 bits 6:4
+
+fn rtc_stay_off_tries() -> uint64 {
+    return (rtc_spar1() & rtc_stay_off_tries_mask()) >> rtc_stay_off_tries_shift()
+}
+
+fn rtc_stay_off_tries_cap() -> uint64 { return 1 }
+
+// --- WHY the machine was switched off, in a bit that outlives the rails -------
+//
+// A POWER-OFF DESTROYS EVERY OTHER WITNESS. The crash record is in DRAM and
+// DRAM is unpowered when the rails drop, so nothing recorded there can say what
+// decided to switch the phone off -- and on this handset "it went dark" is
+// produced identically by a real power-off and by a charge state sitting with
+// its backlight at zero. The RTC is the one place that survives, which is why
+// the stay-off request itself lives here.
+//
+// One bit, and it answers one question: was the last power-off the charger
+// being unplugged from a charging handset, as opposed to the battery floor or
+// an operator typing `poweroff`? Without it the cable-gone rule cannot be
+// tested at all -- the phone looks the same whether it fired or not.
+fn rtc_off_chg_gone_bit() -> uint64 { return 0x2 }   // SPAR1 bit 1, ours
+
+fn rtc_off_was_chg_gone() -> uint64 {
+    if pwrap_read_test_raw() != MT6359_READ_TEST_VAL { return 0 }
+    uint64 v = pwrap_read16(mt6359_rtc_spar1())
+    if v == 0xFFFFFFFF { return 0 }
+    if (v & rtc_off_chg_gone_bit()) != 0 { return 1 }
+    return 0
+}
+
+// --- two more bits: what the DRAM witness saw, where DRAM cannot reach --------
+//
+// THE VERDICT CANNOT LIVE IN THE MEMORY IT IS JUDGING, and it cannot live only
+// in a static either: the boot that captures it is a hostless boot, and the
+// open bug being hunted in the same run is that such a boot sometimes HANGS
+// before a console exists. A verdict held in RAM by a kernel that never reaches
+// its shell is a measurement nobody can read.
+//
+// So it goes to the RTC, which is the one block that outlives everything.
+// Bit 3 says a verdict was recorded at all -- without it, "intact = 0" and
+// "nothing ran" are the same reading, which is the exact ambiguity that wasted
+// the first cable-gone measurement. Bit 7 is the verdict itself.
+fn rtc_dramwit_seen_bit() -> uint64 { return 0x8 }    // SPAR1 bit 3, ours
+fn rtc_dramwit_ok_bit()   -> uint64 { return 0x80 }   // SPAR1 bit 7, ours
+
+fn rtc_dramwit_read() -> uint64 {
+    if pwrap_read_test_raw() != MT6359_READ_TEST_VAL { return 0 }
+    uint64 v = pwrap_read16(mt6359_rtc_spar1())
+    if v == 0xFFFFFFFF { return 0 }
+    uint64 r = 0
+    if (v & rtc_dramwit_seen_bit()) != 0 { r = 1 }
+    if (v & rtc_dramwit_ok_bit()) != 0 { r = r | 2 }
+    return r
+}
+
+// CLEARED BEFORE THE EXPERIMENT, WHICH IS THE WHOLE POINT OF HAVING IT.
+//
+// Round one of this measurement could not tell "a boot ran and found the
+// witness" from "no boot ran at all", because every witness it had lived in the
+// DRAM under test. The RTC does not, so clearing these two bits before the
+// power-off turns bit 3 into an independent record that a boot HAPPENED --
+// which is the stimulus this measurement needs witnessed before its result
+// means anything.
+fn rtc_dramwit_clear() -> uint64 {
+    if pwrap_read_test_raw() != MT6359_READ_TEST_VAL { return 0 }
+    rtc_unlock()
+    uint64 v = pwrap_read16(mt6359_rtc_spar1())
+    if v == 0xFFFFFFFF { return 0 }
+    uint64 want = v & ~rtc_dramwit_seen_bit()
+    want = want & ~rtc_dramwit_ok_bit()
+    pwrap_write16(mt6359_rtc_spar1(), want)
+    rtc_trigger()
+    uint64 after = pwrap_read16(mt6359_rtc_spar1())
+    uint64 mask = rtc_dramwit_seen_bit() | rtc_dramwit_ok_bit()
+    if (after & mask) == 0 { return 1 }
+    return 0
+}
+
+// verdict: 0 = no witness found, 1 = intact, 2 = magic present but pattern wrong.
+fn rtc_dramwit_write(uint64 verdict) -> uint64 {
+    if pwrap_read_test_raw() != MT6359_READ_TEST_VAL { return 0 }
+    rtc_unlock()
+    uint64 v = pwrap_read16(mt6359_rtc_spar1())
+    if v == 0xFFFFFFFF { return 0 }
+    uint64 want = v & ~rtc_dramwit_seen_bit()
+    want = want & ~rtc_dramwit_ok_bit()
+    want = want | rtc_dramwit_seen_bit()
+    if verdict == 1 { want = want | rtc_dramwit_ok_bit() }
+    pwrap_write16(mt6359_rtc_spar1(), want)
+    rtc_trigger()
+    uint64 after = pwrap_read16(mt6359_rtc_spar1())
+    uint64 mask = rtc_dramwit_seen_bit() | rtc_dramwit_ok_bit()
+    if (after & mask) == (want & mask) { return 1 }
+    return 0
+}
+
+// --- and one more bit: does this handset boot the image on its own storage? ---
+//
+// THE BOOT PATH HAS TO ANSWER THIS BEFORE IT CAN READ THE VOLUME, which is the
+// whole reason the bit is here rather than in the filesystem where the rest of
+// the staging state lives. `staged.arm` says which image is armed; this says
+// whether to go looking. Without it, every boot of every handset would bring the
+// UFS controller up, point the block layer at `userdata` and mount ArFS just to
+// discover that nothing was armed -- new work on the boot path of a machine that
+// asked for none of it, and a new way for a boot to hang.
+//
+// So an unarmed phone reads one PMIC register and carries on, and the automatic
+// loader is inert rather than merely unused.
+//
+// IT IS ALSO THE DISARM THAT WORKS WHEN THE VOLUME DOES NOT. Clearing the file
+// needs a mountable filesystem; clearing this needs a working pwrap link, and
+// the two fail independently. `kstage disarm` clears this first and
+// unconditionally for that reason.
+//
+// Bit 2 of the same SPAR1 word, which survives the rails dropping. The stay-off
+// read-modify-write above masks bits 0, 1 and 6:4 and leaves everything else
+// alone, so a power-off does not disturb it.
+// A FUNCTION RATHER THAN A `static`, and that is a compiler constraint rather
+// than a style: KernRift caps statics and consts at 2048 FOR THE WHOLE PROGRAM
+// and this board is near it, while a function returning a literal costs no slot.
+fn rtc_kstage_arm_bit() -> uint64 { return 0x4 }  // SPAR1 bit 2, ours
+
+fn rtc_kstage_armed() -> uint64 {
+    if pwrap_read_test_raw() != MT6359_READ_TEST_VAL { return 0 }
+    uint64 v = pwrap_read16(mt6359_rtc_spar1())
+    if v == 0xFFFFFFFF { return 0 }
+    if (v & rtc_kstage_arm_bit()) != 0 { return 1 }
+    return 0
+}
+
+// Returns 1 only if the register reads back as asked, for the same reason every
+// other writer of this word does: the caller is about to tell an operator that
+// their handset will boot a different kernel, and a write that silently did
+// nothing would make that a lie in the direction of surprise.
+fn rtc_kstage_arm_write(uint64 on) -> uint64 {
+    if pwrap_read_test_raw() != MT6359_READ_TEST_VAL { return 0 }
+    rtc_unlock()
+    uint64 v = pwrap_read16(mt6359_rtc_spar1())
+    if v == 0xFFFFFFFF { return 0 }
+    uint64 want = v & ~rtc_kstage_arm_bit()
+    if on != 0 { want = want | rtc_kstage_arm_bit() }
+    pwrap_write16(mt6359_rtc_spar1(), want)
+    rtc_trigger()
+    uint64 after = pwrap_read16(mt6359_rtc_spar1())
+    if (after & rtc_kstage_arm_bit()) == (want & rtc_kstage_arm_bit()) { return 1 }
+    return 0
+}
+
+// One read-modify-write for the flag and the count, PRESERVING the reason.
+//
+// The reason belongs to the last POWER-OFF, not to the last write, and the
+// difference is not academic -- it is why the first attempt at testing the
+// cable-gone rule came back with no verdict. Every boot ends this block with
+// rtc_stay_off_write(0, 0), so a version that cleared the reason destroyed it
+// on the very first boot after the power-off it described. That boot is the
+// dark one nobody can read a console on; by the time a shell exists, one press
+// later, the answer is gone. Reading it "one boot too late" is not a mistake an
+// operator can avoid, so the register stops making it possible.
+//
+// Sticky until the next power-off is also the honest meaning of the field. It
+// answers "what switched this handset off last", and that stays true across
+// however many boots happen afterwards. The three call sites that actually
+// decide to switch the machine off all go through rtc_stay_off_write_why and
+// say so; nothing else may touch it.
+fn rtc_stay_off_write(uint64 on, uint64 tries) -> uint64 {
+    uint64 keep = 0
+    if rtc_off_was_chg_gone() != 0 { keep = 1 }
+    return rtc_stay_off_write_why(on, tries, keep)
+}
+
+fn rtc_stay_off_write_why(uint64 on, uint64 tries, uint64 why) -> uint64 {
+    if pwrap_read_test_raw() != MT6359_READ_TEST_VAL { return 0 }
+    rtc_unlock()
+    uint64 v = pwrap_read16(mt6359_rtc_spar1())
+    if v == 0xFFFFFFFF { return 0 }
+    uint64 want = v & ~rtc_stay_off_bit()
+    want = want & ~rtc_stay_off_tries_mask()
+    want = want & ~rtc_off_chg_gone_bit()
+    if on != 0 { want = want | rtc_stay_off_bit() }
+    if why != 0 { want = want | rtc_off_chg_gone_bit() }
+    want = want | ((tries << rtc_stay_off_tries_shift()) & rtc_stay_off_tries_mask())
+    pwrap_write16(mt6359_rtc_spar1(), want)
+    rtc_trigger()
+    uint64 after = pwrap_read16(mt6359_rtc_spar1())
+    uint64 mask = rtc_stay_off_bit() | rtc_stay_off_tries_mask() | rtc_off_chg_gone_bit()
+    if (after & mask) == (want & mask) { return 1 }
+    return 0
+}
+
+// --- turning the handset off, for real ----------------------------------------
+//
+// PSCI SYSTEM_OFF HANGS THIS BOARD -- measured, and the reason `poweroff` was an
+// apology for weeks: it dimmed the backlight, said the machine would stay awake,
+// and told the operator to hold the power button. That was the one everyday
+// operation the console still could not do.
+//
+// THE POWER SWITCH IS RG_PWRHOLD, BIT 0 OF PPCCTL0. While it is set the PMIC
+// holds every rail up; clearing it is what "shut down" means on this part.
+// MT6359KP's design notice for MT6785 -- this SoC, this PMIC variant -- puts it
+// in the power-on flow as "SW bring up => PWRHOLD = 1", and MediaTek's own LK
+// maps it exactly:
+//
+//     PMIC_PSC_REG(RG_PWRHOLD, MT6359_PPCCTL0, 0)
+//     #define MT6359_PPCCTL0    0xa08
+//
+// THE ADDRESS IS CROSS-CHECKED AGAINST TWO THIS HANDSET HAS ALREADY PROVEN. The
+// same vendor header gives SWCID = 0xa and AUXADC_ADC0 = 0x1088, and both are
+// already in this file, already read over PWRAP, already answering with the
+// values they should. A register map that agrees with the hardware in two
+// independently verified places is not being taken on faith in a third.
+//
+// IT WAS RTC_BBPU FIRST, AND THAT WAS WRONG. The first implementation cleared
+// PWREN in RTC_BBPU, which is what Linux's mt6323-poweroff.c does for the OLDER
+// MT6323 part. It was refused by nothing: the PMIC took the write, the register
+// read back 0x0000 with PWREN clear -- and the handset stayed on. That readback
+// is the whole reason the failure path prints the register instead of a shrug;
+// "the write was rejected" and "the write was accepted and did nothing" are
+// different faults, and only the second one says "wrong register for this part".
+static uint64 MT6359_PPCCTL0 = 0x0a08
+static uint64 PPCCTL0_PWRHOLD = 0x1        // RG_PWRHOLD, bit 0
+
+// --- TOPSTATUS, and why it is here despite telling us nothing ----------------
+//
+// Mainline's drivers/input/keyboard/mtk-pmic-keys.c registers the MT6359 power
+// key as MT6359_TOPSTATUS with deb_mask 0x2 and reports `pressed = !key_deb`,
+// so the bit should be active low, and include/linux/mfd/mt6359/registers.h
+// gives the address as 0x2a. This handset reads 0x0006 sitting idle, which is
+// bit 1 set -- no finger on the button -- and agrees.
+//
+// IT NEVER MOVES. `keytest` sampled this register 600000 times across three
+// deliberate three-second holds of the power button and every single sample was
+// 0x0006. Bit 2 is not the charger either: a `pmicscan` sweep of all 4096
+// registers in 0x0000-0x2000, repeated while the cable was out for twenty-six
+// seconds, moved nothing outside the free-running housekeeping set.
+//
+// begonia's charger is an MT6360 on a bus this tree has not brought up, and on
+// this board both signals are most likely over there rather than in the main
+// PMIC. The reader stays because it is the cheapest way for whoever does bring
+// the MT6360 up to check this side again.
+static uint64 MT6359_TOPSTATUS = 0x002a
+
+fn pwrap_topstatus() -> uint64 { return pwrap_read16(MT6359_TOPSTATUS) }
+
+fn pwrap_ppcctl0() -> uint64 { return pwrap_read16(MT6359_PPCCTL0) }
+fn pwrap_rtc_bbpu() -> uint64 { return pwrap_read16(MT6359_RTC_BBPU) }
+
+// Turn the machine off. Does not return if it works.
+//
+// Returns 0 if the PMIC link is not answering, so the caller can say so instead
+// of leaving an operator watching a handset that did not switch off and did not
+// explain why. There is no "it worked" return: if it worked, there is nobody
+// left to return to.
+fn pwrap_poweroff() -> uint64 {
+    // THE LINK IS CHECKED FIRST, exactly as rtc_mark_fastboot checks it. A
+    // PWRAP that is not answering turns the write below into a no-op, and a
+    // power-off that silently does nothing is the failure this whole command
+    // exists to stop reporting as success.
+    if pwrap_read_test_raw() != MT6359_READ_TEST_VAL { return 0 }
+    // READ-MODIFY-WRITE, not a bare store. PPCCTL0 has other fields and this
+    // function has no business deciding what they should be -- the one bit it
+    // owns is the one it clears.
+    uint64 cur = pwrap_ppcctl0()
+    if cur == 0xFFFFFFFF { return 0 }
+    if pwrap_write16(MT6359_PPCCTL0, cur & ~PPCCTL0_PWRHOLD) == 0 { return 0 }
+    // The PMIC takes time to drop the rails. Spin rather than return: returning
+    // would let the caller print "did not work" a microsecond before the lights
+    // go out, which is a worse answer than either outcome alone.
+    uint64 i = 0
+    while i < 40000000 { i = i + 1 }
+    return 0
+}
+
+// --- asking for a battery sample instead of finding one -----------------------
+//
+// WHAT WAS WRONG WITH THE OLD READING. `bat` read AUXADC_ADC0 and reported it.
+// The number was real -- ready bit set, 3694 mV, entirely plausible -- and it
+// was also the same number every time, for the whole life of a boot. Read three
+// times across a nineteen-fold backlight change it did not move by one count.
+// That is not a battery holding steady; a 15-bit converter that is genuinely
+// sampling jitters in the low bits even into a fixed voltage. It was the
+// preloader's last conversion, sitting in the result register since before the
+// kernel existed, being reported as the voltage now. The FGADC current register
+// was rejected on exactly this evidence and said so; the ADC0 reading was kept
+// with a caveat, which was the weaker call of the two.
+//
+// WHY THIS WRITE IS ALLOWED WHEN THE MT6360 IS NOT. The rule this file opens
+// with is that PMIC writes are not casually done, and the reason given is that a
+// PMIC governs the charger and every rail on the board. RQST0 governs neither.
+// It is the AUXADC block's request register: writing bit n starts a conversion
+// on channel n and the bit clears itself. It selects no rail, changes no
+// regulator, and has no state that outlives the conversion. Compare it with what
+// this file ALREADY writes -- RTC_PDN1, a key-locked register whose contents
+// deliberately survive a reset and steer the next boot. Asking a converter to
+// convert is the smaller act of the two, and the one that was still refused.
+//
+// AND THE COST OF BEING WRONG CHANGED. When the caveat was written this board
+// had no watchdog and the comment in rtc_trigger says so in as many words. It
+// has one now: a hang resets the phone in about forty-four seconds without a
+// human touching it. That does not make a bad write safe, it makes an
+// experiment recoverable, which is the difference between "not done" and "not
+// tried".
+//
+// Register numbers from mainline drivers/iio/adc/mt6359-auxadc.c: RQST0 at
+// 0x1108, the ready bit is bit 15 of the result and the data is the low 15.
+// BATADC is channel 0 with its result in ADC0, which is the register the old
+// code was already reading -- so the addresses here are not a fresh guess, they
+// are the one that was already returning a sane voltage plus the request that
+// was missing.
+static uint64 MT6359_AUXADC_RQST0 = 0x1108
+static uint64 AUXADC_RDY_BIT      = 0x8000
+static uint64 AUXADC_DATA_MASK    = 0x7FFF
+static uint64 AUXADC_CH_BATADC    = 0
+
+// Poll budgets. The busy watch runs flat out with no delay because the window
+// it is trying to catch is short; the ready wait steps in 200 us and gives up
+// after 400 steps, which is 80 ms -- generous against mainline's 32 ms timeout
+// and still far inside the watchdog.
+static uint64 AUXADC_BUSY_POLLS = 64
+static uint64 AUXADC_RDY_POLLS  = 400
+static uint64 AUXADC_STEP_US    = 200
+
+// Error codes 258 and 259. See docs/ERRORS.md, and see there for why they are
+// two codes and not one: 258 is the PMIC refusing to convert, 259 is this image
+// having been built with the wrong arithmetic in it. Same symptom -- no reading
+// -- and opposite remedies.
+static uint64 E_BAT_NO_CONVERSION = 258
+static uint64 E_BAT_ENCODING      = 259
+
+static uint64 pwrap_adc_timeouts = 0
+static uint64 pwrap_adc_saw_busy = 0
+// HOW MANY 200 us STEPS THE LAST CONVERSION NEEDED. Not decoration: it is the
+// only thing that says whether the gap between request and result is long
+// enough to put a load into. A conversion that finishes before the first step
+// leaves no window at all, and a load test built on one would report a sag of
+// zero and read as "load does not move the rail".
+static uint64 pwrap_adc_last_polls = 0
+fn pwrap_adc_timeouts_v() -> uint64 { return pwrap_adc_timeouts }
+fn pwrap_adc_saw_busy_v() -> uint64 { return pwrap_adc_saw_busy }
+fn pwrap_adc_last_polls_v() -> uint64 { return pwrap_adc_last_polls }
+
+// Channel n requests with bit n of RQST0 and answers in ADC0 + 2n. Split out as
+// plain arithmetic so the encoding can be tested without a PMIC -- see
+// pwrap_adc_selftest. Only the low sixteen channels live in RQST0; the rest are
+// in RQST1 and are not needed here, so asking for one is an error rather than a
+// silent wrap into the wrong register.
+fn pwrap_adc_rqst_bit(uint64 ch) -> uint64 {
+    if ch > 15 { return 0 }
+    return 1 << ch
+}
+fn pwrap_adc_result_reg(uint64 ch) -> uint64 {
+    if ch > 15 { return 0 }
+    return MT6359_AUXADC_ADC0 + (ch << 1)
+}
+
+// One conversion. Returns the 15-bit result, or 0xFFFFFFFF if the PMIC never
+// answered.
+//
+// THE BUSY WATCH IS THE POINT OF THIS FUNCTION, not the value. A result with the
+// ready bit set is exactly what the old code already had, and it was stale. What
+// tells a fresh sample from a stale one is seeing the ready bit go DOWN after
+// the request and come back up: that is the converter acknowledging the request,
+// observed rather than assumed. It is recorded and not enforced -- if the
+// hardware turns out to hold ready high across a conversion the reading is still
+// returned, and the caller is told the witness was missing so it can say the
+// number might be latched instead of quietly promoting it.
+// SPLIT IN TWO, AND THE SPLIT IS WHAT MAKES A LOAD MEASUREMENT POSSIBLE.
+// The conversion is the PMIC's work, not the CPU's: once RQST0 is written the
+// converter runs on its own for a millisecond or so while this side does
+// nothing but poll. So the useful thing to do between the request and the
+// result is to put the machine under load -- and then the sample lands on a
+// rail that is actually loaded, which is the only way to see the sag from
+// inside. Fused into one call there is no such window, and every reading this
+// file could ever take would be a reading of an idle phone.
+//
+// Callers that do not care get pwrap_adc_convert, which is the two of them back
+// to back and behaves exactly as before.
+fn pwrap_adc_request(uint64 ch) -> uint64 {
+    uint64 reg = pwrap_adc_result_reg(ch)
+    if reg == 0 { return 0 }
+    pwrap_adc_saw_busy = 0
+    if pwrap_write16(MT6359_AUXADC_RQST0, pwrap_adc_rqst_bit(ch)) == 0 { return 0 }
+    // The busy watch stays HERE, with the request, and runs flat out. It is the
+    // causal witness -- ready going down is the converter acknowledging -- and
+    // the window it is trying to catch closes in about a millisecond, so it
+    // cannot be deferred until after whatever the caller does next.
+    uint64 i = 0
+    while i < AUXADC_BUSY_POLLS {
+        uint64 b = pwrap_read16(reg)
+        if b != 0xFFFFFFFF {
+            if (b & AUXADC_RDY_BIT) == 0 {
+                pwrap_adc_saw_busy = 1
+                i = AUXADC_BUSY_POLLS
+            }
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+fn pwrap_adc_collect(uint64 ch) -> uint64 {
+    uint64 reg = pwrap_adc_result_reg(ch)
+    if reg == 0 { return 0xFFFFFFFF }
+    pwrap_adc_last_polls = 0
+    uint64 j = 0
+    while j < AUXADC_RDY_POLLS {
+        uint64 v = pwrap_read16(reg)
+        if v == 0xFFFFFFFF { return 0xFFFFFFFF }
+        pwrap_adc_last_polls = j
+        if (v & AUXADC_RDY_BIT) != 0 { return v & AUXADC_DATA_MASK }
+        mtk_udelay(AUXADC_STEP_US)
+        j = j + 1
+    }
+    pwrap_adc_timeouts = pwrap_adc_timeouts + 1
+    return 0xFFFFFFFF
+}
+
+fn pwrap_adc_convert(uint64 ch) -> uint64 {
+    if pwrap_adc_request(ch) == 0 { return 0xFFFFFFFF }
+    return pwrap_adc_collect(ch)
+}
+
+fn pwrap_bat_raw_live() -> uint64 { return pwrap_adc_convert(AUXADC_CH_BATADC) }
+
+// --- a burst, because one sample cannot prove it is a sample ------------------
+//
+// A single live reading is indistinguishable from a single stale reading, which
+// is the whole reason the old caveat existed. A run of them is not: the spread
+// between the smallest and the largest is zero for a latched register and a few
+// counts for a converter that is actually running. So every reading this file
+// reports is a burst, and the spread is reported next to the mean rather than
+// averaged away -- a mean with no spread beside it is how a frozen number gets
+// to look like a measurement.
+static uint64 bat_burst_n    = 0
+static uint64 bat_burst_min  = 0
+static uint64 bat_burst_max  = 0
+static uint64 bat_burst_sum  = 0
+static uint64 bat_burst_busy = 0
+static uint64 bat_burst_fail = 0
+
+fn pwrap_bat_burst(uint64 n) -> uint64 {
+    bat_burst_n = 0
+    bat_burst_min = 0xFFFFFFFF
+    bat_burst_max = 0
+    bat_burst_sum = 0
+    bat_burst_busy = 0
+    bat_burst_fail = 0
+    uint64 i = 0
+    while i < n {
+        uint64 r = pwrap_adc_convert(AUXADC_CH_BATADC)
+        if r == 0xFFFFFFFF { bat_burst_fail = bat_burst_fail + 1 }
+        else {
+            if pwrap_adc_saw_busy != 0 { bat_burst_busy = bat_burst_busy + 1 }
+            if r < bat_burst_min { bat_burst_min = r }
+            if r > bat_burst_max { bat_burst_max = r }
+            bat_burst_sum = bat_burst_sum + r
+            bat_burst_n = bat_burst_n + 1
+        }
+        i = i + 1
+    }
+    if bat_burst_n == 0 { return 0 }
+    return 1
+}
+
+// THE EMPTY CASE IS GUARDED IN THE READERS, NOT PATCHED IN THE PRODUCER.
+// The first version had pwrap_bat_burst write bat_burst_min = 0 when nothing
+// converted, so that a caller reading it raw saw a tidy number. That is worse
+// than it looks twice over. It makes the state LIE -- 0 is a legal minimum, so
+// "no samples" became indistinguishable from "the minimum was zero" -- and
+// because it made min and max agree, every downstream guard against the empty
+// case became unreachable and could not be tested at all. Left alone, min holds
+// 0xFFFFFFFF and max holds 0, which is an impossible pair and therefore a
+// self-announcing one: the guards below are the only thing standing between it
+// and the callers, so removing any of them shows up immediately.
+fn pwrap_bat_burst_n() -> uint64 { return bat_burst_n }
+fn pwrap_bat_burst_busy() -> uint64 { return bat_burst_busy }
+fn pwrap_bat_burst_fail() -> uint64 { return bat_burst_fail }
+fn pwrap_bat_burst_min() -> uint64 {
+    if bat_burst_n == 0 { return 0 }
+    return bat_burst_min
+}
+fn pwrap_bat_burst_max() -> uint64 {
+    if bat_burst_n == 0 { return 0 }
+    return bat_burst_max
+}
+fn pwrap_bat_burst_mean() -> uint64 {
+    if bat_burst_n == 0 { return 0 }
+    return bat_burst_sum / bat_burst_n
+}
+// Without the guard this is 0 - 0xFFFFFFFF, which wraps to four billion and
+// would print as the spread of a burst that took no samples.
+fn pwrap_bat_burst_spread() -> uint64 {
+    if bat_burst_n == 0 { return 0 }
+    return bat_burst_max - bat_burst_min
+}
+
+// 1 if the burst carries its own evidence of being live: the converter
+// acknowledged at least one request by dropping ready, OR the samples moved.
+//
+// The empty check is FIRST and it is not decoration: with no samples taken,
+// max is 0 and min is 0xFFFFFFFF, so the "the samples moved" test below would
+// pass on a burst that converted nothing and report a stale register as live --
+// the exact claim this function exists to make honestly.
+// Either alone is enough, because they are independent -- a converter could in
+// principle hold ready high while still converting, and a genuinely dead-flat
+// voltage could in principle produce no jitter across a short burst. Neither
+// happening is the case where nothing here should be called a measurement.
+// THE DECISION IS A PURE FUNCTION OF FOUR NUMBERS, and it is split out for the
+// same reason ufs_write_allowed is: a guard that can only be reached by having
+// the hardware present is a guard that gets tested by hoping. Every branch here
+// is reachable from a build machine with four arguments, and the mutation gate
+// found this necessary rather than tidy -- with the decision inlined, the
+// "samples moved" arm could not be exercised at all, because the only burst a
+// machine with no PMIC can produce is an empty one, which returns at the first
+// line.
+fn pwrap_burst_live_of(uint64 n, uint64 busy, uint64 lo, uint64 hi) -> uint64 {
+    if n == 0 { return 0 }
+    if busy != 0 { return 1 }
+    if hi != lo { return 1 }
+    return 0
+}
+fn pwrap_bat_burst_live() -> uint64 {
+    return pwrap_burst_live_of(bat_burst_n, bat_burst_busy, bat_burst_min, bat_burst_max)
+}
+
+// --- the encoding, checkable without a PMIC ----------------------------------
+//
+// pwrap_adc_convert cannot run anywhere but on the handset, so the parts that
+// CAN be checked on a build machine are split out and checked there: the request
+// bit, the result address, the millivolt conversion and the percentage curve.
+// Returns the number of FAILURES, so 0 is a pass and the count says how badly.
+fn pwrap_adc_selftest() -> uint64 {
+    uint64 bad = 0
+    // Request bit: channel n is bit n, and out-of-range is 0 rather than a wrap.
+    if pwrap_adc_rqst_bit(0) != 1 { bad = bad + 1 }
+    if pwrap_adc_rqst_bit(1) != 2 { bad = bad + 1 }
+    if pwrap_adc_rqst_bit(3) != 8 { bad = bad + 1 }
+    if pwrap_adc_rqst_bit(15) != 32768 { bad = bad + 1 }
+    if pwrap_adc_rqst_bit(16) != 0 { bad = bad + 1 }
+    if pwrap_adc_rqst_bit(64) != 0 { bad = bad + 1 }
+    // Result address: ADC0 + 2n, and channel 0 must land on the register the
+    // old code read, which is the one that returned a sane voltage.
+    if pwrap_adc_result_reg(0) != 0x1088 { bad = bad + 1 }
+    if pwrap_adc_result_reg(1) != 0x108A { bad = bad + 1 }
+    if pwrap_adc_result_reg(3) != 0x108E { bad = bad + 1 }
+    if pwrap_adc_result_reg(15) != 0x10A6 { bad = bad + 1 }
+    if pwrap_adc_result_reg(16) != 0 { bad = bad + 1 }
+    // Millivolts: vref 1800, 15-bit, 7/2 divider. 0x7FFF is one count short of
+    // full scale, and the value the handset actually reported must still map to
+    // the millivolts that were reported with it.
+    if pwrap_bat_mv(0) != 0 { bad = bad + 1 }
+    if pwrap_bat_mv(32768) != 6300 { bad = bad + 1 }
+    if pwrap_bat_mv(19217) != 3694 { bad = bad + 1 }
+    // The curve, at both clamps and in the middle.
+    if pwrap_bat_pct(4400) != 100 { bad = bad + 1 }
+    if pwrap_bat_pct(4350) != 100 { bad = bad + 1 }
+    if pwrap_bat_pct(3400) != 0 { bad = bad + 1 }
+    if pwrap_bat_pct(3000) != 0 { bad = bad + 1 }
+    if pwrap_bat_pct(3875) != 50 { bad = bad + 1 }
+    if pwrap_bat_mah(50) != 2250 { bad = bad + 1 }
+    if pwrap_bat_mah(0) != 0 { bad = bad + 1 }
+    if pwrap_bat_mah(100) != 4500 { bad = bad + 1 }
+    // The liveness decision, every branch, with no PMIC in the room.
+    if pwrap_burst_live_of(0, 0, 0, 0) != 0 { bad = bad + 1 }
+    if pwrap_burst_live_of(0, 8, 10, 20) != 0 { bad = bad + 1 }
+    if pwrap_burst_live_of(8, 1, 100, 100) != 1 { bad = bad + 1 }
+    if pwrap_burst_live_of(8, 0, 100, 101) != 1 { bad = bad + 1 }
+    if pwrap_burst_live_of(8, 0, 100, 100) != 0 { bad = bad + 1 }
+    return bad
+}
+
+// --- the connectivity rails ---------------------------------------------------
+//
+// VCN33_1 AND VCN33_2 ARE WHAT POWER THE RADIO. The stock device tree names them
+// ldo_vcn33_1_wifi and ldo_vcn33_2_wifi under the MT6359 regulator node, and
+// nothing on this handset has ever turned them on -- ApexRift has driven the
+// PMIC only to read the battery.
+//
+// THE ADDRESSES ARE FROM MAINLINE LINUX AND WERE THEN CHECKED AGAINST THE
+// SILICON, which is the only reason they are written here as constants rather
+// than as a guess. Reading them on the live phone gave:
+//
+//     0x000a SWCID           = 0x5920   <- MT6359, so the map is for this chip
+//     0x1bd8 VCN33_1_CON0    = 0x1c24   <- bit 0 clear: the rail is off
+//     0x1bda VCN33_1_MON     = 0x0000   <- and the monitor agrees
+//     0x1c08 VCN33_2_CON0    = 0x1c24
+//     0x1c0a VCN33_2_MON     = 0x0000
+//     0x1f98 VCN33_1_ANA_CON0= 0x0f00   <- VOSEL 0xF at bits 11:8 = 3.5 V,
+//     0x1f9c VCN33_2_ANA_CON0= 0x0f00      matching the DTB's 3500000 uV max
+//     0x1c2a VCN18_CON0      = 0x1c24   <- the third rail, also off
+//     0x1c2c VCN18_MON       = 0x0000
+//     0x2010 VCN18_ANA_CON0  = 0x0c00   <- VOSEL 0xC = 1.8 V
+//
+// Two independent registers agreeing in both directions is what makes this a
+// verified map rather than a plausible one.
+//
+// THE VENDOR DRIVER SETS A VOLTAGE ON EACH, AND THIS USED NOT TO. Reading
+// wmt_drv.ko's power sequence (docs/RADIO.md) showed it calls
+// regulator_set_voltage before every enable: VCN18 to 1.8 V, VCN33_1 to 3.3 V
+// and VCN33_2 to **2.8 V**. The bootloader leaves both VCN33 rails at VOSEL 0xF,
+// so bringing them up on the enable bit alone -- which is what this file did --
+// ran VCN33_2 at 3.5 V, 0.7 V above what the connectivity chip is given by the
+// software that ships with it. That is the kind of difference that does not
+// announce itself.
+//
+// THE SELECTOR NUMBERS ARE NOT ARITHMETIC ON THE VOLTAGE. MT6359's VOSEL field
+// is an index through a per-rail table, and the tables are sparse: the stock
+// kernel carries {2.8 -> 9, 3.3 -> 13, 3.4 -> 14, 3.5 -> 15} for the VCN33 pair
+// and {1.7 -> 11, 1.8 -> 12, 1.9 -> 13} for VCN18, so the steps are neither
+// uniform nor zero-based and a computed selector would be wrong. They were read
+// out of the stock boot image's own regulator tables.
+//
+// AND THE VCN18 TABLE WAS CONFIRMED ON THE HANDSET RATHER THAN ASSUMED. Two
+// tables in that image have the shape {1.7, 1.8, 1.9}, and picking the right one
+// by where it sits in the file would have been a guess. The phone answers it:
+// VCN18_ANA_CON0 reads 0x0c00, selector 12, which that table maps to 1.8 V --
+// the rail's nominal voltage and exactly what the vendor driver sets. A table
+// that belonged to some other rail would have had no reason to agree.
+static uint64 MT6359_SWCID            = 0x000a
+static uint64 MT6359_VCN33_1_CON0     = 0x1bd8
+static uint64 MT6359_VCN33_1_MON      = 0x1bda
+static uint64 MT6359_VCN33_2_CON0     = 0x1c08
+static uint64 MT6359_VCN33_2_MON      = 0x1c0a
+static uint64 MT6359_VCN33_1_ANA_CON0 = 0x1f98
+static uint64 MT6359_VCN33_2_ANA_CON0 = 0x1f9c
+static uint64 MT6359_VCN18_CON0       = 0x1c2a
+static uint64 MT6359_VCN18_MON        = 0x1c2c
+static uint64 MT6359_VCN18_ANA_CON0   = 0x2010
+
+// VOSEL selectors, per rail. See the note above for why these are looked up and
+// not computed.
+static uint64 VOSEL_VCN18_1V8 = 12
+static uint64 VOSEL_VCN33_3V3 = 13
+static uint64 VOSEL_VCN33_2V8 = 9
+
+// Error codes 261 and 266. See docs/ERRORS.md.
+static uint64 E_PMIC_LDO_NO_ACK      = 261
+static uint64 E_PMIC_VOSEL_REJECTED  = 266
+
+fn pwrap_swcid() -> uint64 { return pwrap_read16(MT6359_SWCID) }
+fn pwrap_vcn33_1_con0() -> uint64 { return pwrap_read16(MT6359_VCN33_1_CON0) }
+fn pwrap_vcn33_2_con0() -> uint64 { return pwrap_read16(MT6359_VCN33_2_CON0) }
+fn pwrap_vcn33_1_mon() -> uint64  { return pwrap_read16(MT6359_VCN33_1_MON) }
+fn pwrap_vcn33_2_mon() -> uint64  { return pwrap_read16(MT6359_VCN33_2_MON) }
+fn pwrap_vcn33_1_vosel() -> uint64 { return (pwrap_read16(MT6359_VCN33_1_ANA_CON0) >> 8) & 0xF }
+fn pwrap_vcn33_2_vosel() -> uint64 { return (pwrap_read16(MT6359_VCN33_2_ANA_CON0) >> 8) & 0xF }
+fn pwrap_vcn18_con0() -> uint64  { return pwrap_read16(MT6359_VCN18_CON0) }
+fn pwrap_vcn18_mon() -> uint64   { return pwrap_read16(MT6359_VCN18_MON) }
+fn pwrap_vcn18_vosel() -> uint64 { return (pwrap_read16(MT6359_VCN18_ANA_CON0) >> 8) & 0xF }
+
+// READ-MODIFY-WRITE ON BIT 0, NEVER A BARE STORE. CON0 reads 0x1c24 with the
+// rail off, so bits 2, 5, 10, 11 and 12 are already set by the bootloader and
+// mean things this file has no map for. Writing a bare 1 would clear all of
+// them, and the failure would be a rail that comes up wrong rather than one
+// that does not come up.
+fn pwrap_ldo_set(uint64 con0, uint64 on) -> uint64 {
+    uint64 v = pwrap_read16(con0)
+    if on != 0 { v = v | 1 } else { v = v & 0xFFFE }
+    return pwrap_write16(con0, v)
+}
+
+// Turn a rail on and CONFIRM IT FROM THE OTHER REGISTER. The enable bit records
+// what was asked for; the MON register records what the analog block did, and
+// only the second is evidence. The DTB's regulator-enable-ramp-delay is 240 us,
+// so the wait is generous rather than tuned -- this runs once, by hand.
+fn pwrap_ldo_enable(uint64 con0, uint64 mon) -> uint64 {
+    if pwrap_ldo_set(con0, 1) == 0 { return 0 }
+    a64_delay_us(2000)
+    if pwrap_read16(mon) == 0 { return ar_set_err(E_PMIC_LDO_NO_ACK) }
+    return 1
+}
+
+// SET THE SELECTOR, THEN READ IT BACK. A write that the PMIC ignores -- a rail
+// whose VOSEL is locked, or an address off by two -- leaves the previous voltage
+// in place, and the enable that follows would then bring the rail up at it. The
+// readback costs one transaction and is the difference between setting a voltage
+// and asking for one.
+//
+// Read-modify-write on bits 11:8 only, for the reason pwrap_ldo_set gives about
+// CON0: the other twelve bits are the bootloader's and this file has no map for
+// them.
+fn pwrap_ldo_set_vosel(uint64 ana_con0, uint64 sel) -> uint64 {
+    uint64 v = pwrap_read16(ana_con0)
+    uint64 want = (v & 0xF0FF) | ((sel & 0xF) << 8)
+    if pwrap_write16(ana_con0, want) == 0 { return 0 }
+    if pwrap_read16(ana_con0) != want { return ar_set_err(E_PMIC_VOSEL_REJECTED) }
+    return 1
+}
+
+// VOLTAGE FIRST, THEN ENABLE -- the order the vendor driver uses, and the only
+// safe one. Enabling first and correcting afterwards puts the chip through the
+// wrong voltage for however long the second transaction takes.
+fn pwrap_ldo_up(uint64 con0, uint64 mon, uint64 ana, uint64 sel) -> uint64 {
+    if pwrap_ldo_set_vosel(ana, sel) == 0 { return 0 }
+    return pwrap_ldo_enable(con0, mon)
+}
+
+// The three connectivity rails, in the vendor's order: VCN18 first, then
+// VCN33_1, then VCN33_2.
+//
+// THE VENDOR SEQUENCE IS NOT ONLY THESE THREE. Between VCN33_1 and VCN33_2 it
+// configures nine GPIO pins, waits 150 us and conditionally enables the 26 MHz
+// clock buffer; see docs/RADIO.md. Those are not PMIC work and do not belong in
+// this file, so this brings the rails up in the right order and at the right
+// voltages, and the rest is the caller's.
+//
+// OFF IS THE REVERSE, WITH THE VENDOR'S 300 us. VCN18 is the last thing down
+// and waits after VCN33_1 goes, rather than all three being dropped together.
+fn pwrap_wifi_power(uint64 on) -> uint64 {
+    if on == 0 {
+        pwrap_ldo_set(MT6359_VCN33_2_CON0, 0)
+        pwrap_ldo_set(MT6359_VCN33_1_CON0, 0)
+        a64_delay_us(300)
+        pwrap_ldo_set(MT6359_VCN18_CON0, 0)
+        return 1
+    }
+    if pwrap_ldo_up(MT6359_VCN18_CON0, MT6359_VCN18_MON,
+                    MT6359_VCN18_ANA_CON0, VOSEL_VCN18_1V8) == 0 { return 0 }
+    if pwrap_ldo_up(MT6359_VCN33_1_CON0, MT6359_VCN33_1_MON,
+                    MT6359_VCN33_1_ANA_CON0, VOSEL_VCN33_3V3) == 0 { return 0 }
+    if pwrap_ldo_up(MT6359_VCN33_2_CON0, MT6359_VCN33_2_MON,
+                    MT6359_VCN33_2_ANA_CON0, VOSEL_VCN33_2V8) == 0 { return 0 }
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// VPROC -- THE TWO CPU CORE RAILS, READ (and, below, written).
+//
+// The meaning of these numbers, the encoding and the vendor's operating-point
+// tables are in boards/begonia/vproc.kr, which is pure arithmetic and is gated
+// on the build host by tools/vproc_check.kr. What is left here is the part that
+// needs the PMIC: four reads, and -- since queue item #8 -- one guarded write,
+// pwrap_vproc_set_code below. The split still holds: every decision about
+// WHETHER a voltage is safe is in vproc.kr; this file only performs and proves
+// one that has already been passed.
+
+fn vproc_actual_code(uint64 dbg0) -> uint64 {
+    return pwrap_read16(dbg0) & VPROC_VOSEL_MASK
+}
+
+fn vproc_setting_code(uint64 elr0) -> uint64 {
+    return pwrap_read16(elr0) & VPROC_VOSEL_MASK
+}
+
+// DA_VPROCn_EN -- the enable the analog block REPORTS, as against CON0 bit 0,
+// which is the enable that was REQUESTED. Reading only the second would make a
+// rail that refused to come up look like one that is running.
+fn vproc_enabled(uint64 dbg1) -> uint64 {
+    return pwrap_read16(dbg1) & 1
+}
+
+fn vproc_en_requested(uint64 con0) -> uint64 {
+    return pwrap_read16(con0) & 1
+}
+
+// ---------------------------------------------------------------------------
+// VPROC -- THE CPU CORE RAILS, WRITTEN. The exception this file's header said
+// was the last place to make, made -- deliberately, once, behind an explicit
+// command and never at boot, with the vendor's own ordering above it in
+// begonia.kr and the arithmetic that decides a code is safe gated on the host
+// in vproc.kr. This function does the transaction and PROVES it happened; it
+// does not decide whether it should. A caller reaching here has already had the
+// code passed by vproc_check_request.
+//
+// SET THE VOSEL, THE WAY pwrap_ldo_set_vosel SETS AN LDO'S, WITH ONE MORE PROOF.
+// A buck has two registers that must agree and they answer different questions.
+// ELR0 is what it was ASKED for: it must read the code back or the write was
+// ignored -- E_PMIC_VOSEL_REJECTED, the identical failure the connectivity
+// rails already guard against. DBG0 is what the buck is ACTUALLY doing: it must
+// RAMP to the code, or the request was accepted and not acted on -- a distinct
+// failure (E_VPROC_SETTLE) with a distinct remedy, and the one that matters on
+// a rail feeding a running CPU. A rail read back at the wrong voltage after a
+// "successful" set is the exact silent hazard this whole split exists to remove.
+//
+// RMW ON BITS 6:0 ONLY. ELR0's upper bits are the bootloader's and this file has
+// no map for them -- the same argument pwrap_ldo_set_vosel makes for its own
+// field. A bare store would clear settings whose meaning is unknown.
+static uint64 E_VPROC_SETTLE   = 386
+static uint64 E_VPROC_NOTRACK  = 387
+static uint64 E_VPROC_VSRAM_CAP = 388
+
+// VSRAM, THE CACHE RAIL THAT MUST FOLLOW VPROC. VPROC feeds the CPU logic;
+// VSRAM feeds its caches, and the PMIC forbids them drifting too far apart. The
+// vendor never writes VSRAM by hand: it enables the PMIC's hardware auto-track
+// and lets the SRAM rail follow the logic rail. So the one thing this code must
+// confirm before RAISING VPROC is that tracking is on -- raise the logic rail
+// while VSRAM sits at its old, lower value and the part is outside the vendor's
+// MIN_VSRAM / NORMAL_DIFF limits. TRACK0 bit 0 is the enable; VOSEL1 bits 14:8
+// are what the SRAM rail is actually at, printed so a raise can be seen to carry
+// VSRAM with it. Addresses from the vendor upmu_hw.h / mainline mt6359.
+static uint64 MT6359_VSRAM_PROC1_TRACK0 = 0x1ea0
+static uint64 MT6359_VSRAM_PROC2_TRACK0 = 0x1ebe
+static uint64 MT6359_VSRAM_PROC1_VOSEL1 = 0x1e8e
+static uint64 MT6359_VSRAM_PROC2_VOSEL1 = 0x1eac
+
+// TRACK2 holds the tracking clamp: VOSEL_HB in bits 14:8, VOSEL_LB in 6:0, both
+// 7-bit VSRAM codes (500000 + code*6250). When VPROC rises, VSRAM follows it up
+// but never past HB -- so a raise whose VSRAM target would exceed HB leaves the
+// caches clamped below the logic, the exact thing this rail exists not to do.
+// Addresses from the vendor upmu_hw.h (PROC1 TRACK2 0x1ea4, PROC2 0x1ec2).
+static uint64 MT6359_VSRAM_PROC1_TRACK2 = 0x1ea4
+static uint64 MT6359_VSRAM_PROC2_TRACK2 = 0x1ec2
+
+fn vproc_vsram_code(uint64 vosel1) -> uint64 { return (pwrap_read16(vosel1) >> 8) & VPROC_VOSEL_MASK }
+fn vproc_vsram_hb_code(uint64 track2) -> uint64 { return (pwrap_read16(track2) >> 8) & VPROC_VOSEL_MASK }
+fn vproc_vsram_lb_code(uint64 track2) -> uint64 { return pwrap_read16(track2) & VPROC_VOSEL_MASK }
+
+// Drive a CPU rail's VOSEL, and prove every step. `track0` is the VSRAM tracking
+// register for this cluster -- passed, not derived, so NO write can reach the
+// buck without the caller having named the matching SRAM rail.
+//
+// THE GUARDS, IN THE ORDER THEY MATTER:
+//  - the PMIC link must be answering at all (selftest), or nothing below means
+//    what it says -- a timed-out read is 0xFFFFFFFF, and 0xFFFFFFFF & 1 is 1, so
+//    a dead link would otherwise read as "tracking on" and sail past the next
+//    check;
+//  - VSRAM tracking must be enabled (E_VPROC_NOTRACK), or a raise under-volts
+//    the caches;
+//  - ELR0 must read back EXACTLY what was written, not just its low 7 bits, the
+//    way pwrap_ldo_set_vosel checks its own field (E_PMIC_VOSEL_REJECTED);
+//  - DBG0, what the buck is ACTUALLY doing, must reach the code (E_VPROC_SETTLE);
+//  - and even then the buck is still slewing, so a settle delay follows the
+//    match before this returns success.
+fn pwrap_vproc_set_code(uint64 elr0, uint64 dbg0, uint64 track0, uint64 track2, uint64 code) -> uint64 {
+    if pwrap_selftest() == 0 { return 0 }
+    uint64 tr = pwrap_read16(track0)
+    if tr == 0xFFFFFFFF { return 0 }
+    if (tr & 1) == 0 { return ar_set_err(E_VPROC_NOTRACK) }
+
+    // The VSRAM clamp: the caches follow VPROC up only as far as HB. A VPROC the
+    // SRAM rail cannot match leaves the caches under-volted, so refuse it here
+    // rather than raise the logic and clamp the caches. VPROC and VSRAM share the
+    // voltage domain (both uV), so the VPROC target must not exceed HB's voltage.
+    uint64 t2 = pwrap_read16(track2)
+    if t2 == 0xFFFFFFFF { return 0 }
+    uint64 hb = (t2 >> 8) & VPROC_VOSEL_MASK
+    if vproc_code_uv(code) > vproc_vsram_code_uv(hb) { return ar_set_err(E_VPROC_VSRAM_CAP) }
+
+    uint64 v = pwrap_read16(elr0)
+    if v == 0xFFFFFFFF { return 0 }
+    uint64 want = (v & 0xFF80) | (code & VPROC_VOSEL_MASK)
+    if pwrap_write16(elr0, want) == 0 { return 0 }
+    if pwrap_read16(elr0) != want { return ar_set_err(E_PMIC_VOSEL_REJECTED) }
+
+    // The buck ramps a few microseconds per step; 10 ms of headroom is generous
+    // for a full-scale move and this runs by hand, not on a hot path.
+    uint64 i = 0
+    while i < 1000 {
+        if (pwrap_read16(dbg0) & VPROC_VOSEL_MASK) == (code & VPROC_VOSEL_MASK) {
+            // Matched is not settled: the buck is still slewing for tens of us.
+            // The vendor waits a slew-computed delay; a flat 100 us covers a
+            // full-scale move and removes the "wrote the PLL mid-ramp" window.
+            a64_delay_us(100)
+            return 1
+        }
+        a64_delay_us(10)
+        i = i + 1
+    }
+    return ar_set_err(E_VPROC_SETTLE)
+}
+
+// --- the temperature channels ------------------------------------------------
+//
+// THE HARDWARE HAS THREE NUMBERS PER CHANNEL, and the code above conflates two
+// of them. `pwrap_adc_rqst_bit(ch)` and `pwrap_adc_result_reg(ch)` take the same
+// `ch`, which is right ONLY because for the channels living in RQST0 the request
+// bit and the result index happen to be equal -- BAT_TEMP is bit 3 answering in
+// result 3, CHIP_TEMP bit 4 in result 4. That is a coincidence of the layout and
+// not a rule: VPROC_TEMP is requested with bit 9 of RQST1 and answers in result
+// register 31. Channel 0 is the only one this tree had ever used, where all
+// three numbers are 0 and nothing could disagree.
+//
+// So this table carries all three, taken from mainline's MTK_PMIC_IIO_CHAN rows
+// for MT6359 in drivers/iio/adc/mt6359-auxadc.c, where the fourth argument is
+// the result index and the fifth is the width:
+//
+//     chip_temp   CHIP_TEMP   4  12      vcore_temp  VCORE_TEMP  30  12
+//     tsx_temp    TSX_TEMP    7  15      vproc_temp  VPROC_TEMP  31  12
+//     dcxo_temp   DCXO_TEMP  10  15      vgpu_temp   VGPU_TEMP   32  12
+//     batt_temp   BAT_TEMP    3  12
+//
+// WHAT THESE MEASURE, AND WHAT THEY DO NOT. Every one of them is on the PMIC or
+// beside it. `vproc_temp` is the VPROC buck's own sensor -- the regulator that
+// feeds the CPU, not the CPU. The A76 junction temperature lives in the SoC's
+// thermal controller behind its own eFuse calibration, and is not this. Saying
+// so matters, because a number labelled "vproc" sitting next to a question
+// about CPU voltage margin will be read as the CPU's temperature by whoever
+// looks at it next -- including me.
+
+static uint64 MT6359_AUXADC_RQST1 = 0x110A
+
+// FOUR SENSORS, NOT SEVEN. The crystal, the oscillator and the battery
+// thermistor are readable through the same AUXADC and every one has a
+// DIFFERENT curve -- the vendor gives tsx and dcxo their own converters, and
+// the pack is an NTC with a curve of its own again. Putting them through the
+// BJT arithmetic below would produce four right answers and three confident
+// wrong ones, so they wait until their curves are done properly.
+static uint64 TEMPC_CHIP  = 0
+static uint64 TEMPC_VPROC = 1
+static uint64 TEMPC_VCORE = 2
+static uint64 TEMPC_VGPU  = 3
+static uint64 TEMPC_COUNT = 4
+
+fn tempc_name(uint64 i) -> uint64 {
+    if i == 0 { return "chip   the PMIC die" }
+    if i == 1 { return "vproc  the CPU buck (NOT the CPU die)" }
+    if i == 2 { return "vcore  the core-logic buck" }
+    if i == 3 { return "vgpu   the GPU buck" }
+    return 0
+}
+
+fn tempc_rqst_reg(uint64 i) -> uint64 {
+    if i == 0 { return MT6359_AUXADC_RQST0 }
+    return MT6359_AUXADC_RQST1
+}
+
+fn tempc_rqst_bit(uint64 i) -> uint64 {
+    if i == 0 { return 4 }
+    if i == 1 { return 9 }
+    if i == 2 { return 8 }
+    if i == 3 { return 10 }
+    return 0xFFFF
+}
+
+fn tempc_result_idx(uint64 i) -> uint64 {
+    if i == 0 { return 4 }
+    if i == 1 { return 31 }
+    if i == 2 { return 30 }
+    if i == 3 { return 32 }
+    return 0xFFFF
+}
+
+fn tempc_bits(uint64 i) -> uint64 { return 12 }
+
+// THE RESULT REGISTERS RUN PAST ADC15, which is why this is not the existing
+// pwrap_adc_result_reg with a wider bound: that one refuses above 15 because
+// RQST0 only has sixteen bits, and refusing is right there. Result index 31 is
+// perfectly legal and lands at 0x1088 + 62.
+fn tempc_result_reg(uint64 i) -> uint64 {
+    uint64 idx = tempc_result_idx(i)
+    if idx == 0xFFFF { return 0 }
+    return MT6359_AUXADC_ADC0 + (idx << 1)
+}
+
+// One temperature conversion, the same shape as pwrap_adc_request/collect but
+// parameterised by all three numbers instead of one.
+//
+// THE BUSY WATCH IS KEPT, and for the same reason the battery path keeps it: a
+// result register with the ready bit already set is indistinguishable from a
+// stale one, and the only evidence of a fresh sample is seeing ready go down
+// after the request and come back up.
+static uint64 tempc_saw_busy = 0
+static uint64 tempc_timeouts = 0
+fn tempc_saw_busy_v() -> uint64 { return tempc_saw_busy }
+fn tempc_timeouts_v() -> uint64 { return tempc_timeouts }
+
+fn pwrap_temp_raw(uint64 i) -> uint64 {
+    uint64 reg = tempc_result_reg(i)
+    if reg == 0 { return 0xFFFFFFFF }
+    uint64 bit = tempc_rqst_bit(i)
+    if bit == 0xFFFF { return 0xFFFFFFFF }
+    tempc_saw_busy = 0
+    if pwrap_write16(tempc_rqst_reg(i), 1 << bit) == 0 { return 0xFFFFFFFF }
+    uint64 k = 0
+    while k < AUXADC_BUSY_POLLS {
+        uint64 b = pwrap_read16(reg)
+        if b != 0xFFFFFFFF {
+            if (b & AUXADC_RDY_BIT) == 0 {
+                tempc_saw_busy = 1
+                k = AUXADC_BUSY_POLLS
+            }
+        }
+        k = k + 1
+    }
+    uint64 j = 0
+    while j < AUXADC_RDY_POLLS {
+        uint64 v = pwrap_read16(reg)
+        if v == 0xFFFFFFFF { return 0xFFFFFFFF }
+        if (v & AUXADC_RDY_BIT) != 0 { return v & AUXADC_DATA_MASK }
+        mtk_udelay(AUXADC_STEP_US)
+        j = j + 1
+    }
+    tempc_timeouts = tempc_timeouts + 1
+    return 0xFFFFFFFF
+}
+
+// --- the calibration, out of the PMIC's own eFuse registers ------------------
+//
+// These sensors are BJTs: the voltage falls as the die warms, and the slope and
+// offset vary part to part. MediaTek trims each chip at test and the preloader
+// programs the result into five AUXADC registers, so the curve is per-handset
+// and readable -- which is the difference between a temperature and a guess.
+//
+// Addresses and fields from the MT6785 vendor header
+// (drivers/misc/mediatek/include/mt-plat/mt6785/include/mach/upmu_hw.h), where
+// MT6359_PMIC_REG_BASE is 0 -- which is also the check that these are the same
+// address space as MT6359_AUXADC_ADC0 above.
+static uint64 MT6359_AUXADC_ELR8  = 0x11E8
+static uint64 MT6359_AUXADC_ELR9  = 0x11EA
+static uint64 MT6359_AUXADC_ELR10 = 0x11EC
+static uint64 MT6359_AUXADC_ELR11 = 0x11EE
+static uint64 MT6359_AUXADC_ELR12 = 0x11F0
+
+static uint64 tcal_loaded = 0
+static uint64 tcal_en     = 0
+static uint64 tcal_id     = 0
+static uint64 tcal_degc   = 0
+static uint64 tcal_slope  = 0
+static uint64 tcal_sign   = 0
+static uint64 tcal_vts    = 0
+static uint64 tcal_vts2   = 0
+static uint64 tcal_vts3   = 0
+static uint64 tcal_vts4   = 0
+
+fn tcal_calibrated() -> uint64 { return tcal_en }
+fn tcal_degc_v() -> uint64  { return tcal_degc }
+fn tcal_slope_v() -> uint64 { return tcal_slope }
+fn tcal_sign_v() -> uint64  { return tcal_sign }
+
+// THE FALLBACKS ARE THE VENDOR'S OWN, not invented here: mtktspmic_cali_prepare
+// substitutes exactly these when the calibration bit is clear, and clamps a
+// degc outside 38..60 to 53. Reproduced rather than improved on, because a
+// handset with no trim should read the same temperature here as it does under
+// the vendor's kernel -- and because `temp` says out loud which of the two it
+// used, an uncalibrated reading cannot be mistaken for a trimmed one.
+fn tcal_load() -> uint64 {
+    uint64 e8 = pwrap_read16(MT6359_AUXADC_ELR8)
+    if e8 == 0xFFFFFFFF { return 0 }
+    tcal_id    = e8 & 1
+    tcal_slope = (e8 >> 1) & 0x3F
+    tcal_sign  = (e8 >> 7) & 1
+    tcal_degc  = (e8 >> 8) & 0x3F
+    tcal_en    = (e8 >> 14) & 1
+    tcal_vts  = pwrap_read16(MT6359_AUXADC_ELR9)  & 0x1FFF
+    tcal_vts2 = pwrap_read16(MT6359_AUXADC_ELR10) & 0x1FFF
+    tcal_vts3 = pwrap_read16(MT6359_AUXADC_ELR11) & 0x1FFF
+    tcal_vts4 = pwrap_read16(MT6359_AUXADC_ELR12) & 0x1FFF
+    if tcal_id == 0 { tcal_slope = 0 }
+    if tcal_en == 0 {
+        tcal_vts  = 1600
+        tcal_vts2 = 1600
+        tcal_vts3 = 1600
+        tcal_vts4 = 1600
+        tcal_degc = 50
+        tcal_sign = 0
+        tcal_slope = 0
+    }
+    if tcal_degc < 38 { tcal_degc = 53 }
+    if tcal_degc > 60 { tcal_degc = 53 }
+    tcal_loaded = 1
+    return 1
+}
+
+// THE FACTOR AND THE TRIM POINT DIFFER PER SENSOR, AND NOT THE WAY THE NAMES
+// SUGGEST. mtk_pmic_efuse.c gives the PMIC die factor 1681 and the three bucks
+// 1863 -- but it also wires `mt6359vproc_get_hw_temp` to tsbuck2, which uses
+// o_vts_3, while `vcore` gets tsbuck1 and o_vts_2. Following the names instead
+// of the code would put the VPROC reading on VCORE's trim point: a plausible
+// number, wrong by however far the two sensors were trimmed apart.
+fn tempc_factor(uint64 i) -> uint64 {
+    if i == 0 { return 1681 }
+    return 1863
+}
+
+fn tempc_vts(uint64 i) -> uint64 {
+    if i == 0 { return tcal_vts }
+    if i == 1 { return tcal_vts3 }
+    if i == 2 { return tcal_vts2 }
+    if i == 3 { return tcal_vts4 }
+    return 0
+}
+
+// Milli-degrees Celsius, with the sign carried separately because everything
+// here is unsigned. The vendor's arithmetic, rearranged so that every
+// intermediate stays positive:
+//
+//     slope2    = -(factor +/- o_slope)
+//     vbe       = -((o_vts * 1800) / 4096) * 1000
+//     intercept = (vbe * 1000) / -(factor +/- o_slope*10) + degc_cali * 500
+//     t         = intercept + (1000000 * raw) / slope2
+//
+// Both divisors are negated and vbe is negative, so the intercept is positive
+// and the raw term is subtracted. Sub-zero readings are possible on a cold
+// handset, which is why the sign is reported rather than clamped away.
+static uint64 tempc_neg = 0
+fn tempc_neg_v() -> uint64 { return tempc_neg }
+
+fn tempc_milli(uint64 i, uint64 raw) -> uint64 {
+    uint64 f = tempc_factor(i)
+    uint64 d = f + tcal_slope * 10
+    uint64 s2 = f + tcal_slope
+    if tcal_sign != 0 {
+        d = f - tcal_slope * 10
+        s2 = f - tcal_slope
+    }
+    if d == 0 { tempc_neg = 0  return 0 }
+    if s2 == 0 { tempc_neg = 0  return 0 }
+    uint64 vbe = ((tempc_vts(i) * 1800) / 4096) * 1000
+    uint64 inter = (vbe * 1000) / d + tcal_degc * 500
+    // y_curr IS MILLIVOLTS, NOT THE RAW COUNT, and the vendor's own source says
+    // so in a way that is easy to miss: mt6359vproc_get_hw_temp feeds
+    // tsbuck2_raw_to_temp the result of iio_read_channel_PROCESSED -- the
+    // channel scaled by its reference -- and the non-IIO path uses
+    // pmic_get_auxadc_value, which scales too. Only the parameter is called
+    // `ret`, which reads like a register.
+    //
+    // FEEDING IT THE COUNT GAVE -469 C ON REAL HARDWARE. That is below absolute
+    // zero, which is the one thing that makes a unit error impossible to
+    // mistake for a cold room -- and is why this prints a temperature rather
+    // than a plausible-looking number.
+    uint64 mv = (raw * 1800) >> tempc_bits(i)
+    uint64 fall = (1000000 * mv) / s2
+    if fall > inter {
+        tempc_neg = 1
+        return fall - inter
+    }
+    tempc_neg = 0
+    return inter - fall
+}

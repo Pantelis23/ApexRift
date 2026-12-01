@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/krconsole.kr -- the begonia USB console, in KernRift instead of Python.
+//
+// This replaces tools/begonia-console.py. It is the same instrument: open the
+// port raw, optionally send a command, capture for N seconds, write the
+// transcript out. What it adds is a SESSION LOG -- every capture is appended to
+// one file with a timestamp, the device, the command and the byte count, so
+// what was asked of the phone and what it answered is a record rather than a
+// terminal scrollback that the next command overwrites.
+//
+// ---------------------------------------------------------------------------
+// FOUR HOST BEHAVIOURS MAKE A HAND-ROLLED READ OF THIS PORT LIE, AND EACH ONE
+// COST A FLASH CYCLE BEFORE IT WAS UNDERSTOOD. Carried over verbatim in
+// substance from the Python version, because they are facts about Linux and a
+// CDC-ACM tty, not about the language the tool is written in.
+//
+//   1. TERMIOS MUST BE SET BEFORE THE DEVICE SPEAKS, and from a shell it
+//      cannot be. `exec 3<>/dev/apexrift; stty raw -echo <&3` leaves a window
+//      of one process spawn in which the default line discipline is live with
+//      ECHO ON, and anything the device sends in that window is echoed
+//      straight back at it. Measured: the first twelve bytes of the banner,
+//      "ApexRift on ", arriving back on the device's own bulk OUT endpoint one
+//      byte at a time -- which was misdiagnosed as a controller defect until
+//      the rxlog instrument showed what the bytes actually were. Across a full
+//      diagnostic dump the device counted 170 such receptions with echo on and
+//      zero with it off. open() followed immediately by ioctl(TCSETS) closes
+//      the window to microseconds, and doing both in one process is the whole
+//      reason this is a program and not a shell function.
+//   2. `stty -F /dev/apexrift` OPENS THE PORT, and opening is what makes
+//      cdc_acm submit its IN URBs. The device's buffered output is delivered
+//      to stty, which exits and discards it -- so a reader started afterwards
+//      finds an empty ring and that looks like proof of a dead link.
+//   3. `head -c N` AND `dd` ARE BLOCK-BUFFERED. A short reply never fills the
+//      buffer and a timeout kills the process before it flushes.
+//   4. ModemManager PROBES ANY NEW ACM PORT and eats the first seconds of it.
+//      ci/99-apexrift-console.rules sets ID_MM_DEVICE_IGNORE=1 and names the
+//      port /dev/apexrift; if that symlink is missing, so is the rule.
+//
+// When this disagrees with the device, believe usbmon -- see docs/USB.md.
+//
+// A FIFTH, WHICH IS OURS RATHER THAN THE HOST'S: a command sent while the
+// device is busy may not fit. A shell command on the phone runs to completion
+// inside one pass of its main loop and nothing services bulk OUT while it
+// does, so the endpoint fills and the write cannot complete. The Python
+// version reported success anyway; six of twelve suite names were never sent
+// and the capture ended mid-word, reading as a dead device. This one says so
+// on stderr, records it IN the capture and the log where a later reader will
+// find it, and exits 3.
+// ---------------------------------------------------------------------------
+
+import "hostsys.kr"
+import "../std/cstr.kr"
+
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+
+// FUNCTIONS RATHER THAN STATICS, because krc refuses a string literal as a
+// static initialiser and says exactly why: the literal's address is not known
+// until the string table is laid out, and nothing patches it in afterwards, so
+// the static would read back as 0. A good error -- it names the failure it
+// prevented instead of producing it.
+fn kc_dev_default() -> uint64  { return "/dev/apexrift" }
+fn kc_dev_fallback() -> uint64 { return "/dev/ttyACM0" }
+fn kc_out_default() -> uint64  { return "/tmp/begonia-console.txt" }
+fn kc_log_default() -> uint64  { return "build-phone/console-sessions.log" }
+
+// 1 MiB. The largest capture this has ever needed was 21 KB (the crypto
+// battery); the margin is there so a runaway device produces a truncation
+// NOTICE rather than a silently clipped file.
+static uint64 KC_CAP = 1048576
+static u8[1048576] KC_BUF
+static uint64 kc_used = 0
+
+// The command as it will be sent, after \n translation.
+//
+// THIS BOUND WAS 4096 AND THE REASON GIVEN FOR IT WAS WRONG. It said "bounded
+// because the device's RX path is". The device's RX path bounds a LINE --
+// BEG_SH_CAP in boards/begonia/begonia.kr is 256 bytes, and a line longer than
+// that is dropped. It does not bound the total, and --cmd is a whole script of
+// short lines, not one line. So the only thing 4096 ever limited was how much
+// of a session could be scripted in one invocation, which is not a mistake
+// being made somewhere else.
+//
+// 64 KiB is roughly 250 commands at the device's own line length. It is a
+// static, like KC_BUF above, so it costs image size and nothing else.
+static uint64 KC_CMD_CAP = 65536
+static u8[65536] KC_CMD
+static uint64 kc_cmd_len = 0
+
+static u8[256] KC_NUM
+
+fn kc_err(uint64 s) {
+    h_write_all(2, s, cstr_len(s))
+    kc_put(2, "\n")
+}
+
+fn kc_out(uint64 s) {
+    h_write_all(1, s, cstr_len(s))
+}
+
+// EVERY LITERAL WRITE GOES THROUGH HERE, and the reason is a bug this file
+// already shipped: the log header wrote a 32-character string with a
+// hand-counted length of 31, so the `=` was cut and every entry read
+// `dev/dev/apexrift`. Hand-counting a string length is a defect waiting for
+// someone to edit the string, and h_write_all takes a count because write(2)
+// does -- so the count is computed here, once.
+fn kc_put(uint64 fd, uint64 s) { h_write_all(fd, s, cstr_len(s)) }
+fn kc_put_dec(uint64 fd, uint64 v) {
+    cstr_u64_dec(KC_NUM, 256, v)
+    h_write_all(fd, KC_NUM, cstr_len(KC_NUM))
+}
+
+fn kc_out_dec(uint64 v) {
+    cstr_u64_dec(KC_NUM, 256, v)
+    kc_out(KC_NUM)
+}
+
+// `--cmd` CARRIES NEWLINES, AND A SHELL SHOULD NOT HAVE TO. The Python version
+// was always called through bash's $'...' quoting so that a literal newline
+// reached argv; getting that wrong silently sent the word `nhelp`. Two
+// characters, backslash and n, are translated here instead, so the callers read
+// as `--cmd '\ncrypto\n'` in ordinary quotes. A real backslash is written `\\`.
+fn kc_set_cmd(uint64 s) -> uint64 {
+    uint64 i = 0
+    uint64 o = 0
+    while load8(s + i) != 0 {
+        if o >= KC_CMD_CAP - 1 { return 0 }
+        uint64 c = load8(s + i)
+        if c == 92 {
+            uint64 n = load8(s + i + 1)
+            if n == 110 { c = 10  i = i + 1 }
+            else {
+                if n == 114 { c = 13  i = i + 1 }
+                else { if n == 92 { c = 92  i = i + 1 } }
+            }
+        }
+        store8(KC_CMD + o, c)
+        o = o + 1
+        i = i + 1
+    }
+    // A COMMAND WITH NO LINE ENDING IS REFUSED, NOT SENT.
+    //
+    // WHAT IT COSTS OTHERWISE, and this is the second invocation trap this one
+    // tool has sprung. `--cmd` sends the string literally, so `--cmd "version"`
+    // puts seven characters on the wire and no Enter: the shell echoes them and
+    // waits for a line ending that never arrives. The reply is exactly seven
+    // bytes -- the command's own length -- which reads convincingly as a host
+    // local echo from a device that has gone silent.
+    //
+    // On 2026-09-25 that produced an entire evening of TX-wedge diagnosis on a
+    // handset that was answering perfectly: `version` 7, `good` 4,
+    // `jr tail 14` 10, `kstage status` 13, every one the length of what was
+    // typed. The first trap (a device path in the SECONDS slot) cost a day and
+    // is refused a few lines below. This is the same shape of mistake and gets
+    // the same treatment.
+    //
+    // CR OR LF ANYWHERE IN THE STRING SATISFIES IT. The working form begins
+    // with \025 (kill the line) and a CR, so the check is for the character
+    // being present at all rather than at the end -- a caller may legitimately
+    // send several lines, and the last of them may deliberately lack one.
+    uint64 k = 0
+    uint64 has_eol = 0
+    while k < o {
+        if load8(KC_CMD + k) == 13 { has_eol = 1 }
+        if load8(KC_CMD + k) == 10 { has_eol = 1 }
+        k = k + 1
+    }
+    if o != 0 && has_eol == 0 {
+        kc_err("krconsole: --cmd has no carriage return, so the shell would never run it")
+        kc_err("  the working form is  --cmd $'\\025\\rversion\\r'  -- \\025 clears the line, \\r is Enter")
+        return 2
+    }
+    store8(KC_CMD + o, 0)
+    kc_cmd_len = o
+    return 1
+}
+
+// Send the command one byte at a time, retrying past EAGAIN, and report how
+// much never went. One byte at a time rather than in one write because the
+// device drains bulk OUT a packet per main-loop pass and a partial large write
+// is harder to account for than a partial count of single-byte ones.
+fn kc_send(uint64 fd, uint64 timeout_ms) -> uint64 {
+    uint64 off = 0
+    uint64 start = h_mono_ms()
+    while off < kc_cmd_len {
+        if h_mono_ms() - start >= timeout_ms { return off }
+        uint64 w = h_write(fd, KC_CMD + off, 1)
+        if h_is_err(w) != 0 { h_sleep_ms(20) }
+        else { if w == 1 { off = off + 1 } else { h_sleep_ms(20) } }
+    }
+    return off
+}
+
+
+// The captured bytes, with CR removed. The far end is a raw tty and the device
+// sends CR+LF; keeping the CR makes every later grep and diff carry it.
+//
+// ONE COPY, called by both the capture file and the session log. It was two,
+// which is two chances for them to drift into disagreeing about what the device
+// said -- and a log that contradicts the capture beside it is worse than no log.
+fn kc_put_transcript(uint64 fd) {
+    uint64 i = 0
+    uint64 start = 0
+    while i < kc_used {
+        if load8(KC_BUF + i) == 13 {
+            if i > start { h_write_all(fd, KC_BUF + start, i - start) }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if kc_used > start { h_write_all(fd, KC_BUF + start, kc_used - start) }
+}
+
+// The capture file: the transcript, plus a notice if part of the command never
+// went out.
+fn kc_write_capture(uint64 path, uint64 unsent) -> uint64 {
+    uint64 fd = h_open(path, O_WRONLY | O_CREAT | O_TRUNC, 420)
+    if h_is_err(fd) != 0 { return 0 }
+    kc_put_transcript(fd)
+    if unsent != 0 {
+        kc_put(fd, "\n[krconsole] INCOMPLETE: ")
+        kc_put_dec(fd, unsent)
+        kc_put(fd, " command bytes were never sent\n")
+    }
+    h_close(fd)
+    return 1
+}
+
+// THE RECORD. Appended, never truncated: the point of a log is the previous
+// entries. O_APPEND rather than seek-to-end so two concurrent runs interleave
+// whole writes instead of overwriting each other.
+//
+// The stamp is Unix seconds and deliberately not a rendered date. Rendering one
+// needs the inverse of the civil-calendar algorithm, which this tree has in one
+// direction only, and inventing an untested second one to make a log prettier
+// is a bad trade. `date -d @1756600000` reads it.
+fn kc_log(uint64 path, uint64 dev, uint64 secs, uint64 unsent) {
+    uint64 fd = h_open(path, O_WRONLY | O_CREAT | O_APPEND, 420)
+    if h_is_err(fd) != 0 { return }
+    kc_put(fd, "=== krconsole session at ")
+    kc_put_dec(fd, h_epoch_secs())
+    kc_put(fd, " (unix seconds; date -d @N) dev=")
+    kc_put(fd, dev)
+    kc_put(fd, " window=")
+    kc_put_dec(fd, secs)
+    kc_put(fd, "s ===\n")
+    if kc_cmd_len != 0 {
+        kc_put(fd, "--- sent ---\n")
+        h_write_all(fd, KC_CMD, kc_cmd_len)
+        if load8(KC_CMD + kc_cmd_len - 1) != 10 { kc_put(fd, "\n") }
+    }
+    kc_put(fd, "--- received ---\n")
+    kc_put_transcript(fd)
+    if kc_used != 0 {
+        if load8(KC_BUF + kc_used - 1) != 10 { kc_put(fd, "\n") }
+    }
+    kc_put(fd, "--- end: ")
+    kc_put_dec(fd, kc_used)
+    kc_put(fd, " bytes")
+    if unsent != 0 {
+        kc_put(fd, ", INCOMPLETE (")
+        kc_put_dec(fd, unsent)
+        kc_put(fd, " command bytes unsent)")
+    }
+    kc_put(fd, " ---\n\n")
+    h_close(fd)
+}
+
+fn kc_usage() {
+    kc_err("usage: krconsole SECONDS [OUTFILE] [--cmd STR] [--delay S] [--dev PATH]")
+    kc_err("                 [--log PATH] [--write-timeout S] [--no-log]")
+    kc_err("  --cmd translates \\n and \\r, so ordinary shell quotes suffice")
+}
+
+// NOT open-then-close. See h_exists in tools/hostsys.kr: opening this port is
+// what makes the host deliver the device's buffered backlog, and closing it
+// discards that backlog. The first version of this function was an open and a
+// close, and it silently ate the phone's entire boot log on every run -- the
+// capture began mid-word in whatever the device happened to be saying next.
+// This is trap 2 in the header above, walked into by the code that documents it.
+
+fn main() {
+    if cli_argc < 2 { kc_usage()  h_exit(2) }
+
+    // SECONDS MUST ACTUALLY BE A NUMBER, and this used not to be checked.
+    //
+    // cstr_parse_u64 returns 0 for anything unparseable, so `krconsole
+    // /dev/apexrift out --cmd ...` -- the device path in the slot the duration
+    // belongs in -- was accepted in silence, gave a zero-length capture window,
+    // and printed "0 bytes" on a perfectly healthy handset. EVERY TIME, for any
+    // device, with no clue that the invocation was the problem.
+    //
+    // That cost most of 2026-09-24. The reading was consistent, reproducible,
+    // and entirely an artefact of the caller: begonia-swap.sh and
+    // begonia-cycle.sh call this tool CORRECTLY, so their console commands
+    // landed while the hand-run probes beside them returned nothing, and that
+    // contradiction was explained away as a device fault more than once.
+    //
+    // A tool whose commonest misuse is indistinguishable from the failure it
+    // reports has to refuse it. The first argument is now required to parse
+    // whole, and a path or a flag in that slot says so instead of measuring
+    // nothing.
+    uint64 endp = 0
+    uint64 secs = cstr_parse_u64(load64(cli_argv + 8), endp)
+    uint64 a1 = load64(cli_argv + 8)
+    if load8(a1) < 48 || load8(a1) > 57 {
+        kc_err("krconsole: the first argument is SECONDS, not a device or a flag")
+        kc_err(a1)
+        kc_err("  the device goes in --dev; see the usage below")
+        kc_usage()
+        h_exit(2)
+    }
+    if secs == 0 {
+        kc_err("krconsole: SECONDS must be greater than zero -- a zero window captures nothing")
+        kc_usage()
+        h_exit(2)
+    }
+    uint64 outfile = kc_out_default()
+    uint64 dev = 0
+    uint64 logpath = kc_log_default()
+    uint64 delay_s = 3
+    uint64 wto_s = 10
+    uint64 want_log = 1
+    uint64 have_cmd = 0
+
+    uint64 i = 2
+    while i < cli_argc {
+        uint64 a = load64(cli_argv + i * 8)
+        if cstr_eq(a, "--cmd") != 0 {
+            if i + 1 >= cli_argc { kc_usage()  h_exit(2) }
+            uint64 scr = kc_set_cmd(load64(cli_argv + (i + 1) * 8))
+            if scr == 0 {
+                kc_err("krconsole: --cmd is longer than 65535 bytes")
+                h_exit(2)
+            }
+            // 2 is the missing-newline refusal, which has already said why.
+            if scr == 2 { h_exit(2) }
+            have_cmd = 1
+            i = i + 1
+        } else {
+        if cstr_eq(a, "--delay") != 0 {
+            if i + 1 >= cli_argc { kc_usage()  h_exit(2) }
+            delay_s = cstr_parse_u64(load64(cli_argv + (i + 1) * 8), endp)
+            i = i + 1
+        } else {
+        if cstr_eq(a, "--dev") != 0 {
+            if i + 1 >= cli_argc { kc_usage()  h_exit(2) }
+            dev = load64(cli_argv + (i + 1) * 8)
+            i = i + 1
+        } else {
+        if cstr_eq(a, "--log") != 0 {
+            if i + 1 >= cli_argc { kc_usage()  h_exit(2) }
+            logpath = load64(cli_argv + (i + 1) * 8)
+            i = i + 1
+        } else {
+        if cstr_eq(a, "--write-timeout") != 0 {
+            if i + 1 >= cli_argc { kc_usage()  h_exit(2) }
+            wto_s = cstr_parse_u64(load64(cli_argv + (i + 1) * 8), endp)
+            i = i + 1
+        } else {
+        if cstr_eq(a, "--no-log") != 0 { want_log = 0 }
+        else {
+            // A bare word is the output file, once. A second one is a typo, not
+            // a second output file, and silently ignoring it is how a capture
+            // ends up somewhere nobody looks.
+            if load8(a) == 45 {
+                kc_err("krconsole: unknown option")
+                kc_err(a)
+                kc_usage()
+                h_exit(2)
+            }
+            outfile = a
+        }
+        }}}}}
+        i = i + 1
+    }
+    if have_cmd == 0 { kc_cmd_len = 0 }
+
+    if dev == 0 {
+        dev = kc_dev_default()
+        if h_exists(dev) == 0 { dev = kc_dev_fallback() }
+    }
+
+    // O_NONBLOCK ON THE OPEN ITSELF, not set afterwards: this device never
+    // sends the CDC serial-state notification that would raise DCD, so a
+    // blocking open waits for carrier forever on a port that is working
+    // perfectly.
+    uint64 fd = h_open(dev, O_RDWR | O_NOCTTY | O_NONBLOCK, 0)
+    if h_is_err(fd) != 0 {
+        kc_err("krconsole: cannot open the console device")
+        kc_err(dev)
+        if h_errno(fd) == 13 {
+            kc_err("  permission denied -- install ci/99-apexrift-console.rules")
+        }
+        if h_errno(fd) == 2 {
+            kc_err("  no such file -- is the phone booted and enumerated?")
+        }
+        h_exit(1)
+    }
+    if h_tty_raw(fd) == 0 {
+        kc_err("krconsole: ioctl(TCSETS) failed -- that is not a tty")
+        h_close(fd)
+        h_exit(1)
+    }
+
+    uint64 t0 = h_mono_ms()
+    uint64 window = secs * 1000
+    uint64 delay_ms = delay_s * 1000
+    uint64 sent = 0
+    uint64 unsent = 0
+    uint64 full = 0
+
+    while h_mono_ms() - t0 < window {
+        if kc_cmd_len != 0 {
+            if sent == 0 {
+                if h_mono_ms() - t0 >= delay_ms {
+                    uint64 got = kc_send(fd, wto_s * 1000)
+                    sent = 1
+                    if got < kc_cmd_len { unsent = kc_cmd_len - got }
+                }
+            }
+        }
+        if kc_used >= KC_CAP {
+            full = 1
+            t0 = t0 - window
+        } else {
+            uint64 r = h_read(fd, KC_BUF + kc_used, KC_CAP - kc_used)
+            if h_is_err(r) != 0 { h_sleep_ms(5) }
+            else {
+                if r == 0 { h_sleep_ms(5) }
+                else { kc_used = kc_used + r }
+            }
+        }
+    }
+    h_close(fd)
+
+    if kc_write_capture(outfile, unsent) == 0 {
+        kc_err("krconsole: cannot write the capture file")
+        kc_err(outfile)
+        h_exit(1)
+    }
+    if want_log != 0 { kc_log(logpath, dev, secs, unsent) }
+
+    kc_out("[krconsole] ")
+    kc_out_dec(kc_used)
+    kc_out(" bytes -> ")
+    kc_out(outfile)
+    kc_out("\n")
+    if full != 0 {
+        kc_err("krconsole: WARNING the 1 MiB capture buffer filled; output is truncated")
+    }
+    if unsent != 0 {
+        kc_err("krconsole: WARNING some command bytes were NOT sent -- the device")
+        kc_err("           was not reading. See the capture and the session log.")
+        h_exit(3)
+    }
+    h_exit(0)
+}

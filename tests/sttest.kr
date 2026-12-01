@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tests/sttest.kr — core/stamp.kr's self-test.
+//
+// FIXTURES ARE BUILT BYTE-BY-BYTE AT RUN TIME, DELIBERATELY. A sentinel
+// written as a KernRift string literal compiles into the image's string pool,
+// which is exactly what st_find is supposed to notice and refuse when there is
+// more than one copy -- a literal fixture would put an extra, permanent copy
+// of the sentinel in this very image. Every fixture here is assembled with
+// st_put/st_put_decoy, which copy st_sentinel()'s bytes one at a time into a
+// local scratch buffer that exists only for the row that uses it.
+//
+// See docs/superpowers/specs/2026-09-15-kernel-self-diagnosis-design.md and
+// docs/superpowers/plans/2026-09-22-staged-swaps.md, Task 1.
+
+fn st_assert(uint64 cond, uint64 label) -> uint64 {
+    if cond != 0 { return 1 }
+    puts("STTEST FAIL: ")
+    putsn(label)
+    return 0
+}
+
+fn st_fill(uint64 p, uint64 n, uint64 byte) {
+    uint64 i = 0
+    while i < n { store8(p + i, byte); i = i + 1 }
+}
+
+// Copies st_sentinel()'s ST_SENT_LEN bytes into p + off, one at a time.
+fn st_put(uint64 p, uint64 off) {
+    uint64 sent = st_sentinel()
+    uint64 k = 0
+    while k < ST_SENT_LEN { store8(p + off + k, load8(sent + k)); k = k + 1 }
+}
+
+// The same, except the LAST byte is wrong -- a 7-of-8 near miss placed right
+// next to a real occurrence in the mid-buffer row, so a comparison that quietly
+// checks one byte fewer than it should has something in the fixture to catch it
+// on.
+fn st_put_decoy(uint64 p, uint64 off) {
+    st_put(p, off)
+    uint64 sent = st_sentinel()
+    uint64 last = ST_SENT_LEN - 1
+    uint64 bad = load8(sent + last) + 1
+    store8(p + off + last, bad)
+}
+
+fn sttest() -> uint64 {
+    uint64 ok = 1
+    u8[64] buf
+    uint64 pb = buf
+    u8[16] out
+    uint64 po = out
+
+    // --- one occurrence, not at either edge, with a near-miss beside it ------
+    st_fill(pb, 64, 0x78)              // 'x' filler -- no byte of it can match
+    st_put(pb, 24)
+    st_put_decoy(pb, 44)                // 7 correct bytes + 1 wrong: not a match
+    if st_assert(st_find(pb, 64, po) == 1, "mid-found") == 0 { ok = 0 }
+    if st_assert(load64(po + 0) == 24, "mid-offset") == 0 { ok = 0 }
+    if st_assert(load64(po + 8) == ST_SENT_LEN, "mid-length") == 0 { ok = 0 }
+
+    // --- two occurrences: DUPLICATE, never the first one taken silently ------
+    st_fill(pb, 64, 0x78)
+    st_put(pb, 8)
+    st_put(pb, 32)
+    if st_assert(st_find(pb, 64, po) == 0, "dup-refused") == 0 { ok = 0 }
+    if st_assert(ar_errno() == E_ST_DUPLICATE, "dup-code") == 0 { ok = 0 }
+
+    // --- none: ABSENT, a DIFFERENT code from duplicate ------------------------
+    st_fill(pb, 64, 0x78)
+    if st_assert(st_find(pb, 64, po) == 0, "absent-refused") == 0 { ok = 0 }
+    if st_assert(ar_errno() == E_ST_ABSENT, "absent-code") == 0 { ok = 0 }
+
+    // --- the very first byte of the buffer -- an off-by-one at the low edge --
+    st_fill(pb, 64, 0x78)
+    st_put(pb, 0)
+    if st_assert(st_find(pb, 64, po) == 1, "start-found") == 0 { ok = 0 }
+    if st_assert(load64(po + 0) == 0, "start-offset") == 0 { ok = 0 }
+
+    // --- the very last valid offset -- an off-by-one at the high edge --------
+    st_fill(pb, 64, 0x78)
+    st_put(pb, 64 - ST_SENT_LEN)
+    if st_assert(st_find(pb, 64, po) == 1, "end-found") == 0 { ok = 0 }
+    if st_assert(load64(po + 0) == 64 - ST_SENT_LEN, "end-offset") == 0 { ok = 0 }
+
+    if ok != 0 { putsn("STTEST OK") } else { putsn("STTEST FAIL") }
+    return ok
+}

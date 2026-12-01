@@ -1,0 +1,11 @@
+# neg_vonly: an l (thin pen) and nothing of font_check's H set, so `thin` must
+# report the missing H set and the missing hyphen (row H5.4-neg).
+# Valid only under --partial.
+font "V Face"
+em 1000
+metrics bottom -250 descender -210 xheight 500 cap 700 ascender 740 top 960
+pen 40 round round
+
+glyph U+006C adv 260
+  stroke M 90 0 L 90 740
+end

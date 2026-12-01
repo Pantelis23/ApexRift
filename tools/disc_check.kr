@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/disc_check.kr -- arsh discovery's phone half, on the build host.
+//
+// ONE PROGRAM OVER THE REAL net/udp.kr. It imports the codec, the responder
+// AND net/udp.kr itself -- udp_handle and udp_send_from are the shipped ones,
+// so it does NOT define its own udp_send_from (that would be a duplicate
+// function). It stubs exactly the layer udp.kr reaches BELOW itself: ip_send
+// (records the datagram; can refuse as E_IP_NO_ROUTE, 191; can re-enter the
+// responder mid-send, as arp_resolve's dispatch does), ip_checksum (an RFC
+// 1071 sum -- the shipped one is proven by the network rows), net_ip,
+// net_put16/32, net_get16, net_poll, sys_ticks (a settable clock) and
+// ARP_SPIN_CAP. Probes go in through udp_handle with a valid UDP checksum, so
+// every assertion exercises the real service-port placement.
+//
+// THE LAYOUT IS PINNED BY LITERAL BYTES, not by a round trip: a round trip
+// through one codec cannot catch a layout error both ends share.
+//
+// The count is drift-gated in test.sh like arshcfg_check's.
+
+import "hostsys.kr"
+import "../core/errno.kr"
+import "../net/arsh.kr"
+import "../net/arsh_disc.kr"
+import "../net/udp.kr"
+import "../net/arsh_disc_rx.kr"
+
+// --- the layer below net/udp.kr --------------------------------------------------
+static uint64 ARP_SPIN_CAP = 1000
+static uint64 STUB_OUR_IP = 0x0A00020F
+static uint64 stub_now = 0
+static uint64 stub_fail = 0
+static uint64 stub_sends = 0
+static uint64 stub_dst = 0
+static uint64 stub_proto = 0
+static uint64 stub_len = 0
+static uint64 stub_reenter = 0
+static u8[2048] STUB_DG
+static u8[48] STUB_NESTED
+
+fn sys_ticks() -> uint64 { return stub_now }
+fn net_ip() -> uint64 { return STUB_OUR_IP }
+fn net_put16(uint64 p, uint64 v) {
+    store8(p, (v >> 8) & 255)
+    store8(p + 1, v & 255)
+}
+fn net_put32(uint64 p, uint64 v) {
+    net_put16(p, (v >> 16) & 0xFFFF)
+    net_put16(p + 2, v & 0xFFFF)
+}
+fn net_get16(uint64 p) -> uint64 { return (load8(p) << 8) | load8(p + 1) }
+fn net_poll(uint64 buf, uint64 cap) -> uint64 { return 0 }
+fn ip_checksum(uint64 p, uint64 len) -> uint64 {
+    uint64 sum = 0
+    uint64 i = 0
+    while (i + 1) < len {
+        sum = sum + net_get16(p + i)
+        i = i + 2
+    }
+    if i < len { sum = sum + (load8(p + i) << 8) }
+    while (sum >> 16) != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+    return (~sum) & 0xFFFF
+}
+fn ip_send(uint64 dst, uint64 proto, uint64 payload, uint64 plen) -> uint64 {
+    if stub_reenter != 0 {
+        stub_reenter = 0
+        udp_service_rx(0x0A000203, 40001, STUB_NESTED, 48)
+    }
+    if stub_fail != 0 { return ar_set_err(191) }
+    stub_sends = stub_sends + 1
+    stub_dst = dst
+    stub_proto = proto
+    stub_len = plen
+    uint64 i = 0
+    while i < plen { store8(STUB_DG + i, load8(payload + i))  i = i + 1 }
+    return 1
+}
+
+// --- the checks ---------------------------------------------------------------------
+static uint64 checks = 0
+static uint64 bad = 0
+static u8[32] PK
+static u8[32] PKX
+static u8[4] N1
+static u8[4] N2
+static u8[4] ZN
+static u8[48] PB
+static u8[64] PX
+static u8[48] RB
+static u8[4] GOTN
+static u8[32] GOTK
+static u8[2048] FEED
+static u8[128] REFB
+
+fn say(uint64 s) {
+    uint64 n = 0
+    while load8(s + n) != 0 { n = n + 1 }
+    h_write_all(1, s, n)
+}
+fn saydec(uint64 v) {
+    u8[24] d
+    uint64 dp = d
+    uint64 k = 0
+    if v == 0 { say("0")  return }
+    while v != 0 { store8(dp + k, 48 + v % 10)  v = v / 10  k = k + 1 }
+    while k != 0 { k = k - 1  h_write_all(1, dp + k, 1) }
+}
+fn want(uint64 got, uint64 expect, uint64 what) {
+    checks = checks + 1
+    if got == expect { return }
+    bad = bad + 1
+    say("  BAD ")  say(what)  say(" got=")  saydec(got)  say(" want=")  saydec(expect)  say("\n")
+}
+fn hexv(uint64 c) -> uint64 {
+    if c >= 97 { return c - 87 }
+    if c >= 65 { return c - 55 }
+    return c - 48
+}
+// 1 when the n bytes at p are the 2n hex digits of s.
+fn eq_hex(uint64 p, uint64 s, uint64 n) -> uint64 {
+    uint64 i = 0
+    while i < n {
+        if load8(p + i) != hexv(load8(s + i * 2)) * 16 + hexv(load8(s + i * 2 + 1)) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+// The probe and the reply for nonce 01020304 and key 00..1f, byte for byte.
+fn probe_hex() -> uint64 { return "41525348444953430101000001020304000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" }
+fn reply_hex() -> uint64 { return "41525348444953430102000001020304000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" }
+
+// One datagram src:sport -> dst:dport through the REAL udp_handle.
+// ck: 0 a valid checksum, 1 a corrupt one, 2 none (the field left 0).
+fn feed(uint64 src, uint64 sport, uint64 dst, uint64 dport, uint64 payload, uint64 plen, uint64 ck) -> uint64 {
+    uint64 d = FEED + 12
+    uint64 dlen = 8 + plen
+    net_put16(d, sport)
+    net_put16(d + 2, dport)
+    net_put16(d + 4, dlen)
+    net_put16(d + 6, 0)
+    uint64 i = 0
+    while i < plen { store8(d + 8 + i, load8(payload + i))  i = i + 1 }
+    if ck != 2 {
+        uint64 c = udp_ck_wire(udp_checksum(d, src, dst, dlen))
+        if ck == 1 { c = c ^ 1 }
+        net_put16(d + 6, c)
+    }
+    return udp_handle(src, dst, d, dlen)
+}
+// The usual probe, from 10.0.2.2:40000 to the limited broadcast.
+fn feed_pb() -> uint64 { return feed(0x0A000202, 40000, 0xFFFFFFFF, 2222, PB, 48, 0) }
+
+// The captured datagram's UDP checksum verifies over its own pseudo-header.
+fn sent_ck_ok() -> uint64 {
+    net_put32(REFB, STUB_OUR_IP)
+    net_put32(REFB + 4, stub_dst)
+    store8(REFB + 8, 0)
+    store8(REFB + 9, 17)
+    net_put16(REFB + 10, stub_len)
+    uint64 i = 0
+    while i < stub_len { store8(REFB + 12 + i, load8(STUB_DG + i))  i = i + 1 }
+    if ip_checksum(REFB, 12 + stub_len) == 0 { return 1 }
+    return 0
+}
+
+// A malformed copy of PB (byte `pos` set to `val`, `len` bytes long) must be
+// dropped AND counted. Two checks.
+fn drop_case(uint64 pos, uint64 val, uint64 len, uint64 what) {
+    uint64 i = 0
+    while i < 48 { store8(PX + i, load8(PB + i))  i = i + 1 }
+    store8(PX + 48, 0)
+    store8(PX + pos, val)
+    uint64 b0 = disc_rx_bad_v()
+    feed(0x0A000202, 40000, 0xFFFFFFFF, 2222, PX, len, 0)
+    want(disc_pending(), 0, what)
+    want(disc_rx_bad_v() - b0, 1, what)
+}
+
+// A valid probe from ip:port; returns whether it was mailboxed.
+fn src_case(uint64 ip, uint64 port) -> uint64 {
+    feed(ip, port, 0xFFFFFFFF, 2222, PB, 48, 0)
+    return disc_pending()
+}
+
+// udp_ck_wire's case, constructed: the first nonce (w, 0) whose reply to
+// 10.0.2.2:40000 has a checksum that folds to zero. Varying one 16-bit word
+// walks every one's-complement residue, so one exists below 65536.
+fn zero_nonce() -> uint64 {
+    uint64 w = 0
+    while w < 65536 {
+        store8(ZN, (w >> 8) & 255)
+        store8(ZN + 1, w & 255)
+        store8(ZN + 2, 0)
+        store8(ZN + 3, 0)
+        net_put32(REFB, STUB_OUR_IP)
+        net_put32(REFB + 4, 0x0A000202)
+        store8(REFB + 8, 0)
+        store8(REFB + 9, 17)
+        net_put16(REFB + 10, 56)
+        net_put16(REFB + 12, 2222)
+        net_put16(REFB + 14, 40000)
+        net_put16(REFB + 16, 56)
+        net_put16(REFB + 18, 0)
+        disc_build_reply(REFB + 20, ZN, PK)
+        if ip_checksum(REFB, 68) == 0 { return w }
+        w = w + 1
+    }
+    return w
+}
+
+fn main() -> uint64 {
+    uint64 i = 0
+    while i < 32 { store8(PK + i, i)  store8(PKX + i, i)  i = i + 1 }
+    store8(PKX, 0xFF)
+    store8(N1, 1)  store8(N1 + 1, 2)  store8(N1 + 2, 3)  store8(N1 + 3, 4)
+    store8(N2, 9)  store8(N2 + 1, 8)  store8(N2 + 2, 7)  store8(N2 + 3, 6)
+
+    // A. the codec against literal bytes (10)
+    want(disc_build_probe(PB, N1, PK), 48, "probe-length")
+    want(eq_hex(PB, probe_hex(), 48), 1, "probe-vector")
+    want(disc_build_reply(RB, N1, PK), 48, "reply-length")
+    want(eq_hex(RB, reply_hex(), 48), 1, "reply-vector")
+    want(disc_parse_probe(PB, 48, GOTN, GOTK), 1, "probe-parses")
+    want(arsh_eq(GOTN, N1, 4), 1, "probe-nonce-copied-out")
+    want(arsh_eq(GOTK, PK, 32), 1, "probe-key-copied-out")
+    want(disc_parse_reply(RB, 48, GOTN, GOTK), 1, "reply-parses")
+    want(disc_parse_reply(PB, 48, GOTN, GOTK), 0, "a-probe-is-not-a-reply")
+    want(disc_parse_probe(RB, 48, GOTN, GOTK), 0, "a-reply-is-not-a-probe")
+
+    // B. malformed probes through udp_handle: dropped and counted (16). They
+    // fail the PARSE; disc_rx_bad is shared with the source guard (block E),
+    // so a future split of that counter changes these assertions.
+    udp_set_service_port(2222)
+    disc_enable(PK, 100)
+    stub_now = 1000
+    drop_case(0, 66, 48, "magic-byte-0")
+    drop_case(7, 68, 48, "magic-byte-7")
+    drop_case(8, 2, 48, "version-2")
+    drop_case(9, 2, 48, "type-reply")
+    drop_case(10, 1, 48, "reserved-byte-10")
+    drop_case(11, 1, 48, "reserved-byte-11")
+    drop_case(0, 65, 47, "length-47")
+    drop_case(0, 65, 49, "length-49")
+
+    // C. a probe naming another key: silent (3)
+    uint64 s0 = stub_sends
+    uint64 k0 = disc_rx_wrongkey_v()
+    disc_build_probe(PX, N1, PKX)
+    feed(0x0A000202, 40000, 0xFFFFFFFF, 2222, PX, 48, 0)
+    want(disc_pending(), 0, "wrong-key-not-mailboxed")
+    want(disc_rx_wrongkey_v() - k0, 1, "wrong-key-counted")
+    disc_service_poll()
+    want(stub_sends - s0, 0, "wrong-key-never-answered")
+
+    // D. the responder off (the server is down): silent (2)
+    disc_disable()
+    uint64 f0 = disc_rx_off_v()
+    feed_pb()
+    want(disc_pending(), 0, "off-not-mailboxed")
+    want(disc_rx_off_v() - f0, 1, "off-counted")
+    disc_enable(PK, 100)
+
+    // E. Review Focus 4: a source that is not a unicast host is never answered (5)
+    want(src_case(0, 40000), 0, "source-0.0.0.0")
+    want(src_case(0xFFFFFFFF, 40000), 0, "source-limited-broadcast")
+    want(src_case(0x0A0002FF, 40000), 0, "source-directed-broadcast")
+    want(src_case(0xE0000001, 40000), 0, "source-multicast")
+    want(src_case(0x0A000202, 0), 0, "source-port-0")
+
+    // F. a correct probe: mailboxed in the dispatch, answered outside it (12)
+    stub_now = 1000
+    s0 = stub_sends
+    want(feed_pb(), 1, "probe-taken-by-udp_handle")
+    want(disc_pending(), 1, "probe-mailboxed")
+    want(stub_sends - s0, 0, "nothing-sent-inside-the-dispatch")
+    disc_service_poll()
+    want(stub_sends - s0, 1, "exactly-one-reply")
+    want(stub_proto, 17, "reply-is-udp")
+    want(stub_dst, 0x0A000202, "reply-to-the-probe-source")
+    want(net_get16(STUB_DG), 2222, "reply-from-2222")
+    want(net_get16(STUB_DG + 2), 40000, "reply-to-the-source-port")
+    want(stub_len, 56, "reply-length-on-the-wire")
+    want(eq_hex(STUB_DG + 8, reply_hex(), 48), 1, "reply-bytes-nonce-echoed")
+    want(sent_ck_ok(), 1, "reply-udp-checksum-verifies")
+    want(disc_pending(), 0, "mailbox-empty-after-the-send")
+
+    // G. one reply per 100 ms (hz 100: 10 ticks) (4)
+    stub_now = 1001
+    feed_pb()
+    want(disc_pending(), 0, "10-ms-later-busy")
+    disc_service_poll()
+    want(stub_sends - s0, 1, "10-ms-later-no-second-reply")
+    stub_now = 1010
+    feed_pb()
+    want(disc_pending(), 1, "100-ms-later-accepted")
+    disc_service_poll()
+    want(stub_sends - s0, 2, "100-ms-later-answered")
+
+    // H. the windows come from the Hz passed in, not an assumed 100 (3)
+    disc_enable(PK, 1000)
+    stub_now = 5000
+    feed_pb()
+    disc_service_poll()
+    want(stub_sends - s0, 3, "hz1000-first-answered")
+    stub_now = 5099
+    feed_pb()
+    want(disc_pending(), 0, "hz1000-99-ticks-busy")
+    stub_now = 5100
+    feed_pb()
+    want(disc_pending(), 1, "hz1000-100-ticks-accepted")
+    disc_service_poll()
+    disc_enable(PK, 100)
+
+    // I. a failed send (ARP for the source timed out): silent for 5 s (5)
+    stub_now = 10000
+    stub_fail = 1
+    uint64 x0 = disc_tx_fail_v()
+    feed_pb()
+    disc_service_poll()
+    stub_fail = 0
+    want(stub_sends - s0, 4, "failed-send-not-counted-as-sent")
+    want(disc_tx_fail_v() - x0, 1, "failed-send-counted")
+    stub_now = 10499
+    feed_pb()
+    want(disc_pending(), 0, "backoff-499-ticks-busy")
+    stub_now = 10500
+    feed_pb()
+    want(disc_pending(), 1, "backoff-500-ticks-accepted")
+    disc_service_poll()
+    want(stub_sends - s0, 5, "after-the-backoff-answered")
+
+    // J. a probe arriving WHILE the reply is sent (arp_resolve dispatches) is
+    // mailboxed, not lost, and does not touch the reply in flight (8)
+    stub_now = 20000
+    disc_build_probe(STUB_NESTED, N2, PK)
+    stub_reenter = 1
+    feed_pb()
+    disc_service_poll()
+    want(stub_sends - s0, 6, "in-flight-reply-sent")
+    want(arsh_eq(STUB_DG + 20, N1, 4), 1, "in-flight-reply-keeps-its-nonce")
+    want(stub_dst, 0x0A000202, "in-flight-reply-keeps-its-address")
+    want(disc_pending(), 1, "mid-send-probe-mailboxed-not-lost")
+    stub_now = 20009
+    disc_service_poll()
+    want(stub_sends - s0, 6, "mid-send-probe-waits-out-the-gap")
+    stub_now = 20010
+    disc_service_poll()
+    want(stub_sends - s0, 7, "mid-send-probe-answered-after-the-gap")
+    want(arsh_eq(STUB_DG + 20, N2, 4), 1, "second-reply-carries-the-nested-nonce")
+    want(stub_dst, 0x0A000203, "second-reply-to-the-nested-source")
+
+    // K. the send-time re-check: mailboxed in the pass the server went down (2)
+    stub_now = 30000
+    feed_pb()
+    disc_on = 0
+    disc_service_poll()
+    want(stub_sends - s0, 7, "server-went-down-not-answered")
+    want(disc_pending(), 0, "server-went-down-mailbox-emptied")
+    disc_enable(PK, 100)
+
+    // L. placement in udp_handle, and the ports that are not ours (7)
+    uint64 d0 = udp_dropped_count()
+    stub_now = 40000
+    feed(0x0A000202, 40000, 0xFFFFFFFF, 2222, PB, 48, 1)
+    want(disc_pending(), 0, "corrupt-checksum-dropped-before-the-service-port")
+    want(udp_dropped_count() - d0, 1, "corrupt-checksum-counted")
+    feed(0x0A000202, 40000, 0xFFFFFFFF, 2222, PB, 48, 2)
+    want(disc_pending(), 1, "uncomputed-checksum-accepted")
+    disc_service_poll()
+    stub_now = 40100
+    feed(0x0A000202, 40000, STUB_OUR_IP, 2222, PB, 48, 0)
+    want(disc_pending(), 1, "unicast-probe-accepted")
+    disc_service_poll()
+    udp_bind(53)
+    feed(0x0A000202, 53000, STUB_OUR_IP, 53, PB, 3, 0)
+    want(udp_have_datagram(), 1, "the-bound-port-still-gets-its-datagram")
+    want(disc_pending(), 0, "the-bound-port-is-not-mailboxed")
+    udp_forget()
+    udp_unbind()
+    udp_set_service_port(0)
+    stub_now = 40200
+    feed_pb()
+    want(disc_pending(), 0, "no-service-port-no-mailbox")
+    udp_set_service_port(2222)
+
+    // M. udp_send is udp_send_from(udp_local_port, ...) (5)
+    want(udp_send(0x0A000202, 9, PB, 4), 0, "unbound-send-refused")
+    want(ar_errno(), 202, "unbound-send-code")
+    udp_bind(68)
+    udp_send(0x0A000202, 67, PB, 4)
+    want(net_get16(STUB_DG), 68, "udp_send-sends-from-the-bound-port")
+    want(net_get16(STUB_DG + 2), 67, "udp_send-to-its-port")
+    want(sent_ck_ok(), 1, "udp_send-checksum-verifies")
+    udp_unbind()
+
+    // N. a computed zero checksum goes out as 0xFFFF (net/udp.kr names this) (3)
+    uint64 found = 0
+    if zero_nonce() < 65536 { found = 1 }
+    want(found, 1, "a-nonce-whose-reply-folds-to-zero-exists")
+    stub_now = 50000
+    disc_build_probe(PX, ZN, PK)
+    feed(0x0A000202, 40000, 0xFFFFFFFF, 2222, PX, 48, 0)
+    disc_service_poll()
+    want(net_get16(STUB_DG + 6), 0xFFFF, "a-zero-checksum-is-sent-as-all-ones")
+    want(sent_ck_ok(), 1, "the-all-ones-checksum-still-verifies")
+
+    say("disc_check: ")
+    saydec(checks - bad)
+    say("/")
+    saydec(checks)
+    say(" ok, ")
+    saydec(bad)
+    say(" bad\n")
+    if bad != 0 { h_exit(1) }
+    h_exit(0)
+    return 0
+}

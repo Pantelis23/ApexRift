@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// begonia_probe.kr — one bit of information from a phone that cannot talk.
+//
+// THE QUESTION. Three flashes have ended with LK's splash still on the panel and
+// the handset sitting there quietly. That single observation is consistent with
+// two opposite worlds:
+//
+//   A. Our code runs, and nothing it writes to the framebuffer is being scanned
+//      out -- so the panel keeps showing what LK left there.
+//   B. Our code never runs at all, and the phone is parked in LK or wandering
+//      through whatever the bootloader left in DRAM.
+//
+// Everything else is unanswerable until that is settled, and no amount of
+// framebuffer work distinguishes them: in world B the framebuffer code is never
+// reached, so improving it cannot change the observation. phone-os-project's own
+// results table is the reason to take B seriously -- EVERY standalone stage it
+// ever flashed, from `banner` up to `full`, ended in "Redmi splash hang".
+//
+// THE SIGNAL DELIBERATELY AVOIDS MMIO. A watchdog-driven reset would need a store
+// to 0x10007000 to land, and whether our stores reach devices at all is part of
+// what is in doubt -- that project's notes record watchdog pets that "weren't
+// effective ... writes coalesced in L1". PSCI is a call into firmware: one
+// register and one instruction, no memory-mapped device, no cache behaviour, no
+// page tables. If the CPU executes it, the phone resets.
+//
+// SO:
+//   phone reboot-cycles  -> our code RUNS. The problem is purely display output.
+//   splash forever       -> our code does NOT run. The problem is the boot contract.
+//
+// Recovery either way: hold Power ~10 s, then Volume-Down + Power for fastboot.
+// The delay below exists partly to make the cycle visibly a cycle rather than a
+// flicker, and partly to leave a window to catch fastboot between resets.
+
+// PSCI_SYSTEM_RESET = 0x84000009, passed in x0, conduit `smc`.
+//
+// THE CONDUIT IS NOT A GUESS. begonia's own device tree says so: /psci
+// `compatible` = "arm,psci-1.0" and `method` = "smc" (read with
+// tools/fdt_ref.py out of the stock boot image's DTB). Using hvc here -- which is
+// what QEMU's virt machine wants -- would trap to a hypervisor that does not
+// exist on this handset and prove nothing.
+//
+// `smc` is a RAW word because krc's arm64 assembler has no smc mnemonic
+// (docs/KERNRIFT_GAPS.md G18); movz/movk it has had since the pin moved to
+// e10f4f9, and they are spelled as such. Each word was encoded from the ARMv8-A
+// spec and then verified in both directions with llvm-mc:
+//   movz x0, #0x0009            D2800120   [20 01 80 d2]
+//   movk x0, #0x8400, lsl #16   F2B08000   [00 80 b0 f2]
+//   smc  #0                     D4000003   [03 00 00 d4]
+// Together x0 = 0x84000009. A test-begonia-probe.sh once disassembled the built
+// image and failed unless exactly these three words appeared in this order --
+// because a silently-mistyped hex digit here is indistinguishable from world B.
+// That script no longer exists; the two mnemonics are now checked by the
+// assembler, and only the smc word is unchecked.
+fn psci_system_reset() {
+    asm {
+        "movz x0, #0x0009";
+        "movk x0, #0x8400, lsl #16";
+        "smc #0"
+    } clobbers(x0, x1, x2, x3)
+}
+
+// A CPU-only delay. No timer, no MMIO, nothing that could fail for the same
+// reason the framebuffer might be failing.
+//
+// The iteration count is not calibrated and cannot be from here -- it only has to
+// land somewhere in the seconds range, and being wrong by 5x in either direction
+// still answers the question. Two nested loops because a single counter large
+// enough would need a 64-bit literal comparison every iteration.
+fn spin_a_while() {
+    uint64 outer = 0
+    while outer < 4000 {
+        uint64 inner = 0
+        while inner < 250000 {
+            inner = inner + 1
+        }
+        outer = outer + 1
+    }
+}
+
+fn main() -> uint64 {
+    spin_a_while()
+    psci_system_reset()
+
+    // If the reset did not happen -- no PSCI, wrong conduit, firmware refused --
+    // hold here rather than falling off the end of main into whatever follows.
+    // This is itself a THIRD outcome worth distinguishing: a splash hang that
+    // takes a visible pause to arrive means the spin ran and only the reset
+    // failed, which still answers the question with a yes.
+    while 1 { }
+    return 0
+}

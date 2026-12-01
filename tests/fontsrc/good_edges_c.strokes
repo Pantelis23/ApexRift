@@ -1,0 +1,10 @@
+# edges C: pen exactly em/5 (validates ok)
+font "C"
+em 1000
+metrics bottom -250 descender -210 xheight 500 cap 700 ascender 740 top 960
+pen 200 round round
+glyph U+0041 adv 640
+  dot 320 300
+end
+glyph U+0020 adv 1
+end

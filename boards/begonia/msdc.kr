@@ -1,0 +1,1339 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/msdc.kr -- MediaTek MSDC, read side.
+//
+// ===========================================================================
+// THERE IS NO CARD ON THIS BUS. THIS HANDSET IS UFS, NOT eMMC.
+//
+// Measured 2026-08-31 by booting rooted MIUI on the same phone and reading what
+// its kernel does. The stock kernel's own log:
+//
+//     [msdc]msdc_dt_init: msdc_of_parse error!!: -19        (-ENODEV)
+//     [msdc]DT probe msdc1!
+//
+// There is no "DT probe msdc0!" line. Linux never probes MSDC0 on this unit.
+// What it probes instead is `ufshcd 11270000.ufshci`, and the storage is
+// /dev/block/sdc -- a SCSI disk. /dev/block/mmcblk0 does not exist. The device
+// is an SK Hynix H9HQ16AECMMDAR, and the kernel command line lists BOTH
+// controllers as candidates:
+//
+//     androidboot.boot_devices=bootdevice,soc/11230000.mmc,11230000.mmc,
+//                              soc/11270000.ufshci,11270000.ufshci
+//
+// So the firmware supports either variant and this unit shipped with UFS.
+//
+// EVERYTHING THIS FILE ESTABLISHED IS STILL TRUE AND STILL CORRECT. The
+// controller is at 0x11230000, the clock tree is right, the pins really were
+// unmuxed and muxing them really did put a command on the wire -- 340 CMD lows
+// against a 0-low idle baseline, measured. The card never answered because
+// there is no card. Every rung of the recovery ladder was chasing silence from
+// an empty socket.
+//
+// THE SIGNS WERE THERE AND I READ PAST THEM, which is worth recording rather
+// than quietly fixing. The stock ROM ships a file called PGPT_UFS beside the
+// scatter. phone-os-project's own target.kr says
+// STORAGE_CLASS_UFS_OR_EMMC -- literally ambiguous, in a constant I quoted. And
+// the scatter's "storage type: EMMC" is a per-ROM default for a SoC that
+// supports both, not a statement about this handset. I took one of those as
+// settled and built four commits of driver on it.
+//
+// PERSISTENT STORAGE ON THIS PHONE NEEDS A UFS DRIVER. See docs/PHONE.md for
+// the register map the stock device tree gives. This file stays because the
+// MSDC bring-up in it is correct and because an MT6785 with eMMC exists -- but
+// nothing here will ever find a card on this unit.
+// ===========================================================================
+//
+// begonia's storage is eMMC. Not inferred: the stock scatter that ships with the
+// MIUI images for this device says `storage type: EMMC`, and the same file gives
+// the whole 100-partition layout that this driver is checked against.
+//
+// WHY READ-ONLY FIRST, AND WHY THAT IS NOT TIMIDITY. This flash holds the
+// bootloader, MIUI, and the boot partition this OS is flashed into. A driver bug
+// on a write path lands on all three. So the order is: bring the controller up
+// far enough to READ, prove the reads are right against something that was
+// written by somebody else and cannot have been faked by this code, and only
+// then consider a write -- confined to a partition nominated as expendable.
+//
+// THE PROOF IS THE GPT. Sector 1 of an eMMC holds a GUID Partition Table: the
+// signature "EFI PART", then an array of 128-byte entries each carrying a UTF-16
+// name and a start and end LBA. Nothing in this tree wrote it, this driver
+// cannot invent it, and every entry can be checked against the scatter file
+// independently. A read path that reproduces 100 partition names and their exact
+// LBAs is not plausibly wrong.
+//
+// ---------------------------------------------------------------------------
+// STAGE 1, WHICH IS ALL THIS FILE DOES TODAY: FIND THE CONTROLLER.
+//
+// There is no device tree on this handset (`dtb at 0` in the boot log), so the
+// base address cannot be read from one. MediaTek parts put MSDC0 at 0x11230000
+// or 0x11240000 depending on the SoC and the vendor kernel is not to hand, so
+// the address is MEASURED rather than picked: read a handful of registers at
+// each candidate and see which one answers like a controller that LK has
+// already used to load this very image.
+//
+// EVERY OFFSET BELOW IS SAFE TO READ. That is a real constraint, not a
+// formality: MSDC_RXDATA at 0x1C POPS THE RECEIVE FIFO, so a probe that dumped
+// a register range would corrupt the state of a controller mid-transfer. It is
+// excluded, and so is the write-only TXDATA beside it.
+// ---------------------------------------------------------------------------
+
+static uint64 MSDC_CFG        = 0x00
+static uint64 MSDC_IOCON      = 0x04
+static uint64 MSDC_PS         = 0x08
+static uint64 MSDC_INT        = 0x0C
+static uint64 MSDC_INTEN      = 0x10
+static uint64 MSDC_FIFOCS     = 0x14
+// 0x18 MSDC_TXDATA is write-only; 0x1C MSDC_RXDATA POPS THE FIFO. Never read.
+static uint64 SDC_CFG         = 0x30
+static uint64 SDC_CMD         = 0x34
+static uint64 SDC_ARG         = 0x38
+static uint64 SDC_STS         = 0x3C
+static uint64 SDC_RESP0       = 0x40
+static uint64 MSDC_PATCH_BIT0 = 0xB0
+static uint64 MSDC_PATCH_BIT1 = 0xB4
+
+// The candidates, in the order they are worth trying. Both are addresses
+// MediaTek has used for MSDC0 across this generation of parts.
+static uint64 MSDC_CAND0 = 0x11230000
+static uint64 MSDC_CAND1 = 0x11240000
+static uint64 MSDC_CAND2 = 0x11250000
+
+fn msdc_cand(uint64 i) -> uint64 {
+    if i == 0 { return MSDC_CAND0 }
+    if i == 1 { return MSDC_CAND1 }
+    return MSDC_CAND2
+}
+
+// AN UNBACKED READ ON THIS SoC RETURNS ALL-ONES RATHER THAN ABORTING -- measured
+// while chasing the exception vectors, where a load from 0xDEAD0000 came back as
+// 0xFFFFFFFFFFFFFFFF instead of faulting. So "is anything here?" is answered by
+// the value, and both 0xFFFFFFFF and a flat 0 mean nothing is.
+fn msdc_absent(uint64 v) -> uint64 {
+    if v == 0xFFFFFFFF { return 1 }
+    return 0
+}
+
+// Does this base look like an MSDC that LK has already driven?
+//
+// The evidence is deliberately weak on its own and is reported rather than
+// trusted: this returns a score, and the caller prints every candidate's
+// registers so a human can see what the score was computed from. A probe that
+// only prints "found: yes" is a probe nobody can check.
+fn msdc_score(uint64 base) -> uint64 {
+    uint64 cfg = load32(base + MSDC_CFG)
+    if msdc_absent(cfg) != 0 { return 0 }
+    uint64 score = 0
+    // A controller that has been used has a non-zero, non-all-ones CFG.
+    if cfg != 0 { score = score + 1 }
+    // SDC_CFG carries the bus width and the card's relative address; LK set both
+    // when it read the boot partition.
+    uint64 sdccfg = load32(base + SDC_CFG)
+    if sdccfg != 0 {
+        if msdc_absent(sdccfg) == 0 { score = score + 1 }
+    }
+    // The patch registers are never zero on a configured MediaTek controller.
+    uint64 pb0 = load32(base + MSDC_PATCH_BIT0)
+    if pb0 != 0 {
+        if msdc_absent(pb0) == 0 { score = score + 1 }
+    }
+    return score
+}
+
+// ---------------------------------------------------------------------------
+// STAGE 2: TALK TO THE CARD.
+//
+// WHICH BASE IS THE eMMC, MEASURED. Both 0x11230000 and 0x11240000 answer -- one
+// is MSDC0 and the other MSDC1, the SD slot. Two registers separate them and
+// neither is a guess:
+//
+//   MSDC_PS   0x81ff0002 vs 0x00000002   DAT[7:0] all high on the first, so
+//                                        EIGHT data lines are connected and
+//                                        pulled up. eMMC is 8-bit; SD is 4.
+//   MSDC_CFG  0x02400099 vs 0x02000099   bit 22 HS400_CK_MODE set on the first.
+//                                        HS400 is an eMMC mode; SD has no such
+//                                        thing.
+//
+// The empty slot reading 0x00000002 is the same evidence from the other side:
+// no card, so no line is being held high by anything.
+static uint64 MSDC_EMMC_BASE = 0x11230000
+
+// SDC_CMD fields, as the MediaTek controller lays them out.
+static uint64 SDC_CMD_RSPTYP_SHIFT = 7      // 0 none, 1 R1, 2 R2, 3 R3, 6 R6, 7 R7
+static uint64 SDC_CMD_DTYPE_SHIFT  = 11     // 0 none, 1 single block, 2 multi
+static uint64 SDC_CMD_BLKLEN_SHIFT = 16
+
+// MSDC_INT bits. Only the ones this file acts on are named; the rest are left
+// unnamed rather than transcribed unused, because an unused constant is a claim
+// nobody has checked.
+static uint64 MSDC_INT_CMDRDY     = 0x100
+static uint64 MSDC_INT_CMDTMO     = 0x200
+static uint64 MSDC_INT_RSPCRCERR  = 0x400
+static uint64 MSDC_INT_XFER_COMPL = 0x1000
+static uint64 MSDC_INT_DATTMO     = 0x4000
+static uint64 MSDC_INT_DATCRCERR  = 0x8000
+
+static uint64 SDC_STS_SDCBUSY = 0x1
+static uint64 SDC_STS_CMDBUSY = 0x2
+
+// Why the last command failed, for the shell to print. A driver on a machine
+// with no debugger has to say which of "timed out", "bad CRC" and "the
+// controller never went idle" happened, because they have different causes.
+static uint64 msdc_last_int = 0
+static uint64 msdc_last_err = 0
+fn msdc_last_int_v() -> uint64 { return msdc_last_int }
+fn msdc_last_err_v() -> uint64 { return msdc_last_err }
+static uint64 MSDC_ERR_NONE     = 0
+static uint64 MSDC_ERR_BUSY     = 1     // controller never went idle
+static uint64 MSDC_ERR_TIMEOUT  = 2     // card never answered
+static uint64 MSDC_ERR_CRC      = 3     // it answered and the answer was corrupt
+static uint64 MSDC_ERR_DATATMO  = 4
+static uint64 MSDC_ERR_DATACRC  = 5
+
+fn msdc_err_name(uint64 e) -> uint64 {
+    if e == 0 { return "ok" }
+    if e == 1 { return "controller busy (SDC_STS never cleared)" }
+    if e == 2 { return "command timeout (the card did not answer)" }
+    if e == 3 { return "response CRC error" }
+    if e == 4 { return "data timeout" }
+    if e == 5 { return "data CRC error" }
+    return "unknown"
+}
+
+// Wait for the controller to accept a new command. Bounded in TIME rather than
+// iterations -- see boards/begonia/mtk_bits.kr for what a delay counted in loop
+// passes did to this board when the caches were enabled.
+fn msdc_wait_idle(uint64 base) -> uint64 {
+    uint64 t0 = a64_cntvct()
+    uint64 hz = a64_cntfrq()
+    uint64 limit = hz / 10                  // 100 ms
+    if hz == 0 { limit = 0 }
+    while 1 {
+        uint64 sts = load32(base + SDC_STS)
+        if (sts & (SDC_STS_SDCBUSY | SDC_STS_CMDBUSY)) == 0 { return 1 }
+        if limit == 0 { return 0 }
+        if a64_cntvct() - t0 > limit { return 0 }
+    }
+    return 0
+}
+
+// Issue one command and collect its response.
+//
+// `rsptyp` is the controller's encoding, not the card's: 0 for a command with no
+// response, 1 for the 48-bit forms, 2 for the 136-bit R2 (CID and CSD), 3 for
+// R3 (the OCR, which has no CRC -- so a CRC error on an R3 is expected and is
+// NOT treated as a failure).
+fn msdc_cmd(uint64 base, uint64 opcode, uint64 arg, uint64 rsptyp) -> uint64 {
+    msdc_last_err = MSDC_ERR_NONE
+    msdc_last_int = 0
+    if msdc_wait_idle(base) == 0 { msdc_last_err = MSDC_ERR_BUSY  return 0 }
+
+    // Clear any stale status before arming, or the poll below can succeed on
+    // the PREVIOUS command's completion bit -- a race that reads as "every
+    // command works" until one of them does not.
+    store32(base + MSDC_INT, load32(base + MSDC_INT))
+
+    store32(base + SDC_ARG, arg)
+    store32(base + SDC_CMD, (opcode & 0x3F) | (rsptyp << SDC_CMD_RSPTYP_SHIFT))
+
+    uint64 hz = a64_cntfrq()
+    uint64 limit = hz / 5                   // 200 ms
+    uint64 t0 = a64_cntvct()
+    while 1 {
+        uint64 ints = load32(base + MSDC_INT)
+        if (ints & (MSDC_INT_CMDRDY | MSDC_INT_CMDTMO | MSDC_INT_RSPCRCERR)) != 0 {
+            msdc_last_int = ints
+            store32(base + MSDC_INT, ints)
+            if (ints & MSDC_INT_CMDTMO) != 0 { msdc_last_err = MSDC_ERR_TIMEOUT  return 0 }
+            if (ints & MSDC_INT_RSPCRCERR) != 0 {
+                // R3 carries the OCR and is defined to have no CRC, so the
+                // controller flags one every time. Reporting that as a failure
+                // would make the whole power-up poll look broken.
+                if rsptyp != 3 { msdc_last_err = MSDC_ERR_CRC  return 0 }
+            }
+            return 1
+        }
+        if hz == 0 { msdc_last_err = MSDC_ERR_TIMEOUT  return 0 }
+        if a64_cntvct() - t0 > limit { msdc_last_err = MSDC_ERR_TIMEOUT  return 0 }
+    }
+    return 0
+}
+
+fn msdc_resp(uint64 base, uint64 i) -> uint64 { return load32(base + SDC_RESP0 + i * 4) }
+
+// ---------------------------------------------------------------------------
+// STAGE 2b: IDENTIFY THE CARD.
+//
+// CMD0, CMD1, CMD2, CMD3, CMD9, CMD7 -- the JEDEC power-up sequence up to
+// "selected, ready for transfers". NOT ONE OF THEM MOVES DATA: every response
+// arrives on the command line, so this whole stage exercises the command layer
+// without the data lines being involved at all. If it works, the next stage adds
+// exactly one thing.
+//
+// CMD0 RESETS THE CARD, which is worth saying out loud on a device whose flash
+// holds the bootloader and MIUI. A reset is a state change, not a write: it puts
+// the card back in idle, and the next boot's LK re-initialises it exactly as it
+// does after every power-on. No block is altered.
+//
+// THE PROOF THIS STAGE PRODUCES IS THE PRODUCT NAME. The CID carries six ASCII
+// characters of part number. This code cannot invent them, and a command layer
+// that is subtly wrong -- a misplaced response register, a bad shift -- produces
+// noise rather than a legible name.
+static uint64 msdc_rca  = 0
+static uint64 msdc_ocr  = 0
+static uint64 msdc_cid0 = 0
+static uint64 msdc_cid1 = 0
+static uint64 msdc_cid2 = 0
+static uint64 msdc_cid3 = 0
+static uint64 msdc_csd0 = 0
+static uint64 msdc_csd1 = 0
+static uint64 msdc_csd2 = 0
+static uint64 msdc_csd3 = 0
+static uint64 msdc_ready = 0
+static uint64 msdc_stage = 0        // which command the sequence got to
+// How many CMD1s the power-up poll took. A count of 1 would mean the card was
+// ready instantly, which is worth being able to tell apart from "it never was".
+static uint64 msdc_op_tries = 0
+fn msdc_op_tries_v() -> uint64 { return msdc_op_tries }
+
+fn msdc_ocr_v() -> uint64  { return msdc_ocr }
+fn msdc_rca_v() -> uint64  { return msdc_rca }
+fn msdc_cid_w(uint64 i) -> uint64 {
+    if i == 0 { return msdc_cid0 }
+    if i == 1 { return msdc_cid1 }
+    if i == 2 { return msdc_cid2 }
+    return msdc_cid3
+}
+fn msdc_csd_w(uint64 i) -> uint64 {
+    if i == 0 { return msdc_csd0 }
+    if i == 1 { return msdc_csd1 }
+    if i == 2 { return msdc_csd2 }
+    return msdc_csd3
+}
+fn msdc_ready_v() -> uint64 { return msdc_ready }
+fn msdc_stage_v() -> uint64 { return msdc_stage }
+
+// The CID's six ASCII characters of product name, written into `out` with a NUL.
+//
+// R2 IS 128 BITS ACROSS FOUR REGISTERS AND THE ORDER MATTERS. SDC_RESP3 holds
+// bits [127:96] -- the most significant word -- and SDC_RESP0 the least. Getting
+// that backwards yields a plausible-looking pile of bytes, which is exactly why
+// the check at the end of this stage is "is it readable text" and not "is it
+// non-zero".
+//
+//   MID  [127:120]                 PNM [103:56]  six characters
+fn msdc_product_name(uint64 out) {
+    store8(out + 0, msdc_cid3 & 0xFF)
+    store8(out + 1, (msdc_cid2 >> 24) & 0xFF)
+    store8(out + 2, (msdc_cid2 >> 16) & 0xFF)
+    store8(out + 3, (msdc_cid2 >> 8) & 0xFF)
+    store8(out + 4, msdc_cid2 & 0xFF)
+    store8(out + 5, (msdc_cid1 >> 24) & 0xFF)
+    store8(out + 6, 0)
+}
+fn msdc_manufacturer_id() -> uint64 { return (msdc_cid3 >> 24) & 0xFF }
+
+// Capacity, from EXT_CSD normally -- but the CSD's C_SIZE is 0xFFF on any eMMC
+// over 2 GiB, which is itself the signal that the real size lives in EXT_CSD and
+// that addressing is by SECTOR rather than by byte. Reading EXT_CSD needs a data
+// transfer, so it belongs to the next stage; this reports the flag.
+fn msdc_sector_addressed() -> uint64 {
+    if (msdc_ocr & 0x40000000) != 0 { return 1 }
+    return 0
+}
+
+// The whole sequence. Returns 1 when the card is selected and ready; on failure
+// msdc_stage says which command it got to and msdc_last_err says why it stopped.
+fn msdc_ident() -> uint64 {
+    uint64 base = MSDC_EMMC_BASE
+    msdc_ready = 0
+    msdc_stage = 0
+
+    // The controller first, or the card never hears the sequence at all.
+    if msdc_reset_controller() == 0 { msdc_last_err = MSDC_ERR_BUSY  return 0 }
+
+    // RELEASE THE RESET BEFORE ANYTHING ELSE. Muxing the pads handed RST_n to
+    // the controller, and the controller drives it from EMMC_IOCON bit 0.
+    msdc_rst_deassert()
+    mtk_udelay(1000)
+
+    // CMD0 GO_IDLE_STATE -- no response at all, so there is nothing to wait for
+    // beyond the controller going idle. The card needs a moment afterwards.
+    msdc_stage = 1
+    if msdc_cmd(base, 0, 0, 0) == 0 { return 0 }
+    mtk_udelay(2000)
+
+    // CMD1 SEND_OP_COND, polled. 0x40FF8080 asks for sector addressing (bit 30)
+    // across the 2.7-3.6 V window; the card answers with its OCR and leaves bit
+    // 31 CLEAR until it has finished powering up. Polling that bit is the
+    // handshake, and it can legitimately take hundreds of milliseconds.
+    // A TIMEOUT HERE IS NOT A FAILURE, IT IS THE FIRST HALF OF THE HANDSHAKE.
+    // The first version of this returned on the first CMD1 that did not answer,
+    // and that is exactly what a card still powering up does -- it ignores the
+    // command entirely rather than answering "not ready". Measured: stage 2,
+    // MSDC_INT 0x200 (CMDTMO), on a card that was perfectly healthy.
+    //
+    // So the deadline governs, not the individual command. Only running out of
+    // TIME is a failure; a CRC error is, too, because that means something
+    // answered and the answer was corrupt, which no amount of retrying fixes.
+    // THE OCR PROBE, BEFORE THE REAL POLL. If this answers, the card is alive
+    // and everything after is about the voltage window and the busy wait. If it
+    // does not, escalate: pulse RST_n and ask once more. The stock driver
+    // hardware-resets at probe rather than trusting CMD0, with a comment naming
+    // this exact situation -- "some eMMCs (with VCCQ always on) may not be reset
+    // after power up".
+    msdc_stage = 8
+    if msdc_ocr_probe() == 0 {
+        msdc_rst_pulse()
+        // Post-RST_n the card is pre-idle, where CMD1 is the correct first
+        // command; CMD0 is optional and is sent anyway to cover the case where
+        // RST_n_FUNCTION was never fused and the pulse did nothing.
+        msdc_cmd(base, 0, 0, 0)
+        mtk_udelay(2000)
+        if msdc_ocr_probe() == 0 {
+            // Nothing short of removing its power has reached this card.
+            msdc_stage = 9
+            if msdc_vcc_cycle() != 0 {
+                msdc_cmd(base, 0, 0, 0)
+                mtk_udelay(2000)
+                msdc_ocr_probe()
+            }
+        }
+    }
+
+    msdc_stage = 2
+    uint64 hz = a64_cntfrq()
+    uint64 t0 = a64_cntvct()
+    uint64 limit = hz                                  // one second
+    uint64 tries = 0
+    while 1 {
+        tries = tries + 1
+        if msdc_cmd(base, 1, 0x40FF8080, 3) != 0 {
+            msdc_ocr = msdc_resp(base, 0)
+            if (msdc_ocr & 0x80000000) != 0 { break }
+        } else {
+            if msdc_last_err == MSDC_ERR_CRC { return 0 }
+            if msdc_last_err == MSDC_ERR_BUSY { return 0 }
+        }
+        if hz == 0 { return 0 }
+        if a64_cntvct() - t0 > limit {
+            msdc_last_err = MSDC_ERR_TIMEOUT
+            msdc_op_tries = tries
+            return 0
+        }
+        mtk_udelay(1000)
+    }
+    msdc_op_tries = tries
+
+    // CMD2 ALL_SEND_CID -- the 128-bit identity.
+    msdc_stage = 3
+    if msdc_cmd(base, 2, 0, 2) == 0 { return 0 }
+    msdc_cid0 = msdc_resp(base, 0)
+    msdc_cid1 = msdc_resp(base, 1)
+    msdc_cid2 = msdc_resp(base, 2)
+    msdc_cid3 = msdc_resp(base, 3)
+
+    // CMD3 SET_RELATIVE_ADDR. On eMMC the HOST chooses the address and tells the
+    // card, which is the opposite of SD where the card proposes one. 1 is as
+    // good as any value that is not 0 (0 means "deselect all").
+    msdc_stage = 4
+    msdc_rca = 1
+    if msdc_cmd(base, 3, msdc_rca << 16, 1) == 0 { return 0 }
+
+    // CMD9 SEND_CSD -- addressed, so it needs the RCA CMD3 just assigned. It is
+    // here because it is the first command that proves the card ACCEPTED that
+    // address: an unaddressed card ignores it and the response times out.
+    msdc_stage = 5
+    if msdc_cmd(base, 9, msdc_rca << 16, 2) == 0 { return 0 }
+    msdc_csd0 = msdc_resp(base, 0)
+    msdc_csd1 = msdc_resp(base, 1)
+    msdc_csd2 = msdc_resp(base, 2)
+    msdc_csd3 = msdc_resp(base, 3)
+
+    // CMD7 SELECT_CARD -- moves it from stand-by to transfer state, which is
+    // where a read becomes legal.
+    msdc_stage = 6
+    if msdc_cmd(base, 7, msdc_rca << 16, 1) == 0 { return 0 }
+
+    msdc_stage = 7
+    msdc_ready = 1
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// STAGE 2c: PUT THE CONTROLLER BACK IN A STATE WHERE INITIALISATION IS LEGAL.
+//
+// MEASURED FAILURE FIRST. With the controller left exactly as LK handed it over,
+// CMD0 was accepted and CMD1 timed out 999 times in a second -- MSDC_INT 0x200,
+// CMDTMO, on a card whose MSDC_PS still showed all eight data lines held high,
+// so it was powered and present and simply not answering.
+//
+// MSDC_CFG read 0x02400099, and bit 22 is HS400_CK_MODE. LK finished loading
+// this image over HS400: a DDR mode clocked from a data strobe, with a bus width
+// and timing the card only honours once it has been switched into that mode by
+// EXT_CSD writes. Sending a 400 kHz single-data-rate CMD1 into a controller
+// still configured that way is not a conversation the card can hear.
+//
+// So the controller is reset and reconfigured for the identification clock the
+// standard requires -- which is what any driver does at probe, and what LK
+// itself did before it went fast.
+//
+//   MSDC_CFG_RST     bit 2    self-clearing controller reset
+//   MSDC_CFG_PIO     bit 3    programmed I/O, not DMA -- this driver reads with
+//                             the CPU, so the descriptors DMA needs do not exist
+//   MSDC_CFG_CKDIV   [19:8]   sclk = hclk / (4 * ckdiv), and ckdiv 0 means
+//                             hclk/4. 0xFF is deliberately far slower than the
+//                             400 kHz ceiling the standard sets for
+//                             identification: too slow only costs microseconds,
+//                             too fast costs a card that never answers.
+//   MSDC_CFG_CKMOD   [21:20]  0 = single data rate
+//   HS400_CK_MODE    bit 22   cleared
+// MSDC_CFG_CKPDN IS THE CARD CLOCK, AND ITS NAME IS BACKWARDS.
+//
+// This is what was wrong, and nothing measured on the board could have told me:
+// every register I could read said the clock was fine. The gates in
+// infracfg_ao read open, no power-down bit was set anywhere in topckgen's
+// CLK_CFG block, and MSDC_CFG_CKSTB read 1 -- which reports that the
+// CONTROLLER's internal clock is stable, not that a clock is reaching the card.
+//
+// Linux's drivers/mmc/host/mtk-sd.c settles it. `MSDC_CFG_CKPDN` is BIT(1), and
+// msdc_set_mclk uses it as:
+//
+//     sdr_clr_bits(MSDC_CFG, MSDC_CFG_CKPDN);     <- clock OFF
+//     ... program CKDIV / CKMOD ...
+//     sdr_set_bits(MSDC_CFG, MSDC_CFG_CKPDN);     <- clock ON
+//     poll for MSDC_CFG_CKSTB
+//
+// So SET means running, despite reading like "power down". LK left it CLEAR
+// (0x02400099, bit 1 = 0) and so did every value this driver wrote. A controller
+// with no card clock accepts a command, raises SDCBUSY, transmits nothing and
+// times out -- which is exactly what `emmc bus` measured: SDC_STS 0x00000003 the
+// instant SDC_CMD was written, and the CMD pin never moving.
+static uint64 MSDC_CFG_CKPDN     = 0x2
+static uint64 SDC_CFG_SDIO       = 0x80000
+static uint64 SDC_CFG_SDIOIDE    = 0x100000
+static uint64 EMMC_TOP_CONTROL   = 0x00
+static uint64 EMMC_TOP_CMD       = 0x04
+
+// THE FIELD POSITIONS ARE THE "EXTRA" SET, WHICH THIS PART USES. mtk-sd carries
+// two layouts and they overlap: CKDIV is [15:8] in the base one and [19:8] in
+// the EXTRA one, CKMOD [17:16] versus [21:20], HS400_CK_MODE bit 18 versus bit
+// 22. The values below are the EXTRA layout, and the board agrees: LK left bit
+// 22 set on the eMMC controller and clear on the SD slot, which is only
+// consistent with bit 22 being HS400_CK_MODE_EXTRA.
+static uint64 MSDC_CFG_RST       = 0x4
+static uint64 MSDC_CFG_PIO       = 0x8
+static uint64 MSDC_CFG_CKSTB     = 0x80
+static uint64 MSDC_CFG_CKDIV_MSK = 0xFFF00
+static uint64 MSDC_CFG_CKMOD_MSK = 0x300000
+static uint64 MSDC_CFG_HS400     = 0x400000
+static uint64 MSDC_FIFOCS_CLR    = 0x80000000
+
+static uint64 msdc_cfg_before = 0
+static uint64 msdc_cfg_after  = 0
+fn msdc_cfg_before_v() -> uint64 { return msdc_cfg_before }
+fn msdc_cfg_after_v() -> uint64  { return msdc_cfg_after }
+
+fn msdc_wait_bit_clear(uint64 addr, uint64 mask, uint64 us) -> uint64 {
+    uint64 hz = a64_cntfrq()
+    uint64 t0 = a64_cntvct()
+    uint64 limit = (us * hz) / 1000000
+    while 1 {
+        if (load32(addr) & mask) == 0 { return 1 }
+        if hz == 0 { return 0 }
+        if a64_cntvct() - t0 > limit { return 0 }
+    }
+    return 0
+}
+
+fn msdc_wait_bit_set(uint64 addr, uint64 mask, uint64 us) -> uint64 {
+    uint64 hz = a64_cntfrq()
+    uint64 t0 = a64_cntvct()
+    uint64 limit = (us * hz) / 1000000
+    while 1 {
+        if (load32(addr) & mask) != 0 { return 1 }
+        if hz == 0 { return 0 }
+        if a64_cntvct() - t0 > limit { return 0 }
+    }
+    return 0
+}
+
+fn msdc_reset_controller() -> uint64 {
+    uint64 base = MSDC_EMMC_BASE
+    msdc_cfg_before = load32(base + MSDC_CFG)
+
+    // Hand the pins to the controller before configuring it. Nothing else here
+    // matters while they belong to the GPIO block.
+    msdc_pinmux()
+
+    // MODE and CKPDN together, before the reset -- the pair msdc_init_hw sets
+    // first. Bit 0 is MSDC_CFG_MODE.
+    store32(base + MSDC_CFG, load32(base + MSDC_CFG) | 0x3)
+
+    // Controller reset. It clears itself; if it does not, nothing below is
+    // meaningful and saying so beats configuring a block that is not listening.
+    store32(base + MSDC_CFG, load32(base + MSDC_CFG) | MSDC_CFG_RST)
+    if msdc_wait_bit_clear(base + MSDC_CFG, MSDC_CFG_RST, 100000) == 0 { return 0 }
+
+    // Drain the FIFO. Whatever LK left in it is not ours, and a stale byte count
+    // makes the first read return the wrong length.
+    store32(base + MSDC_FIFOCS, load32(base + MSDC_FIFOCS) | MSDC_FIFOCS_CLR)
+    msdc_wait_bit_clear(base + MSDC_FIFOCS, MSDC_FIFOCS_CLR, 100000)
+
+    // THE ORDER IS mtk-sd's AND IT MATTERS: stop the card clock, change the
+    // divider and mode while it is stopped, then start it. Changing a divider
+    // under a running clock is how a controller ends up with a glitched one.
+    store32(base + MSDC_CFG, load32(base + MSDC_CFG) & (0xFFFFFFFF - MSDC_CFG_CKPDN))
+
+    uint64 cfg = load32(base + MSDC_CFG)
+    cfg = cfg & (0xFFFFFFFF - MSDC_CFG_HS400)
+    cfg = cfg & (0xFFFFFFFF - MSDC_CFG_CKMOD_MSK)
+    cfg = cfg & (0xFFFFFFFF - MSDC_CFG_CKDIV_MSK)
+    cfg = cfg | (0xFF << 8)
+    cfg = cfg | MSDC_CFG_PIO
+    store32(base + MSDC_CFG, cfg)
+
+    // Start it. This is the line whose absence made every command time out with
+    // the wire silent.
+    store32(base + MSDC_CFG, load32(base + MSDC_CFG) | MSDC_CFG_CKPDN)
+
+    // CKSTB reports the clock has settled after the change. It reads 1 even with
+    // the card clock stopped, so it confirms the change took rather than that
+    // anything is running -- which is why it was so misleading on its own.
+    if msdc_wait_bit_set(base + MSDC_CFG, MSDC_CFG_CKSTB, 100000) == 0 { return 0 }
+
+    // One data line for identification. SDC_CFG BUSWIDTH is [17:16]; 0 is 1-bit,
+    // which is the only width the card is guaranteed to answer on before
+    // EXT_CSD has been used to widen it. DTOC [31:24] is the data timeout
+    // counter and is set to its maximum: it read 0 as LK left it, which would
+    // abandon every data transfer instantly once reads begin.
+    // BUSWIDTH [17:16] to 0 (1-bit), DTOC [31:24] to 3, SDIO bit 19 SET and
+    // SDIOIDE bit 20 CLEAR -- mtk-sd's comment on the SDIO bit is blunt about
+    // why: "Configure to enable SDIO mode, otherwise SDIO command will time
+    // out". LK left bit 20 set and bit 19 clear, which is the opposite of both.
+    uint64 sdccfg = load32(base + SDC_CFG) & 0xFFFCFFFF
+    sdccfg = sdccfg & 0x00FFFFFF
+    sdccfg = sdccfg | (3 << 24)
+    sdccfg = sdccfg | SDC_CFG_SDIO
+    sdccfg = sdccfg & (0xFFFFFFFF - SDC_CFG_SDIOIDE)
+    store32(base + SDC_CFG, sdccfg)
+
+    // Mask every interrupt. Nothing on this board takes them -- the whole driver
+    // polls -- and leaving them enabled with no vector for MSDC would hand a
+    // completion to whatever else is listening.
+    store32(base + MSDC_INTEN, 0)
+    store32(base + MSDC_INT, load32(base + MSDC_INT))
+
+    // ---- the rest of what mtk-sd's msdc_init_hw() writes --------------------
+    //
+    // TAKEN FROM THE REFERENCE DRIVER RATHER THAN DERIVED. Everything above this
+    // point was reasoned out from what the board reports, and it got as far as a
+    // controller that accepts commands and transmits nothing. These are the
+    // writes Linux performs on the same hardware before its first command, in
+    // its order, and they are here because the alternative was another round of
+    // guessing at an undocumented block.
+    //
+    // The tuning registers matter more than they look. LK left MSDC_PATCH_BIT0
+    // at 0x403c0007 and MSDC_PATCH_BIT1 at 0xffe64309 -- values tuned for HS400
+    // at 200 MHz. mtk-sd writes 0x403c0046 and 0xffff4089 at probe, before it
+    // knows anything about the card, and only re-tunes once a speed mode has
+    // been negotiated. Driving a 200 kHz identification sequence with HS400
+    // delay settings is not obviously survivable.
+    //
+    // MSDC_CKGEN_MSDC_DLY_SEL is GENMASK(14,10) and mtk-sd sets it to 1, which
+    // is the 0x400 folded into the PATCH_BIT0 value below.
+    // THESE WERE WRONG AND THEY MATTER. 0x403C0446 / 0xFFFF4089 are mainline
+    // mtk-sd's values for a DIFFERENT IP revision. The MT6785 defaults are
+    // below, and LK's handover values (0x403C0007 / 0xFFE64309) sit a few bits
+    // away from them -- LK knew this chip and I overwrote it with another one's
+    // tuning. PATCH_BIT1 carries the response turn-around counter and the
+    // response-path / async-FIFO selects: the machinery that decides whether a
+    // response is ever latched. Getting it from the wrong revision would not
+    // stop transmission, but it can absolutely eat the reply.
+    store32(base + MSDC_IOCON, 0)
+    store32(base + MSDC_PATCH_BIT0, 0x403C0006)
+    store32(base + MSDC_PATCH_BIT1, 0xFFE20349)
+
+    // The TOP block the device tree declares. mtk-sd zeroes both of these at
+    // probe when a top_base exists, which is the case here: EMMC_TOP_CONTROL
+    // and EMMC_TOP_CMD carry the pad delay and enhance-mode bits, and LK left
+    // EMMC_TOP_CONTROL holding 0x00018000.
+    store32(MSDC0_TOP_BASE + EMMC_TOP_CONTROL, 0)
+    store32(MSDC0_TOP_BASE + EMMC_TOP_CMD, 0)
+
+    msdc_cfg_after = load32(base + MSDC_CFG)
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// THE CLOCK GATES, READ-ONLY.
+//
+// After a controller reset that visibly worked -- MSDC_CFG went 0x02400099 to
+// 0x0200ff99, HS400 cleared, the identification divider set, CKSTB back -- the
+// card still did not answer 754 CMD1s. MSDC_PS still showed all eight data lines
+// held high, so it is present and powered. What is left is whether the block is
+// being clocked at all: CKSTB reports the controller's own clock is stable, not
+// that a source is reaching it.
+//
+// MediaTek gates these in INFRACFG_AO, in set/clear/status triples --
+// boards/begonia/nvt.kr already ungates SPI5 through INFRA2 bit 26 the same
+// way. A SET bit means GATED. These are read here and nothing is written,
+// because writing a bit whose meaning is a guess to a block that holds the
+// bootloader is not a step to take blind.
+static uint64 INFRA0_CG_STA = 0x10001090
+static uint64 INFRA1_CG_STA = 0x10001094
+// INFRA2_CG_STA (0x100010AC) is declared once, in boards/begonia/nvt.kr.
+static uint64 INFRA3_CG_STA = 0x100010C8
+
+fn msdc_cg_sta(uint64 i) -> uint64 {
+    if i == 0 { return load32(INFRA0_CG_STA) }
+    if i == 1 { return load32(INFRA1_CG_STA) }
+    if i == 2 { return load32(INFRA2_CG_STA) }
+    return load32(INFRA3_CG_STA)
+}
+
+// MSDC_PS FIELD POSITIONS, AND THE ONE I GOT WRONG.
+//
+// The first version of the bus probe sampled bit 31 and reported that the
+// controller "never drove CMD". BIT 31 IS WRITE-PROTECT. It is a pin that does
+// not move during a transfer, so the probe was guaranteed to count zero
+// whatever the controller did, and the conclusion drawn from it -- that nothing
+// was being transmitted -- was not supported by anything. The command line is
+// bit 24.
+//
+//   [0]     CDEN      card-detect enable
+//   [1]     CDSTS     card-detect status
+//   [23:16] DAT[7:0]  the data lines -- 0xff here, which is how this driver
+//                     knows 0x11230000 is the 8-bit eMMC and not the SD slot
+//   [24]    CMD       the command line
+//   [31]    WP        write protect -- NOT the command line
+static uint64 MSDC_PS_DAT_SHIFT = 16
+static uint64 MSDC_PS_CMD       = 0x1000000
+static uint64 MSDC_PS_WP        = 0x80000000
+
+// Is the command line moving at all? A command in flight pulls CMD low for most
+// of its 48 bits; sampling it across one distinguishes "the card ignored us"
+// from "nothing was ever driven" -- two worlds that produce an identical
+// timeout.
+fn msdc_cmd_line_activity(uint64 samples) -> uint64 {
+    uint64 base = MSDC_EMMC_BASE
+    uint64 lows = 0
+    uint64 i = 0
+    while i < samples {
+        if (load32(base + MSDC_PS) & MSDC_PS_CMD) == 0 { lows = lows + 1 }
+        i = i + 1
+    }
+    return lows
+}
+
+// IS THE CONTROLLER DRIVING THE WIRE AT ALL?
+//
+// This is the question that halves the search space, and nothing measured so far
+// answers it. The card is powered (MSDC_PS shows DAT[7:0] held high), the
+// controller resets on demand, its clock reports stable, no INFRACFG gate is
+// set -- and CMD1 times out every time. Two very different worlds produce that:
+// the controller is transmitting and the card is ignoring it, or nothing is
+// being transmitted.
+//
+// MSDC_PS bit 31 is the CMD pin's level. Idle it is pulled high; a command in
+// flight drives it low for most of its 48 bits. Sampling it in a tight loop
+// across a command therefore distinguishes the two directly, without needing to
+// know anything more about this controller.
+//
+// The sampling is deliberately naive -- read the register as fast as the loop
+// allows and count lows. At 22 kHz of main loop the core is fast enough that a
+// 400 kHz command lasting ~120 us is thousands of samples wide.
+static uint64 msdc_bus_idle_lows = 0
+static uint64 msdc_bus_cmd_lows  = 0
+static uint64 msdc_bus_samples   = 0
+static uint64 msdc_bus_sts_before = 0
+static uint64 msdc_bus_sts_armed  = 0
+static uint64 msdc_bus_sts_after  = 0
+fn msdc_bus_sts_before_v() -> uint64 { return msdc_bus_sts_before }
+fn msdc_bus_sts_armed_v() -> uint64  { return msdc_bus_sts_armed }
+fn msdc_bus_sts_after_v() -> uint64  { return msdc_bus_sts_after }
+fn msdc_bus_idle_lows_v() -> uint64 { return msdc_bus_idle_lows }
+fn msdc_bus_cmd_lows_v() -> uint64  { return msdc_bus_cmd_lows }
+fn msdc_bus_samples_v() -> uint64   { return msdc_bus_samples }
+
+fn msdc_bus_probe() -> uint64 {
+    uint64 base = MSDC_EMMC_BASE
+    if msdc_reset_controller() == 0 { return 0 }
+    mtk_udelay(1000)
+
+    // Baseline: with nothing in flight the CMD line should read high every time.
+    // A non-zero count here means the measurement itself is unreliable and every
+    // number below it is meaningless.
+    msdc_bus_samples = 20000
+    msdc_bus_idle_lows = msdc_cmd_line_activity(msdc_bus_samples)
+
+    // Arm CMD1 by hand rather than through msdc_cmd, so the sampling starts in
+    // the same instruction stream that wrote SDC_CMD -- going through the
+    // polling helper would spend the whole transmission inside it.
+    store32(base + MSDC_INT, load32(base + MSDC_INT))
+    msdc_bus_sts_before = load32(base + SDC_STS)
+    store32(base + SDC_ARG, 0x40FF8080)
+    store32(base + SDC_CMD, 1 | (3 << SDC_CMD_RSPTYP_SHIFT))
+    // SDC_STS read back IMMEDIATELY: if the controller accepted the command it
+    // is busy now, and if the write was ignored it is not. That separates "the
+    // command was refused" from "the command went out and nothing answered",
+    // which the interrupt status alone cannot.
+    msdc_bus_sts_armed = load32(base + SDC_STS)
+    msdc_bus_cmd_lows = msdc_cmd_line_activity(msdc_bus_samples)
+    msdc_bus_sts_after = load32(base + SDC_STS)
+    msdc_last_int = load32(base + MSDC_INT)
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// IS THE BUS ALIVE EXACTLY AS LK LEFT IT?
+//
+// Everything so far has RESET the controller before talking, which throws away
+// whatever LK configured -- the pad tuning, the msdc0_top block at 0x11f50000
+// that the device tree describes and this driver has never touched, and the
+// HS400 setup the card itself was switched into by EXT_CSD writes. If the reset
+// is what breaks the bus, no amount of retrying commands after one will show it.
+//
+// So: touch nothing, and ask the card a question it can answer from wherever it
+// is. CMD13 SEND_STATUS is addressed and returns R1 -- if the card is still
+// initialised and still holds an address, it replies. LK conventionally assigns
+// RCA 1, so a small sweep covers it.
+//
+// WHAT EACH OUTCOME MEANS, decided before the measurement rather than after:
+//   * a reply -> the bus, the pads, the clock and the card are all working, and
+//     the problem is entirely in this driver's re-initialisation.
+//   * no reply, CMD line moving -> the bus works and the card is not where we
+//     think it is.
+//   * no reply, CMD line still -> the pads or the clock are not live, and LK
+//     tore them down on the way out.
+static uint64 msdc_alive_rca  = 0
+static uint64 msdc_alive_r1   = 0
+static uint64 msdc_alive_lows = 0
+static uint64 msdc_alive_int  = 0
+fn msdc_alive_rca_v() -> uint64  { return msdc_alive_rca }
+fn msdc_alive_r1_v() -> uint64   { return msdc_alive_r1 }
+fn msdc_alive_lows_v() -> uint64 { return msdc_alive_lows }
+fn msdc_alive_int_v() -> uint64  { return msdc_alive_int }
+
+// The card state R1 reports, in bits [12:9]. This is the field that says whether
+// the card thinks it is idle, standing by, or ready to transfer.
+fn msdc_state_name(uint64 r1) -> uint64 {
+    uint64 st = (r1 >> 9) & 15
+    if st == 0 { return "idle" }
+    if st == 1 { return "ready" }
+    if st == 2 { return "ident" }
+    if st == 3 { return "stand-by" }
+    if st == 4 { return "transfer (ready to read)" }
+    if st == 5 { return "sending data" }
+    if st == 6 { return "receiving data" }
+    if st == 7 { return "programming" }
+    if st == 8 { return "disconnected" }
+    return "reserved"
+}
+
+fn msdc_alive() -> uint64 {
+    uint64 base = MSDC_EMMC_BASE
+    uint64 rca = 1
+    while rca <= 4 {
+        // CMD13 SEND_STATUS, R1. No reset, no clock change, no FIFO clear --
+        // the controller is left exactly as it was found.
+        if msdc_cmd(base, 13, rca << 16, 1) != 0 {
+            msdc_alive_rca = rca
+            msdc_alive_r1 = msdc_resp(base, 0)
+            msdc_alive_int = msdc_last_int
+            return 1
+        }
+        msdc_alive_int = msdc_last_int
+        rca = rca + 1
+    }
+    // Nothing answered. Measure whether the wire moved at all, so the two very
+    // different reasons for silence can be told apart.
+    store32(base + MSDC_INT, load32(base + MSDC_INT))
+    store32(base + SDC_ARG, 1 << 16)
+    store32(base + SDC_CMD, 13 | (1 << SDC_CMD_RSPTYP_SHIFT))
+    msdc_alive_lows = msdc_cmd_line_activity(20000)
+    msdc_alive_int = load32(base + MSDC_INT)
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// THE CLOCK SOURCE, WHICH IS NOT THE CLOCK GATE.
+//
+// The infracfg_ao gates all read 0, so nothing is gated -- and the bus is still
+// dead. A gate that is open passes whatever it is given, including nothing.
+// Upstream of it, topckgen selects WHICH clock feeds each block and can power
+// the selected one down independently.
+//
+// VCC IS NOT THE ANSWER HERE AND IT IS WORTH SAYING WHY, because the device tree
+// pointed at the MT6359's `vemc` LDO and that looked like the lead. CMD is an
+// OUTPUT OF THE HOST. An unpowered card cannot answer, but it cannot stop the
+// controller driving the line either -- and the line never moves. Whatever is
+// wrong is on this side of the connector. VEMC still has to be right before a
+// card will reply; it is not what is wrong first.
+//
+// MediaTek's topckgen groups four 8-bit mux fields per CLK_CFG register, each
+// with a power-down bit. On the mt6779 generation, which mt6785 follows,
+// CLK_CFG_1 lives at offset 0x20 and carries:
+//
+//     [9:8]   msdc50_0_hclk_sel     PDN at bit 15
+//     [18:16] msdc50_0_sel          PDN at bit 23
+//     [26:24] msdc30_1_sel          PDN at bit 31
+//
+// A SET power-down bit means that clock is OFF. If bits 15 or 23 are set, the
+// controller is being clocked by nothing, which is exactly a controller that
+// accepts a command, goes busy, and times out with the wire never moving.
+//
+// These offsets are from a related SoC and are therefore a HYPOTHESIS. That is
+// why this dumps the whole block rather than asserting a bit: the numbers are
+// printed so the reading can be checked, not just the conclusion.
+static uint64 TOPCKGEN_BASE = 0x10000000
+static uint64 CLK_CFG_1     = 0x20
+
+fn msdc_topck(uint64 off) -> uint64 { return load32(TOPCKGEN_BASE + off) }
+
+// The three bits that would explain everything, named so the output reads as an
+// answer rather than as a hex dump to be decoded by hand.
+fn msdc_msdc50_0_pdn() -> uint64      { return (msdc_topck(CLK_CFG_1) >> 23) & 1 }
+fn msdc_msdc50_0_hclk_pdn() -> uint64 { return (msdc_topck(CLK_CFG_1) >> 15) & 1 }
+fn msdc_msdc50_0_sel() -> uint64      { return (msdc_topck(CLK_CFG_1) >> 16) & 7 }
+fn msdc_msdc50_0_hclk_sel() -> uint64 { return (msdc_topck(CLK_CFG_1) >> 8) & 3 }
+
+// ---------------------------------------------------------------------------
+// THE TWO THINGS NOT YET LOOKED AT.
+//
+// The gates are open (infracfg_ao CG all read 0) and the sources are live (no
+// power-down bit is set anywhere in topckgen's CLK_CFG block). A controller with
+// a clock that still will not drive its pads leaves two candidates, and both are
+// registers nothing in this tree has ever read:
+//
+//   1. msdc0_top@0x11f50000, which the stock device tree declares as a separate
+//      1 KiB block beside the controller. On this generation it carries the pad
+//      and PHY controls -- rx delay, data strobe, the enhance-mode bits. If it
+//      is holding the pads inert, the controller can arm a command, go busy and
+//      time out with nothing on the wire, which is precisely what is measured.
+//   2. A RESET LINE STILL ASSERTED. infracfg_ao carries per-block resets in
+//      set/clear/status triples the same way it carries gates. A block held in
+//      reset accepts register writes and does nothing with them -- MSDC_CFG
+//      reads back every value written to it, which is consistent with a live
+//      register file behind a dead core.
+//
+// Both windows are dumped rather than interpreted. The offsets for the reset
+// triples vary across MediaTek parts and are not to hand for this one, so
+// printing the region and looking for a bit that is set beats asserting which
+// bit it should be.
+static uint64 MSDC0_TOP_BASE = 0x11F50000
+static uint64 INFRACFG_BASE  = 0x10001000
+
+fn msdc_top_reg(uint64 off) -> uint64 { return load32(MSDC0_TOP_BASE + off) }
+fn msdc_infra_reg(uint64 off) -> uint64 { return load32(INFRACFG_BASE + off) }
+
+// ---------------------------------------------------------------------------
+// IS infracfg_ao READABLE FROM HERE AT ALL?
+//
+// Three separate windows of it have now read exactly zero: the four clock-gate
+// status registers, 0x120..0x15c, and 0x730..0x76c. boards/begonia/nvt.kr has
+// been reporting the same thing for months without it being noticed -- its SPI5
+// ungate prints "cg before 00000000 / cg after 00000000", which was read as
+// "already ungated" and is equally consistent with the write going nowhere and
+// the read returning a constant.
+//
+// A 4 KiB configuration block that is zero at every offset is not a
+// configuration block that is working. MediaTek gates these behind a Device APC
+// which can be programmed to answer non-secure reads with zero and silently drop
+// writes, and this core is at EL2 NON-SECURE. If that is what is happening, the
+// MSDC clock gates cannot be seen or changed from here at all -- which is a
+// different kind of obstacle from a missing register value, and worth knowing
+// before any more of this driver is written.
+//
+// The scan counts non-zero words across a whole block. It is run against blocks
+// KNOWN to be readable as well, because a scanner that reports zero everywhere
+// proves nothing until it has been shown to report non-zero somewhere.
+fn msdc_scan_nonzero(uint64 base, uint64 len) -> uint64 {
+    uint64 n = 0
+    uint64 o = 0
+    while o < len {
+        if load32(base + o) != 0 { n = n + 1 }
+        o = o + 4
+    }
+    return n
+}
+
+// The offset of the first non-zero word, or the length if there is none. Two
+// numbers say more than one: "0 of 1024" and "first non-zero at 0xc" together
+// describe a block far better than either alone.
+fn msdc_scan_first(uint64 base, uint64 len) -> uint64 {
+    uint64 o = 0
+    while o < len {
+        if load32(base + o) != 0 { return o }
+        o = o + 4
+    }
+    return len
+}
+
+// ---------------------------------------------------------------------------
+// PHASE A: VERIFY THE THINGS THAT WERE ASSUMED.
+//
+// The clock tree turns out to be configured already and my decode of it was
+// wrong. topckgen's msdc50_0 mux is CK_CFG_5 at 0x10000070 bits [26:24] with
+// its power-down at bit 31 -- NOT the 0x20 register I read. Decoding the value
+// I had already dumped (0x70 = 0x01010100) against the right map says:
+//
+//     [31:24] = 0x01  msdc50_0   = msdcpll_ck  400 MHz, pdn = 0  (running)
+//     [23:16] = 0x01  msdc50_hclk = mainpll_d2_d2 273 MHz, pdn = 0
+//
+// So CKDIV 0xFF gives 400 MHz / (4 * 255) = 392 kHz, a legal identification
+// clock. The clock was never the problem; my reading of it was.
+//
+// Two of my other guesses were also wrong and are recorded so they are not
+// repeated: 0x70/0x74/0x78 in infracfg_ao are the bus DCM controls, not
+// TOPAXI_PROTECTEN (which lives at 0x220/0x250/0x710); and MSDC0's pads are
+// NOT dedicated -- they are muxed GPIOs in aux mode 1, with a pad block of
+// their own at 0x11F30000 whose IES register decides whether the input buffers
+// exist at all. A dead input buffer would freeze MSDC_PS exactly as observed.
+static uint64 TOPCK_CK_CFG_5   = 0x10000070
+// INFRA1_CG_STA (0x10001094) is declared once, in the INFRA block above.
+static uint64 APMIXED_MSDCPLL_CON0 = 0x1000C260
+static uint64 APMIXED_MSDCPLL_CON1 = 0x1000C264
+static uint64 APMIXED_MSDCPLL_PWR  = 0x1000C26C
+static uint64 GPIO_MODE20      = 0x10005440
+static uint64 MSDC0_PAD_BASE   = 0x11F30000
+
+// MT6359 registers for the eMMC's VCC rail, from this handset's own kernel.
+static uint64 MT6359_HWCID         = 0x0008
+static uint64 MT6359_LDO_VEMC_CON0 = 0x1CB8      // bit 0 = enable
+static uint64 MT6359_LDO_VEMC_MON  = 0x1CBA      // bit 0 = on, bit 1 = stable
+static uint64 MT6359_VEMC_ANA_CON0 = 0x1FA0      // [11:8] VOSEL, 0xB = 3.0 V
+
+fn msdc_msdc50_0_src() -> uint64  { return (load32(TOPCK_CK_CFG_5) >> 24) & 7 }
+fn msdc_msdc50_0_off() -> uint64  { return (load32(TOPCK_CK_CFG_5) >> 31) & 1 }
+fn msdc_msdc50_h_src() -> uint64  { return (load32(TOPCK_CK_CFG_5) >> 16) & 3 }
+fn msdc_msdc50_h_off() -> uint64  { return (load32(TOPCK_CK_CFG_5) >> 23) & 1 }
+
+fn msdc_src_name(uint64 i) -> uint64 {
+    if i == 0 { return "clk26m 26 MHz" }
+    if i == 1 { return "msdcpll_ck 400 MHz" }
+    if i == 2 { return "msdcpll_d2 200 MHz" }
+    if i == 3 { return "univpll_d2_d4 156 MHz" }
+    if i == 4 { return "mainpll_d3_d2 182 MHz" }
+    if i == 5 { return "univpll_d2_d2 312 MHz" }
+    return "reserved"
+}
+
+// SDC_STS[20:19] classifies a command timeout. It is read-only and I have been
+// printing the whole register without ever decoding the one field in it that
+// says WHY -- which is how 0x00100000 got treated as a mystery bit for several
+// flash cycles. 0x00100000 is bit 20, i.e. CMD_TMO_TYPE = 2.
+fn msdc_tmo_type() -> uint64 { return (load32(MSDC_EMMC_BASE + SDC_STS) >> 19) & 3 }
+
+// THE DIVIDER-SCALING WITNESS, which decides the timeout question outright.
+// If the command engine is clocked by the card clock, then halving CKDIV halves
+// how long SDCBUSY stays asserted. If the busy window does not scale, the engine
+// is counting on something else and a slow divider really can make the
+// controller give up before a command has finished going out.
+//
+// Returned in CNTVCT ticks (13 MHz, so ~77 ns each) rather than loop passes, so
+// the two runs are comparable even though the core's speed is not part of the
+// question.
+fn msdc_busy_ticks(uint64 ckdiv) -> uint64 {
+    uint64 base = MSDC_EMMC_BASE
+    msdc_reset_controller()
+    // Re-divide at the requested rate, stopping the clock around the change.
+    store32(base + MSDC_CFG, load32(base + MSDC_CFG) & (0xFFFFFFFF - MSDC_CFG_CKPDN))
+    uint64 cfg = load32(base + MSDC_CFG) & (0xFFFFFFFF - MSDC_CFG_CKDIV_MSK)
+    store32(base + MSDC_CFG, cfg | (ckdiv << 8))
+    store32(base + MSDC_CFG, load32(base + MSDC_CFG) | MSDC_CFG_CKPDN)
+    msdc_wait_bit_set(base + MSDC_CFG, MSDC_CFG_CKSTB, 100000)
+    mtk_udelay(2000)
+
+    store32(base + MSDC_INT, load32(base + MSDC_INT))
+    uint64 t0 = a64_cntvct()
+    store32(base + SDC_ARG, 0x40FF8080)
+    store32(base + SDC_CMD, 1 | (3 << SDC_CMD_RSPTYP_SHIFT))
+    uint64 hz = a64_cntfrq()
+    uint64 cap = hz / 2
+    while (load32(base + SDC_STS) & SDC_STS_SDCBUSY) != 0 {
+        if a64_cntvct() - t0 > cap { return 0 }
+    }
+    return a64_cntvct() - t0
+}
+
+// ---------------------------------------------------------------------------
+// THE PINS WERE NEVER CONNECTED TO THE CONTROLLER.
+//
+// MSDC0's pads are muxed GPIOs on this SoC, not dedicated ones -- an earlier
+// note in this file said the opposite and was wrong. Aux mode 1 is MSDC0; mode
+// 0 is plain GPIO. Read back from the handset:
+//
+//     MODE20 (pins 160-167) = 0x00000000
+//     MODE21 (pins 168-175) = 0x00000000
+//     MODE22 (pins 176-183) = 0x11111000
+//
+// The twelve 4-bit fields covering pins 167..178 -- MODE20's top nibble, all of
+// MODE21, and MODE22's low three -- are every one of them ZERO. Twelve is
+// exactly MSDC0's pin count (CLK, CMD, DAT0-7, DS, RSTB), and the controller's
+// own pad block agrees: IES at 0x11F30010 reads 0xfff, twelve input buffers.
+// The mode-1 runs on either side (pins 179-191, 128-143) are other peripherals,
+// which is why the block reads as a hole rather than as a blank register.
+//
+// THIS EXPLAINS EVERY MEASUREMENT AT ONCE. The clock is running (msdcpll_ck at
+// 400 MHz, nothing gated, MSDCPLL enabled and out of isolation). The card is
+// powered (VEMC on, stable, 3.0 V). The controller accepts a command and raises
+// SDCBUSY. And nothing appears on the wire, because the wire is attached to a
+// GPIO block instead of to the controller -- so MSDC_PS samples a set of pins
+// the controller does not own, which never move, forever.
+//
+// LK loaded this image over those pins and handed over with them returned to
+// GPIO. "LK tears the bus down on its way out" was the right conclusion from
+// `emmc alive`; this is what it tears down.
+static uint64 MSDC0_PIN_FIRST = 167
+static uint64 MSDC0_PIN_COUNT = 12
+static uint64 MSDC0_PIN_AUX   = 1
+
+static uint64 msdc_pins_done = 0
+fn msdc_pins_done_v() -> uint64 { return msdc_pins_done }
+
+// gpio_set_mode is a read-modify-write of one 4-bit field, so this cannot
+// disturb a neighbouring pin -- which matters when the neighbours are other
+// peripherals already in aux mode.
+// AND THE PULLS, WHICH THE MUX ALONE DOES NOT FIX.
+//
+// Handing the pins to the controller changed MSDC_PS from 0x81ff0002 to
+// 0x80000002 -- DAT[7:0] went 0xff to 0x00 and CMD went high to low. The bus is
+// the controller's now, and it is being held DOWN: MSDC0's pad block had
+// PUPD0 = 0xfff, and in this encoding a PUPD bit of 1 selects pull-DOWN. Every
+// line was pulled to ground.
+//
+// An eMMC command line idles HIGH and is released between transfers; held low it
+// cannot signal. That is why the first command after the mux fix came back
+// RSPCRCERR rather than a clean response -- something was finally on the wire,
+// and it was fighting a pull-down.
+//
+// The values are MediaTek's own, from the pad dump its driver prints with the
+// expected settings beside them: PUPD0 0x401, R0 0xBFE, R1 0x401, SMT [3:0] =
+// 0xF. Decoded, that is PUPD=0 / R0=1 / R1=0 -- a 10k pull-UP -- on the ten
+// signal lines, and pull-down on bits 0 and 10, which are the host-driven clock
+// and the data strobe and want no pull-up fighting them.
+//
+// Only the low twelve bits are ours; the rest of each register is preserved.
+static uint64 MSDC0_PAD_DRV0  = 0x00
+static uint64 MSDC0_PAD_IES   = 0x10
+static uint64 MSDC0_PAD_PUPD0 = 0x20
+static uint64 MSDC0_PAD_R0    = 0x30
+static uint64 MSDC0_PAD_R1    = 0x40
+static uint64 MSDC0_PAD_SMT   = 0x60
+static uint64 MSDC0_PAD_MASK  = 0xFFF
+
+fn msdc_pad_field(uint64 off, uint64 val) {
+    uint64 cur = load32(MSDC0_PAD_BASE + off)
+    store32(MSDC0_PAD_BASE + off, (cur & (0xFFFFFFFF - MSDC0_PAD_MASK)) | val)
+}
+
+fn msdc_pinmux() {
+    uint64 i = 0
+    while i < MSDC0_PIN_COUNT {
+        gpio_set_mode(MSDC0_PIN_FIRST + i, MSDC0_PIN_AUX)
+        i = i + 1
+    }
+    // Input buffers on -- without these the controller cannot see the card's
+    // reply however well the rest is configured. It already read 0xfff, so this
+    // is stated rather than changed.
+    msdc_pad_field(MSDC0_PAD_IES, 0xFFF)
+    msdc_pad_field(MSDC0_PAD_PUPD0, 0x401)
+    msdc_pad_field(MSDC0_PAD_R0, 0xBFE)
+    msdc_pad_field(MSDC0_PAD_R1, 0x401)
+    // Schmitt trigger on the four bits MediaTek enables it for.
+    uint64 smt = load32(MSDC0_PAD_BASE + MSDC0_PAD_SMT)
+    store32(MSDC0_PAD_BASE + MSDC0_PAD_SMT, (smt & 0xFFFFFFF0) | 0xF)
+    msdc_pins_done = 1
+}
+
+fn msdc_pad_state(uint64 off) -> uint64 { return load32(MSDC0_PAD_BASE + off) }
+
+// What the twelve fields read now, packed low-to-high, so a caller can print
+// the before and after of its own change rather than trusting it landed.
+fn msdc_pinmux_state() -> uint64 {
+    uint64 v = 0
+    uint64 i = 0
+    while i < MSDC0_PIN_COUNT {
+        uint64 pin = MSDC0_PIN_FIRST + i
+        uint64 a = 0x10005300 + ((pin >> 3) * 0x10)
+        uint64 m = (load32(a) >> ((pin & 7) * 4)) & 15
+        v = v | (m << (i * 4))
+        i = i + 1
+    }
+    return v
+}
+
+// ---------------------------------------------------------------------------
+// RST_n, WHICH IS NOT A GPIO ONCE THE PADS ARE MUXED.
+//
+// GPIO178 is MSDC0_RSTB and it is pad-field bit 11. That matters twice over.
+//
+// FIRST: the pre-fix pad state had PUPD0 = 0xfff, and bit 11 among those ones is
+// RST_n pulled DOWN. So for the whole time this driver was failing, the card's
+// hardware reset was configured asserted. The theory that LK left an HS400 card
+// that CMD0 could not recover may be the wrong story entirely -- the card may
+// simply have been held in reset. Either way its state was unknown, and the
+// ladder below resolves both.
+//
+// SECOND: aux mode 1 hands the pad to the CONTROLLER, so RST_n is no longer
+// driven through the GPIO block. It comes from EMMC_IOCON bit 0, BOOTRST, where
+// 1 ASSERTS the reset (drives the line low) and 0 releases it. Reading it is
+// therefore the first thing to do: a 1 there is the whole answer on its own.
+static uint64 EMMC_IOCON        = 0x7C
+static uint64 EMMC_IOCON_BOOTRST = 0x1
+
+fn msdc_iocon() -> uint64 { return load32(MSDC_EMMC_BASE + EMMC_IOCON) }
+
+fn msdc_rst_deassert() {
+    store32(MSDC_EMMC_BASE + EMMC_IOCON,
+            msdc_iocon() & (0xFFFFFFFF - EMMC_IOCON_BOOTRST))
+}
+
+// Assert, hold, release, then wait. JEDEC asks for 1 us asserted and 200 us
+// afterwards; the vendor driver uses 2 us and 200-500 us. These are generous
+// because the cost of being generous is microseconds and the cost of being tight
+// is a card that does not come back.
+fn msdc_rst_pulse() {
+    store32(MSDC_EMMC_BASE + EMMC_IOCON, msdc_iocon() | EMMC_IOCON_BOOTRST)
+    mtk_udelay(10)
+    msdc_rst_deassert()
+    mtk_udelay(300)
+}
+
+// CMD1 WITH ARGUMENT ZERO IS A PURE OCR QUERY, and it is the diagnostic that
+// separates "wrong voltage window" from "no card". The stock stack sends exactly
+// this first at attach and breaks out after a single pass. Any live card in idle
+// or ready MUST answer it, whatever its OCR contains -- so silence here is about
+// the card's state or its power, never about the window being asked for.
+static uint64 msdc_probe_ocr = 0
+static uint64 msdc_probe_ok  = 0
+fn msdc_probe_ocr_v() -> uint64 { return msdc_probe_ocr }
+fn msdc_probe_ok_v() -> uint64  { return msdc_probe_ok }
+
+fn msdc_ocr_probe() -> uint64 {
+    msdc_probe_ok = 0
+    if msdc_cmd(MSDC_EMMC_BASE, 1, 0, 3) == 0 { return 0 }
+    msdc_probe_ocr = msdc_resp(MSDC_EMMC_BASE, 0)
+    msdc_probe_ok = 1
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// LAST RUNG: CYCLE THE CARD'S VCC.
+//
+// EMMC_IOCON reads 0, so the reset is released; an RST_n pulse changed nothing;
+// and CMD1 with argument 0 -- a pure OCR query that any live card in idle or
+// ready MUST answer -- is silent. The command is demonstrably on the wire (340
+// CMD lows, and SDC_STS[20:19] = 2, "response timeout", which is the hardware
+// agreeing that it transmitted and heard nothing). So the card is not in a state
+// it can be talked out of.
+//
+// The stock driver's own reset does exactly this and its ordering is copied:
+// VCC off, wait, VCC on, wait, then clocks and CMD0. VCCQ is deliberately NOT
+// touched -- it is the always-on 1.8 V rail that half the platform hangs off,
+// and cycling it would take the panel and the console with it.
+//
+// THE DELAY IS MUCH LONGER THAN THE VENDOR'S 10 us AND THAT IS DELIBERATE. Board
+// bulk capacitance holds VCC up long after the regulator stops driving it; ten
+// microseconds is not a discharge, it is a glitch. 250 ms costs nothing here and
+// is the difference between a power cycle and a brown-out that leaves the card
+// in a worse state than before.
+static uint64 msdc_pwr_before = 0
+static uint64 msdc_pwr_off    = 0
+static uint64 msdc_pwr_after  = 0
+static uint64 msdc_pwr_done   = 0
+fn msdc_pwr_before_v() -> uint64 { return msdc_pwr_before }
+fn msdc_pwr_off_v() -> uint64    { return msdc_pwr_off }
+fn msdc_pwr_after_v() -> uint64  { return msdc_pwr_after }
+fn msdc_pwr_done_v() -> uint64   { return msdc_pwr_done }
+
+fn msdc_vcc_cycle() -> uint64 {
+    msdc_pwr_done = 0
+    // Refuse if the PMIC is not answering. A write to a bus that is not there
+    // would report success and do nothing, and this is the one write in this
+    // driver that can leave the card unusable until the next boot.
+    if pwrap_read_test_raw() != MT6359_READ_TEST_VAL { return 0 }
+
+    msdc_pwr_before = pwrap_read16(MT6359_LDO_VEMC_MON)
+
+    uint64 con = pwrap_read16(MT6359_LDO_VEMC_CON0)
+    pwrap_write16(MT6359_LDO_VEMC_CON0, con & 0xFFFE)
+    mtk_udelay(250000)
+    msdc_pwr_off = pwrap_read16(MT6359_LDO_VEMC_MON)
+
+    // Set the voltage before enabling, so the rail never comes up at the wrong
+    // one: [11:8] = 0xB is 3.0 V, which is what the vendor driver runs eMMC VCC
+    // at on this board.
+    uint64 ana = pwrap_read16(MT6359_VEMC_ANA_CON0)
+    pwrap_write16(MT6359_VEMC_ANA_CON0, (ana & 0xF0FF) | 0x0B00)
+
+    pwrap_write16(MT6359_LDO_VEMC_CON0, con | 0x0001)
+    mtk_udelay(5000)
+    msdc_pwr_after = pwrap_read16(MT6359_LDO_VEMC_MON)
+
+    // Both bits: on, and stable.
+    if (msdc_pwr_after & 0x3) != 0x3 { return 0 }
+    msdc_pwr_done = 1
+    // 74 clocks minimum before the first command; at 392 kHz that is 189 us.
+    mtk_udelay(2000)
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// TWO THINGS THE POWER CYCLE DID NOT SETTLE.
+//
+// The VCC cycle worked at the rail: VEMC_MON read 0x3, then 0x0 with the
+// regulator off, then 0x3 again. That is a genuine power-on reset of the card,
+// followed by CMD0 and a CMD1 that any live card must answer -- and silence.
+//
+// FIRST: VCCQ. VCC is the NAND core supply; the card's I/O runs from a separate
+// 1.8 V rail, and a card with core power and no I/O power is exactly a card that
+// cannot answer. The host's pads idling high proves the HOST's pad rail is up,
+// which is not the same wire. VIO18 is read here and never written -- most of
+// this platform hangs off it, and cycling it would take the panel and the
+// console with it.
+static uint64 MT6359_LDO_VIO18_CON0 = 0x1CA8
+static uint64 MT6359_LDO_VIO18_MON  = 0x1CAA
+fn msdc_vio18_con() -> uint64 { return pwrap_read16(MT6359_LDO_VIO18_CON0) }
+fn msdc_vio18_mon() -> uint64 { return pwrap_read16(MT6359_LDO_VIO18_MON) }
+
+// SECOND: CKPDN's polarity, which I have taken on trust. The name reads as
+// "clock power down", so SET ought to mean stopped -- and I set it, on the
+// strength of the reference driver setting it last in its clock sequence. If
+// that reading is inverted, every command so far has gone out with the card
+// clock stopped, and a card cannot answer a command it was never clocked to
+// receive. The command ENGINE would still be clocked, which is consistent with
+// the divider-scaling result and with CMD being driven.
+//
+// Rather than argue the semantics, ask the card. This runs the OCR probe both
+// ways and reports which answers -- the polarity is then a measurement.
+static uint64 msdc_ck_set_ok   = 0
+static uint64 msdc_ck_clr_ok   = 0
+static uint64 msdc_ck_set_ocr  = 0
+static uint64 msdc_ck_clr_ocr  = 0
+fn msdc_ck_set_ok_v() -> uint64  { return msdc_ck_set_ok }
+fn msdc_ck_clr_ok_v() -> uint64  { return msdc_ck_clr_ok }
+fn msdc_ck_set_ocr_v() -> uint64 { return msdc_ck_set_ocr }
+fn msdc_ck_clr_ocr_v() -> uint64 { return msdc_ck_clr_ocr }
+
+fn msdc_try_with_ckpdn(uint64 want_set) -> uint64 {
+    uint64 base = MSDC_EMMC_BASE
+    msdc_reset_controller()
+    msdc_rst_deassert()
+    if want_set != 0 {
+        store32(base + MSDC_CFG, load32(base + MSDC_CFG) | MSDC_CFG_CKPDN)
+    } else {
+        store32(base + MSDC_CFG, load32(base + MSDC_CFG) & (0xFFFFFFFF - MSDC_CFG_CKPDN))
+    }
+    msdc_wait_bit_set(base + MSDC_CFG, MSDC_CFG_CKSTB, 100000)
+    mtk_udelay(2000)
+    msdc_cmd(base, 0, 0, 0)
+    mtk_udelay(2000)
+    return msdc_ocr_probe()
+}
+
+fn msdc_ckpdn_experiment() {
+    msdc_ck_set_ok = msdc_try_with_ckpdn(1)
+    msdc_ck_set_ocr = msdc_probe_ocr
+    msdc_ck_clr_ok = msdc_try_with_ckpdn(0)
+    msdc_ck_clr_ocr = msdc_probe_ocr
+}

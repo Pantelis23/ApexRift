@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/arena.kr — the program arena: one contiguous region a loaded program
+// owns, holding its stack, its ARX image and its heap.
+//
+// SPLIT OUT OF kernel.kr so arm64 can have THE SAME ALLOCATOR rather than a
+// second one. The arm64 harness had a bump allocator with a free that did
+// nothing, which meant its peak was the SUM of every allocation instead of the
+// high-water mark: 110 MB for a 37-byte input, and no self-compile possible at
+// any region size. This is the allocator that already survives krc compiling
+// its own 75 000-line source on x86_64, which is the workload that matters.
+//
+// WHAT STAYED IN kernel.kr is the x86_64 paging that makes the arena
+// user-accessible -- the U/S walk, NX, ar_mm_set_nx. That is genuinely
+// architecture. This file calls ar_mm_set_nx as an EMBEDDER HOOK, alongside
+// ar_set_err and rec_event, exactly as core/arxsvc.kr does: an entry supplies
+// them or it does not link.
+//
+//     x86_64  ->  kernel.kr's real paging implementation
+//     arm64   ->  mmu_el0_protect, via boards/begonia/begonia.kr. This was a
+//                 stub returning success while there was no MMU-backed
+//                 separation on that side; there is now, and a stub would be a
+//                 stack that reports itself no-execute and is not
+//
+// The block format and the splitter come from core/heap_core.kr, which must be
+// imported before this file: heap_fit_in, heap_coalesce_in and
+// ar_heap_size_overflows are shared with the kernel heap by design, so the two
+// allocators cannot disagree about what a block looks like.
+
+// --- the user arena ---------------------------------------------------------
+//
+// Stage 1b of docs/ISOLATION.md. One contiguous, 2 MiB-aligned region that a
+// program owns: its ARX image, its stack and its heap. Kernel memory keeps U
+// clear and becomes unreachable from ring 3.
+//
+// It cannot come from ar_heap. Page attributes are per-page and this map uses
+// 2 MiB pages, so making a heap block user-accessible would drag its
+// neighbours -- BMP_BUF, the ramdisk, kernel structures -- into the user
+// mapping with it. So the arena is carved from physical RAM ahead of the heap,
+// and is the first thing in this kernel that is not heap.
+static uint64 ar_arena_base = 0
+static uint64 ar_arena_len  = 0
+
+fn ar_arena_start() -> uint64 { return ar_arena_base }
+fn ar_arena_size()  -> uint64 { return ar_arena_len }
+fn ar_arena_contains(uint64 p, uint64 len) -> uint64 {
+    if ar_arena_len == 0 { return 0 }
+    if p < ar_arena_base { return 0 }
+    if p > ar_arena_base + ar_arena_len { return 0 }
+    // Written as a subtraction against the remaining span, never as
+    // `p + len > end`, which wraps for a hostile len and admits everything.
+    if len > ar_arena_base + ar_arena_len - p { return 0 }
+    return 1
+}
+
+
+// The arena's allocator: a SECOND INSTANCE of the kernel's, not a second
+// implementation. Same block format, same splitter (heap_fit_in), different
+// region.
+//
+// It has to be separate because `alloc`/`dealloc` are @builtin_override -- the
+// global allocator for the entire kernel -- and are hard-wired to
+// ar_heap_base/ar_heap_end. A program's memory cannot come from there once the
+// kernel heap is supervisor-only.
+static uint64 arena_ready = 0
+// THE HIGH-WATER MARK, which is the number that answers "will this workload
+// fit". arena_in_use() reports the CURRENT total, and a program that frees on
+// the way out reports almost nothing through it -- krc leaves 80 bytes behind
+// after compiling. Sizing a region from that would be sizing it from the
+// wrong end.
+static uint64 arena_peak = 0
+fn arena_peak_bytes() -> uint64 { return arena_peak }
+fn arena_peak_reset() { arena_peak = 0 }
+static uint64 arena_dirty = 0
+
+// THE FIRST 2 MiB OF THE ARENA IS THE PROGRAM STACK, and it is not part of the
+// free list.
+//
+// It used to be an ordinary arena_alloc, which put it in the same 2 MiB page as
+// whatever the allocator handed out next -- the program's image, its heap, the
+// exit thunk. Page attributes are per-page, so a stack sharing a page with the
+// code that runs from it cannot be marked no-execute without marking that code
+// no-execute too.
+//
+// Giving it a page of its own is what makes W^X possible here at all, without
+// a 4 KiB page-table allocator. The arena base is already 2 MiB-aligned, so the
+// first page is exactly one PDE.
+//
+// IT IS STILL PART OF ar_arena_contains. A program passes stack addresses to
+// syscalls constantly -- every buffer a compiler puts on its stack -- so the
+// pointer guards must accept them. What changes is only which part the
+// ALLOCATOR owns.
+static uint64 AR_STACK_BYTES = 0x200000
+
+fn arena_heap_lo() -> uint64 { return ar_arena_base + AR_STACK_BYTES }
+fn arena_heap_hi() -> uint64 { return ar_arena_base + ar_arena_len }
+
+fn arena_heap_init() {
+    if ar_arena_len <= AR_STACK_BYTES { return }
+    store64(arena_heap_lo(), ar_arena_len - AR_STACK_BYTES - 16)
+    store64(arena_heap_lo() + 8, 0)
+    arena_ready = 1
+    // The stack page carries U (set with the rest of the arena) and now NX. A
+    // program that returns onto its own stack, or is tricked into it, faults on
+    // the instruction fetch instead of executing what it just wrote there.
+    ar_mm_set_nx(ar_arena_base, AR_STACK_BYTES)
+}
+
+// 242, and its scope is deliberately the same shape as 174's. E_HEAP_EXHAUSTED
+// covers both "no free block large enough, after coalescing" and a request whose
+// 16-byte rounding overflows -- ar_heap_alloc funnels the two into one
+// ar_heap_oom -- because from the caller's side they are one sentence: the
+// allocator cannot give you this. The arena needs its own number rather than a
+// reuse of 174 for the reason 179 needs one: a reader who sees 174 goes and
+// looks at ar_heap_init and the detected RAM, and a reader who sees this must
+// go and look at ar_arena_len and at whichever program is holding the arena.
+// Two heaps, two questions, two codes.
+static uint64 E_ARENA_EXHAUSTED = 242
+
+// THE FAILURE EXIT, factored out because arena_alloc has three of them and a
+// copy at each is three places for the code and the event to drift apart.
+// Returns 0, so every site stays a `return arena_oom(n)`.
+fn arena_oom(uint64 n) -> uint64 {
+    ar_set_err(E_ARENA_EXHAUSTED)
+    // ON THE FAILURE PATH ONLY. arena_alloc is a program's malloc -- krc takes
+    // millions of allocations through it in one self-compile -- so an event on
+    // the ordinary return would be seven stores, an rdtsc and a cli/restore per
+    // allocation and would lap the ring thousands of times a second. A refusal
+    // is the rare branch: the whole reason this is worth recording is that the
+    // first self-compile of a boot used to succeed and the second used to die
+    // of exhaustion, with nothing surviving to say so (docs/ISOLATION.md #5).
+    rec_event(5, E_ARENA_EXHAUSTED, n)
+    return 0
+}
+
+// NOT EVERY `return 0` BELOW IS AN EXHAUSTION, and the two that are not are
+// left silent on purpose.
+//
+//   arena_ready == 0 -- an allocation attempted before arena_heap_init ran.
+//     Unreachable: the kernel places the arena before it can load anything, and
+//     a program cannot call svc_mem_alloc before it has been loaded INTO the
+//     arena. An event here could not fire, and one that cannot fire is worse
+//     than none.
+//   n == 0 -- a zero-byte request. Degenerate, not a failure; svc_mem_alloc
+//     already filters it before this is reached, and no kernel caller passes 0.
+// Update the high-water mark. Called on the success paths only: a refused
+// request never occupied anything, and counting it would report a peak the
+// region never actually held.
+fn arena_note_peak() {
+    uint64 u = arena_in_use()
+    if u > arena_peak { arena_peak = u }
+}
+
+fn arena_alloc(uint64 n) -> uint64 {
+    if arena_ready == 0 { return 0 }
+    if n == 0 { return 0 }
+    if ar_heap_size_overflows(n) != 0 { return arena_oom(n) }
+    uint64 want = (n + 15) & 0xFFFFFFFFFFFFFFF0
+    if want == 0 { want = 16 }
+    uint64 end = arena_heap_hi()
+    uint64 p = heap_fit_in(arena_heap_lo(), end, want)
+    if p != 0 { arena_note_peak()  return p }
+    if arena_dirty != 0 {
+        arena_dirty = 0
+        heap_coalesce_in(arena_heap_lo(), end)
+        // NOT a bare `return heap_fit_in(...)` any more: that expression is a
+        // SUCCESS as often as it is a failure, so the record has to see which.
+        p = heap_fit_in(arena_heap_lo(), end, want)
+        if p != 0 { arena_note_peak()  return p }
+    }
+    return arena_oom(n)
+}
+
+
+// TEAR A PROGRAM DOWN: free every arena block except the ones the KERNEL owns.
+//
+// THE BUG THIS FIXES IS OLDER THAN RING 3 and is not about privilege at all. A
+// program's allocations go through svc_mem_alloc -> arena_alloc and nothing
+// ever freed them: a program that exits without calling free leaks everything
+// it took, for the rest of the boot. Measured with krc, which peaks near 42 MB
+// compiling its own source -- the FIRST compile in a boot succeeds and the
+// second dies with the compiler's own out-of-memory exit, in ring 0 and ring 3
+// alike. One large program per boot was the real limit, and nothing said so.
+//
+// A SWEEP RATHER THAN A LIST, because the allocator already has the list: every
+// block is [size][used] and the region is walkable end to end. Tracking each
+// svc_mem_alloc separately would add a second structure that can disagree with
+// the first, which is the failure mode the three-heap split exists to avoid.
+//
+// The keep-set is FOUR POINTERS and they are all kernel-owned arena objects --
+// the program stack, the cmdline and progname copies, and the ring-3 exit
+// thunk. They live in the arena because a ring-3 program has to be able to read
+// them; that is exactly why they cannot be swept. svc_arena_reclaim passes
+// them, so the set sits next to the statics it protects and cannot drift from
+// them. The loaded image is not in the set: run_arx frees it just before, and
+// freeing an already-free block here is a no-op.
+//
+// A zero-size block would make the walk never terminate. That cannot happen --
+// arena_alloc rounds every request up to at least 16 -- so reaching one means
+// the arena is corrupt, and stopping is the only safe response.
+fn arena_reclaim(uint64 k0, uint64 k1, uint64 k2, uint64 k3) -> uint64 {
+    if arena_ready == 0 { return 0 }
+    uint64 end = arena_heap_hi()
+    uint64 b = arena_heap_lo()
+    uint64 n = 0
+    while b < end {
+        uint64 sz = load64(b)
+        if sz == 0 { return n }
+        uint64 pay = b + 16
+        if load64(b + 8) != 0 {
+            uint64 keep = 0
+            if pay == k0 { keep = 1 }
+            if pay == k1 { keep = 1 }
+            if pay == k2 { keep = 1 }
+            if pay == k3 { keep = 1 }
+            if keep == 0 {
+                store64(b + 8, 0)
+                n = n + 1
+            }
+        }
+        b = b + 16 + sz
+    }
+    arena_dirty = 1
+    return n
+}
+
+// How much of the arena is handed out right now. Exists so a leak has a number
+// rather than only a symptom two compiles later.
+fn arena_in_use() -> uint64 {
+    if arena_ready == 0 { return 0 }
+    uint64 end = arena_heap_hi()
+    uint64 b = arena_heap_lo()
+    uint64 t = 0
+    while b < end {
+        uint64 sz = load64(b)
+        if sz == 0 { return t }
+        if load64(b + 8) != 0 { t = t + sz }
+        b = b + 16 + sz
+    }
+    return t
+}
+
+// REFUSES anything outside the arena, and says so by returning 0.
+//
+// This is the confused-deputy fix, and it is the reason "a program that frees a
+// kernel pointer no longer corrupts ar_heap" is true. The MMU does not deliver
+// it: the program never writes kernel memory itself, it ASKS the kernel to,
+// through svc_mem_free -> dealloc, which is `store64(p - 16 + 8, 0)` with no
+// range check at all. A ring-3 program handing in a kernel address would have
+// had the kernel scribble on its own heap header on its behalf.
+fn arena_free(uint64 p) -> uint64 {
+    if p == 0 { return 0 }
+    if arena_ready == 0 { return 0 }
+    // The header sits 16 bytes below the payload, so the BLOCK must be inside
+    // the arena, not merely the pointer.
+    // The HEAP sub-range, not the whole arena: the stack is not the allocator's
+    // to hand back, and a program that frees a stack address is confused.
+    if p < arena_heap_lo() + 16 { return 0 }
+    if p >= arena_heap_hi() { return 0 }
+    store64(p - 16 + 8, 0)
+    arena_dirty = 1
+    return 1
+}
+
+fn arena_largest_free() -> uint64 {
+    if arena_ready == 0 { return 0 }
+    uint64 end = arena_heap_hi()
+    arena_dirty = 0
+    heap_coalesce_in(arena_heap_lo(), end)
+    uint64 b = arena_heap_lo()
+    uint64 best = 0
+    while b < end {
+        uint64 sz = load64(b)
+        if load64(b + 8) == 0 {
+            if sz > best { best = sz }
+        }
+        b = b + 16 + sz
+    }
+    return best
+}
+

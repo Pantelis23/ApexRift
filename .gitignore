@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Windows download metadata. Files arrive from a Windows host and each one
+# brings a Zone.Identifier sibling.
+#
+# NOT `*:Zone.Identifier`, which is what was here for a long time and never
+# matched a single file. Windows cannot put U+003A in a filename on a mounted
+# share, so it substitutes U+F03A -- a private-use colon lookalike -- and the
+# ASCII pattern misses it. That is why `git status` used to open with dozens of
+# untracked "...Zone.Identifier" entries while a rule for exactly them sat here
+# looking like it worked. Matching the suffix alone covers both spellings.
+*Zone.Identifier
+
+# The bootstrapped KernRift toolchain fetched by ci/bootstrap-krc.sh: a compiler
+# binary plus a full KernRift checkout, pinned by ci/KERNRIFT_PIN. Never
+# committed -- it is a build input, reproducible from the pin.
+ci/.krc/
+
+# --- built images and boot artifacts ---------------------------------------
+*.img
+# krc writes its diagnostics beside -o, so the sidecar needs its own line:
+# *.img does not cover build-muthl.img.build, and the mutation campaign leaves
+# one behind whenever it is killed before its EXIT trap runs.
+*.img.build
+*.bin
+BOOTX64.EFI
+*.EFI
+*.fd
+esp/
+vars.fd
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+
+# --- per-run build trees ----------------------------------------------------
+# Each is written fresh by a script in tools/ or by test.sh.
+build-argv/
+build-hostile/
+build-bin/
+build-esp/
+build-esp-vars.fd
+build-fat/
+build-fatesp/
+build-net/
+build-upload/
+build-x86emu/
+build-phone/
+build-krcimg/
+build-pci/
+build-warm/
+build-warmring/
+_krcimg_*.kr
+uefi_kesp/
+
+# --- captured output --------------------------------------------------------
+# LOGS MUST NOT BE TRACKED. A stale log matches its own completion marker
+# instantly, so a tracked one reports a previous build's result as green -- the
+# exact failure this list exists to prevent, and the reason the pattern is broad
+# rather than a list of the logs that happen to exist today.
+*.log
+*.tmp
+*.png
+*_out.txt
+*.ppm
+serial.txt
+serial.txt.err
+st_serial.txt
+gfx_serial.txt
+t.txt
+uefi_out.txt
+uefi_kernel_out.txt
+uefi_kernel_out.txt.raw
+uefi_screen.ppm
+fat_arm64.log
+fat_uefi.txt
+
+# The device-tree and arm64 witnesses (test-fdt.sh, test-arm64.sh): a dumped
+# blob and the guest serial captures, regenerated per run.
+fdt_witness.dtb
+fdt_witness_run.txt
+arm64_gate_run.txt
+arsh_loopback_run.txt
+
+# Python bytecode from the reference/comparison tools.
+tools/__pycache__/
+
+# --- editors, OS, local agent files ----------------------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+.gemini/
+.superpowers/
+docs/superpowers/
+
+# Capture from ./run.sh pcap
+apexrift.pcap
+
+# The host tools built from KernRift source (tools/build-krconsole.sh).
+build-tools/
+
+# The arm64 exception-vector witness (test-arm64.sh).
+arm64_vec_witness.log
+# test.sh UEFI block: compile temp files (removed after each build; ignored in case a gate is killed mid-compile)
+kr_arx.err
+uefi_krc_arx.err
+uefi_krc_arx.kr
+arsh_windows_run.txt
+# test.sh's APEX_ONLY cut-down script (a scratch-only run)
+/.apex_only_run.*.sh
+# test.sh's per-section scratch directories, made fresh and removed at the end
+# of their section; a run killed mid-section leaves one behind. `arsh` uses
+# .arshcfg, `ui-host` uses .uihost (and tools/mutate_ui.sh's in-tree baseline
+# runs ui-host, so hardtest.sh can leave it too).
+/.arshcfg/
+/.uihost/
+
+# generated specimens and per-app build trees (Tasks F2 and T3)
+/build/font/
+/build-app/

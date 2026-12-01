@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// net/arsh_disc_rx.kr -- the PHONE half of arsh discovery (discovery spec D2).
+//
+// KERNEL-ONLY. Imported by kernel.kr and boards/begonia/begonia.kr -- the only
+// importers of net/udp.kr, which calls udp_service_rx by name -- and by the
+// host harness tools/disc_check.kr. It imports nothing: udp_send_from
+// (net/udp.kr), sys_ticks and arsh_eq (net/arsh.kr) come from the including
+// program, and the codec from net/arsh_disc.kr.
+//
+// THE HOOK NEVER SENDS. udp_service_rx runs INSIDE a dispatch (net_poll ->
+// net_dispatch -> ip_handle -> udp_handle), on a frame buffer the caller
+// reuses; it copies the source, the port and the 4 nonce bytes into a ONE-SLOT
+// MAILBOX and returns. The reply leaves from disc_service_poll, on the main
+// loop, outside any dispatch -- and the mailbox is emptied BEFORE that send,
+// because the send's ARP resolve dispatches too, and a probe it delivers may
+// land in the mailbox mid-send.
+//
+// SILENT TO STRANGERS: a probe that does not name this key, or that arrives
+// while the responder is off (the arsh server is down), gets nothing. A
+// source that is not a unicast host (0.0.0.0, a broadcast, multicast, port 0)
+// gets nothing either: the reply is unicast to the probe's source (D1), and
+// answering a broadcast source would broadcast it.
+//
+// THE RATE LIMIT IS THE MAILBOX PLUS A QUIET WINDOW: one pending reply, at most
+// one per disc_gap (100 ms), equal sizes in and out (1:1, no amplification).
+// A failed send (ARP for that source timed out) is followed by disc_backoff
+// (5 s) of silence: a spoofed on-link source costs one ARP timeout -- 300
+// ticks, 3 s at 100 Hz -- per 8 s, at worst. Both windows are in TICKS, from
+// the Hz the caller passes; nothing here assumes 100.
+
+static uint64 disc_on = 0
+static u8[32] DISC_PK
+static uint64 disc_mb_full = 0
+static uint64 disc_mb_ip = 0
+static uint64 disc_mb_port = 0
+static u8[4] DISC_MB_NONCE
+static uint64 disc_quiet_until = 0
+static uint64 disc_gap = 10
+static uint64 disc_backoff = 500
+static u8[4] DISC_RXN
+static u8[32] DISC_RXK
+static u8[48] DISC_TX
+static uint64 disc_rx_ok = 0
+static uint64 disc_rx_bad = 0
+static uint64 disc_rx_wrongkey = 0
+static uint64 disc_rx_off = 0
+static uint64 disc_rx_busy = 0
+static uint64 disc_tx_ok = 0
+static uint64 disc_tx_fail = 0
+
+fn disc_rx_ok_v() -> uint64       { return disc_rx_ok }
+fn disc_rx_bad_v() -> uint64      { return disc_rx_bad }
+fn disc_rx_wrongkey_v() -> uint64 { return disc_rx_wrongkey }
+fn disc_rx_off_v() -> uint64      { return disc_rx_off }
+fn disc_rx_busy_v() -> uint64     { return disc_rx_busy }
+fn disc_tx_ok_v() -> uint64       { return disc_tx_ok }
+fn disc_tx_fail_v() -> uint64     { return disc_tx_fail }
+fn disc_pending() -> uint64       { return disc_mb_full }
+fn disc_is_on() -> uint64         { return disc_on }
+
+// On, for this host key, with windows in ticks of `hz` (begonia BEG_HL_HZ,
+// x86_64 PIT_HZ). Called every main-loop pass while the server is up, so it
+// touches neither the mailbox nor the quiet window.
+fn disc_enable(uint64 pk32, uint64 hz) {
+    uint64 i = 0
+    while i < 32 { store8(DISC_PK + i, load8(pk32 + i))  i = i + 1 }
+    disc_gap = hz / 10
+    disc_backoff = 5 * hz
+    disc_on = 1
+}
+
+fn disc_disable() {
+    disc_on = 0
+    disc_mb_full = 0
+}
+
+// 1 when ip:port can be the address of a host that sent a probe: not
+// 0.0.0.0, not 255.255.255.255 nor any x.y.z.255 (this stack's /24 directed
+// broadcast), not multicast 224.0.0.0/4, and not port 0.
+fn disc_src_ok(uint64 ip, uint64 port) -> uint64 {
+    if port == 0 { return 0 }
+    if ip == 0 { return 0 }
+    if (ip & 0xFF) == 0xFF { return 0 }
+    if (ip >> 28) == 14 { return 0 }
+    return 1
+}
+
+// INSIDE THE DISPATCH: copy and return. Never sends.
+fn udp_service_rx(uint64 src, uint64 sport, uint64 payload, uint64 plen) {
+    if disc_on == 0 { disc_rx_off = disc_rx_off + 1  return }
+    if disc_parse_probe(payload, plen, DISC_RXN, DISC_RXK) == 0 { disc_rx_bad = disc_rx_bad + 1  return }
+    if disc_src_ok(src, sport) == 0 { disc_rx_bad = disc_rx_bad + 1  return }
+    if arsh_eq(DISC_RXK, DISC_PK, 32) == 0 { disc_rx_wrongkey = disc_rx_wrongkey + 1  return }
+    if disc_mb_full != 0 { disc_rx_busy = disc_rx_busy + 1  return }
+    if sys_ticks() < disc_quiet_until { disc_rx_busy = disc_rx_busy + 1  return }
+    disc_mb_ip = src
+    disc_mb_port = sport
+    uint64 i = 0
+    while i < 4 { store8(DISC_MB_NONCE + i, load8(DISC_RXN + i))  i = i + 1 }
+    disc_mb_full = 1
+    disc_rx_ok = disc_rx_ok + 1
+}
+
+// ON THE MAIN LOOP, outside any dispatch. A mailboxed probe waits out the quiet
+// window rather than being answered inside it; one mailboxed in the pass the
+// server went down (disc_on 0) is dropped.
+fn disc_service_poll() {
+    if disc_mb_full == 0 { return }
+    if disc_on == 0 { disc_mb_full = 0  return }
+    if sys_ticks() < disc_quiet_until { return }
+    uint64 ip = disc_mb_ip
+    uint64 port = disc_mb_port
+    u8[4] nonce
+    uint64 np = nonce
+    uint64 i = 0
+    while i < 4 { store8(np + i, load8(DISC_MB_NONCE + i))  i = i + 1 }
+    // EMPTY FIRST: the send's ARP resolve dispatches, and a probe it delivers
+    // must find the slot free (it is answered after the gap), not be lost.
+    disc_mb_full = 0
+    disc_build_reply(DISC_TX, np, DISC_PK)
+    if udp_send_from(DISC_PORT, ip, port, DISC_TX, DISC_LEN) != 0 {
+        disc_tx_ok = disc_tx_ok + 1
+        disc_quiet_until = sys_ticks() + disc_gap
+    } else {
+        disc_tx_fail = disc_tx_fail + 1
+        disc_quiet_until = sys_ticks() + disc_backoff
+    }
+}

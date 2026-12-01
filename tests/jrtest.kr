@@ -1,0 +1,1855 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tests/jrtest.kr — core/journal.kr's self-test: the ring, the line format,
+// storm/age flushing, rotation and the block-fault injector, all against the
+// ramdisk. Reformats the volume (fs_mkfs), exactly like fstest/errtest, so
+// kernel.kr's cmd_jrtest applies the same "cd / first, ramdisk only" gate
+// those two use before calling here.
+//
+// See docs/superpowers/specs/2026-09-15-kernel-self-diagnosis-design.md,
+// section "core/journal.kr — the persistent log", for the design this proves.
+
+fn jr_assert(uint64 cond, uint64 label) -> uint64 {
+    if cond != 0 { return 1 }
+    puts("JRTEST FAIL: ")
+    putsn(label)
+    return 0
+}
+
+// Read a whole small file into buf (cap bytes), return its length or 0.
+fn jr_slurp(uint64 path, uint64 buf, uint64 cap) -> uint64 {
+    uint64 ino = fs_resolve(1, path)
+    if ino == 0 { return 0 }
+    u8[32] st_arr
+    uint64 st = st_arr
+    if fs_stat(ino, st) == 0 { return 0 }
+    uint64 size = load64(st + 8)
+    if size >= cap { size = cap - 1 }
+    uint64 got = fs_read(ino, 0, buf, size)
+    store8(buf + got, 0)
+    return got
+}
+
+// Substring search -- std/cstr.kr has cstr_find (single byte) and
+// cstr_starts_with (whole-string prefix), but no cstr_contains, and adding
+// one there for a single test file's sake is not this task's to do. 1 if
+// `needle` occurs anywhere in `hay`, checked by sliding cstr_starts_with
+// across every position -- O(n*m), fine for the short lines this test reads.
+fn jr_contains(uint64 hay, uint64 needle) -> uint64 {
+    uint64 i = 0
+    loop {
+        uint64 c = load8(hay + i)
+        if c == 0 { return 0 }
+        if cstr_starts_with(hay + i, needle) != 0 { return 1 }
+        i = i + 1
+    }
+}
+
+// Same slide, counting every non-overlapping-in-effect match instead of
+// stopping at the first -- used to prove a recovered/pulled line landed in
+// the file EXACTLY once, not merely at least once.
+fn jr_count_sub(uint64 hay, uint64 needle) -> uint64 {
+    uint64 n = 0
+    uint64 i = 0
+    loop {
+        uint64 c = load8(hay + i)
+        if c == 0 { return n }
+        if cstr_starts_with(hay + i, needle) != 0 { n = n + 1 }
+        i = i + 1
+    }
+}
+
+// The same slide again, returning WHERE the first match starts, or all ones
+// when there is none -- for the rows that have to prove two lines are in the
+// file IN A GIVEN ORDER, which "both are present" does not say.
+fn jr_index_sub(uint64 hay, uint64 needle) -> uint64 {
+    uint64 i = 0
+    loop {
+        uint64 c = load8(hay + i)
+        if c == 0 { return 0xFFFFFFFFFFFFFFFF }
+        if cstr_starts_with(hay + i, needle) != 0 { return i }
+        i = i + 1
+    }
+}
+
+// SEARCHING A FILE TOO BIG TO SLURP. jr_slurp reads a whole file into one
+// buffer, which is fine for the two-line files most rows check and not for
+// the 140-line one the over-* row writes (about 6.7 KiB). A local array
+// that size cannot be had here: krc2 lowers an over-large frame to an
+// `alloc`, and a freestanding image refuses that at the emitter ("SYSCALL
+// reached the emitter from 'alloc'"), so the symptom is a build failure.
+// These two walk the file in 512-byte windows with a 63-byte overlap
+// instead -- a match starting at or past 448 in one window starts before
+// 448 in the next, so every occurrence is seen exactly once and none is
+// missed across a boundary. The needle must be shorter than 64 bytes.
+fn jr_file_scan(uint64 path, uint64 needle, uint64 want_index) -> uint64 {
+    uint64 ino = fs_resolve(1, path)
+    if ino == 0 { return 0xFFFFFFFFFFFFFFFF }
+    u8[32] fs_st_arr
+    uint64 fs_st = fs_st_arr
+    if fs_stat(ino, fs_st) == 0 { return 0xFFFFFFFFFFFFFFFF }
+    uint64 size = load64(fs_st + 8)
+    u8[512] fw_arr
+    uint64 fw = fw_arr
+    uint64 off = 0
+    uint64 n = 0
+    while off < size {
+        uint64 len = size - off
+        if len > 511 { len = 511 }
+        uint64 got = fs_read(ino, off, fw, len)
+        if got != len { return 0xFFFFFFFFFFFFFFFF }
+        store8(fw + got, 0)
+        uint64 lim = got
+        if off + got < size { lim = 448 }
+        uint64 i = 0
+        while i < lim {
+            if cstr_starts_with(fw + i, needle) != 0 {
+                if want_index != 0 { return off + i }
+                n = n + 1
+            }
+            i = i + 1
+        }
+        off = off + 448
+    }
+    if want_index != 0 { return 0xFFFFFFFFFFFFFFFF }
+    return n
+}
+
+fn jr_file_count(uint64 path, uint64 needle) -> uint64 {
+    return jr_file_scan(path, needle, 0)
+}
+
+fn jr_file_index(uint64 path, uint64 needle) -> uint64 {
+    return jr_file_scan(path, needle, 1)
+}
+
+fn jrtest() -> uint64 {
+    // Same test cmd_jrtest's own shell gate uses (fstest/errtest use it too):
+    // bd_is_scratch() is true only for the RAM backend. Checked again here,
+    // not just relied on at the shell, because the IMPORTANT-2 short-count
+    // row below pokes sb_total and an inode's size directly in RAM to force
+    // a fault deterministically -- safe to reformat away on the ramdisk,
+    // real corruption of a persistent volume's live metadata anywhere else.
+    if bd_is_scratch() == 0 {
+        putsn("JRTEST FAIL: not on the ramdisk")
+        return 0
+    }
+    uint64 ok = 1
+    if jr_assert(fs_mkfs(), "mkfs") == 0 { putsn("JRTEST FAIL"); return 0 }
+    jr_reset_for_test()
+    uint64 HZ = 100
+    // --- start: counter, file, current -------------------------------------
+    // SEEDED FIRST: this row (and every other jr_start row below that is not
+    // itself testing recovery) counts exact ring/pending/flushed lengths, and
+    // jr_start now recovers the whole crash-record ring when log/recseq is
+    // absent (see its own header comment) -- a real boot's own milestones and
+    // this very kernel's session would otherwise show up as unexpected
+    // recovered lines. jr_seed_recseq_for_test() (core/journal.kr) marks the
+    // ring "already recovered up to now" without recovering anything.
+    jr_seed_recseq_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "start-opens-files") == 0 { ok = 0 }
+    u8[256] b_arr
+    uint64 b = b_arr
+    if jr_assert(jr_slurp("log/current", b, 256) != 0, "current-exists") == 0 { ok = 0 }
+    if jr_assert(cstr_eq(b, "log/boot-000001.txt") != 0, "first-boot-is-000001") == 0 { ok = 0 }
+    if jr_assert(cstr_eq(jr_current_name(), "log/boot-000001.txt") != 0, "current-name") == 0 { ok = 0 }
+    // --- an INFO waits; a WARN goes at once ----------------------------------
+    jr_set_clock_for_test(0)
+    jr_event(JR_INFO, "test", 0, "hello info")
+    if jr_assert(jr_flush(1 * HZ) == 0, "info-not-flushed-before-2s") == 0 { ok = 0 }
+    if jr_assert(jr_pending() == 1, "info-pending") == 0 { ok = 0 }
+    jr_set_clock_for_test(1 * HZ + 50)
+    jr_event(JR_ERR, "wifi", 196, "tcp reset during sink")
+    if jr_assert(jr_flush(1 * HZ + 50) == 2, "err-flushes-everything-pending") == 0 { ok = 0 }
+    if jr_assert(jr_pending() == 0, "nothing-pending-after-flush") == 0 { ok = 0 }
+    u8[1024] f_arr
+    uint64 f = f_arr
+    jr_slurp("log/boot-000001.txt", f, 1024)
+    if jr_assert(cstr_eq(f, "+0.000s INF test 0 hello info\n+1.500s ERR wifi 196 tcp reset during sink\n") != 0, "lines-exact") == 0 { ok = 0 }
+    // --- INFO alone flushes after 2 s ---------------------------------------
+    jr_set_clock_for_test(2 * HZ)
+    jr_event(JR_INFO, "test", 0, "late")
+    if jr_assert(jr_flush(2 * HZ) == 0, "fresh-info-waits") == 0 { ok = 0 }
+    if jr_assert(jr_flush(4 * HZ) == 1, "info-at-2s-flushes") == 0 { ok = 0 }
+    // --- storm bound: two flushes inside 1/20 s ------------------------------
+    jr_set_clock_for_test(5 * HZ)
+    jr_event(JR_ERR, "test", 1, "a")
+    if jr_assert(jr_flush(5 * HZ) == 1, "storm-first-flush") == 0 { ok = 0 }
+    jr_event(JR_ERR, "test", 2, "b")
+    if jr_assert(jr_flush(5 * HZ + 1) == 0, "storm-second-held") == 0 { ok = 0 }
+    if jr_assert(jr_flush(5 * HZ + 5) == 1, "storm-released-after-bound") == 0 { ok = 0 }
+    // --- overflow: 128 held, the rest counted -------------------------------
+    uint64 k = 0
+    jr_set_clock_for_test(10 * HZ)
+    while k < 130 { jr_event(JR_INFO, "storm", k, "x")  k = k + 1 }
+    if jr_assert(jr_pending() == 128, "ring-holds-128") == 0 { ok = 0 }
+    if jr_assert(jr_suppressed() == 2, "two-suppressed") == 0 { ok = 0 }
+    if jr_assert(jr_flush(10 * HZ) == 129, "flush-writes-128-plus-suppressed-line") == 0 { ok = 0 }
+    // --- truncation of long source/text never overruns ----------------------
+    jr_set_clock_for_test(11 * HZ)
+    jr_event(JR_WARN, "a-source-name-longer-than-sixteen", 7, "0123456789012345678901234567890123456789012345678901234567890123456789")
+    if jr_assert(jr_flush(11 * HZ) == 1, "long-fields-flush") == 0 { ok = 0 }
+    // --- a failed append keeps entries pending and is counted ---------------
+    uint64 wf0 = jr_write_failures()
+    jr_set_clock_for_test(12 * HZ)
+    jr_event(JR_ERR, "test", 9, "under fault")
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, 0, E_BD_IO_WRITE)
+    if jr_assert(jr_flush(12 * HZ) == 0, "fault-flush-writes-nothing") == 0 { ok = 0 }
+    // IMPORTANT 1a: the storm bound must survive a failed attempt. It is
+    // gated on jr_last_try (stamped on every attempt), not jr_last_flush
+    // (which a failure never moves) -- an immediate retry, one tick later
+    // and well inside hz/20, is refused before it ever reaches the device,
+    // so nothing new is counted and the crash record gets no second entry.
+    // The injector has already fired and self-disarmed by this point, so a
+    // storm-bound bug here would let this retry through and SUCCEED --
+    // returning 1, not 0.
+    uint64 rs_a2 = rec_seq_now()
+    if jr_assert(jr_flush(12 * HZ + 1) == 0, "storm-bound-survives-a-failure") == 0 { ok = 0 }
+    if jr_assert(jr_write_failures() == wf0 + 1, "storm-blocked-retry-not-counted") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_a2, "storm-blocked-retry-not-recorded") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(jr_write_failures() == wf0 + 1, "fault-counted") == 0 { ok = 0 }
+    if jr_assert(jr_pending() == 1, "fault-entry-still-pending") == 0 { ok = 0 }
+    if jr_assert(jr_flush(13 * HZ) == 1, "fault-entry-written-after-recovery") == 0 { ok = 0 }
+    // --- IMPORTANT 1b: two SEPARATE, storm-window-spaced failures still cost
+    // the crash record exactly one entry, not one per attempt --------------
+    uint64 rs_b = rec_seq_now()
+    uint64 wf_b = jr_write_failures()
+    jr_set_clock_for_test(13 * HZ + 10)
+    jr_event(JR_ERR, "test", 21, "persistent a")
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, 0, E_BD_IO_WRITE)
+    if jr_assert(jr_flush(13 * HZ + 10) == 0, "persistent-first-failure") == 0 { ok = 0 }
+    jr_set_clock_for_test(13 * HZ + 20)
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, 0, E_BD_IO_WRITE)
+    if jr_assert(jr_flush(13 * HZ + 20) == 0, "persistent-second-failure") == 0 { ok = 0 }
+    if jr_assert(jr_write_failures() == wf_b + 2, "persistent-both-attempts-counted") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_b + 1, "persistent-one-record-entry-total") == 0 { ok = 0 }
+    if jr_assert(jr_flush(13 * HZ + 30) == 1, "persistent-recovers") == 0 { ok = 0 }
+    // --- IMPORTANT 2: a short append restores jr_off, so a retry overwrites
+    // the torn fragment instead of duplicating the whole batch after it ----
+    // sb_total and this inode's size are poked directly in RAM below -- safe
+    // only because jrtest's own top-of-function guard already refused to run
+    // anywhere but the ramdisk.
+    u8[128] sh_ino_arr
+    uint64 sh_ino = sh_ino_arr
+    if jr_assert(inode_read(jr_ino, sh_ino) != 0, "short-inode-read") == 0 { ok = 0 }
+    in_set_size(sh_ino, 4090)
+    if jr_assert(inode_write(jr_ino, sh_ino) != 0, "short-inode-write") == 0 { ok = 0 }
+    jr_off = 4090
+    uint64 saved_total = sb_total
+    jr_set_clock_for_test(14 * HZ)
+    jr_event(JR_WARN, "test", 30, "short write test TORN-MARK")
+    // Shrinking the volume's visible size to the metadata region makes
+    // blk_alloc fail with E_NO_SPACE for any NEW block -- block 0 (holding
+    // bytes [0,4096)) is already real and allocated, so the first 6 bytes of
+    // this line write into it for free; the rest needs block 1, which
+    // cannot be allocated while sb_total is this small. That is a genuine
+    // SHORT count from fs_write (nwritten > 0, not the FS_ERR sentinel), the
+    // one jr_append's restore exists for -- a plain device-write fault
+    // (bd_fail_arm) cannot produce it, because fs_write returns FS_ERR
+    // outright on a bd_write_block failure regardless of how much of the
+    // call had already succeeded.
+    sb_total = sb_data_start
+    if jr_assert(jr_flush(14 * HZ) == 0, "short-write-fails") == 0 { ok = 0 }
+    if jr_assert(jr_off == 4090, "short-write-restores-off") == 0 { ok = 0 }
+    sb_total = saved_total
+    if jr_assert(jr_flush(14 * HZ + 10) == 1, "short-write-recovers") == 0 { ok = 0 }
+    u8[200] sw_arr
+    uint64 sw = sw_arr
+    uint64 got_sw = fs_read(jr_ino, 4090, sw, 199)
+    store8(sw + got_sw, 0)
+    if jr_assert(cstr_eq(sw, "+14.000s WRN test 30 short write test TORN-MARK\n") != 0, "short-write-line-exactly-once") == 0 { ok = 0 }
+    // --- IMPORTANT 3: an event raised mid-flush is retired next time, never
+    // dropped by the commit -------------------------------------------------
+    jr_set_clock_for_test(15 * HZ)
+    jr_event(JR_ERR, "test", 31, "before commit")
+    jr_test_mid_flush = 1
+    if jr_assert(jr_flush(15 * HZ) == 1, "mid-flush-flush-succeeds") == 0 { ok = 0 }
+    if jr_assert(jr_pending() == 1, "mid-flush-event-not-dropped") == 0 { ok = 0 }
+    uint64 off_before_mf = jr_off
+    if jr_assert(jr_flush(15 * HZ + 250) == 1, "mid-flush-event-flushed-next-time") == 0 { ok = 0 }
+    u8[128] mf_arr
+    uint64 mf = mf_arr
+    uint64 got_mf = fs_read(jr_ino, off_before_mf, mf, 127)
+    store8(mf + got_mf, 0)
+    if jr_assert(cstr_eq(mf, "+15.000s INF test 0 mid-flush\n") != 0, "mid-flush-line-exact") == 0 { ok = 0 }
+    // --- a second start: counter advances, rotation keeps 64 ----------------
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "second-start") == 0 { ok = 0 }
+    if jr_assert(cstr_eq(jr_current_name(), "log/boot-000002.txt") != 0, "second-is-000002") == 0 { ok = 0 }
+    uint64 s = 0
+    while s < 64 { jr_reset_for_test()  jr_seed_recseq_for_test()  jr_start(0, HZ)  s = s + 1 }
+    if jr_assert(fs_resolve(1, "log/boot-000002.txt") == 0, "rotation-removed-oldest") == 0 { ok = 0 }
+    if jr_assert(fs_resolve(1, "log/boot-000003.txt") != 0, "rotation-kept-64") == 0 { ok = 0 }
+    // --- MINOR 5: a short or unreadable counter is RAM-only, never guessed,
+    // and is recorded once ---------------------------------------------------
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 rs_d = rec_seq_now()
+    uint64 cnt_ino2 = fs_resolve(1, "log/counter")
+    u8[128] cnt_ino_buf_arr
+    uint64 cnt_ino_buf = cnt_ino_buf_arr
+    inode_read(cnt_ino2, cnt_ino_buf)
+    uint64 cnt_blk = in_direct(cnt_ino_buf, 0)
+    u8[8] c_before_arr
+    uint64 c_before = c_before_arr
+    fs_read(cnt_ino2, 0, c_before, 8)
+    // Targets log/counter's OWN data block specifically, not a wildcard --
+    // jr_start's own fs_mkdir(1,"log") reads other blocks first (the root
+    // directory's, looking "log" up as already existing), and a wildcard
+    // would fire on one of those instead of on the counter read this row
+    // means to test.
+    bd_fail_arm(BD_OP_READ, cnt_blk, 0, E_BD_IO_READ)
+    if jr_assert(jr_start(0, HZ) == 0, "counter-read-fault-is-ram-only") == 0 { ok = 0 }
+    bd_fail_disarm()
+    u8[8] c_after_arr
+    uint64 c_after = c_after_arr
+    fs_read(cnt_ino2, 0, c_after, 8)
+    if jr_assert(load64(c_before) == load64(c_after), "counter-unchanged-after-read-fault") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_d + 1, "counter-read-fault-recorded-once") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 rs_e = rec_seq_now()
+    fs_truncate(cnt_ino2)
+    u8[3] short_arr
+    uint64 shortbuf = short_arr
+    store8(shortbuf, 66)
+    store8(shortbuf + 1, 0)
+    store8(shortbuf + 2, 0)
+    fs_write(cnt_ino2, 0, shortbuf, 3)
+    if jr_assert(jr_start(0, HZ) == 0, "short-counter-is-ram-only") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_e + 1, "short-counter-recorded-once") == 0 { ok = 0 }
+    // The OTHER counter-failure branch: log/counter cannot even be LOOKED UP
+    // (fs_resolve fails for a reason other than E_NOENT), rather than found
+    // and then failing to read. A fault on "log"'s own directory block does
+    // this -- fs_resolve(1, "log/counter") reads "log"'s data to look
+    // "counter" up inside it.
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 rs_x = rec_seq_now()
+    uint64 logd = fs_resolve(1, "log")
+    u8[128] logd_buf_arr
+    uint64 logd_buf = logd_buf_arr
+    inode_read(logd, logd_buf)
+    bd_fail_arm(BD_OP_READ, in_direct(logd_buf, 0), 0, E_BD_IO_READ)
+    if jr_assert(jr_start(0, HZ) == 0, "log-dir-lookup-fault-is-ram-only") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(rec_seq_now() == rs_x + 1, "log-dir-lookup-fault-recorded-once") == 0 { ok = 0 }
+    // Repair: not load-bearing for any row after this (every one resets and
+    // starts fresh), but leaving a 3-byte counter behind is a trap for
+    // whoever extends this test next.
+    u8[8] fix_arr
+    uint64 fixbuf = fix_arr
+    store64(fixbuf, 66)
+    fs_truncate(cnt_ino2)
+    fs_write(cnt_ino2, 0, fixbuf, 8)
+    // --- MINOR 6: rotation must not depend on THIS boot's own file --------
+    // Pre-create n=67's file so jr_start's own fs_create collides and fails
+    // AFTER the counter write-back has already durably advanced to 67 --
+    // exactly the ordering MINOR 6 exists to fix. If rotation still runs
+    // (right after the counter write, not after this boot's own file),
+    // boot-000003 (67-64) is gone regardless of this boot ever getting its
+    // own log.
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    u8[32] collide_arr
+    uint64 collide = collide_arr
+    jr_build_name(collide, 32, 67)
+    fs_create(1, collide)
+    if jr_assert(fs_resolve(1, "log/boot-000003.txt") != 0, "rotation-precondition-000003-present") == 0 { ok = 0 }
+    // MINOR 6 (fix round 2): this boot-file fs_create failure now raises a
+    // 337 too, same as every other jr_start branch that leaves the journal
+    // RAM-only.
+    uint64 rs_coll = rec_seq_now()
+    if jr_assert(jr_start(0, HZ) == 0, "start-fails-on-name-collision") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_coll + 1, "name-collision-recorded-once") == 0 { ok = 0 }
+    if jr_assert(fs_resolve(1, "log/boot-000003.txt") == 0, "rotation-still-ran-despite-create-failure") == 0 { ok = 0 }
+    // --- MINOR 7: jr_start twice without a reset is a no-op, not a second
+    // file --------------------------------------------------------------
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "double-start-first") == 0 { ok = 0 }
+    if jr_assert(cstr_eq(jr_current_name(), "log/boot-000068.txt") != 0, "double-start-first-name") == 0 { ok = 0 }
+    if jr_assert(jr_start(HZ, HZ) == 1, "double-start-second-is-a-noop") == 0 { ok = 0 }
+    if jr_assert(cstr_eq(jr_current_name(), "log/boot-000068.txt") != 0, "double-start-same-file") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "double-start-counter-not-double-consumed") == 0 { ok = 0 }
+    if jr_assert(cstr_eq(jr_current_name(), "log/boot-000069.txt") != 0, "counter-advanced-only-once-across-the-noop") == 0 { ok = 0 }
+    // --- MINOR 8: a slow clock (hz < 20) must not lose the storm bound ----
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 LOWHZ = 10
+    if jr_assert(jr_start(0, LOWHZ) == 1, "lowhz-start") == 0 { ok = 0 }
+    jr_set_clock_for_test(1)
+    jr_event(JR_ERR, "test", 40, "lowhz a")
+    if jr_assert(jr_flush(1) == 1, "lowhz-first-flush") == 0 { ok = 0 }
+    jr_event(JR_ERR, "test", 41, "lowhz b")
+    if jr_assert(jr_flush(1) == 0, "lowhz-storm-bound-still-blocks") == 0 { ok = 0 }
+    // --- MINOR 10: an embedded control byte cannot forge a second line ----
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "sanitize-start") == 0 { ok = 0 }
+    jr_set_clock_for_test(10)
+    jr_event(JR_WARN, "test", 0, "a\nb")
+    if jr_assert(jr_flush(10) == 1, "sanitize-flush") == 0 { ok = 0 }
+    u8[256] sn_arr
+    uint64 sn = sn_arr
+    jr_slurp(jr_current_name(), sn, 256)
+    if jr_assert(cstr_eq(sn, "+0.100s WRN test 0 a?b\n") != 0, "sanitize-embedded-newline") == 0 { ok = 0 }
+    // --- RAM-only when the fs is not ready ----------------------------------
+    jr_reset_for_test()
+    uint64 saved_ready = fs_ready
+    fs_ready = 0
+    // MINOR 6 (fix round 2): fs_ready == 0 now raises a 337 too.
+    uint64 rs_nofs = rec_seq_now()
+    if jr_assert(jr_start(0, HZ) == 0, "no-fs-is-ram-only") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_nofs + 1, "no-fs-recorded-once") == 0 { ok = 0 }
+    jr_set_clock_for_test(HZ)
+    jr_event(JR_ERR, "test", 3, "ram only")
+    if jr_assert(jr_flush(HZ) == 0, "ram-only-never-writes") == 0 { ok = 0 }
+    if jr_assert(jr_pending() == 1, "ram-only-keeps-event") == 0 { ok = 0 }
+    fs_ready = saved_ready
+    jr_reset_for_test()
+
+    // --- recovery: record entries since the last start become lines --------
+    //
+    // x86_64/QEMU never resets between boots in one session, so this row
+    // simulates one the way core/record.kr's own tests do: write record
+    // events, then jr_reset_for_test() and start again -- jr_reset_for_test
+    // clears the journal's RAM state (ring, jr_open, jr_rec_seen, ...) but
+    // NOT log/recseq on disk, which is exactly the boundary a real reset
+    // would leave standing.
+    if jr_assert(fs_mkfs(), "rec-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    // SEEDED: IMPORTANT 1's fix (see core/journal.kr) means jr_start no
+    // longer writes log/recseq = now_seq at start -- only a later
+    // successful jr_flush does -- so a fresh, unseeded volume's first
+    // jr_start here would recover the whole session's history into RAM and
+    // leave the file untouched, and rs0 below would no longer be what the
+    // second start's recovery is measured from. Seeding establishes the
+    // same clean baseline every other pre-recovery row uses.
+    jr_seed_recseq_for_test()
+    jr_set_clock_for_test(0)
+    jr_start(0, HZ)                    // seeded baseline; recovers nothing new
+    uint64 rs0 = rec_seq_now()
+    rec_event(9, 196, 0x1234)
+    rec_event(9, 199, 0x5678)
+    jr_reset_for_test()
+    jr_set_clock_for_test(0)
+    if jr_assert(jr_start(0, HZ) == 1, "rec-second-start") == 0 { ok = 0 }
+    if jr_assert(jr_recovered() == 2, "rec-two-recovered") == 0 { ok = 0 }
+    if jr_assert(jr_flush(3 * HZ) == 2, "rec-lines-flushed") == 0 { ok = 0 }
+    u8[1024] rc_r_arr
+    uint64 rc_r = rc_r_arr
+    jr_slurp(jr_current_name(), rc_r, 1024)
+    // Exact text of the first line, built from the known values. WRN, not
+    // the brief's literal INF: a controller ruling makes every record-
+    // derived line WRN (see core/journal.kr's jr_event_rec), recovered or
+    // live, so the flush above is immediate and both kinds read the same.
+    u8[160] rc_want_arr
+    uint64 rc_want = rc_want_arr
+    uint64 rc_wn = cstr_copy(rc_want, "+0.000s WRN rec 196 recovered after reset: kind 9 arg 0x0000000000001234 ", 160)
+    cstr_copy(rc_want + rc_wn, ar_strerror(196), 160 - rc_wn)
+    if jr_assert(cstr_starts_with(rc_r, rc_want) != 0, "rec-line-exact") == 0 { ok = 0 }
+    // A third start recovers nothing new: log/recseq already covers both.
+    jr_reset_for_test()
+    jr_start(0, HZ)
+    if jr_assert(jr_recovered() == 0, "rec-nothing-twice") == 0 { ok = 0 }
+    if jr_assert(rs0 + 2 == rec_seq_now(), "rec-seq-advanced-by-two") == 0 { ok = 0 }
+    // --- live: a record event during this boot reaches the file at the next flush
+    jr_set_clock_for_test(5 * HZ)
+    rec_event(9, 199, 0x9abc)
+    if jr_assert(jr_flush(5 * HZ) == 1, "rec-live-pulled-and-flushed") == 0 { ok = 0 }
+    u8[1024] rc_l_arr
+    uint64 rc_l = rc_l_arr
+    jr_slurp(jr_current_name(), rc_l, 1024)
+    if jr_assert(jr_contains(rc_l, "WRN rec 199 kind 9 arg 0x0000000000009abc") != 0, "rec-live-line") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_start(0, HZ)
+    if jr_assert(jr_recovered() == 0, "rec-live-not-recovered-again") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- a short or unreadable log/recseq is RAM-only, never guessed, and is
+    // recorded once -- ruling 4's own extension of MINOR 5's log/counter rule
+    // to log/recseq. jr_seed_recseq_for_test() creates the file directly
+    // (jr_start itself is never called first), so this exercises the recseq
+    // read exactly the way MINOR 5 exercises the counter read.
+    if jr_assert(fs_mkfs(), "recseq-fault-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 rs_f = rec_seq_now()
+    uint64 rq_ino = fs_resolve(1, "log/recseq")
+    u8[128] rq_ino_buf_arr
+    uint64 rq_ino_buf = rq_ino_buf_arr
+    inode_read(rq_ino, rq_ino_buf)
+    uint64 rq_blk = in_direct(rq_ino_buf, 0)
+    bd_fail_arm(BD_OP_READ, rq_blk, 0, E_BD_IO_READ)
+    if jr_assert(jr_start(0, HZ) == 0, "recseq-read-fault-is-ram-only") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(rec_seq_now() == rs_f + 1, "recseq-read-fault-recorded-once") == 0 { ok = 0 }
+    jr_reset_for_test()
+    uint64 rs_g = rec_seq_now()
+    fs_truncate(rq_ino)
+    u8[3] rq_short_arr
+    uint64 rq_short = rq_short_arr
+    store8(rq_short, 1)
+    store8(rq_short + 1, 0)
+    store8(rq_short + 2, 0)
+    fs_write(rq_ino, 0, rq_short, 3)
+    if jr_assert(jr_start(0, HZ) == 0, "short-recseq-is-ram-only") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_g + 1, "short-recseq-recorded-once") == 0 { ok = 0 }
+    // Repair: not load-bearing after this point (every row resets and starts
+    // fresh, or reformats), but leaving a 3-byte recseq behind is a trap for
+    // whoever extends this test next.
+    u8[8] rq_fix_arr
+    uint64 rq_fix = rq_fix_arr
+    store64(rq_fix, rec_seq_now())
+    fs_truncate(rq_ino)
+    fs_write(rq_ino, 0, rq_fix, 8)
+    // log/recseq's OWN "resolve fails for a reason other than E_NOENT"
+    // branch IS independently testable, on review -- the earlier claim
+    // here that it could not be was wrong, not merely conservative, and is
+    // removed rather than left to mislead the next reader. jr_start reads
+    // "log"'s directory block several times in one call (log/counter's own
+    // resolve, this boot's own file creation, log/current's resolve,
+    // log/recseq's own resolve, in that order); a never-firing arm (a
+    // `skip` far beyond how many matching reads can possibly occur) counts
+    // exactly how many without disturbing any of them, and a second arm
+    // aimed at (count - 1) lets every read but the LAST one through --
+    // landing on log/recseq's own resolve specifically, not log/counter's.
+    if jr_assert(fs_mkfs(), "rq-res-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_start(0, HZ)
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 rq_logd = fs_resolve(1, "log")
+    u8[128] rq_logd_buf_arr
+    uint64 rq_logd_buf = rq_logd_buf_arr
+    inode_read(rq_logd, rq_logd_buf)
+    uint64 rq_dblk = in_direct(rq_logd_buf, 0)
+    bd_fail_arm(BD_OP_READ, rq_dblk, 100000, E_BD_IO_READ)
+    if jr_assert(jr_start(0, HZ) == 1, "rq-res-count-start") == 0 { ok = 0 }
+    uint64 rq_k = bd_fail_seen
+    bd_fail_disarm()
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 rs_rq = rec_seq_now()
+    uint64 wf_rq = jr_write_failures()
+    bd_fail_arm(BD_OP_READ, rq_dblk, rq_k - 1, E_BD_IO_READ)
+    if jr_assert(jr_start(0, HZ) == 0, "recseq-lookup-fault-is-ram-only") == 0 { ok = 0 }
+    if jr_assert(bd_fail_fired() == 1, "recseq-lookup-fault-fired") == 0 { ok = 0 }
+    // No bd_fail_skipped() check here: once the arm fired it always equals
+    // the skip that was armed, so it proved nothing (fix round 3). The site
+    // is pinned by recseq-lookup-fault-after-current-published below --
+    // log/current already rewritten means the fault came after log/current's
+    // own lookup, and log/recseq's lookup is the only later read of this block.
+    bd_fail_disarm()
+    if jr_assert(rec_seq_now() == rs_rq + 1, "recseq-lookup-fault-recorded-once") == 0 { ok = 0 }
+    if jr_assert(jr_write_failures() == wf_rq + 1, "recseq-lookup-fault-counted-once") == 0 { ok = 0 }
+    u8[64] rq_cur_arr
+    uint64 rq_cur = rq_cur_arr
+    jr_slurp("log/current", rq_cur, 64)
+    if jr_assert(cstr_eq(rq_cur, "log/boot-000003.txt") != 0, "recseq-lookup-fault-after-current-published") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // IMPORTANT 3(c): the recseq WRITE failure inside jr_start is also
+    // testable -- the ABSENT-file creation write, which after IMPORTANT 1's
+    // fix is the only recseq write jr_start itself still performs (the
+    // present-file case leaves the file untouched; jr_flush's own success
+    // path is the only other writer, covered separately by MINOR 2's row
+    // below).
+    if jr_assert(fs_mkfs(), "rq-wr-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    // Establish counter/current/boot-file-1/recseq all durably once, then
+    // remove ONLY recseq -- so the SECOND jr_start below needs exactly one
+    // NEW block allocation (recseq's own), not the block-number guess a
+    // probe-then-free approach would need: log/current's own truncate (see
+    // core/arfs.kr's fs_truncate_i) unconditionally frees its block and
+    // reallocates on the very next write, which competes for whatever the
+    // lowest free block is and made an earlier, block-number-based version
+    // of this row target log/current's rewrite instead of recseq's write --
+    // proven wrong empirically, not assumed. Ordinal position (the
+    // count-then-target-last technique, same as the rq-res-* row above)
+    // survives that: it does not care WHICH block, only WHEN.
+    jr_start(0, HZ)
+    fs_unlink(1, "log/recseq")
+    jr_reset_for_test()
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, 100000, E_BD_IO_WRITE)
+    jr_start(0, HZ)
+    uint64 rqw_k = bd_fail_seen
+    bd_fail_disarm()
+    // The block this row's fault must land on, taken from the file the
+    // never-firing count run just created -- not from the injector. The
+    // unlink below frees it and the lowest-free allocator hands the same
+    // block straight back to the next fs_write, which the hit-block
+    // assertion below checks rather than assumes.
+    uint64 rqw_q_ino = fs_resolve(1, "log/recseq")
+    u8[128] rqw_q_buf_arr
+    uint64 rqw_q_buf = rqw_q_buf_arr
+    inode_read(rqw_q_ino, rqw_q_buf)
+    uint64 rqw_q_blk = in_direct(rqw_q_buf, 0)
+    fs_unlink(1, "log/recseq")
+    jr_reset_for_test()
+    uint64 wf_rw = jr_write_failures()
+    uint64 rs_rw = rec_seq_now()
+    rec_event(11, 0, 0xAAAA)
+    // k - 2, the recseq DATA write. The tail of an absent-recseq start is
+    // fs_create's inode_alloc, inode_write and dir_add (k-6, k-5, k-4), then
+    // fs_write's bitmap allocation, data write and closing inode write (k-3,
+    // k-2, k-1) -- mapped with a probe that printed the hit block for every
+    // ordinal. An earlier version of this row armed k - 1 and called it the
+    // data write; it was the closing inode write, and its site assertion
+    // compared bd_fail_skipped() with the skip it had armed, which always
+    // holds once the arm fired.
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, rqw_k - 2, E_BD_IO_WRITE)
+    if jr_assert(jr_start(0, HZ) == 0, "recseq-write-fault-is-ram-only") == 0 { ok = 0 }
+    if jr_assert(bd_fail_fired() == 1, "recseq-write-fault-fired") == 0 { ok = 0 }
+    if jr_assert(bd_fail_hit_block() == rqw_q_blk, "recseq-write-fault-hit-recseq-data-block") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(jr_write_failures() == wf_rw + 1, "recseq-write-fault-counted-once") == 0 { ok = 0 }
+    // MINOR 6 (fix round 2): this branch now raises a 337 too -- +2 from
+    // baseline: 0xAAAA (this row's own event) plus the one 337 for this
+    // failure.
+    if jr_assert(rec_seq_now() == rs_rw + 2, "recseq-write-fault-recorded-once") == 0 { ok = 0 }
+    // Old value: for a file that did not exist, "unchanged" means still
+    // absent -- the fs_unlink cleanup in core/journal.kr's own write-failure
+    // branch is what makes this true rather than leaving a 0-byte file a
+    // later boot would read as "short" and refuse forever.
+    if jr_assert(fs_resolve(1, "log/recseq") == 0, "recseq-write-fault-file-unchanged") == 0 { ok = 0 }
+    jr_reset_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "recseq-write-fault-next-start-succeeds") == 0 { ok = 0 }
+    // >= 1, not == 1: log/recseq is genuinely absent for this row (that is
+    // the branch under test), so this walk recovers from the ring's own
+    // floor -- the whole session's crash-record history up to here, not
+    // just the one 0xAAAA this row raised, since jrtest's own earlier rows
+    // have already raised plenty by this point. What this row can prove
+    // deterministically, and does, is that 0xAAAA specifically survives:
+    // present, not silently dropped by the write failure two starts ago.
+    if jr_assert(jr_recovered() >= 1, "recseq-write-fault-recovers-pending-entry") == 0 { ok = 0 }
+    jr_set_clock_for_test(HZ)
+    if jr_assert(jr_flush(HZ) >= 1, "recseq-write-fault-flush-succeeds") == 0 { ok = 0 }
+    u8[4096] rqw_r_arr
+    uint64 rqw_r = rqw_r_arr
+    jr_slurp(jr_current_name(), rqw_r, 4096)
+    if jr_assert(jr_contains(rqw_r, "arg 0x000000000000aaaa") != 0, "recseq-write-fault-entry-not-lost") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- the recseq CREATE failure (fs_create(1, "log/recseq") itself
+    // returning 0, before any data write is even attempted) --------------
+    //
+    // Located empirically, the same way as IMPORTANT 3(c): a never-firing
+    // arm counts the total matching writes across a normal absent-recseq
+    // start (k), and a probe printed the block every ordinal hits: k-1 is
+    // fs_write's closing inode write, k-2 the data write (3(c)'s target),
+    // k-3 the bitmap allocation, k-4 fs_create's dir_add into "log"'s
+    // directory block, k-5/k-6 its inode writes. k - 4 is the last write
+    // inside fs_create, so fs_create itself returns 0. (The previous
+    // version of this comment placed k-2/k-3 inside fs_create; the probe
+    // showed they are not.) Re-derived independently here (rqw4_k) rather
+    // than reusing 3(c)'s rqw_k, so this row does not depend on another
+    // row's state or run order.
+    if jr_assert(fs_mkfs(), "rq-cr-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_start(0, HZ)
+    fs_unlink(1, "log/recseq")
+    jr_reset_for_test()
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, 100000, E_BD_IO_WRITE)
+    jr_start(0, HZ)
+    uint64 rqw4_k = bd_fail_seen
+    bd_fail_disarm()
+    fs_unlink(1, "log/recseq")
+    jr_reset_for_test()
+    uint64 wf_rw4 = jr_write_failures()
+    uint64 rs_rw4 = rec_seq_now()
+    rec_event(11, 0, 0xBBBB)
+    uint64 rqw4_logd = fs_resolve(1, "log")
+    u8[128] rqw4_logd_buf_arr
+    uint64 rqw4_logd_buf = rqw4_logd_buf_arr
+    inode_read(rqw4_logd, rqw4_logd_buf)
+    uint64 rqw4_dblk = in_direct(rqw4_logd_buf, 0)
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, rqw4_k - 4, E_BD_IO_WRITE)
+    if jr_assert(jr_start(0, HZ) == 0, "recseq-create-fault-is-ram-only") == 0 { ok = 0 }
+    if jr_assert(bd_fail_fired() == 1, "recseq-create-fault-fired") == 0 { ok = 0 }
+    if jr_assert(bd_fail_hit_block() == rqw4_dblk, "recseq-create-fault-hit-log-dir-block") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(jr_write_failures() == wf_rw4 + 1, "recseq-create-fault-counted-once") == 0 { ok = 0 }
+    // MINOR 6 (fix round 2): the create-failure branch now raises a 337 too
+    // -- +2 from baseline: 0xBBBB (this row's own event) plus the one 337
+    // for this failure.
+    if jr_assert(rec_seq_now() == rs_rw4 + 2, "recseq-create-fault-recorded-once") == 0 { ok = 0 }
+    // fs_create never published a dirent (it failed before returning one),
+    // so log/recseq stays genuinely absent -- nothing to clean up, unlike
+    // the write-failure branch.
+    if jr_assert(fs_resolve(1, "log/recseq") == 0, "recseq-create-fault-file-absent") == 0 { ok = 0 }
+    // SITE (fix round 4): log/current already names this boot's file, so
+    // the fault landed AFTER log/current was published -- an arm on an
+    // earlier write to "log"'s directory block (k-12, the boot file's
+    // dir_add) hits the same block and leaves log/recseq just as absent,
+    // yet log/current would still read the previous boot's name.
+    u8[64] rqw4_cur_arr
+    uint64 rqw4_cur = rqw4_cur_arr
+    jr_slurp("log/current", rqw4_cur, 64)
+    if jr_assert(cstr_eq(rqw4_cur, "log/boot-000003.txt") != 0, "recseq-create-fault-after-current-published") == 0 { ok = 0 }
+    jr_reset_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "recseq-create-fault-next-start-succeeds") == 0 { ok = 0 }
+    if jr_assert(jr_recovered() >= 2, "recseq-create-fault-recovers-pending-and-337") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- recovery: an abandoned slot is skipped, not misread ----------------
+    //
+    // MUTATION TARGET: jr_pull_range's `if rec_slot_holds(s) != 0` guard.
+    // The brief's own suggestion for exercising this -- lap the whole ring
+    // by writing rec_slots()+1 events -- does not actually kill that
+    // mutation: jr_start's floor clamp (`now_seq - rec_slots() + 1`) already
+    // walks past the lapped slot on arithmetic alone in that scenario, so
+    // rec_slot_holds is never the thing standing between a correct and a
+    // wrong answer there. What DOES need rec_slot_holds is the case its own
+    // self-test in core/record.kr exists for: rec_abandon stages exactly
+    // what a ring-0 fault between the field stores and the seq store leaves
+    // behind -- the sequence consumed, the fields written, but RE_SEQ never
+    // stored -- so the slot sits INSIDE the walked range (no arithmetic
+    // clamp would skip it) yet must not be read as data. That is the row
+    // below, and it is deterministic and cheap where lapping 7936 slots
+    // would be neither.
+    if jr_assert(fs_mkfs(), "aband-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_set_clock_for_test(0)
+    jr_start(0, HZ)
+    rec_event(11, 0, 0x1111)
+    rec_abandon(11, 0, 0xDEAD)
+    rec_event(11, 0, 0x2222)
+    jr_reset_for_test()
+    jr_set_clock_for_test(0)
+    if jr_assert(jr_start(0, HZ) == 1, "aband-second-start") == 0 { ok = 0 }
+    if jr_assert(jr_recovered() == 2, "aband-abandoned-slot-skipped") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- live: a failed append neither loses nor duplicates a pulled line ---
+    //
+    // MUTATION TARGET: jr_rec_seen advanced before the append succeeds (it
+    // already is -- see jr_flush's own comment for why that is correct --
+    // but the FILE must still only ever reflect a pull an append actually
+    // landed). bd_fail_arm is single-shot and fires on the first device
+    // write jr_append issues, so the injected failure lands on the main
+    // batch write, before this call ever reaches the log/recseq rewrite.
+    if jr_assert(fs_mkfs(), "lp-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_set_clock_for_test(0)
+    jr_start(0, HZ)
+    jr_set_clock_for_test(20 * HZ)
+    rec_event(9, 199, 0xf00d)
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, 0, E_BD_IO_WRITE)
+    if jr_assert(jr_flush(20 * HZ) == 0, "lp-first-attempt-fails") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(jr_flush(20 * HZ + 10) == 1, "lp-retry-succeeds") == 0 { ok = 0 }
+    u8[1024] lp_r_arr
+    uint64 lp_r = lp_r_arr
+    jr_slurp(jr_current_name(), lp_r, 1024)
+    if jr_assert(jr_count_sub(lp_r, "arg 0x000000000000f00d") == 1, "lp-line-exactly-once") == 0 { ok = 0 }
+    // And log/recseq is durable now: a fresh start recovers nothing more.
+    jr_reset_for_test()
+    jr_start(0, HZ)
+    if jr_assert(jr_recovered() == 0, "lp-recseq-durable-after-retry") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- IMPORTANT 1: a reset before the first successful flush must not
+    // lose what was just recovered -------------------------------------
+    //
+    // The reviewer reproduced the loss directly: boot 2 recovers 2, its
+    // first flush fails, then a reset -- with the old code (which wrote
+    // log/recseq = now_seq inside jr_start, before anything was ever
+    // appended) boot 3 recovered only the 337 record, and the two original
+    // entries were gone for good. This row is that exact sequence.
+    if jr_assert(fs_mkfs(), "loss-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_set_clock_for_test(0)
+    jr_start(0, HZ)
+    rec_event(11, 0, 0x3333)
+    rec_event(11, 0, 0x4444)
+    jr_reset_for_test()
+    jr_set_clock_for_test(0)
+    if jr_assert(jr_start(0, HZ) == 1, "loss-second-start") == 0 { ok = 0 }
+    if jr_assert(jr_recovered() >= 2, "loss-two-recovered") == 0 { ok = 0 }
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, 0, E_BD_IO_WRITE)
+    if jr_assert(jr_flush(3 * HZ) == 0, "loss-first-flush-fails") == 0 { ok = 0 }
+    bd_fail_disarm()
+    // The reset that follows a failed-and-never-retried flush -- exactly
+    // what a real crash before the next flush point looks like.
+    jr_reset_for_test()
+    jr_set_clock_for_test(0)
+    if jr_assert(jr_start(0, HZ) == 1, "loss-third-start") == 0 { ok = 0 }
+    // >= 2, not == 2: log/recseq was never touched by boot 2 (IMPORTANT 1's
+    // whole point), so this walk also re-recovers boot 2's own 337 about
+    // its failed flush -- an extra recovered line, never a lost one.
+    if jr_assert(jr_recovered() >= 2, "loss-still-recovered-after-reset") == 0 { ok = 0 }
+    if jr_assert(jr_flush(3 * HZ) >= 2, "loss-second-flush-succeeds") == 0 { ok = 0 }
+    u8[1024] loss_r_arr
+    uint64 loss_r = loss_r_arr
+    jr_slurp(jr_current_name(), loss_r, 1024)
+    if jr_assert(jr_contains(loss_r, "arg 0x0000000000003333") != 0, "loss-first-line-present") == 0 { ok = 0 }
+    if jr_assert(jr_contains(loss_r, "arg 0x0000000000004444") != 0, "loss-second-line-present") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- IMPORTANT 1, the ABSENT-file half: the loss-* row above always
+    // seeds log/recseq first, so it only ever exercises the had_file == 1
+    // path (jr_start leaves the file untouched on failure). The write that
+    // actually needed fixing -- `store64(rwbuf, lo - 1)` on the had_file ==
+    // 0 path, when log/recseq does not exist yet -- has no coverage without
+    // a row that never seeds at all.
+    if jr_assert(fs_mkfs(), "lossabs-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    // NO SEEDING: log/recseq is genuinely absent, so jr_start's recovery
+    // walk takes the had_file == 0 branch and writes lo - 1, not jr_rec_seen
+    // -- exactly the branch the loss-* row above cannot reach.
+    rec_event(11, 0, 0x6666)
+    rec_event(11, 0, 0x7777)
+    jr_set_clock_for_test(0)
+    if jr_assert(jr_start(0, HZ) == 1, "lossabs-first-start") == 0 { ok = 0 }
+    if jr_assert(jr_recovered() >= 2, "lossabs-two-recovered") == 0 { ok = 0 }
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, 0, E_BD_IO_WRITE)
+    if jr_assert(jr_flush(3 * HZ) == 0, "lossabs-first-flush-fails") == 0 { ok = 0 }
+    bd_fail_disarm()
+    jr_reset_for_test()
+    jr_set_clock_for_test(0)
+    if jr_assert(jr_start(0, HZ) == 1, "lossabs-second-start") == 0 { ok = 0 }
+    if jr_assert(jr_recovered() >= 2, "lossabs-still-recovered") == 0 { ok = 0 }
+    if jr_assert(jr_flush(3 * HZ) >= 2, "lossabs-flush-succeeds") == 0 { ok = 0 }
+    u8[4096] lossabs_r_arr
+    uint64 lossabs_r = lossabs_r_arr
+    jr_slurp(jr_current_name(), lossabs_r, 4096)
+    if jr_assert(jr_contains(lossabs_r, "arg 0x0000000000006666") != 0, "lossabs-first-line-present") == 0 { ok = 0 }
+    if jr_assert(jr_contains(lossabs_r, "arg 0x0000000000007777") != 0, "lossabs-second-line-present") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- fix round 3: a 0-byte log/recseq is ABSENT, not short -------------
+    //
+    // A reset between jr_start's fs_create(1, "log/recseq") and its first
+    // write leaves exactly this file, and the write-failure branch's unlink
+    // cannot run across a reset. Before the fix every later start read it as
+    // short and went RAM-only. Now: recover the whole ring, and write lo - 1
+    // through the EXISTING inode (a second fs_create would fail E_EXISTS).
+    //
+    // Placed here, before the over-* row raises 140 record events: an
+    // unseeded start pulls the newest 128 record entries (Task 4 round 1;
+    // before that it pulled from the ring's floor and kept the first 128).
+    // With fewer than 128 in the session, as the precondition below
+    // requires, both rules pull everything, so this row's own two entries
+    // are among them either way.
+    if jr_assert(fs_mkfs(), "rzb-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    rec_event(11, 0, 0x5151)
+    rec_event(11, 0, 0x5252)
+    fs_mkdir(1, "log")
+    uint64 rzb_ino = fs_create(1, "log/recseq")
+    if jr_assert(rzb_ino != 0, "rzb-zero-byte-recseq-created") == 0 { ok = 0 }
+    uint64 rzb_seq = rec_seq_now()
+    // lo - 1 for an absent file: the ring floor minus one, or 0 while the
+    // ring has not lapped.
+    uint64 rzb_want = 0
+    if rzb_seq >= rec_slots() { rzb_want = rzb_seq - rec_slots() }
+    // Precondition (fix round 4): the ordering dependency described above,
+    // named. If rows added above this one push the session past the
+    // journal ring's 128 entries, THIS row goes red, not the line checks.
+    if jr_assert(rzb_seq < 128, "rzb-precondition-within-journal-ring") == 0 { ok = 0 }
+    jr_set_clock_for_test(0)
+    if jr_assert(jr_start(0, HZ) == 1, "recseq-zero-byte-is-absent") == 0 { ok = 0 }
+    if jr_assert(jr_recovered() >= 2, "recseq-zero-byte-recovers") == 0 { ok = 0 }
+    if jr_assert(fs_resolve(1, "log/recseq") == rzb_ino, "recseq-zero-byte-inode-reused") == 0 { ok = 0 }
+    u8[8] rzb_v_arr
+    uint64 rzb_v = rzb_v_arr
+    store64(rzb_v, 0xFFFFFFFFFFFFFFFF)
+    if jr_assert(fs_read(rzb_ino, 0, rzb_v, 8) == 8, "recseq-zero-byte-now-8-bytes") == 0 { ok = 0 }
+    if jr_assert(load64(rzb_v) == rzb_want, "recseq-zero-byte-holds-lo-minus-1") == 0 { ok = 0 }
+    if jr_assert(jr_flush(3 * HZ) >= 2, "recseq-zero-byte-flush-succeeds") == 0 { ok = 0 }
+    u8[4096] rzb_r_arr
+    uint64 rzb_r = rzb_r_arr
+    jr_slurp(jr_current_name(), rzb_r, 4096)
+    if jr_assert(jr_contains(rzb_r, "arg 0x0000000000005151") != 0, "recseq-zero-byte-first-line-present") == 0 { ok = 0 }
+    if jr_assert(jr_contains(rzb_r, "arg 0x0000000000005252") != 0, "recseq-zero-byte-second-line-present") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- IMPORTANT 2: an interleaved writer between this call's own pull
+    // and its append must not be swallowed by the self-hide fix ----------
+    //
+    // jr_test_pre_append_rec (core/journal.kr) raises one rec_event right
+    // before jr_append, standing in for an interrupt or fault handler that
+    // writes into core/record.kr's ring in that exact window -- AFTER this
+    // call's own live pull already set jr_rec_seen, so an unconditional
+    // "bump jr_rec_seen to rec_seq_now()" in the failure branch would hide
+    // that entry from every future pull, same as it would hide the 337 it
+    // is meant for. The fix only bumps when nothing interleaved; this row
+    // proves the un-bumped path recovers the interleaved entry, not just
+    // that it compiles.
+    if jr_assert(fs_mkfs(), "hide-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_set_clock_for_test(0)
+    jr_start(0, HZ)
+    jr_set_clock_for_test(7 * HZ)
+    jr_event(JR_ERR, "test", 50, "hide test")
+    jr_test_pre_append_rec = 1
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, 0, E_BD_IO_WRITE)
+    if jr_assert(jr_flush(7 * HZ) == 0, "hide-first-attempt-fails") == 0 { ok = 0 }
+    bd_fail_disarm()
+    // The retry picks up the still-pending "hide test" line, the hook's own
+    // interleaved entry, and the first attempt's own 337 -- all three, none
+    // silently dropped.
+    if jr_assert(jr_flush(7 * HZ + 10) >= 2, "hide-retry-flushes-pending") == 0 { ok = 0 }
+    u8[1024] hide_r_arr
+    uint64 hide_r = hide_r_arr
+    jr_slurp(jr_current_name(), hide_r, 1024)
+    if jr_assert(jr_count_sub(hide_r, "arg 0x000000000000face") == 1, "hide-hook-entry-exactly-once") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- MINOR 1 + final wave IMPORTANT 2: a recovery gap LARGER THAN THE
+    // RING loses nothing, counts nothing as suppressed, and keeps its order
+    // ----------------------------------------------------------------------
+    //
+    // MINOR 1 was jr_recovered() counting entries it only ATTEMPTED to
+    // queue, so a gap over 128 reported a number jr_pending()/jr_
+    // suppressed() could not add up to. The final review found the larger
+    // half of the same bug: jr_pull_range walked the WHOLE range and its
+    // callers advanced jr_rec_seen to the end of it, so the 12 entries the
+    // full ring refused were counted `suppressed` and never walked again --
+    // and because the walk runs oldest-first, what survived was the OLDEST
+    // 128 of the gap, which is the wrong end. Measured on x86_64 at 300
+    // behind: `recovered 128, suppressed 172`.
+    //
+    // Now: the walk stops at the first entry the ring cannot take, nothing
+    // is called suppressed, jr_rec_seen names the last entry actually
+    // queued, and the next flush -- after the append has drained the ring --
+    // resumes exactly there.
+    if jr_assert(fs_mkfs(), "over-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 ov_seq0 = rec_seq_now()
+    uint64 ov_i = 0
+    while ov_i < 140 { rec_event(11, 0, 0xD000 + ov_i)  ov_i = ov_i + 1 }
+    jr_set_clock_for_test(0)
+    if jr_assert(jr_start(0, HZ) == 1, "over-second-start") == 0 { ok = 0 }
+    if jr_assert(jr_recovered() == 128, "over-recovered-capped-at-128") == 0 { ok = 0 }
+    if jr_assert(jr_pending() == 128, "over-ring-holds-128") == 0 { ok = 0 }
+    // NOTHING IS LOST, SO NOTHING IS SUPPRESSED. The 12 the ring could not
+    // take are waiting, not dropped -- which is what `journal` now prints
+    // as "to copy" rather than folding into "suppressed".
+    if jr_assert(jr_suppressed() == 0, "over-rest-not-suppressed") == 0 { ok = 0 }
+    if jr_assert(jr_to_copy() == 12, "over-rest-still-to-copy") == 0 { ok = 0 }
+    // jr_rec_seen NAMES THE LAST ENTRY QUEUED, not the newest one in the
+    // record: the 128th of the 140, sequence ov_seq0 + 128. The second
+    // assertion is the one that goes red when the walk runs to the end of
+    // the range regardless of what the ring took.
+    if jr_assert(jr_rec_seen == ov_seq0 + 128, "over-seen-stops-where-the-ring-did") == 0 { ok = 0 }
+    if jr_assert(jr_rec_seen != rec_seq_now(), "over-seen-not-ahead-of-the-queue") == 0 { ok = 0 }
+    if jr_assert(jr_flush(3 * HZ) == 128, "over-first-flush-writes-the-ring") == 0 { ok = 0 }
+    if jr_assert(jr_pending() == 0, "over-ring-drained") == 0 { ok = 0 }
+    // The flush drained the ring; the next flush point's live pull picks up
+    // where the recovery walk stopped.
+    if jr_assert(jr_flush(4 * HZ) == 12, "over-rest-flushed-next-time") == 0 { ok = 0 }
+    if jr_assert(jr_rec_seen == rec_seq_now(), "over-seen-caught-up") == 0 { ok = 0 }
+    if jr_assert(jr_to_copy() == 0, "over-nothing-left-to-copy") == 0 { ok = 0 }
+    uint64 ov_f = jr_current_name()
+    // The first entry, the last one the ring took, the first one it
+    // refused, and the newest of all -- each in the file exactly once.
+    if jr_assert(jr_file_count(ov_f, "arg 0x000000000000d000") == 1, "over-oldest-once") == 0 { ok = 0 }
+    if jr_assert(jr_file_count(ov_f, "arg 0x000000000000d07f") == 1, "over-last-queued-once") == 0 { ok = 0 }
+    if jr_assert(jr_file_count(ov_f, "arg 0x000000000000d080") == 1, "over-first-refused-once") == 0 { ok = 0 }
+    if jr_assert(jr_file_count(ov_f, "arg 0x000000000000d08b") == 1, "over-newest-once") == 0 { ok = 0 }
+    // ORDER SURVIVES THE TWO FLUSHES: the entry the ring refused is written
+    // after the ones it took, not before them.
+    if jr_assert(jr_file_index(ov_f, "arg 0x000000000000d07f") < jr_file_index(ov_f, "arg 0x000000000000d080"), "over-order-preserved") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- MINOR 2: log/recseq's own durable-rewrite write, after a
+    // successful log append, must not silently ignore a failure ----------
+    //
+    // The consequence of THIS write failing is duplicates on a later boot,
+    // never loss -- the lines it is bookkeeping for are already durable on
+    // the device via bd_flush() a few lines above it.
+    if jr_assert(fs_mkfs(), "rqw2-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_set_clock_for_test(0)
+    jr_start(0, HZ)
+    uint64 rqw2_ino = fs_resolve(1, "log/recseq")
+    u8[128] rqw2_buf_arr
+    uint64 rqw2_buf = rqw2_buf_arr
+    inode_read(rqw2_ino, rqw2_buf)
+    uint64 rqw2_blk = in_direct(rqw2_buf, 0)
+    uint64 rs_rw2 = rec_seq_now()
+    uint64 wf_rw2 = jr_write_failures()
+    jr_set_clock_for_test(5 * HZ)
+    rec_event(9, 199, 0x2222)
+    bd_fail_arm(BD_OP_WRITE, rqw2_blk, 0, E_BD_IO_WRITE)
+    if jr_assert(jr_flush(5 * HZ) == 1, "rqw2-flush-succeeds-recseq-write-fails") == 0 { ok = 0 }
+    if jr_assert(bd_fail_fired() == 1, "rqw2-fault-fired") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(jr_write_failures() == wf_rw2 + 1, "rqw2-counted-once") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_rw2 + 2, "rqw2-recorded-once") == 0 { ok = 0 }
+    // Duplicates, never loss: log/recseq never advanced past its old value,
+    // so a reset and a fresh start recover the pulled entry again rather
+    // than losing it. >= 2, not >= 1: `>= 1` is satisfied by the 337 about
+    // THIS write's own failure alone, which says nothing about whether
+    // 0x2222 -- the entry the failed write should have covered -- actually
+    // comes back. Confirmed two ways: the count, and the line itself in the
+    // file after a flush.
+    jr_reset_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "rqw2-next-start-succeeds") == 0 { ok = 0 }
+    if jr_assert(jr_recovered() >= 2, "rqw2-duplicate-not-loss") == 0 { ok = 0 }
+    jr_set_clock_for_test(HZ)
+    if jr_assert(jr_flush(HZ) >= 1, "rqw2-duplicate-flush-succeeds") == 0 { ok = 0 }
+    u8[4096] rqw2_r_arr
+    uint64 rqw2_r = rqw2_r_arr
+    jr_slurp(jr_current_name(), rqw2_r, 4096)
+    if jr_assert(jr_contains(rqw2_r, "arg 0x0000000000002222") != 0, "rqw2-duplicate-line-present") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- MINOR 2(b): the once-per-episode gate on the recseq rewrite itself
+    // -- TWO consecutive failures still cost the crash record exactly one
+    // entry, the same rule the main append's own failure already follows
+    // (IMPORTANT 1b, above) -------------------------------------------------
+    if jr_assert(fs_mkfs(), "rqw3-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_set_clock_for_test(0)
+    jr_start(0, HZ)
+    uint64 rqw3_ino = fs_resolve(1, "log/recseq")
+    u8[128] rqw3_buf_arr
+    uint64 rqw3_buf = rqw3_buf_arr
+    inode_read(rqw3_ino, rqw3_buf)
+    uint64 rqw3_blk = in_direct(rqw3_buf, 0)
+    uint64 rs_rw3 = rec_seq_now()
+    uint64 wf_rw3 = jr_write_failures()
+    jr_set_clock_for_test(5 * HZ)
+    rec_event(9, 199, 0x3001)
+    bd_fail_arm(BD_OP_WRITE, rqw3_blk, 0, E_BD_IO_WRITE)
+    if jr_assert(jr_flush(5 * HZ) >= 1, "rqw3-first-failure-flush-succeeds") == 0 { ok = 0 }
+    bd_fail_disarm()
+    jr_set_clock_for_test(6 * HZ)
+    rec_event(9, 199, 0x3002)
+    bd_fail_arm(BD_OP_WRITE, rqw3_blk, 0, E_BD_IO_WRITE)
+    if jr_assert(jr_flush(6 * HZ) >= 1, "rqw3-second-failure-flush-succeeds") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(jr_write_failures() == wf_rw3 + 2, "rqw3-both-attempts-counted") == 0 { ok = 0 }
+    // +3, not +4: 0x3001, the FIRST failure's own 337, and 0x3002 -- the
+    // second failure's own 337 is suppressed by the gate, exactly like a
+    // second main-append failure in the same episode already is.
+    if jr_assert(rec_seq_now() == rs_rw3 + 3, "rqw3-one-record-entry-total") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- MINOR 3: rec_region == 0 (no crash record subsystem) must not
+    // break the journal, and must not attempt to pull ---------------------
+    if jr_assert(fs_mkfs(), "norec-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    uint64 saved_rec_region = rec_region
+    rec_region = 0
+    if jr_assert(jr_start(0, HZ) == 1, "norec-start-succeeds") == 0 { ok = 0 }
+    if jr_assert(jr_recovered() == 0, "norec-recovered-zero") == 0 { ok = 0 }
+    // NO PULL AT ALL, not merely "pulls zero entries": with no crash record
+    // subsystem, jr_start must not even create log/recseq -- there is
+    // nothing for it to bookkeep against.
+    if jr_assert(fs_resolve(1, "log/recseq") == 0, "norec-no-recseq-file") == 0 { ok = 0 }
+    jr_set_clock_for_test(HZ)
+    jr_event(JR_WARN, "test", 0, "no rec region")
+    if jr_assert(jr_flush(HZ) == 1, "norec-flush-still-works") == 0 { ok = 0 }
+    // jr_flush's own pull guard (rec_region != 0, gating the live pull) is
+    // ALSO independently testable, on review -- reads core/journal.kr's own
+    // jr_rec_seen static directly, the same way this row already reads
+    // rec_region. jr_rec_seen stays 0 only if the pull never ran at all;
+    // the guard removed would set it to whatever rec_seq_now() happens to
+    // be by this point in the session (nonzero, since many earlier rows
+    // have raised record events).
+    if jr_assert(jr_rec_seen == 0, "norec-no-pull-in-flush") == 0 { ok = 0 }
+    rec_region = saved_rec_region
+    jr_reset_for_test()
+
+    // --- MINOR 4: the busy guard covers the live pull, not just the
+    // format/append path after it -----------------------------------------
+    //
+    // jr_test_reenter (core/journal.kr) stages a re-entrant jr_flush call
+    // from inside this call's own live pull -- nothing in this kernel
+    // re-enters jr_flush today, but the guard exists so nothing ever could,
+    // and this is the only way to prove it actually runs early enough to
+    // matter.
+    if jr_assert(fs_mkfs(), "reenter-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_set_clock_for_test(0)
+    jr_start(0, HZ)
+    jr_set_clock_for_test(HZ)
+    rec_event(9, 199, 0x9999)
+    jr_test_reenter_ret = 999
+    jr_test_reenter = 1
+    jr_flush(HZ)
+    if jr_assert(jr_test_reenter_ret == 0, "reenter-nested-call-refused") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- MINOR 6 (fix round 2), the log/counter CREATE and WRITE failures
+    // -- previously entirely uncovered, and (before this round) did not
+    // raise a 337 either. Ordinals mapped with a probe that printed the
+    // block every skip value hits, against a genuinely fresh volume's very
+    // first boot, where neither "log" nor log/counter exists yet: fs_mkdir
+    // creating "log" takes writes 0-5, log/counter's fs_create takes 6-8
+    // (inode_alloc, inode_write, dir_add), and its fs_write takes 9-11
+    // (bitmap allocation, data write, closing inode write).
+    if jr_assert(fs_mkfs(), "cnt-cr-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    uint64 rs_cc = rec_seq_now()
+    uint64 wf_cc = jr_write_failures()
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, 7, E_BD_IO_WRITE)
+    if jr_assert(jr_start(0, HZ) == 0, "counter-create-fault-is-ram-only") == 0 { ok = 0 }
+    if jr_assert(bd_fail_fired() == 1, "counter-create-fault-fired") == 0 { ok = 0 }
+    uint64 cc_hit = bd_fail_hit_block()
+    bd_fail_disarm()
+    if jr_assert(jr_write_failures() == wf_cc + 1, "counter-create-fault-counted-once") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_cc + 1, "counter-create-fault-recorded-once") == 0 { ok = 0 }
+    // fs_create rolls itself back on any internal failure (core/arfs.kr's
+    // ar_rollback_bi), so log/counter never existed even transiently --
+    // nothing to clean up, unlike log/recseq's write-failure branch.
+    if jr_assert(fs_resolve(1, "log/counter") == 0, "counter-create-fault-file-absent") == 0 { ok = 0 }
+    // SITE (fix round 4): "log" itself exists, so the fault landed AFTER
+    // fs_mkdir(log) -- an arm at skip 0 (mkdir's inode_alloc) would satisfy
+    // every row above this one, absent counter included.
+    if jr_assert(fs_resolve(1, "log") != 0, "counter-create-fault-after-log-mkdir") == 0 { ok = 0 }
+    jr_reset_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "counter-create-fault-next-start-succeeds") == 0 { ok = 0 }
+    // SITE: skip 7 is fs_create's inode_write for log/counter (a probe
+    // printed every ordinal's block: 6-7 inode table, 8 "log"'s directory
+    // block, 9 the bitmap). fs_create rolled that inode back, so the
+    // successful start just above allocates the same inode again; its
+    // inode-table block, derived from the inode number rather than from
+    // the injector, is where the fault must have landed.
+    uint64 cc_ino = fs_resolve(1, "log/counter")
+    if jr_assert(cc_hit == FS_INODE_TBL + cc_ino / INODES_PER_BLK, "counter-create-fault-hit-counter-inode-block") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    if jr_assert(fs_mkfs(), "cnt-wr-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    uint64 rs_cw = rec_seq_now()
+    uint64 wf_cw = jr_write_failures()
+    // Skip 10, the counter's DATA write (9 is the bitmap allocation for
+    // it, 11 fs_write's closing inode write). This row used to arm 9 and
+    // call it the write; the branch was the same, the site was not.
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, 10, E_BD_IO_WRITE)
+    if jr_assert(jr_start(0, HZ) == 0, "counter-write-fault-is-ram-only") == 0 { ok = 0 }
+    if jr_assert(bd_fail_fired() == 1, "counter-write-fault-fired") == 0 { ok = 0 }
+    uint64 cw_hit = bd_fail_hit_block()
+    bd_fail_disarm()
+    if jr_assert(jr_write_failures() == wf_cw + 1, "counter-write-fault-counted-once") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_cw + 1, "counter-write-fault-recorded-once") == 0 { ok = 0 }
+    // SITE: fs_write records the block it allocated in the inode even when
+    // the data write into it fails, so log/counter's own direct[0] names the
+    // block the fault had to hit.
+    uint64 cw_ino = fs_resolve(1, "log/counter")
+    u8[128] cw_ibuf_arr
+    uint64 cw_ibuf = cw_ibuf_arr
+    inode_read(cw_ino, cw_ibuf)
+    if jr_assert(cw_ino != 0, "counter-write-fault-counter-exists") == 0 { ok = 0 }
+    if jr_assert(cw_hit == in_direct(cw_ibuf, 0), "counter-write-fault-hit-counter-data-block") == 0 { ok = 0 }
+    // THE 0-BYTE COUNTER THAT FAILURE LEAVES IS ABSENT, NOT SHORT (fix
+    // round 3). Before the fix every later start read it as short and went
+    // RAM-only forever.
+    if jr_assert(in_size(cw_ibuf) == 0, "counter-write-fault-left-zero-bytes") == 0 { ok = 0 }
+    jr_reset_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "counter-write-fault-next-start-succeeds") == 0 { ok = 0 }
+    if jr_assert(cstr_eq(jr_current_name(), "log/boot-000001.txt") != 0, "counter-write-fault-next-name-000001") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- fix round 3: the counter's 0-byte and overwrite cases -------------
+    //
+    // A 0-byte log/counter (a first write-back that never landed) is read as
+    // absent: numbering starts at 1 through the existing inode.
+    if jr_assert(fs_mkfs(), "czb-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 czb_ino = fs_create(1, "log/counter")
+    if jr_assert(czb_ino != 0, "czb-zero-byte-counter-created") == 0 { ok = 0 }
+    if jr_assert(jr_start(0, HZ) == 1, "counter-zero-byte-is-absent") == 0 { ok = 0 }
+    if jr_assert(cstr_eq(jr_current_name(), "log/boot-000001.txt") != 0, "counter-zero-byte-name-000001") == 0 { ok = 0 }
+    if jr_assert(fs_resolve(1, "log/counter") == czb_ino, "counter-zero-byte-inode-reused") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // A failed OVERWRITE of a real counter keeps its value. This is the row
+    // that rules out "fix" the 0-byte counter by unlinking log/counter
+    // whenever its write fails: that unlink would throw this counter away,
+    // and the next start would try to name itself boot-000001.txt over the
+    // file that already exists.
+    if jr_assert(fs_mkfs(), "cow-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "cow-first-start") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 cow_ino = fs_resolve(1, "log/counter")
+    u8[128] cow_ibuf_arr
+    uint64 cow_ibuf = cow_ibuf_arr
+    inode_read(cow_ino, cow_ibuf)
+    uint64 cow_blk = in_direct(cow_ibuf, 0)
+    uint64 rs_cow = rec_seq_now()
+    uint64 wf_cow = jr_write_failures()
+    bd_fail_arm(BD_OP_WRITE, cow_blk, 0, E_BD_IO_WRITE)
+    if jr_assert(jr_start(0, HZ) == 0, "counter-overwrite-fault-is-ram-only") == 0 { ok = 0 }
+    if jr_assert(bd_fail_fired() == 1, "counter-overwrite-fault-fired") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(jr_write_failures() == wf_cow + 1, "counter-overwrite-fault-counted-once") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_cow + 1, "counter-overwrite-fault-recorded-once") == 0 { ok = 0 }
+    uint64 cow_after = fs_resolve(1, "log/counter")
+    if jr_assert(cow_after != 0, "counter-overwrite-fault-counter-still-resolves") == 0 { ok = 0 }
+    u8[8] cow_v_arr
+    uint64 cow_v = cow_v_arr
+    store64(cow_v, 0)
+    fs_read(cow_after, 0, cow_v, 8)
+    if jr_assert(load64(cow_v) == 1, "counter-overwrite-fault-keeps-value") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "counter-overwrite-fault-next-start-succeeds") == 0 { ok = 0 }
+    if jr_assert(cstr_eq(jr_current_name(), "log/boot-000002.txt") != 0, "counter-overwrite-fault-next-name-000002") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- fix round 3: the recseq rewrite's own 337 is not swallowed by a
+    // main-append failure episode --------------------------------------------
+    //
+    // The second direction a shared gate gets wrong (rqw3 above is the
+    // first): after a failed main append jr_last_ok is 0, so if the recseq
+    // rewrite shared that gate, a following flush whose append succeeds but
+    // whose recseq write fails would report nothing.
+    if jr_assert(fs_mkfs(), "rqg-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_set_clock_for_test(0)
+    if jr_assert(jr_start(0, HZ) == 1, "rqg-start") == 0 { ok = 0 }
+    uint64 rqg_ino = fs_resolve(1, "log/recseq")
+    u8[128] rqg_buf_arr
+    uint64 rqg_buf = rqg_buf_arr
+    inode_read(rqg_ino, rqg_buf)
+    uint64 rqg_blk = in_direct(rqg_buf, 0)
+    jr_set_clock_for_test(5 * HZ)
+    jr_event(JR_ERR, "test", 60, "rqg append")
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, 0, E_BD_IO_WRITE)
+    if jr_assert(jr_flush(5 * HZ) == 0, "rqg-main-append-fails") == 0 { ok = 0 }
+    bd_fail_disarm()
+    uint64 rs_rqg = rec_seq_now()
+    jr_set_clock_for_test(6 * HZ)
+    bd_fail_arm(BD_OP_WRITE, rqg_blk, 0, E_BD_IO_WRITE)
+    if jr_assert(jr_flush(6 * HZ) == 1, "rqg-retry-append-succeeds") == 0 { ok = 0 }
+    if jr_assert(bd_fail_fired() == 1, "rqg-recseq-write-fault-fired") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(rec_seq_now() == rs_rqg + 1, "rqg-recseq-337-after-append-episode") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- fix round 3: jr_start's remaining RAM-only branches, one row each --
+    //
+    // Each: jr_start == 0, the fault fired, jr_write_failures() +1,
+    // rec_seq_now() +1, a site check that pins the branch, and the next start
+    // succeeds. Ordinals below were mapped with a probe that printed, for
+    // every skip value, the block hit and which of log/, log/counter, the
+    // boot files, log/current and log/recseq existed afterwards.
+    //
+    // log MKDIR, RE-AIMED AT THE CREATE PATH (MINOR 4 of the final wave).
+    // jr_start now LOOKS "log" UP first and calls fs_mkdir only when the
+    // lookup says it is absent, so the volume this row faults must be one
+    // where it really is: a fresh mkfs with no jr_start before it. (The old
+    // row started once first, which under the new order never reaches
+    // fs_mkdir at all -- it would have gone green on a start that simply
+    // succeeded.) A write fault on fs_mkdir's very first write
+    // (inode_alloc, on the inode-table block) makes the create fail with a
+    // device code.
+    if jr_assert(fs_mkfs(), "jm-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    // The inode inode_alloc will hand out: the first unallocated one.
+    u8[128] jm_ib_arr
+    uint64 jm_ib = jm_ib_arr
+    uint64 jm_free = 1
+    while inode_read(jm_free, jm_ib) != 0 { jm_free = jm_free + 1 }
+    uint64 rs_jm = rec_seq_now()
+    uint64 wf_jm = jr_write_failures()
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, 0, E_BD_IO_WRITE)
+    if jr_assert(jr_start(0, HZ) == 0, "mkdir-fault-is-ram-only") == 0 { ok = 0 }
+    if jr_assert(bd_fail_fired() == 1, "mkdir-fault-fired") == 0 { ok = 0 }
+    if jr_assert(bd_fail_hit_block() == FS_INODE_TBL + jm_free / INODES_PER_BLK, "mkdir-fault-hit-free-inode-block") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(jr_write_failures() == wf_jm + 1, "mkdir-fault-counted-once") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_jm + 1, "mkdir-fault-recorded-once") == 0 { ok = 0 }
+    // SITE: fs_mkdir rolled itself back, so "log" is absent -- the fault
+    // landed on the create and not on anything after it (every later step
+    // of a start needs "log" to exist).
+    if jr_assert(fs_resolve(1, "log") == 0, "mkdir-fault-log-absent") == 0 { ok = 0 }
+    jr_reset_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "mkdir-fault-next-start-succeeds") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // MINOR 4's saving, MEASURED rather than argued. A start on a volume
+    // that ALREADY has log/ now performs no fs_mkdir at all: the blind
+    // create it replaced allocated an inode, allocated and zeroed a block
+    // and wrote both before dir_add refused E_EXISTS and rolled all of it
+    // back -- six device writes, on every boot, against flash on the
+    // handset. TEN is what an established start costs now, counted with a
+    // never-firing arm: log/counter's write-back (bitmap, data, inode = 3),
+    // this boot's file (fs_create's two inode writes and its dir_add = 3),
+    // and log/current (truncate's inode write, then bitmap, data, inode =
+    // 4). log/recseq already exists and jr_start no longer writes it. The
+    // number is asserted rather than bounded because a change that moves it
+    // should be looked at: under the blind-mkdir mutant it is 16.
+    if jr_assert(fs_mkfs(), "mdc-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_start(0, HZ)
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, 100000, E_BD_IO_WRITE)
+    if jr_assert(jr_start(0, HZ) == 1, "mdc-count-start") == 0 { ok = 0 }
+    uint64 mdc_k = bd_fail_seen
+    bd_fail_disarm()
+    if jr_assert(mdc_k == 10, "mdc-established-start-writes-ten") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // log LOOKUP. The branch the re-aim above created: fs_resolve(1, "log")
+    // failing for a reason OTHER than E_NOENT is a device fault reading the
+    // ROOT directory, not "log/ is missing", and it must not be answered by
+    // creating the directory on a volume whose root could not be read. A
+    // read fault on the root's own data block, armed immediately before the
+    // start, lands on that first lookup: it is the first thing jr_start
+    // reads.
+    if jr_assert(fs_mkfs(), "jl-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_start(0, HZ)
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    u8[128] jl_rb_arr
+    uint64 jl_rb = jl_rb_arr
+    inode_read(1, jl_rb)
+    uint64 jl_root_blk = in_direct(jl_rb, 0)
+    u8[8] jl_c_arr
+    uint64 jl_c = jl_c_arr
+    fs_read(fs_resolve(1, "log/counter"), 0, jl_c, 8)
+    uint64 jl_cval = load64(jl_c)
+    uint64 rs_jl = rec_seq_now()
+    uint64 wf_jl = jr_write_failures()
+    bd_fail_arm(BD_OP_READ, jl_root_blk, 0, E_BD_IO_READ)
+    if jr_assert(jr_start(0, HZ) == 0, "log-lookup-fault-is-ram-only") == 0 { ok = 0 }
+    if jr_assert(bd_fail_fired() == 1, "log-lookup-fault-fired") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(jr_write_failures() == wf_jl + 1, "log-lookup-fault-counted-once") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_jl + 1, "log-lookup-fault-recorded-once") == 0 { ok = 0 }
+    // SITE: nothing past the lookup ran -- the counter still holds the
+    // previous start's number, so the boot counter was never consumed.
+    fs_read(fs_resolve(1, "log/counter"), 0, jl_c, 8)
+    if jr_assert(load64(jl_c) == jl_cval, "log-lookup-fault-before-counter-write") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "log-lookup-fault-next-start-succeeds") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // log/current RESOLVE. A start reads "log"'s directory block k times:
+    // log/counter's lookup, the boot file's dir_add (its duplicate lookup,
+    // then its slot scan), log/current's lookup, log/recseq's lookup. So
+    // log/current's lookup is k - 2 -- counted, not assumed, and pinned by
+    // the site checks: the boot file exists (so not earlier) and log/current
+    // still names the previous boot (so not log/recseq's lookup, which runs
+    // after log/current is rewritten).
+    if jr_assert(fs_mkfs(), "jcr-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_start(0, HZ)
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 jcr_logd = fs_resolve(1, "log")
+    u8[128] jcr_logd_buf_arr
+    uint64 jcr_logd_buf = jcr_logd_buf_arr
+    inode_read(jcr_logd, jcr_logd_buf)
+    uint64 jcr_dblk = in_direct(jcr_logd_buf, 0)
+    bd_fail_arm(BD_OP_READ, jcr_dblk, 100000, E_BD_IO_READ)
+    if jr_assert(jr_start(0, HZ) == 1, "jcr-count-start") == 0 { ok = 0 }
+    uint64 jcr_k = bd_fail_seen
+    bd_fail_disarm()
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 rs_jcr = rec_seq_now()
+    uint64 wf_jcr = jr_write_failures()
+    bd_fail_arm(BD_OP_READ, jcr_dblk, jcr_k - 2, E_BD_IO_READ)
+    if jr_assert(jr_start(0, HZ) == 0, "current-lookup-fault-is-ram-only") == 0 { ok = 0 }
+    if jr_assert(bd_fail_fired() == 1, "current-lookup-fault-fired") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(jr_write_failures() == wf_jcr + 1, "current-lookup-fault-counted-once") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_jcr + 1, "current-lookup-fault-recorded-once") == 0 { ok = 0 }
+    if jr_assert(fs_resolve(1, "log/boot-000003.txt") != 0, "current-lookup-fault-after-boot-file") == 0 { ok = 0 }
+    u8[64] jcr_cur_arr
+    uint64 jcr_cur = jcr_cur_arr
+    jr_slurp("log/current", jcr_cur, 64)
+    if jr_assert(cstr_eq(jcr_cur, "log/boot-000002.txt") != 0, "current-lookup-fault-current-unchanged") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "current-lookup-fault-next-start-succeeds") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // log/current CREATE. With log/current absent (and log/recseq present,
+    // so nothing is created after it), the last seven writes of a start are
+    // log/current's fs_create (inode_alloc, inode_write, dir_add: k-7, k-6,
+    // k-5), its truncate's inode write (k-4), and its fs_write (bitmap, data,
+    // inode: k-3..k-1). k - 5 is fs_create's dir_add into "log"'s directory
+    // block, so fs_create returns 0.
+    if jr_assert(fs_mkfs(), "jcc-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_start(0, HZ)
+    fs_unlink(1, "log/current")
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, 100000, E_BD_IO_WRITE)
+    if jr_assert(jr_start(0, HZ) == 1, "jcc-count-start") == 0 { ok = 0 }
+    uint64 jcc_k = bd_fail_seen
+    bd_fail_disarm()
+    fs_unlink(1, "log/current")
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 jcc_logd = fs_resolve(1, "log")
+    u8[128] jcc_logd_buf_arr
+    uint64 jcc_logd_buf = jcc_logd_buf_arr
+    inode_read(jcc_logd, jcc_logd_buf)
+    uint64 jcc_dblk = in_direct(jcc_logd_buf, 0)
+    uint64 rs_jcc = rec_seq_now()
+    uint64 wf_jcc = jr_write_failures()
+    bd_fail_arm(BD_OP_WRITE, BD_ANY_BLOCK, jcc_k - 5, E_BD_IO_WRITE)
+    if jr_assert(jr_start(0, HZ) == 0, "current-create-fault-is-ram-only") == 0 { ok = 0 }
+    if jr_assert(bd_fail_fired() == 1, "current-create-fault-fired") == 0 { ok = 0 }
+    if jr_assert(bd_fail_hit_block() == jcc_dblk, "current-create-fault-hit-log-dir-block") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(jr_write_failures() == wf_jcc + 1, "current-create-fault-counted-once") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_jcc + 1, "current-create-fault-recorded-once") == 0 { ok = 0 }
+    if jr_assert(fs_resolve(1, "log/boot-000003.txt") != 0, "current-create-fault-after-boot-file") == 0 { ok = 0 }
+    if jr_assert(fs_resolve(1, "log/current") == 0, "current-create-fault-current-absent") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "current-create-fault-next-start-succeeds") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // log/current TRUNCATE. On an established volume the last two writes to
+    // the inode-table block in a start are log/current's truncate (its
+    // emptied inode) and log/current's fs_write closing inode write; nothing
+    // after them touches it (log/recseq exists, so jr_start does not write
+    // it). So the truncate's inode write is k2 - 2. Site: the boot file
+    // exists and log/current still holds the previous name at full length --
+    // a fault on the later fs_write would leave it truncated to 0 bytes.
+    if jr_assert(fs_mkfs(), "jct-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_start(0, HZ)
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 jct_cur = fs_resolve(1, "log/current")
+    uint64 jct_tbl = FS_INODE_TBL + jct_cur / INODES_PER_BLK
+    bd_fail_arm(BD_OP_WRITE, jct_tbl, 100000, E_BD_IO_WRITE)
+    if jr_assert(jr_start(0, HZ) == 1, "jct-count-start") == 0 { ok = 0 }
+    uint64 jct_k = bd_fail_seen
+    bd_fail_disarm()
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 rs_jct = rec_seq_now()
+    uint64 wf_jct = jr_write_failures()
+    bd_fail_arm(BD_OP_WRITE, jct_tbl, jct_k - 2, E_BD_IO_WRITE)
+    if jr_assert(jr_start(0, HZ) == 0, "current-truncate-fault-is-ram-only") == 0 { ok = 0 }
+    if jr_assert(bd_fail_fired() == 1, "current-truncate-fault-fired") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(jr_write_failures() == wf_jct + 1, "current-truncate-fault-counted-once") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_jct + 1, "current-truncate-fault-recorded-once") == 0 { ok = 0 }
+    if jr_assert(fs_resolve(1, "log/boot-000003.txt") != 0, "current-truncate-fault-after-boot-file") == 0 { ok = 0 }
+    u8[64] jct_txt_arr
+    uint64 jct_txt = jct_txt_arr
+    jr_slurp("log/current", jct_txt, 64)
+    if jr_assert(cstr_eq(jct_txt, "log/boot-000002.txt") != 0, "current-truncate-fault-current-not-truncated") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "current-truncate-fault-next-start-succeeds") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // log/current WRITE. Truncate frees log/current's data block and the
+    // lowest-free allocator hands the same block back to the fs_write that
+    // follows, so a write fault armed on that block (skip 0) lands on
+    // log/current's own data write; nothing earlier in a start writes it.
+    // Site: the fault fired on that block at all, the boot file exists, and
+    // log/current exists at 0 bytes (truncated, rewrite never landed).
+    if jr_assert(fs_mkfs(), "jcw-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_start(0, HZ)
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    uint64 jcw_cur = fs_resolve(1, "log/current")
+    u8[128] jcw_ib_arr
+    uint64 jcw_ib = jcw_ib_arr
+    inode_read(jcw_cur, jcw_ib)
+    uint64 jcw_blk = in_direct(jcw_ib, 0)
+    uint64 rs_jcw = rec_seq_now()
+    uint64 wf_jcw = jr_write_failures()
+    bd_fail_arm(BD_OP_WRITE, jcw_blk, 0, E_BD_IO_WRITE)
+    if jr_assert(jr_start(0, HZ) == 0, "current-write-fault-is-ram-only") == 0 { ok = 0 }
+    if jr_assert(bd_fail_fired() == 1, "current-write-fault-fired") == 0 { ok = 0 }
+    bd_fail_disarm()
+    if jr_assert(jr_write_failures() == wf_jcw + 1, "current-write-fault-counted-once") == 0 { ok = 0 }
+    if jr_assert(rec_seq_now() == rs_jcw + 1, "current-write-fault-recorded-once") == 0 { ok = 0 }
+    if jr_assert(fs_resolve(1, "log/boot-000002.txt") != 0, "current-write-fault-after-boot-file") == 0 { ok = 0 }
+    uint64 jcw_after = fs_resolve(1, "log/current")
+    if jr_assert(jcw_after != 0, "current-write-fault-current-exists") == 0 { ok = 0 }
+    inode_read(jcw_after, jcw_ib)
+    if jr_assert(in_size(jcw_ib) == 0, "current-write-fault-current-truncated") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "current-write-fault-next-start-succeeds") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- Task 4 round 1, I4: a skipped record kind queues nothing and still
+    // counts as seen ---------------------------------------------------------
+    //
+    // begonia skips its loop-log kinds (8 and 9) because they are telemetry
+    // written fifteen times a minute. This row uses kind 12 so it does not
+    // depend on which kinds a board picks. A skipped kind must leave the ring
+    // empty and must still move jr_rec_seen, or every later pull walks it
+    // again. The kind-11 entry next to it proves the skip is per kind. The
+    // kind-75 request proves an out-of-range kind is refused rather than
+    // shifted onto another kind's bit: on x86_64 a shift by 75 is a shift by 11.
+    if jr_assert(fs_mkfs(), "skip-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_set_clock_for_test(0)
+    jr_start(0, HZ)
+    jr_rec_skip_kind(12)
+    rec_event(12, 0, 0xC0DE)
+    rec_event(12, 0, 0xC0DF)
+    // THE QUEUE IS READ BEFORE ANYTHING CAN BE WRITTEN. jr_flush(0) runs the
+    // live pull and then stops at the storm bound (jr_start stamped
+    // jr_last_try = 0), so pending here is exactly what the pull queued. An
+    // earlier draft read pending after a flush that had already written the
+    // queued lines out, so it read 0 whether or not the skip worked, and the
+    // campaign's skip mutant survived it. The call's own return is not
+    // asserted: with nothing queued it is 0 whatever the storm bound does, so
+    // an assertion on it could not fail. rp-pulled-not-written below is the
+    // row that holds the storm bound to account, with entries pending.
+    jr_flush(0)
+    if jr_assert(jr_pending() == 0, "skip-nothing-queued") == 0 { ok = 0 }
+    if jr_assert(jr_rec_seen == rec_seq_now(), "skip-still-seen") == 0 { ok = 0 }
+    jr_set_clock_for_test(5 * HZ)
+    if jr_assert(jr_flush(5 * HZ) == 0, "skip-nothing-flushed") == 0 { ok = 0 }
+    rec_event(11, 0, 0xC0E0)
+    if jr_assert(jr_flush(5 * HZ + 10) == 1, "skip-other-kind-still-flushed") == 0 { ok = 0 }
+    jr_rec_skip_kind(75)
+    rec_event(11, 0, 0xC0E1)
+    if jr_assert(jr_flush(5 * HZ + 20) == 1, "skip-kind-64-up-not-wrapped") == 0 { ok = 0 }
+    // THE ROW PUTS THE MASK BACK. jr_reset_for_test deliberately does not
+    // (it is board configuration, not test state -- see its own comment and
+    // the cfg-skip-* row at the end of this file), so a row that sets a
+    // skip kind owns clearing it: nothing after this one, up to and
+    // including the live journal kernel.kr restarts when jrtest returns,
+    // should be skipping kind 12.
+    jr_rec_skip_mask = 0
+    jr_reset_for_test()
+
+    // --- Task 4 round 1, M1: a volume that has never recovered copies one
+    // journal ring's worth, and older history is neither queued nor counted --
+    //
+    // Unseeded, so log/recseq is absent. 200 new entries, so the session is
+    // well past JR_RING_CAP, and the newest 128 are all kind 11 and all still
+    // in the record. Before the fix the walk started at the record's floor:
+    // 128 queued and every older entry this session wrote counted as
+    // suppressed. After it: exactly 128 queued, nothing left waiting, and
+    // log/recseq records the entry below the window as covered, so the next
+    // start does not walk it either.
+    //
+    // THERE IS NO `suppressed == 0` ROW HERE ANY MORE. There was one
+    // (cap-older-not-counted), and the final wave took its mutant away: since
+    // the walk STOPS at an entry the ring cannot take instead of dropping it,
+    // a start from the record's floor queues 128 and defers the rest, and
+    // `suppressed 0` is then true under the very behaviour the row existed to
+    // catch. Measured, with the row still in place and the floor restored
+    // (tools/mutate_journal.sh's "a first start walks from the record's floor
+    // again"): cap-nothing-left-behind and cap-recseq-covers-older went red
+    // and cap-older-not-counted stayed green. It is deleted rather than kept
+    // with an argument: what it claimed is now claimed by
+    // cap-nothing-left-behind here, and the claim that a refused entry is
+    // never miscounted as dropped has a live mutant of its own in the over-*
+    // block (over-rest-not-suppressed, red under a ring-full stop that drops).
+    if jr_assert(fs_mkfs(), "cap-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    uint64 cap_i = 0
+    while cap_i < 200 { rec_event(11, 0, 0xCA00 + cap_i)  cap_i = cap_i + 1 }
+    uint64 cap_seq = rec_seq_now()
+    jr_set_clock_for_test(0)
+    if jr_assert(jr_start(0, HZ) == 1, "cap-start") == 0 { ok = 0 }
+    if jr_assert(jr_recovered() == 128, "cap-recovered-one-ring") == 0 { ok = 0 }
+    // AND THE WALK REACHED THE NEWEST ENTRY: the window was chosen so that
+    // exactly one ring's worth is inside it, so the ring did not fill before
+    // the walk got to the end and nothing is left waiting. A start that walks
+    // from the record's floor again fills the ring on entries 1..128 of 200
+    // and leaves the rest to copy, which this sees.
+    if jr_assert(jr_to_copy() == 0, "cap-nothing-left-behind") == 0 { ok = 0 }
+    uint64 cap_ino = fs_resolve(1, "log/recseq")
+    u8[8] cap_v_arr
+    uint64 cap_v = cap_v_arr
+    store64(cap_v, 0)
+    if cap_ino != 0 { fs_read(cap_ino, 0, cap_v, 8) }
+    if jr_assert(load64(cap_v) == cap_seq - 128, "cap-recseq-covers-older") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- Task 4 round 1, M2: "recovered after reset" only for entries from
+    // before this boot ---------------------------------------------------------
+    //
+    // The board records rec_seq_now() at entry. The first entry below stands
+    // for one an earlier boot wrote, the second for this boot's own milestone
+    // written before the journal started. Both are pulled by jr_start; only
+    // the first may carry the recovered label.
+    if jr_assert(fs_mkfs(), "bnd-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    rec_event(11, 0, 0xB0A1)
+    jr_set_boot_seq(rec_seq_now())
+    rec_event(11, 0, 0xB0A2)
+    jr_set_clock_for_test(0)
+    if jr_assert(jr_start(0, HZ) == 1, "bnd-start") == 0 { ok = 0 }
+    // ONE RECOVERED, NOT TWO (round 2). Both entries are pulled, and the
+    // flush below writes both, but only the one from before the boundary is
+    // recovered, and jr_recovered() is what `journal` prints as
+    // "recovered N". Round 1's row asserted 2 here and so locked in the
+    // wrong count.
+    if jr_assert(jr_recovered() == 1, "bnd-one-recovered") == 0 { ok = 0 }
+    if jr_assert(jr_flush(3 * HZ) == 2, "bnd-both-flushed") == 0 { ok = 0 }
+    u8[1024] bnd_r_arr
+    uint64 bnd_r = bnd_r_arr
+    jr_slurp(jr_current_name(), bnd_r, 1024)
+    if jr_assert(jr_contains(bnd_r, "WRN rec 0 recovered after reset: kind 11 arg 0x000000000000b0a1") != 0, "bnd-earlier-boot-recovered") == 0 { ok = 0 }
+    if jr_assert(jr_contains(bnd_r, "WRN rec 0 kind 11 arg 0x000000000000b0a2") != 0, "bnd-this-boot-live") == 0 { ok = 0 }
+    if jr_assert(jr_contains(bnd_r, "recovered after reset: kind 11 arg 0x000000000000b0a2") == 0, "bnd-this-boot-not-recovered") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- Task 4 round 1, M2: a restart does not pull again what this boot
+    // already pulled ------------------------------------------------------------
+    //
+    // log/recseq advances only on a successful flush. Here the live pull runs
+    // and the storm bound stops the append, so the ring holds both entries
+    // and the file does not cover them: the lag a hand `ufs mount rw` on the
+    // handset hits. jr_detach keeps the ring, and the second jr_start must
+    // queue nothing, or each entry is written twice.
+    if jr_assert(fs_mkfs(), "rp-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_set_clock_for_test(0)
+    jr_start(0, HZ)
+    rec_event(11, 0, 0xAB01)
+    rec_event(11, 0, 0xAB02)
+    if jr_assert(jr_flush(0) == 0, "rp-pulled-not-written") == 0 { ok = 0 }
+    if jr_assert(jr_pending() == 2, "rp-two-pending") == 0 { ok = 0 }
+    jr_detach()
+    // jr_start returns 1 when the journal is ALREADY open, so its return
+    // cannot show that the detach happened. The new file name can.
+    jr_start(0, HZ)
+    if jr_assert(cstr_eq(jr_current_name(), "log/boot-000002.txt") != 0, "rp-restart-new-file") == 0 { ok = 0 }
+    if jr_assert(jr_recovered() == 0, "rp-nothing-pulled-twice") == 0 { ok = 0 }
+    if jr_assert(jr_flush(3 * HZ) == 2, "rp-flushed-once") == 0 { ok = 0 }
+    u8[1024] rp_r_arr
+    uint64 rp_r = rp_r_arr
+    jr_slurp(jr_current_name(), rp_r, 1024)
+    if jr_assert(jr_count_sub(rp_r, "arg 0x000000000000ab01") == 1, "rp-line-exactly-once") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- Task 4 round 2, R3: a boot whose entries are all its own recovers
+    // nothing --------------------------------------------------------------
+    //
+    // The shape of every warm handset boot that has already journalled: the
+    // record holds this boot's milestones and nothing newer from before it.
+    // They are pulled and written as live lines, and `recovered` must say 0.
+    if jr_assert(fs_mkfs(), "live-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    jr_set_boot_seq(rec_seq_now())
+    rec_event(11, 0, 0x11FE)
+    rec_event(11, 0, 0x11FF)
+    jr_set_clock_for_test(0)
+    jr_start(0, HZ)
+    if jr_assert(jr_recovered() == 0, "live-only-recovered-zero") == 0 { ok = 0 }
+    if jr_assert(jr_flush(3 * HZ) == 2, "live-only-lines-written") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- Task 4 round 2, R2: the first-recovery window counts entries the
+    // journal would copy -------------------------------------------------
+    //
+    // One unskipped entry, then 200 of a skipped kind, then the start. The
+    // skipped entries are telemetry and are not copied, so they must not
+    // push the old entry out of the window. Round 1 counted raw sequence
+    // numbers, so the window was the 128 skipped entries alone and the old
+    // entry was lost. The durable claim (log/recseq = window start - 1) must
+    // sit below the old entry's sequence.
+    if jr_assert(fs_mkfs(), "win-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_rec_skip_kind(12)
+    rec_event(11, 0, 0xE01D)
+    uint64 win_old = rec_seq_now()
+    uint64 win_i = 0
+    while win_i < 200 { rec_event(12, 0, win_i)  win_i = win_i + 1 }
+    jr_set_clock_for_test(0)
+    if jr_assert(jr_start(0, HZ) == 1, "win-start") == 0 { ok = 0 }
+    uint64 win_ino = fs_resolve(1, "log/recseq")
+    u8[8] win_v_arr
+    uint64 win_v = win_v_arr
+    store64(win_v, 0xFFFFFFFFFFFFFFFF)
+    if win_ino != 0 { fs_read(win_ino, 0, win_v, 8) }
+    if jr_assert(load64(win_v) < win_old, "win-old-entry-inside-window") == 0 { ok = 0 }
+    if jr_assert(jr_recovered() == 128, "win-still-one-ring") == 0 { ok = 0 }
+    if jr_assert(jr_suppressed() == 0, "win-nothing-suppressed") == 0 { ok = 0 }
+    // The mask goes back the way the skip-* row's does, and for the same
+    // reason: jr_reset_for_test leaves board configuration alone.
+    jr_rec_skip_mask = 0
+    jr_reset_for_test()
+
+    // --- final wave IMPORTANT 1: a record whose sequence RESTARTED under a
+    // log/recseq that remembers the old numbering ---------------------------
+    //
+    // core/record.kr's rec_init sets rec_seq = 0 on a COLD or CLOBBERED
+    // region, so after a real cold boot the record counts from 1 again while
+    // the volume's log/recseq still holds a number from the last journalled
+    // boot -- on the handset, thousands higher. Before the fix jr_start
+    // computed lo = last + 1, far above now_seq, copied nothing, and set
+    // jr_rec_seen past every entry the boot would ever write; the first flush
+    // then rewrote log/recseq with the new low number, so the NEXT boot looked
+    // healthy and the silent one left no trace.
+    //
+    // A restarted sequence cannot be staged by resetting the record (this
+    // session's rec_seq only goes up), so it is staged from the other side:
+    // log/recseq is written by hand with a number far above rec_seq_now(),
+    // which is exactly the state a cold boot leaves behind.
+    if jr_assert(fs_mkfs(), "rst-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    fs_mkdir(1, "log")
+    uint64 rst_ino = fs_create(1, "log/recseq")
+    if jr_assert(rst_ino != 0, "rst-recseq-created") == 0 { ok = 0 }
+    u8[8] rst_v_arr
+    uint64 rst_v = rst_v_arr
+    store64(rst_v, rec_seq_now() + 100000)
+    if jr_assert(fs_write(rst_ino, 0, rst_v, 8) == 8, "rst-recseq-seeded-high") == 0 { ok = 0 }
+    rec_event(11, 0, 0x5EE1)
+    uint64 rst_first = rec_seq_now()
+    rec_event(11, 0, 0x5EE2)
+    jr_set_clock_for_test(0)
+    if jr_assert(jr_start(0, HZ) == 1, "rst-start") == 0 { ok = 0 }
+    // WITHOUT THE FIX THIS IS 0: lo is 100000 above now_seq, the walk's
+    // condition is false on its first test, and the boot journals nothing.
+    if jr_assert(jr_recovered() >= 2, "rst-restarted-sequence-still-recovers") == 0 { ok = 0 }
+    // AND THE DURABLE CLAIM IS REWRITTEN DOWNWARDS, to the sequence below
+    // the window this walk started from -- the absent-file rule. A
+    // stale-high value left standing would make the next boot skip the same
+    // range all over again.
+    store64(rst_v, 0)
+    if jr_assert(fs_read(rst_ino, 0, rst_v, 8) == 8, "rst-recseq-still-8-bytes") == 0 { ok = 0 }
+    if jr_assert(load64(rst_v) < rst_first, "rst-recseq-claims-only-what-it-covered") == 0 { ok = 0 }
+    if jr_assert(jr_flush(3 * HZ) >= 2, "rst-flush-succeeds") == 0 { ok = 0 }
+    uint64 rst_f = jr_current_name()
+    if jr_assert(jr_file_count(rst_f, "arg 0x0000000000005ee1") == 1, "rst-first-line-present") == 0 { ok = 0 }
+    if jr_assert(jr_file_count(rst_f, "arg 0x0000000000005ee2") == 1, "rst-second-line-present") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- final wave IMPORTANT 3a: a record line explains its code only when
+    // it HAS one ------------------------------------------------------------
+    //
+    // Most record entries are milestones -- kind 7's bring-up marks, kind
+    // 10's memclaim rows -- and their code is 0, which is not an error.
+    // jr_format_rec appended ar_strerror(code) unconditionally, so every one
+    // of those lines ended in "unknown error": measured on the handset as
+    // `WRN rec 0 kind 7 arg 0x... unknown error`. core/record.kr's
+    // rec_dump_tail has guarded this since it was written; this formatter
+    // now does too, with the separating space inside the guard so a code-0
+    // line ends at the arg.
+    if jr_assert(fs_mkfs(), "ue-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    rec_event(11, 0, 0xB1B1)
+    rec_event(11, 196, 0xB1B2)
+    jr_set_clock_for_test(0)
+    if jr_assert(jr_start(0, HZ) == 1, "ue-start") == 0 { ok = 0 }
+    if jr_assert(jr_flush(3 * HZ) == 2, "ue-both-flushed") == 0 { ok = 0 }
+    u8[1024] ue_r_arr
+    uint64 ue_r = ue_r_arr
+    jr_slurp(jr_current_name(), ue_r, 1024)
+    // THE NEWLINE IS PART OF THE NEEDLE. Without it this row passes on the
+    // old behaviour too, since the arg is a prefix of the wrong line.
+    if jr_assert(jr_contains(ue_r, "WRN rec 0 recovered after reset: kind 11 arg 0x000000000000b1b1\n") != 0, "ue-code-zero-line-ends-at-the-arg") == 0 { ok = 0 }
+    if jr_assert(jr_contains(ue_r, "unknown error") == 0, "ue-no-invented-explanation") == 0 { ok = 0 }
+    // AND A REAL CODE STILL GETS ITS MESSAGE: the guard must not have taken
+    // the explanation away from the lines that have one.
+    u8[160] ue_w_arr
+    uint64 ue_w = ue_w_arr
+    uint64 ue_wn = cstr_copy(ue_w, "WRN rec 196 recovered after reset: kind 11 arg 0x000000000000b1b2 ", 160)
+    cstr_copy(ue_w + ue_wn, ar_strerror(196), 160 - ue_wn)
+    if jr_assert(jr_contains(ue_r, ue_w) != 0, "ue-real-code-keeps-its-message") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- final wave MINOR 5: a rotation unlink that fails for a reason
+    // other than "it was not there" is counted ------------------------------
+    //
+    // Staged without the fault injector: the file rotation is about to
+    // remove is made a DIRECTORY instead, which core/arfs.kr's fs_unlink_i
+    // refuses with E_NOT_FILE before it touches anything. That is a real
+    // refusal, it is not E_NOENT, and retention has stopped working -- while
+    // every other counter the journal reports stays at zero.
+    if jr_assert(fs_mkfs(), "rot-mkfs") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    if jr_assert(jr_start(0, HZ) == 1, "rot-first-start") == 0 { ok = 0 }
+    if jr_assert(jr_rotation_failures() == 0, "rot-nothing-to-rotate-is-not-a-failure") == 0 { ok = 0 }
+    // Jump the counter so the next start rotates a name that exists. 100
+    // means this boot is 101 and its rotation target is 101 - 64 = 37.
+    uint64 rot_cino = fs_resolve(1, "log/counter")
+    u8[8] rot_c_arr
+    uint64 rot_c = rot_c_arr
+    store64(rot_c, 100)
+    if jr_assert(fs_write(rot_cino, 0, rot_c, 8) == 8, "rot-counter-jumped") == 0 { ok = 0 }
+    u8[32] rot_name_arr
+    uint64 rot_name = rot_name_arr
+    jr_build_name(rot_name, 32, 37)
+    if jr_assert(fs_mkdir(1, rot_name) != 0, "rot-target-is-a-directory") == 0 { ok = 0 }
+    jr_reset_for_test()
+    jr_seed_recseq_for_test()
+    // THE START STILL SUCCEEDS. A log that cannot be rotated is not a log
+    // that cannot be written, and refusing the boot's journal over it would
+    // trade this boot's evidence for last month's disk space.
+    if jr_assert(jr_start(0, HZ) == 1, "rot-start-succeeds-anyway") == 0 { ok = 0 }
+    if jr_assert(cstr_eq(jr_current_name(), "log/boot-000101.txt") != 0, "rot-this-boot-is-101") == 0 { ok = 0 }
+    if jr_assert(jr_rotation_failures() == 1, "rot-refused-unlink-counted") == 0 { ok = 0 }
+    // NOT a write failure and NOT a crash-record entry: see jr_rot_fail.
+    if jr_assert(jr_write_failures() == 0, "rot-not-counted-as-a-write-failure") == 0 { ok = 0 }
+    if jr_assert(fs_resolve(1, rot_name) != 0, "rot-target-left-alone") == 0 { ok = 0 }
+    jr_reset_for_test()
+
+    // --- final wave MINOR 6: the skip mask is board configuration, so a
+    // test reset must leave it standing --------------------------------------
+    //
+    // jr_reset_for_test used to clear it, and kernel.kr's cmd_jrtest --
+    // which restarts the live journal when the test is over -- restored
+    // jr_boot_seq by hand and had nothing to restore the mask from. On a
+    // board that skips its telemetry kinds (begonia skips 8 and 9) a single
+    // `jrtest` would have left the live journal copying them again for the
+    // rest of the boot.
+    jr_reset_for_test()
+    jr_rec_skip_kind(12)
+    jr_reset_for_test()
+    if jr_assert(jr_rec_skipped(12) == 1, "cfg-skip-mask-survives-a-reset") == 0 { ok = 0 }
+    // AND THE ROWS THAT SET ONE CLEAR IT THEMSELVES, which is the other half
+    // of the rule -- otherwise jrtest hands the live journal a kind 12 it
+    // was never asked to skip.
+    jr_rec_skip_mask = 0
+    if jr_assert(jr_rec_skipped(12) == 0, "cfg-skip-mask-cleared-by-the-row") == 0 { ok = 0 }
+
+    // LEAVE log/recseq COVERING THE SESSION, as every other row before the
+    // restart does. This row's start wrote log/recseq = window start - 1,
+    // below 200 entries nothing ever flushed. kernel.kr's cmd_jrtest then
+    // restarts the live journal on this volume, which walks all 329 of them:
+    // 128 queued and 201 suppressed. The shell error that test.sh raises next,
+    // before any flush, finds the ring full and is suppressed too. That is
+    // the ring working as designed, but it is this row's leftover state and
+    // not something the gate row after jrtest is meant to measure.
+    jr_seed_recseq_for_test()
+
+    if ok != 0 { putsn("JRTEST OK") } else { putsn("JRTEST FAIL") }
+    return ok
+}

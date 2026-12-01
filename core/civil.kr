@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/civil.kr -- the proleptic Gregorian calendar, and nothing else.
+//
+// EXTRACTED FROM core/cmos.kr BECAUSE crypto/der.kr NEEDS IT AND THE PHONE DOES
+// NOT HAVE A CMOS. der.kr turns a certificate's notBefore/notAfter into a Unix
+// timestamp with civil_unix, and cmos.kr -- where that function lived -- opens
+// with `outb(CMOS_ADDR, reg)`, an x86 port write that does not assemble for
+// arm64. So the whole crypto stack was transitively pinned to x86_64 by a
+// calendar function that has no hardware in it at all.
+//
+// Nothing here touches a device. It is pure arithmetic over year/month/day, it
+// is what both the x86_64 RTC reader and the arm64 certificate parser call, and
+// it belongs to neither of them.
+
+// Days from 1970-01-01 to y-m-d, by Howard Hinnant's days_from_civil.
+//
+// The trick is shifting the year to start in MARCH, which puts the leap day at the END of
+// the year and makes the month-length arithmetic a single expression with no table and no
+// special case for February. A table of month lengths plus an if for leap years is the
+// version that gets February 29th wrong once every four years, in a way no test that runs
+// today will show.
+//
+// Valid for 1970 onward, which is all this tree needs. Unsigned throughout: era arithmetic
+// on negative years would need signed division, and there are no certificates from 1969.
+fn civil_days(uint64 y, uint64 m, uint64 d) -> uint64 {
+    uint64 yy = y
+    if m <= 2 { yy = yy - 1 }
+    uint64 era = yy / 400
+    uint64 yoe = yy - era * 400                       // [0, 399]
+    uint64 mp = m + 9                                 // March = 0
+    if m > 2 { mp = m - 3 }
+    uint64 doy = (153 * mp + 2) / 5 + d - 1           // [0, 365]
+    uint64 doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    // 719468 is the number of days from 0000-03-01 to 1970-01-01: the shift that turns
+    // an era-based count into a Unix one.
+    return era * 146097 + doe - 719468
+}
+
+fn civil_unix(uint64 y, uint64 m, uint64 d, uint64 hh, uint64 mm, uint64 ss) -> uint64 {
+    return civil_days(y, m, d) * 86400 + hh * 3600 + mm * 60 + ss
+}

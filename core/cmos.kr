@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// cmos.kr — the CMOS/RTC interface: how much RAM is here, and what time it is.
+//
+// One accessor for one device. The RAM registers were read from kernel.kr before this
+// file existed; the clock needs the same two ports, and two copies of a port pair is how
+// they drift.
+//
+// THE CLOCK IS NOT A CONVENIENCE. Certificate validity dates are a security check that
+// cannot be made without one, and a machine that guesses the time guesses whether a
+// certificate expired. That is why rtc_unix_checked() exists below: it will refuse to
+// answer rather than answer wrongly.
+//
+// THREE WAYS TO READ THIS DEVICE WRONG, all of which produce a plausible number:
+//
+//   1. THE UPDATE RACE. The RTC increments its registers roughly once a second and sets
+//      status A bit 7 (UIP) while it does. A read that straddles an update can see
+//      12:59:59 in the seconds register and 13:00 in the minutes -- once an hour, and
+//      never in a test that runs for a second. The fix is not to check UIP once: it is to
+//      read the whole set TWICE and require the two to agree.
+//
+//   2. BCD. Status B bit 2 clear means every field is binary-coded decimal, which QEMU
+//      and most firmware default to. Read as binary, 0x59 seconds becomes 89, and the
+//      answer stays wrong in a way that looks like a plausible time.
+//
+//   3. THE CENTURY. The year register holds two digits. Register 0x32 holds the century
+//      on most chipsets but is not architectural, so a value outside a sane range means
+//      it is not there -- assuming 20xx silently works until it does not.
+
+static uint64 CMOS_ADDR = 0x70
+static uint64 CMOS_DATA = 0x71
+
+static uint64 CMOS_SEC     = 0x00
+static uint64 CMOS_MIN     = 0x02
+static uint64 CMOS_HOUR    = 0x04
+static uint64 CMOS_DAY     = 0x07
+static uint64 CMOS_MONTH   = 0x08
+static uint64 CMOS_YEAR    = 0x09
+static uint64 CMOS_CENTURY = 0x32
+static uint64 CMOS_STATUS_A = 0x0A
+static uint64 CMOS_STATUS_B = 0x0B
+
+// The floor. An RTC that reads zero, or a battery that died in 2013, must not be able to
+// make an expired certificate look valid -- so any answer below the moment this image was
+// built is treated as a broken clock rather than as the past. Bumped by
+// tools/stamp_build.py; a stale value is harmless, since it is only ever a lower bound.
+static uint64 AR_BUILD_UNIX = 1786924800        // 2026-08-17T00:00:00Z
+
+// docs/ERRORS.md 211. Raised when there is no clock this machine will act on -- either the
+// device is not answering sanely, or it reports a time before this image existed. A caller
+// that needs to check a certificate's validity dates must treat this as "cannot check",
+// never as a time.
+static uint64 E_NO_CLOCK = 211
+
+fn cmos_rd(uint64 reg) -> uint64 {
+    outb(CMOS_ADDR, reg)
+    return inb(CMOS_DATA) & 0xFF
+}
+
+// Usable RAM below 4 GiB. 0x34/0x35 count 64 KiB units above the first 16 MiB.
+//
+// CMOS rather than fw_cfg, and not because fw_cfg is unavailable on hardware (it is not,
+// which matters) but because fw_cfg_ram_size reports the TOTAL while the heap needs the
+// BELOW-4 GiB limit. Those differ the moment a machine has more than ~3 GiB: at -m 8192
+// QEMU reports 8192 MiB total while only 3072 MiB lies under 4 GiB, the rest sitting above
+// the PCI hole. Sizing a contiguous heap from the total walks it straight into MMIO.
+//
+// The extended-memory registers are a legacy-BIOS interface that a legacy/CSM boot
+// populates, which is how this project boots on real silicon. Measured against QEMU at
+// 128 MiB, 1 GiB, 3 GiB and 8 GiB: exact every time, including the 3072/5120 split.
+fn ar_ram_below4g() -> uint64 {
+    uint64 units = cmos_rd(0x34) | (cmos_rd(0x35) << 8)
+    if units == 0 { return 0 }
+    return 0x1000000 + units * 0x10000
+}
+
+// RAM above 4 GiB, 64 KiB units in 0x5b-0x5d. Reported for honesty in the boot line; NOT
+// usable yet, because the identity map stops at 4 GiB.
+fn ar_ram_above4g() -> uint64 {
+    uint64 units = cmos_rd(0x5b) | (cmos_rd(0x5c) << 8) | (cmos_rd(0x5d) << 16)
+    return units * 0x10000
+}
+
+// --- the clock -------------------------------------------------------------------
+
+fn cmos_bcd_to_bin(uint64 v) -> uint64 {
+    return ((v >> 4) * 10) + (v & 0x0F)
+}
+
+// The calendar arithmetic that used to sit here -- civil_days and civil_unix --
+// moved to core/civil.kr. It is not CMOS: crypto/der.kr calls civil_unix to date
+// a certificate, and having it in this file pinned the entire crypto stack to
+// x86_64 through the `outb` at the top. Entries import core/civil.kr; this file
+// keeps only what actually talks to the chip.
+
+// The hour register, as 0-23. Returns 24 -- not an hour -- for a register that cannot be
+// one, so the caller refuses rather than carrying a wrong hour forward.
+//
+// Status B bit 1 set means 24-hour mode; clear means 12-hour, where the register holds
+// 1-12 and the TOP BIT is PM. Three details, each of which produces a plausible time:
+//
+//   * 12 AM is 0, and 12 PM is 12. Adding twelve to every PM hour turns noon into
+//     midnight tomorrow; adding it to none turns 1 PM into 1 AM.
+//   * The PM bit must be masked off BEFORE the BCD conversion. 0x92 is 12 PM; read as BCD
+//     with the flag still attached it is 92.
+//   * The correction must not run in 24-HOUR MODE. There is no PM bit there and 12 means
+//     12 -- the mistake this function was extracted to make testable.
+fn rtc_hour24(uint64 b, uint64 raw) -> uint64 {
+    uint64 twelve = 0
+    if (b & 0x02) == 0 { twelve = 1 }
+
+    uint64 h = raw
+    uint64 pm = 0
+    if twelve == 1 {
+        if (h & 0x80) != 0 { pm = 1 }
+        h = h & 0x7F
+    }
+    if (b & 0x04) == 0 { h = cmos_bcd_to_bin(h) }
+
+    if twelve == 1 {
+        // 0 and 13-23 do not exist on a 12-hour clock. A register holding one is a
+        // register that is not what status B says it is.
+        if h < 1 { return 24 }
+        if h > 12 { return 24 }
+        if pm == 1 {
+            if h != 12 { h = h + 12 }
+        } else {
+            if h == 12 { h = 0 }
+        }
+    }
+    if h > 23 { return 24 }
+    return h
+}
+
+// The inverse of civil_days: a day count back to a calendar date. Hinnant's
+// civil_from_days, and the same March-first shift makes it table-free in this direction
+// too. Written because a bare epoch is not something a person reads -- and because a
+// round trip through both directions is a check neither can pass alone.
+const u64 CIV_SEC   = 0
+const u64 CIV_MIN   = 8
+const u64 CIV_HOUR  = 16
+const u64 CIV_DAY   = 24
+const u64 CIV_MONTH = 32
+const u64 CIV_YEAR  = 40
+
+fn unix_civil(uint64 t, uint64 out) {
+    uint64 days = t / 86400
+    uint64 rem = t - days * 86400
+    store64(out + CIV_HOUR, rem / 3600)
+    store64(out + CIV_MIN, (rem / 60) % 60)
+    store64(out + CIV_SEC, rem % 60)
+
+    uint64 z = days + 719468
+    uint64 era = z / 146097
+    uint64 doe = z - era * 146097                     // [0, 146096]
+    uint64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    uint64 y = yoe + era * 400
+    uint64 doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    uint64 mp = (5 * doy + 2) / 153
+    uint64 d = doy - (153 * mp + 2) / 5 + 1
+    uint64 m = mp + 3
+    if mp >= 10 { m = mp - 9 }
+    if m <= 2 { y = y + 1 }
+    store64(out + CIV_YEAR, y)
+    store64(out + CIV_MONTH, m)
+    store64(out + CIV_DAY, d)
+}
+
+fn put_dec2(uint64 v) {
+    if v < 10 { puts("0") }
+    print(v)
+}
+
+// ISO 8601, in UTC, because a local time on a machine with no timezone database is a lie
+// with a plausible face.
+fn put_civil(uint64 t) {
+    u64[6] c
+    uint64 pc = c
+    unix_civil(t, pc)
+    print(load64(pc + CIV_YEAR))
+    puts("-"); put_dec2(load64(pc + CIV_MONTH))
+    puts("-"); put_dec2(load64(pc + CIV_DAY))
+    puts("T"); put_dec2(load64(pc + CIV_HOUR))
+    puts(":"); put_dec2(load64(pc + CIV_MIN))
+    puts(":"); put_dec2(load64(pc + CIV_SEC))
+    puts("Z")
+}
+
+// One coherent snapshot of the register set, as six values in `out`. Returns 0 if the
+// clock never stopped changing.
+const u64 RTC_SEC   = 0
+const u64 RTC_MIN   = 8
+const u64 RTC_HOUR  = 16
+const u64 RTC_DAY   = 24
+const u64 RTC_MONTH = 32
+const u64 RTC_YEAR  = 40
+static uint64 RTC_FIELDS = 48
+
+fn rtc_read_once(uint64 out) {
+    store64(out + RTC_SEC,   cmos_rd(CMOS_SEC))
+    store64(out + RTC_MIN,   cmos_rd(CMOS_MIN))
+    store64(out + RTC_HOUR,  cmos_rd(CMOS_HOUR))
+    store64(out + RTC_DAY,   cmos_rd(CMOS_DAY))
+    store64(out + RTC_MONTH, cmos_rd(CMOS_MONTH))
+    store64(out + RTC_YEAR,  cmos_rd(CMOS_YEAR))
+}
+
+fn rtc_same(uint64 a, uint64 b) -> uint64 {
+    uint64 i = 0
+    while i < RTC_FIELDS {
+        if load64(a + i) != load64(b + i) { return 0 }
+        i = i + 8
+    }
+    return 1
+}
+
+// Read the clock until two consecutive reads agree, waiting out UIP first each time.
+// Bounded: a device that is not there reads 0xFF forever, and two reads of 0xFF agree --
+// which is why the SANITY CHECKS in rtc_unix_checked, not this function, are what decide
+// whether the answer is usable.
+fn rtc_snapshot(uint64 out) -> uint64 {
+    u64[6] prev
+    uint64 pp = prev
+    uint64 tries = 0
+    while tries < 16 {
+        uint64 spins = 0
+        while spins < 1000000 {
+            if (cmos_rd(CMOS_STATUS_A) & 0x80) == 0 { break }
+            spins = spins + 1
+        }
+        rtc_read_once(pp)
+        rtc_read_once(out)
+        if rtc_same(pp, out) == 1 { return 1 }
+        tries = tries + 1
+    }
+    return 0
+}
+
+// Turn one register set into Unix seconds, or 0 if these registers cannot be a time.
+//
+// PURE, AND SEPARATE FROM THE DEVICE, for the same reason rtc_hour24 is: every refusal
+// below is a case where a wrong answer would look perfectly well-formed, and none of them
+// can be driven through a real RTC. An absent device reads 0xFF everywhere, which is a
+// tidy-looking "month 165, day 165"; a dead battery reads zeros, which is "month 0". Both
+// would produce a number, and a caller checking a certificate's expiry would believe it.
+// With the decode reachable on its own, those refusals are rows rather than hopes.
+fn rtc_decode(uint64 b, uint64 cent_r, uint64 sec_r, uint64 min_r, uint64 hour_r,
+              uint64 day_r, uint64 mon_r, uint64 year_r) -> uint64 {
+    uint64 hour = rtc_hour24(b, hour_r)
+    if hour == 24 { return 0 }
+
+    uint64 sec = sec_r
+    uint64 min = min_r
+    uint64 day = day_r
+    uint64 mon = mon_r
+    uint64 year = year_r
+    uint64 cent = cent_r
+
+    // Bit 2 clear: BCD. QEMU's default, and most firmware's.
+    if (b & 0x04) == 0 {
+        sec = cmos_bcd_to_bin(sec)
+        min = cmos_bcd_to_bin(min)
+        day = cmos_bcd_to_bin(day)
+        mon = cmos_bcd_to_bin(mon)
+        year = cmos_bcd_to_bin(year)
+        cent = cmos_bcd_to_bin(cent)
+    }
+
+    // The century register is not architectural. A plausible value is used; anything else
+    // means the register is not there, and 20xx is the only defensible guess for a machine
+    // running this code.
+    if cent < 19 { cent = 20 }
+    if cent > 21 { cent = 20 }
+    uint64 fullyear = cent * 100 + year
+
+    if mon < 1 { return 0 }
+    if mon > 12 { return 0 }
+    if day < 1 { return 0 }
+    if day > 31 { return 0 }
+    if min > 59 { return 0 }
+    if sec > 60 { return 0 }                 // 60 for a leap second
+    if year > 99 { return 0 }
+    if fullyear < 1970 { return 0 }
+    if fullyear > 2199 { return 0 }
+
+    return civil_unix(fullyear, mon, day, hour, min, sec)
+}
+
+// The time, as Unix seconds, or 0 if this clock cannot be trusted.
+fn rtc_unix_checked() -> uint64 {
+    u64[6] f
+    uint64 pf = f
+    if rtc_snapshot(pf) == 0 { return 0 }
+    return rtc_decode(cmos_rd(CMOS_STATUS_B), cmos_rd(CMOS_CENTURY),
+                      load64(pf + RTC_SEC), load64(pf + RTC_MIN), load64(pf + RTC_HOUR),
+                      load64(pf + RTC_DAY), load64(pf + RTC_MONTH), load64(pf + RTC_YEAR))
+}
+
+// Split from ar_unix_now so the floor can be tested at all. The clock cannot be made to
+// read a chosen time from inside the guest, so a floor applied only in the function that
+// reads the hardware is a floor no test can drive -- and an untested refusal is a refusal
+// that may not happen.
+fn ar_unix_apply_floor(uint64 t) -> uint64 {
+    if t == 0 { return 0 }
+    if t < AR_BUILD_UNIX { return 0 }
+    return t
+}
+
+fn ar_unix_now() -> uint64 {
+    return ar_unix_apply_floor(rtc_unix_checked())
+}
+
+fn ar_build_unix() -> uint64 { return AR_BUILD_UNIX }

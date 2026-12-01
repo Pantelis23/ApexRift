@@ -1,0 +1,758 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// gzip_check.kr -- prove the DEFLATE tables and the bit writer on the build
+// host, where a wrong answer costs a build instead of a phone that will not
+// boot.
+//
+// WHY THIS EXISTS WHEN A REAL gunzip ALREADY CHECKS THE OUTPUT. The gate feeds
+// our encoder's output to the system gunzip and to `gzip -t`, which is the
+// strongest witness available: it is not our code and it verifies the CRC-32
+// and the ISIZE trailer rather than merely decoding. But a mutation campaign
+// against that test found what it cannot see. Encoding the 258-byte maximum as
+// length code 284 with 31 extra bits instead of code 285 produces a stream
+// zlib accepts -- it adds base and extra without checking the code's declared
+// range -- so the round trip passes on a table that is wrong. A decoder that
+// does check would reject it, and the decoder on the critical path here is a
+// phone bootloader nobody can step through.
+//
+// So the tables are pinned DIRECTLY, against RFC 1951 sections 3.2.5 and
+// 3.2.6, by the properties a transcription error breaks:
+//   - every length 3..258 maps to a code whose base and extra bits contain it,
+//     and the 258 case is pinned to code 285 by name;
+//   - every distance 1..32768 likewise, all the way to code 29;
+//   - the four fixed-code ranges start and end on the exact values in the RFC;
+//   - the bit writer packs least-significant-first and a reversed code comes
+//     back out the way it went in.
+//
+// None of this touches a file, a socket or a register, so none of it needs a
+// phone, a network or even a temporary directory.
+
+import "hostsys.kr"
+import "../std/cstr.kr"
+import "../std/gzip.kr"
+
+static u8[64] gc_nbuf
+static uint64 gc_checks = 0
+static uint64 gc_bad = 0
+
+fn gc_say(uint64 s) {
+    uint64 n = 0
+    while load8(s + n) != 0 { n = n + 1 }
+    h_write_all(1, s, n)
+}
+
+fn gc_dec(uint64 v) {
+    cstr_u64_dec(gc_nbuf, 64, v)
+    gc_say(gc_nbuf)
+}
+
+// EVERY ASSERTION PRINTS ITS OWN NUMBERS WHEN IT FAILS, for the same reason
+// vproc_check does: "12 failed" sends you back to the source, "len=258 got=27
+// want=28" does not.
+fn want(uint64 got, uint64 expect, uint64 what, uint64 arg) {
+    gc_checks = gc_checks + 1
+    if got == expect { return }
+    gc_bad = gc_bad + 1
+    gc_say("  BAD ")
+    gc_say(what)
+    gc_say(" arg=")
+    gc_dec(arg)
+    gc_say(" got=")
+    gc_dec(got)
+    gc_say(" want=")
+    gc_dec(expect)
+    gc_say("\n")
+}
+
+fn main() -> uint64 {
+    dfl_tables()
+
+    // A. THE LENGTH CODE CONTAINS ITS LENGTH. For every length DEFLATE can
+    //    express, the chosen code's base must not exceed it and the extra bits
+    //    must be wide enough to reach it. This is the property the off-by-one
+    //    breaks: code 284 can hold 227..257 in five bits, and 258 needs 31,
+    //    which fits arithmetically and is still the wrong code.
+    uint64 l = 3
+    while l <= 258 {
+        uint64 lc = dfl_len_code(l)
+        uint64 base = DFL_LBASE[lc]
+        uint64 ext = DFL_LEXT[lc]
+        uint64 span = (1 << ext) - 1
+        uint64 ok = 0
+        if base <= l {
+            if l <= base + span { ok = 1 }
+        }
+        want(ok, 1, "len-in-range", l)
+        // And it is the TIGHTEST such code: the next one up must overshoot, or
+        // two codes encode the same length and the table has a hole.
+        if lc < 28 {
+            uint64 tight = 0
+            if DFL_LBASE[lc + 1] > l { tight = 1 }
+            want(tight, 1, "len-tightest", l)
+        }
+        l = l + 1
+    }
+
+    // B. THE ENDPOINTS BY NAME. Symbol 257 is the first length code and 285 the
+    //    last; 285 means exactly 258 with no extra bits, which is the case the
+    //    round-trip test cannot see.
+    want(dfl_len_code(3), 0, "len3-code257", 3)
+    want(dfl_len_code(258), 28, "len258-code285", 258)
+    want(DFL_LEXT[28], 0, "code285-no-extra", 28)
+    want(DFL_LBASE[28], 258, "code285-base", 28)
+    want(dfl_len_code(257), 27, "len257-code284", 257)
+    want(DFL_LEXT[27], 5, "code284-extra", 27)
+
+    // C. THE DISTANCE CODE CONTAINS ITS DISTANCE, over all 32768 of them. The
+    //    top of this range is reached only by an input larger than the window,
+    //    so a fault up here hides from every small test.
+    uint64 d = 1
+    while d <= 32768 {
+        uint64 dc = dfl_dist_code(d)
+        uint64 dbase = DFL_DBASE[dc]
+        uint64 dext = DFL_DEXT[dc]
+        uint64 dspan = (1 << dext) - 1
+        uint64 dok = 0
+        if dbase <= d {
+            if d <= dbase + dspan { dok = 1 }
+        }
+        want(dok, 1, "dist-in-range", d)
+        if dc < 29 {
+            uint64 dtight = 0
+            if DFL_DBASE[dc + 1] > d { dtight = 1 }
+            want(dtight, 1, "dist-tightest", d)
+        }
+        d = d + 1
+    }
+    want(dfl_dist_code(1), 0, "dist1-code0", 1)
+    want(dfl_dist_code(32768), 29, "dist32768-code29", 32768)
+    want(DFL_DEXT[29], 13, "code29-extra", 29)
+
+    // D. THE FIXED CODE, RFC 1951 section 3.2.6, at every boundary. The table
+    //    is four ranges and the three seams between them are where a transcribed
+    //    literal code goes wrong.
+    //      0-143   8 bits  00110000 .. 10111111
+    //      144-255 9 bits  110010000 .. 111111111
+    //      256-279 7 bits  0000000 .. 0010111
+    //      280-287 8 bits  11000000 .. 11000111
+    want(dfl_fixed_len(0), 8, "fixed-len-0", 0)
+    want(dfl_fixed_len(143), 8, "fixed-len-143", 143)
+    want(dfl_fixed_len(144), 9, "fixed-len-144", 144)
+    want(dfl_fixed_len(255), 9, "fixed-len-255", 255)
+    want(dfl_fixed_len(256), 7, "fixed-len-256", 256)
+    want(dfl_fixed_len(279), 7, "fixed-len-279", 279)
+    want(dfl_fixed_len(280), 8, "fixed-len-280", 280)
+    want(dfl_fixed_len(287), 8, "fixed-len-287", 287)
+    want(dfl_fixed_code(0), 0x30, "fixed-code-0", 0)
+    want(dfl_fixed_code(143), 0xBF, "fixed-code-143", 143)
+    want(dfl_fixed_code(144), 0x190, "fixed-code-144", 144)
+    want(dfl_fixed_code(255), 0x1FF, "fixed-code-255", 255)
+    want(dfl_fixed_code(256), 0, "fixed-code-256", 256)
+    want(dfl_fixed_code(279), 0x17, "fixed-code-279", 279)
+    want(dfl_fixed_code(280), 0xC0, "fixed-code-280", 280)
+    want(dfl_fixed_code(287), 0xC7, "fixed-code-287", 287)
+
+    // The whole fixed alphabet is a PREFIX CODE or it is not decodable: no
+    // code may be a prefix of another. Checked by Kraft equality, which for a
+    // complete prefix code sums to exactly 1 -- scaled by 2^9 here so it is
+    // integer arithmetic. 288 symbols, 2^9 = 512.
+    uint64 kraft = 0
+    uint64 s = 0
+    while s < 288 {
+        kraft = kraft + (512 >> dfl_fixed_len(s))
+        s = s + 1
+    }
+    want(kraft, 512, "fixed-code-complete", 288)
+
+    // E. THE BIT WRITER packs least-significant-first, and a code written
+    //    through dfl_code comes back most-significant-first. Writing the two
+    //    the same way is the single most common way to build an encoder whose
+    //    output only its own decoder accepts, and it is invisible in any test
+    //    that checks only that bytes came back.
+    dfl_out = alloc(64)
+    dfl_pos = 0
+    dfl_acc = 0
+    dfl_cnt = 0
+    dfl_bits(1, 1)          // -> bit 0
+    dfl_bits(0, 1)          // -> bit 1
+    dfl_bits(3, 2)          // -> bits 2,3
+    dfl_bits(0, 4)          // -> bits 4..7
+    dfl_flush()
+    want(dfl_pos, 1, "bitwriter-one-byte", 0)
+    want(load8(dfl_out), 0x0D, "bitwriter-lsb-first", 0)
+
+    dfl_pos = 0
+    dfl_acc = 0
+    dfl_cnt = 0
+    dfl_code(0x30, 8)       // symbol 0: 00110000 MSB-first -> 0x0C reversed
+    dfl_flush()
+    want(load8(dfl_out), 0x0C, "code-is-reversed", 0x30)
+
+    // dfl_rev is its own inverse at every width the format uses.
+    uint64 w = 1
+    while w <= 15 {
+        uint64 v = 0
+        while v < 32 {
+            uint64 m = (1 << w) - 1
+            want(dfl_rev(dfl_rev(v & m, w), w), v & m, "rev-involution", w)
+            v = v + 1
+        }
+        w = w + 1
+    }
+
+    // F. THE DERIVED FIXED CODE IS THE RFC'S FIXED CODE. A fixed block is
+    //    written by running the same canonical assignment the dynamic trees use
+    //    over the fixed lengths, so the two must agree on all 288 symbols. They
+    //    only do if the alphabet is 288 wide: at 286 the two missing eight-bit
+    //    codes make every nine-bit code start four too low, which decodes to
+    //    the wrong byte -- and only for bytes above 143, so ASCII text and any
+    //    payload whose blocks all go dynamic round-trip perfectly. A fuzz sweep
+    //    over random bytes found it; nothing else in this file would have.
+    hb_init()
+    dfl_fixed_tables()
+    uint64 fc = alloc(288 * 4)
+    hb_codes(DFL_FLLEN, 288, 15, fc)
+    uint64 f = 0
+    while f < 288 {
+        want(load32(fc + f * 4), dfl_fixed_code(f), "fixed-canonical", f)
+        want(load32(DFL_FLLEN + f * 4), dfl_fixed_len(f), "fixed-len-table", f)
+        f = f + 1
+    }
+    // And the fixed distance code: thirty five-bit codes, 0 through 29.
+    uint64 dc2 = alloc(30 * 4)
+    hb_codes(DFL_FDLEN, 30, 15, dc2)
+    f = 0
+    while f < 30 {
+        want(load32(dc2 + f * 4), f, "fixed-dist-canonical", f)
+        want(load32(DFL_FDLEN + f * 4), 5, "fixed-dist-len", f)
+        f = f + 1
+    }
+
+    // G. THE HUFFMAN BUILDER RETURNS A COMPLETE, LENGTH-LIMITED CODE, over
+    //    two thousand frequency distributions shaped to be hard.
+    //
+    //    Both properties are invisible in the encoder's output and fatal in a
+    //    decoder. A code longer than 15 bits cannot be described by DEFLATE at
+    //    all. An OVER-subscribed code -- one claiming more code space than
+    //    exists, which is what a careless length limiter produces -- is not
+    //    decodable by anything, and it only appears when the limiter actually
+    //    runs, which ordinary data never makes it do. A Fibonacci-shaped
+    //    distribution is the shape that drives a Huffman tree deepest and so
+    //    the shape that triggers it; 12% of the distributions below do.
+    //
+    //    The generator is an LCG with a fixed seed, so "two thousand random
+    //    distributions" is the same two thousand on every machine and every
+    //    run, and a failure names the trial that produced it.
+    uint64 fq = alloc(288 * 4)
+    uint64 ln = alloc(288 * 4)
+    uint64 st = 0x9E3779B9
+    uint64 t = 0
+    while t < 2000 {
+        st = (st * 1103515245 + 12345) & 0xFFFFFFFF
+        uint64 nsym = 2 + (st >> 8) % 286
+        uint64 shape = (st >> 3) & 7
+        uint64 k = 0
+        uint64 fa = 1
+        uint64 fb = 1
+        while k < nsym {
+            st = (st * 1103515245 + 12345) & 0xFFFFFFFF
+            uint64 v = 0
+            if shape == 0 { v = 1 }
+            if shape == 1 { v = (st >> 16) & 0xFF }
+            if shape == 2 { v = (st >> 16) & 0xFFFF }
+            if shape == 3 {
+                v = fa
+                uint64 nx = fa + fb
+                fa = fb
+                fb = nx
+                if fa > 1000000000 { fa = 1  fb = 1 }
+            }
+            if shape == 4 { if ((st >> 16) & 15) == 0 { v = 1000000 } else { v = 1 } }
+            if shape == 5 { v = k + 1 }
+            if shape == 6 { if k < 3 { v = 1 } }
+            if shape == 7 { if ((st >> 16) & 3) == 0 { v = (st >> 20) & 0x3FFFF } }
+            store32(fq + k * 4, v)
+            k = k + 1
+        }
+        hb_build(fq, nsym, 15, ln)
+        // Kraft's sum: 2^-length over every code, exactly 1 for a complete
+        // prefix code. Scaled by 2^15 so it stays integer arithmetic. Below
+        // 32768 the code is incomplete and a symbol is unreachable; above it
+        // the code is over-subscribed and the stream is undecodable.
+        uint64 kraft = 0
+        uint64 toolong = 0
+        uint64 uncoded = 0
+        k = 0
+        while k < nsym {
+            uint64 li = load32(ln + k * 4)
+            if li != 0 {
+                if li > 15 { toolong = toolong + 1 }
+                kraft = kraft + (32768 >> li)
+            } else {
+                // A symbol that occurs must get a code. Padding may add codes
+                // for symbols that do not; it may never drop one that does.
+                if load32(fq + k * 4) != 0 { uncoded = uncoded + 1 }
+            }
+            k = k + 1
+        }
+        want(kraft, 32768, "hb-complete-code", t)
+        want(toolong, 0, "hb-within-15-bits", t)
+        want(uncoded, 0, "hb-every-symbol-coded", t)
+        t = t + 1
+    }
+
+    // H. THE FIXED-POINT LOG2 the cost model is built on: 256 * log2(x),
+    //    rounded down. Pinned at the powers of two, where it must be exact,
+    //    and at a dozen values computed outside this tree; and monotone over
+    //    the first few thousand integers, because a cost that goes DOWN as a
+    //    symbol gets rarer would make the parser prefer rare symbols.
+    want(dfl_log2q8(1), 0, "log2q8", 1)
+    want(dfl_log2q8(2), 256, "log2q8", 2)
+    want(dfl_log2q8(3), 405, "log2q8", 3)
+    want(dfl_log2q8(4), 512, "log2q8", 4)
+    want(dfl_log2q8(5), 594, "log2q8", 5)
+    want(dfl_log2q8(7), 718, "log2q8", 7)
+    want(dfl_log2q8(10), 850, "log2q8", 10)
+    want(dfl_log2q8(100), 1700, "log2q8", 100)
+    want(dfl_log2q8(1000), 2551, "log2q8", 1000)
+    want(dfl_log2q8(65536), 4096, "log2q8", 65536)
+    want(dfl_log2q8(1000000), 5102, "log2q8", 1000000)
+    want(dfl_log2q8(4294967295), 8191, "log2q8", 4294967295)
+    uint64 lx = 2
+    uint64 lprev = dfl_log2q8(1)
+    uint64 lmono = 1
+    while lx <= 4096 {
+        uint64 lv = dfl_log2q8(lx)
+        if lv < lprev { lmono = 0 }
+        lprev = lv
+        lx = lx + 1
+    }
+    want(lmono, 1, "log2q8-monotone", 4096)
+
+    // I. THE MATCH CACHE IS EXACT, against brute force. A buffer of six
+    //    thousand bytes over a four-letter alphabet, so matches are everywhere
+    //    and every front has several entries, is searched the way the encoder
+    //    searches it; then every position is searched again by trying every
+    //    distance. For every length the front claims to reach, the distance it
+    //    implies must be the NEAREST that reaches it, and the longest length
+    //    it claims must be the longest there is. A front that is merely
+    //    valid -- real matches, wrong distances -- would still round-trip.
+    dfl_init_all()
+    uint64 mn = 6000
+    uint64 mb = alloc(mn)
+    uint64 ms = 0x2545F491
+    uint64 mi = 0
+    while mi < mn {
+        ms = (ms * 1103515245 + 12345) & 0xFFFFFFFF
+        store8(mb + mi, 97 + ((ms >> 16) & 3))
+        mi = mi + 1
+    }
+    mi = 0
+    while mi < DFL_HSIZE { store32(dfl_head + mi * 4, 0xFFFFFFFF)  mi = mi + 1 }
+    mi = 0
+    while mi < DFL_WSIZE { store32(dfl_prev + mi * 4, 0xFFFFFFFF)  mi = mi + 1 }
+    dfl_ms = 0
+    dfl_me = mn
+    dfl_overflow = 0
+    // THE CACHE IS POISONED FIRST. Fresh memory is zero, and a zero is the
+    // front's terminator, so a search that forgot to write one would look
+    // right here and wrong on the second master block of a real input.
+    mi = 0
+    while mi < mn * DFL_CK { store32(dfl_cache + mi * 4, 0x00050001)  mi = mi + 1 }
+    dfl_fill_same(mb, mn)
+    dfl_fill_cache(mb, mn)
+    want(dfl_overflow, 0, "cache-no-overflow", mn)
+    uint64 nearest = alloc(259 * 8)
+    uint64 mpos = 1
+    while mpos < mn {
+        // Brute force: the nearest distance reaching each length.
+        uint64 ml = 3
+        while ml <= 258 { store64(nearest + ml * 8, 0)  ml = ml + 1 }
+        uint64 bmax = 0
+        uint64 md = 1
+        uint64 mmax = mn - mpos
+        if mmax > 258 { mmax = 258 }
+        while md <= mpos {
+            uint64 l = 0
+            while l < mmax {
+                if load8(mb + mpos - md + l) != load8(mb + mpos + l) { break }
+                l = l + 1
+            }
+            uint64 q = bmax + 1
+            while q <= l { store64(nearest + q * 8, md)  q = q + 1 }
+            if l > bmax { bmax = l }
+            md = md + 1
+        }
+        if bmax < 3 { bmax = 0 }
+        // The cache's claims.
+        uint64 slot = dfl_cache + (mpos * DFL_CK) * 4
+        uint64 cmax = 0
+        uint64 agree = 1
+        uint64 strict = 1
+        uint64 prevl = 2
+        uint64 prevd = 0
+        uint64 ce = 0
+        while ce < DFL_CK {
+            uint64 v = load32(slot + ce * 4)
+            if v == 0 { break }
+            uint64 cl = v >> 16
+            uint64 cd = v & 0xFFFF
+            // The front is a front: each entry strictly longer AND strictly
+            // farther than the last. An entry that repeats a length is dead
+            // weight that can push a real one out of the slot.
+            if cl <= prevl { strict = 0 }
+            if cd <= prevd { strict = 0 }
+            uint64 q = prevl + 1
+            while q <= cl {
+                if load64(nearest + q * 8) != cd { agree = 0 }
+                q = q + 1
+            }
+            prevl = cl
+            prevd = cd
+            cmax = cl
+            ce = ce + 1
+        }
+        want(strict, 1, "cache-front-strict", mpos)
+        // Position 0 is never a candidate, by design; a match that only it
+        // provides is one the encoder does not owe.
+        uint64 want_max = bmax
+        if want_max != 0 {
+            if load64(nearest + 3 * 8) == mpos {
+                // Only position 0 reaches length 3: the cache may say nothing.
+                if cmax == 0 { want_max = 0 }
+            }
+        }
+        want(cmax, want_max, "cache-longest", mpos)
+        want(agree, 1, "cache-nearest", mpos)
+        mpos = mpos + 1
+    }
+
+    // J. THE PARSE IS A PARSE, AND IT IS NO WORSE THAN GREEDY. Under one cost
+    //    model -- the entropy of the greedy parse of the same buffer -- the
+    //    shortest-path parse must cover exactly the input with genuine
+    //    matches, its recorded arrival cost must equal the sum of what it
+    //    chose, and that sum must not exceed the greedy parse's. A relaxation
+    //    that skips an edge, or a trace-back that mis-reads one, breaks one
+    //    of these; a decoder would not notice the first two.
+    dfl_greedy(mb, 0, mn)
+    dfl_count(dfl_wbl, dfl_wbv, 0, dfl_wn)
+    store32(DFL_LFREQ + 256 * 4, 1)
+    dfl_set_costs()
+    uint64 gcost = 0
+    uint64 gi = 0
+    while gi < dfl_wn {
+        uint64 l = load32(dfl_wbl + gi * 4)
+        uint64 v = load32(dfl_wbv + gi * 4)
+        if l == 0 { gcost = gcost + load64(DFL_LCOST + v * 8) }
+        else { gcost = gcost + load64(DFL_LENC + l * 8) + load64(DFL_DCOST + load8(dfl_dcof + v) * 8) }
+        gi = gi + 1
+    }
+    dfl_parse(mb, 0, mn)
+    uint64 pcost = 0
+    uint64 covered = 0
+    uint64 genuine = 1
+    gi = 0
+    while gi < dfl_wn {
+        uint64 l = load32(dfl_wbl + gi * 4)
+        uint64 v = load32(dfl_wbv + gi * 4)
+        uint64 at2 = load32(dfl_wbp + gi * 4)
+        if at2 != covered { genuine = 0 }
+        if l == 0 {
+            if v != load8(mb + covered) { genuine = 0 }
+            pcost = pcost + load64(DFL_LCOST + v * 8)
+            covered = covered + 1
+        } else {
+            if v > covered { genuine = 0 }
+            if l < 3 { genuine = 0 }
+            uint64 q = 0
+            while q < l {
+                if load8(mb + covered - v + q) != load8(mb + covered + q) { genuine = 0 }
+                q = q + 1
+            }
+            pcost = pcost + load64(DFL_LENC + l * 8) + load64(DFL_DCOST + load8(dfl_dcof + v) * 8)
+            covered = covered + l
+        }
+        gi = gi + 1
+    }
+    want(covered, mn, "parse-covers-input", mn)
+    want(load32(dfl_wbp + dfl_wn * 4), mn, "parse-sentinel", mn)
+    want(genuine, 1, "parse-matches-genuine", mn)
+    want(pcost, load64(dfl_cost + mn * 8), "parse-cost-consistent", mn)
+    uint64 beats = 0
+    if pcost <= gcost { beats = 1 }
+    want(beats, 1, "parse-no-worse-than-greedy", gcost)
+    // And strictly better on this buffer, or the parser is not doing
+    // anything greedy did not.
+    uint64 strictly = 0
+    if pcost < gcost { strictly = 1 }
+    want(strictly, 1, "parse-better-than-greedy", pcost)
+    // BELLMAN'S CONDITION, at every position: no edge out of it -- the
+    // literal, or any length the cache offers at its distance -- may reach
+    // its target for less than the target's recorded cost. This is what
+    // "shortest path" means, and it is checked against every edge rather
+    // than the ones the parse took: a relaxation loop that skips a length
+    // still produces a valid parse with a consistent cost.
+    uint64 bi2 = 0
+    while bi2 < mn {
+        uint64 cb = load64(dfl_cost + bi2 * 8)
+        uint64 tight = 1
+        uint64 lit = cb + load64(DFL_LCOST + load8(mb + bi2) * 8)
+        if lit < load64(dfl_cost + (bi2 + 1) * 8) { tight = 0 }
+        uint64 slot2 = dfl_cache + (bi2 * DFL_CK) * 4
+        uint64 prevl2 = 2
+        uint64 e2 = 0
+        while e2 < DFL_CK {
+            uint64 v2 = load32(slot2 + e2 * 4)
+            if v2 == 0 { break }
+            uint64 l2 = v2 >> 16
+            uint64 d2 = v2 & 0xFFFF
+            uint64 dcst = cb + load64(DFL_DCOST + load8(dfl_dcof + d2) * 8)
+            uint64 q2 = prevl2 + 1
+            while q2 <= l2 {
+                if dcst + load64(DFL_LENC + q2 * 8) < load64(dfl_cost + (bi2 + q2) * 8) { tight = 0 }
+                q2 = q2 + 1
+            }
+            prevl2 = l2
+            e2 = e2 + 1
+        }
+        want(tight, 1, "parse-bellman", bi2)
+        bi2 = bi2 + 1
+    }
+    // THE PARSE STAYS INSIDE ITS BLOCK. A match that reaches past the block
+    // end must be cut at the end, not relaxed past it: the cells beyond are
+    // never on the traced path, so the output cannot tell -- but at a full
+    // master block they are past the end of the array, and only whatever
+    // the allocator left after it keeps them out of the next table. The
+    // cells past a sub-range's end are poisoned, the range is parsed, and
+    // the poison must be intact.
+    uint64 half = 3000
+    uint64 pz = half + 1
+    while pz <= half + 300 {
+        store64(dfl_cost + pz * 8, 0x5A5A5A5A5A5A5A5A)
+        store32(dfl_plen + pz * 4, 0x5A5A5A5A)
+        store32(dfl_pdist + pz * 4, 0x5A5A5A5A)
+        pz = pz + 1
+    }
+    dfl_parse(mb, 0, half)
+    uint64 intact = 1
+    pz = half + 1
+    while pz <= half + 300 {
+        if load64(dfl_cost + pz * 8) != 0x5A5A5A5A5A5A5A5A { intact = 0 }
+        if load32(dfl_plen + pz * 4) != 0x5A5A5A5A { intact = 0 }
+        if load32(dfl_pdist + pz * 4) != 0x5A5A5A5A { intact = 0 }
+        pz = pz + 1
+    }
+    want(intact, 1, "parse-stays-in-block", half)
+    want(load32(dfl_wbp + dfl_wn * 4), half, "parse-subrange-sentinel", half)
+    // And the last symbol ends exactly at the block end, whatever it is.
+    uint64 lastl = load32(dfl_wbl + (dfl_wn - 1) * 4)
+    if lastl == 0 { lastl = 1 }
+    want(load32(dfl_wbp + (dfl_wn - 1) * 4) + lastl, half, "parse-last-symbol-ends-at-block", lastl)
+
+    // The cost tables carry the extra bits: a length's cost is its symbol's
+    // cost plus its extra bits, a distance code's is at least its extra bits.
+    uint64 xb = 3
+    uint64 xok = 1
+    while xb <= 258 {
+        uint64 xlc = dfl_len_code(xb)
+        if load64(DFL_LENC + xb * 8) != load64(DFL_LCOST + (257 + xlc) * 8) + (DFL_LEXT[xlc] << 8) { xok = 0 }
+        xb = xb + 1
+    }
+    want(xok, 1, "lenc-carries-extra-bits", 258)
+    uint64 xd = 0
+    uint64 dok = 1
+    while xd < 30 {
+        if load64(DFL_DCOST + xd * 8) < (DFL_DEXT[xd] << 8) { dok = 0 }
+        xd = xd + 1
+    }
+    want(dok, 1, "dcost-carries-extra-bits", 30)
+
+    // I2. THE WINDOW EDGE, FROM BOTH SIDES. (After J, which parses against
+    //     the cache section I built; this one rebuilds it for its own buffer.) A pattern planted once and again
+    //     32769 bytes later must NOT be matched -- DEFLATE cannot express
+    //     the distance -- and one repeated at exactly 32768 must be. The
+    //     filler is full-range LCG bytes, so nothing else repeats for long.
+    //     Then every cached entry over the whole buffer is checked for the
+    //     bounds a decoder enforces. An off-by-one on the window limit has no
+    //     other witness: it needs the nearest candidate to sit exactly one
+    //     byte past the window, and no payload above happens to.
+    uint64 wn = 80000
+    uint64 wb = alloc(wn)
+    ms = 0x1234ABCD
+    mi = 0
+    while mi < wn {
+        ms = (ms * 1103515245 + 12345) & 0xFFFFFFFF
+        store8(wb + mi, (ms >> 16) & 0xFF)
+        mi = mi + 1
+    }
+    uint64 plant = 0
+    while plant < 8 {
+        store8(wb + 100 + plant, 0x51 + plant)            // "QRSTUVWX" at 100
+        store8(wb + 100 + 32769 + plant, 0x51 + plant)    // and at distance 32769
+        store8(wb + 40000 + plant, 0x4B + plant)          // "KLMNOPQR" at 40000
+        store8(wb + 40000 + 32768 + plant, 0x4B + plant)  // and at distance 32768
+        plant = plant + 1
+    }
+    mi = 0
+    while mi < DFL_HSIZE { store32(dfl_head + mi * 4, 0xFFFFFFFF)  mi = mi + 1 }
+    mi = 0
+    while mi < DFL_WSIZE { store32(dfl_prev + mi * 4, 0xFFFFFFFF)  mi = mi + 1 }
+    dfl_ms = 0
+    dfl_me = wn
+    dfl_fill_same(wb, wn)
+    dfl_fill_cache(wb, wn)
+    uint64 far = dfl_longest(100 + 32769)
+    uint64 far_ok = 1
+    if (far >> 16) >= 8 { far_ok = 0 }                    // the planted 8 bytes are out of reach
+    want(far_ok, 1, "window-32769-not-matched", far & 0xFFFF)
+    uint64 edge = dfl_longest(40000 + 32768)
+    want(edge >> 16, 8, "window-32768-length", 40000 + 32768)
+    want(edge & 0xFFFF, 32768, "window-32768-distance", 40000 + 32768)
+    uint64 wp = 0
+    uint64 bounds_ok = 1
+    uint64 entries = 0
+    while wp < wn {
+        uint64 wslot = dfl_cache + (wp * DFL_CK) * 4
+        uint64 we = 0
+        while we < DFL_CK {
+            uint64 wv = load32(wslot + we * 4)
+            if wv == 0 { break }
+            uint64 wl = wv >> 16
+            uint64 wd = wv & 0xFFFF
+            if wl < 3 { bounds_ok = 0 }
+            if wl > 258 { bounds_ok = 0 }
+            if wd < 1 { bounds_ok = 0 }
+            if wd > 32768 { bounds_ok = 0 }
+            if wd > wp { bounds_ok = 0 }
+            if wl > wn - wp { bounds_ok = 0 }
+            entries = entries + 1
+            we = we + 1
+        }
+        wp = wp + 1
+    }
+    want(bounds_ok, 1, "cache-entries-in-bounds", entries)
+    uint64 some = 0
+    if entries > 100 { some = 1 }
+    want(some, 1, "cache-entries-exist", entries)
+
+    // K. THE SPLITTER FINDS THE SEAM. Twenty thousand bytes of the four-letter
+    //    text, then twenty thousand of bytes from the top of the range, parsed
+    //    greedily and handed to the splitter: it must split, the first cut
+    //    must land within two percent of the seam, and both halves together
+    //    must price below the whole -- which is the only reason to cut.
+    uint64 kn = 40000
+    uint64 kb = alloc(kn)
+    ms = 0x9E3779B9
+    mi = 0
+    while mi < 20000 {
+        ms = (ms * 1103515245 + 12345) & 0xFFFFFFFF
+        store8(kb + mi, 97 + ((ms >> 16) & 3))
+        mi = mi + 1
+    }
+    while mi < kn {
+        ms = (ms * 1103515245 + 12345) & 0xFFFFFFFF
+        store8(kb + mi, 200 + ((ms >> 16) & 31))
+        mi = mi + 1
+    }
+    mi = 0
+    while mi < DFL_HSIZE { store32(dfl_head + mi * 4, 0xFFFFFFFF)  mi = mi + 1 }
+    mi = 0
+    while mi < DFL_WSIZE { store32(dfl_prev + mi * 4, 0xFFFFFFFF)  mi = mi + 1 }
+    dfl_ms = 0
+    dfl_me = kn
+    dfl_fill_same(kb, kn)
+    dfl_fill_cache(kb, kn)
+    dfl_greedy(kb, 0, kn)
+    dfl_gn = 0
+    dfl_append_work(0)
+    dfl_count(dfl_gbl, dfl_gbv, 0, dfl_gn)
+    uint64 whole = dfl_price_dynamic()
+    dfl_nsplit = 0
+    dfl_split_range(dfl_gbl, dfl_gbv, 0, dfl_gn)
+    uint64 didsplit = 0
+    if dfl_nsplit >= 1 { didsplit = 1 }
+    want(didsplit, 1, "split-happens", dfl_nsplit)
+    gc_say("  splits:")
+    uint64 pi = 0
+    while pi < dfl_nsplit { gc_say(" ")  gc_dec(load32(dfl_gbp + load32(dfl_splits + pi * 4) * 4))  pi = pi + 1 }
+    gc_say("\n")
+    // The seam is not necessarily the FIRST cut -- the first kilobyte of
+    // the text, before the window fills, has fewer matches than the rest and
+    // is worth its own block -- but it must be one of them.
+    uint64 near = 0
+    uint64 nearest_cut = 0
+    uint64 ci = 0
+    while ci < dfl_nsplit {
+        uint64 cutpos = load32(dfl_gbp + load32(dfl_splits + ci * 4) * 4)
+        if cutpos >= 19600 { if cutpos <= 20400 { near = 1  nearest_cut = cutpos } }
+        ci = ci + 1
+    }
+    want(near, 1, "split-at-seam", nearest_cut)
+    uint64 parts = dfl_price_split(dfl_gbl, dfl_gbv, dfl_gn)
+    uint64 cheaper = 0
+    if parts < whole { cheaper = 1 }
+    want(cheaper, 1, "split-prices-lower", parts)
+
+    // L. THE STORED PRICE. Three bits of header, alignment, five bytes per
+    //    65535-byte chunk, eight bits a byte. Pinned at the chunk boundary,
+    //    because a stored block that claims 65536 bytes is not a stored block.
+    want(dfl_price_stored(0, 0), 48, "stored-price-empty", 0)
+    want(dfl_price_stored(1, 0), 56, "stored-price-one", 1)
+    want(dfl_price_stored(65535, 0), 48 + 65535 * 8, "stored-price-chunk", 65535)
+    want(dfl_price_stored(65536, 0), 88 + 65536 * 8, "stored-price-two-chunks", 65536)
+    want(dfl_price_stored(0, 5), 43, "stored-price-aligned", 5)
+
+    // M. THE WHOLE ENCODER, ONCE, WITH BOTH REFINEMENT OUTCOMES. After the
+    //    block boundaries are chosen, each block is re-parsed on its own
+    //    statistics and the result is kept only if it prices lower. On the
+    //    gate's payload it always does, so an encoder that took the re-parse
+    //    unconditionally is indistinguishable there; on six thousand bytes of
+    //    four-letter text followed by four thousand of eight-letter text, one
+    //    block keeps the whole-block parse and three take the re-parse. Both
+    //    counts are asserted, and so is the gzip magic and that the output
+    //    is smaller than the input. A decoder judges the bytes elsewhere.
+    uint64 tn = 10000
+    uint64 tb = alloc(tn)
+    mi = 0
+    while mi < 6000 { store8(tb + mi, load8(mb + mi))  mi = mi + 1 }
+    ms = 0x9E3779B9
+    while mi < tn {
+        ms = (ms * 1103515245 + 12345) & 0xFFFFFFFF
+        store8(tb + mi, 65 + ((ms >> 16) & 7))
+        mi = mi + 1
+    }
+    uint64 olp = alloc(8)
+    uint64 og = gzip_deflate(tb, tn, olp)
+    uint64 olen = load64(olp)
+    want(load8(og), 0x1F, "deflate-magic-0", 0)
+    want(load8(og + 1), 0x8B, "deflate-magic-1", 1)
+    uint64 smaller = 0
+    if olen < tn { smaller = 1 }
+    want(smaller, 1, "deflate-compresses", olen)
+    uint64 kept1 = 0
+    if dfl_refine_kept >= 1 { kept1 = 1 }
+    want(kept1, 1, "refine-kept-some", dfl_refine_kept)
+    uint64 rej1 = 0
+    if dfl_refine_rejected >= 1 { rej1 = 1 }
+    want(rej1, 1, "refine-rejected-some", dfl_refine_rejected)
+    // And on bytes that do not compress, the compressing encoder is no larger
+    // than the stored one plus the block-type bits it cannot avoid: the
+    // non-expansion floor, from the inside.
+    uint64 slp = alloc(8)
+    gzip_stored(wb, wn, slp)
+    uint64 dlp = alloc(8)
+    gzip_deflate(wb, wn, dlp)
+    uint64 floor_ok = 0
+    if load64(dlp) <= load64(slp) + 4 { floor_ok = 1 }
+    want(floor_ok, 1, "deflate-never-above-stored", load64(dlp))
+
+    gc_say("gzip_check: ")
+    gc_dec(gc_checks - gc_bad)
+    gc_say("/")
+    gc_dec(gc_checks)
+    gc_say(" ok, ")
+    gc_dec(gc_bad)
+    gc_say(" bad\n")
+    if gc_bad != 0 { h_exit(1) }
+    h_exit(0)
+    return 0
+}

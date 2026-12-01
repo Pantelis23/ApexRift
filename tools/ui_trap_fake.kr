@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/ui_trap_fake.kr -- the FAKE trap layer for std/ui.kr on a Linux host
+// (SPEC 7.1, plan D12). Real ARX apps get std/ui_trap_x86.kr or std/ui_trap_a64.kr, which
+// define the same four wrappers and app_cmdline() over `int 0x80` / `svc #0`; this file
+// defines them over statics, so tools/ui_check.kr can run the toolkit with no kernel.
+//
+//   ui_svc_surface_info(out, out_len, hint) -> 1 | code     nr 13, SPEC 4.2
+//   ui_svc_present(buf, rect, flags)        -> 1 | code     nr 14, SPEC 4.3
+//   ui_svc_event_wait(out, max, timeout_ms) -> count | (1<<63)|code     nr 15, SPEC 4.4
+//   ui_svc_clock(out, out_len)              -> 1 | code     nr 16, SPEC 4.5
+//   app_cmdline() -> ptr
+//
+// THE ALLOCATOR IS FAKED TOO, and that is the point of it: `alloc` is overridden with a
+// bump arena that FILLS EVERY BLOCK WITH 0xA5, so a toolkit that reads memory it never
+// wrote (a buffer it forgot to clear) reads poison, where Linux's mmap would hand it
+// zeroes and hide the bug (memory zeroed-memory-hides-bugs). Each block has a 16-byte
+// header holding its size, and `dealloc` FILLS THE BLOCK WITH 0x5A, so a read of freed
+// memory shows poison too (the arena never reuses a block, so the poison stays).
+// fake_setup() resets the arena, so a test may open as many contexts as it likes.
+// fake_live() counts blocks allocated and not freed, so a leak on a failure path shows.
+// The arena is ONE anonymous mmap made on the first fake_setup (a 24 MiB static would
+// make this a 24 MiB file: docs/KERNRIFT_GAPS.md G27).
+//
+// present() validates in the kernel's order (SPEC 4.3): 401 no surface, 399 flag bits, 400
+// a misaligned buffer, 182 a buffer that is not wholly inside the arena, 398 a rect past the
+// surface. `hint` of surface_info is NOT modelled: every caller passes 0.
+//
+// The "screen" is a second buffer that present() copies a rect of the app's buffer into
+// (alpha forced, as the kernel does), so a test can compare what the kernel would show.
+//
+// This file declares no `main`: tools/ui_check.kr has one.
+
+// the surface refusals present() and event_wait() may return (SPEC 4.1; docs/ERRORS.md)
+static uint64 FK_E_RECT = 398
+static uint64 FK_E_FLAGS = 399
+static uint64 FK_E_BUF_ALIGN = 400
+static uint64 FK_E_PTR = 182
+static uint64 FK_E_EVBUF = 404
+static uint64 FK_E_NO_SURFACE = 401
+static uint64 FK_E_INFO_SHORT = 403
+
+static uint64 fk_pool = 0
+static uint64 fk_poolsz = 25165824
+static uint64 fk_live = 0
+static uint64 fk_nth = 0
+static uint64 fk_arena0 = 0
+static uint64 fk_fail_event = 0
+static uint64 fk_bump = 0
+static uint64 fk_poison = 165
+
+// geometry and the answers
+static uint64 fk_w = 640
+static uint64 fk_h = 480
+static uint64 fk_vis = 480
+static uint64 fk_class = 1
+static uint64 fk_ppi = 96
+static uint64 fk_input = 6
+static uint64 fk_have_surface = 0
+static uint64 fk_screen = 0
+
+// recorders
+static uint64 fk_presents = 0
+static uint64 fk_last_rect = 0
+static uint64 fk_last_flags = 0
+static uint64 fk_infos = 0
+
+// the event queue: a ring of 128 records of 32 bytes
+static u8[4096] fk_q
+static uint64 fk_qhead = 0
+static uint64 fk_qn = 0
+
+// the clock
+static uint64 fk_unix = 1792499640
+static uint64 fk_tz = 0
+static uint64 fk_cflags = 1
+
+// failure injection
+static uint64 fk_fail_info = 0
+static uint64 fk_fail_alloc = 0
+static uint64 fk_fail_present = 0
+static uint64 fk_fail_after = 0
+
+static uint64 fk_cmdline = 0
+static u8[8] fk_empty
+
+// the arena is ONE anonymous mmap, made on first use (alloc may run before fake_setup)
+fn fk_ensure() {
+    if fk_pool == 0 {
+        // mmap(0, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+        fk_pool = syscall_raw(9, 0, fk_poolsz, 3, 34, 0xFFFFFFFFFFFFFFFF, 0)
+    }
+}
+
+@builtin_override
+fn alloc(uint64 n) -> uint64 {
+    // a zero-byte request still gets a distinct block
+    fk_ensure()
+    uint64 want = n
+    if want == 0 { want = 1 }
+    if fk_nth != 0 {
+        fk_nth = fk_nth - 1
+        if fk_nth == 0 { return 0 }
+    }
+    if fk_fail_alloc != 0 && want >= fk_w * fk_h * 4 {
+        fk_fail_alloc = 0
+        return 0
+    }
+    uint64 size = (want + 15) & 0xFFFFFFFFFFFFFFF0
+    if fk_bump + 16 + size > fk_poolsz { return 0 }
+    uint64 p = fk_pool + fk_bump + 16
+    store64(p - 16, want)
+    fk_bump = fk_bump + 16 + size
+    fk_live = fk_live + 1
+    memset(p, fk_poison, want)
+    return p
+}
+
+@builtin_override
+fn dealloc(uint64 p) {
+    if p == 0 { return }
+    memset(p, 90, load64(p - 16))
+    if fk_live != 0 { fk_live = fk_live - 1 }
+}
+
+// Start a fresh world for surface class 1 (a 640x480 window, pointer + hardware keyboard)
+// or 2 (the 1080x2276 handset, touch + on-screen keyboard). Resets the arena, the queue,
+// the recorders and every injected failure; the clock goes back to its default.
+fn fake_setup(uint64 cls) {
+    fk_ensure()
+    fk_bump = 0
+    fk_live = 0
+    fk_nth = 0
+    fk_fail_event = 0
+    fk_poison = 165
+    if cls == 2 {
+        fk_w = 1080
+        fk_h = 2276
+        fk_vis = 2276
+        fk_class = 2
+        fk_ppi = 395
+        fk_input = 9
+    } else {
+        fk_w = 640
+        fk_h = 480
+        fk_vis = 480
+        fk_class = 1
+        fk_ppi = 96
+        fk_input = 6
+    }
+    fk_have_surface = 0
+    fk_presents = 0
+    fk_last_rect = 0
+    fk_last_flags = 0
+    fk_infos = 0
+    fk_qhead = 0
+    fk_qn = 0
+    fk_unix = 1792499640
+    fk_tz = 0
+    fk_cflags = 1
+    fk_fail_info = 0
+    fk_fail_alloc = 0
+    fk_fail_present = 0
+    fk_fail_after = 0
+    fk_cmdline = fk_empty
+    store8(fk_empty, 0)
+    // the screen: zero (black), not poison -- it stands for scanout memory the kernel owns
+    uint64 sz = fk_w * fk_h * 4
+    fk_screen = fk_pool + fk_bump
+    fk_bump = fk_bump + ((sz + 15) & 0xFFFFFFFFFFFFFFF0)
+    fk_arena0 = fk_bump
+    memset(fk_screen, 0, sz)
+}
+
+// Queue one 32-byte event record (SPEC 4.4). `text` is 0 or a pointer to up to 8 bytes
+// (copied; a NUL ends it, the rest of the field is zero). Returns 1, or 0 if the ring is full.
+fn fake_post(uint64 kind, uint64 mods, uint64 x, uint64 y, uint64 a, uint64 b, uint64 text) -> uint64 {
+    if fk_qn >= 128 { return 0 }
+    uint64 slot = fk_q + ((fk_qhead + fk_qn) % 128) * 32
+    memset(slot, 0, 32)
+    store16(slot, kind)
+    store16(slot + 2, mods)
+    store32(slot + 8, x & 0xFFFFFFFF)
+    store32(slot + 12, y & 0xFFFFFFFF)
+    store32(slot + 16, a & 0xFFFFFFFF)
+    store32(slot + 20, b & 0xFFFFFFFF)
+    if text != 0 {
+        uint64 i = 0
+        while i < 8 {
+            uint64 c = load8(text + i)
+            if c == 0 { i = 8 } else {
+                store8(slot + 24 + i, c)
+                i = i + 1
+            }
+        }
+    }
+    fk_qn = fk_qn + 1
+    return 1
+}
+
+fn fake_set_clock(uint64 unix, uint64 tz, uint64 flags) {
+    fk_unix = unix
+    fk_tz = tz
+    fk_cflags = flags
+}
+
+fn fake_screen() -> uint64 { return fk_screen }
+// one past the last byte of the arena (a test points a buffer at its end)
+fn fake_arena_end() -> uint64 { return fk_pool + fk_poolsz }
+fn fake_presents() -> uint64 { return fk_presents }
+fn fake_last_rect() -> uint64 { return fk_last_rect }
+fn fake_last_flags() -> uint64 { return fk_last_flags }
+fn fake_infos() -> uint64 { return fk_infos }
+fn fake_set_cmdline(uint64 p) { fk_cmdline = p }
+
+// the next surface_info answers `code` (persistent until fake_setup); 0 clears
+fn fake_fail_info(uint64 code) { fk_fail_info = code }
+// the next alloc of at least one surface (w * h * 4 bytes) returns 0
+fn fake_fail_alloc() { fk_fail_alloc = 1 }
+// every present answers `code` and copies nothing (0 clears)
+fn fake_fail_present(uint64 code) {
+    fk_fail_present = code
+    fk_fail_after = 0
+}
+// like fake_fail_present, but only once n presents have succeeded (fake_setup clears it)
+fn fake_fail_present_after(uint64 code, uint64 n) {
+    fk_fail_present = code
+    fk_fail_after = n
+}
+// the arena's fill byte for the NEXT allocations (default 0xA5)
+// the n-th alloc from now (1 = the next) returns 0
+fn fake_fail_alloc_nth(uint64 n) { fk_nth = n }
+// every event_wait answers (1<<63) | code (0 clears)
+fn fake_fail_event(uint64 code) { fk_fail_event = code }
+// blocks allocated and not freed since fake_setup
+fn fake_live() -> uint64 { return fk_live }
+fn fake_set_poison(uint64 b) { fk_poison = b & 255 }
+// the surface geometry the kernel would report (a test shrinks visible_h, as an on-screen
+// keyboard does; the app learns of it from EV_RESIZE, or from the next surface_info)
+fn fake_set_visible(uint64 v) { fk_vis = v }
+
+// ---- the four wrappers (shared shape with std/ui_trap_*.kr) ----------------------------
+
+fn ui_svc_surface_info(uint64 out, uint64 out_len, uint64 hint) -> uint64 {
+    if fk_fail_info != 0 { return fk_fail_info }
+    if out_len < 48 { return FK_E_INFO_SHORT }
+    store32(out, 1)
+    store32(out + 4, 48)
+    store32(out + 8, fk_w)
+    store32(out + 12, fk_h)
+    store32(out + 16, fk_w * 4)
+    store32(out + 20, 1)
+    store32(out + 24, fk_vis)
+    store32(out + 28, fk_class)
+    store32(out + 32, fk_ppi)
+    store32(out + 36, fk_input)
+    store32(out + 40, 64)
+    store32(out + 44, 0)
+    fk_have_surface = 1
+    fk_infos = fk_infos + 1
+    return 1
+}
+
+// Validation in the kernel's order (SPEC 4.3): no surface 401, unknown flag bits 399,
+// a misaligned buffer 400 (not modelled: the heap is 16-aligned), a rect past the surface 398.
+// A copy forces alpha. flags-only (w or h zero) copies nothing.
+fn ui_svc_present(uint64 buf, uint64 rect, uint64 flags) -> uint64 {
+    if fk_have_surface == 0 { return FK_E_NO_SURFACE }
+    if fk_fail_present != 0 && fk_presents >= fk_fail_after { return fk_fail_present }
+    if (flags & 0xFFFFFFFFFFFFFFFE) != 0 { return FK_E_FLAGS }
+    if (buf & 3) != 0 { return FK_E_BUF_ALIGN }
+    // the WHOLE buffer must lie in the arena (SPEC 4.3: not just the rect)
+    if buf < fk_pool + fk_arena0 || buf + fk_w * fk_h * 4 > fk_pool + fk_poolsz { return FK_E_PTR }
+    uint64 x = rect & 0xFFFF
+    uint64 y = (rect >> 16) & 0xFFFF
+    uint64 w = (rect >> 32) & 0xFFFF
+    uint64 h = (rect >> 48) & 0xFFFF
+    if w != 0 && h != 0 {
+        if x + w > fk_w || y + h > fk_h { return FK_E_RECT }
+        uint64 row = 0
+        while row < h {
+            uint64 col = 0
+            uint64 line = (y + row) * fk_w * 4
+            while col < w {
+                uint64 o = line + (x + col) * 4
+                store32(fk_screen + o, load32(buf + o) | 0xFF000000)
+                col = col + 1
+            }
+            row = row + 1
+        }
+    }
+    fk_presents = fk_presents + 1
+    fk_last_rect = rect
+    fk_last_flags = flags
+    return 1
+}
+
+// Returns up to `max` queued events at once, in order; 0 when the queue is empty (the
+// timeout is not waited out: this fake has no time).
+fn ui_svc_event_wait(uint64 out, uint64 max, uint64 timeout_ms) -> uint64 {
+    if fk_have_surface == 0 { return 0x8000000000000000 | FK_E_NO_SURFACE }
+    if max == 0 || max > 64 { return 0x8000000000000000 | FK_E_EVBUF }
+    if fk_fail_event != 0 { return 0x8000000000000000 | fk_fail_event }
+    uint64 n = fk_qn
+    if n > max { n = max }
+    uint64 i = 0
+    while i < n {
+        memcpy(out + i * 32, fk_q + ((fk_qhead + i) % 128) * 32, 32)
+        i = i + 1
+    }
+    fk_qhead = (fk_qhead + n) % 128
+    fk_qn = fk_qn - n
+    return n
+}
+
+fn ui_svc_clock(uint64 out, uint64 out_len) -> uint64 {
+    if out_len < 24 { return FK_E_INFO_SHORT }
+    store64(out, fk_unix)
+    store64(out + 8, fk_tz)
+    store32(out + 16, fk_cflags)
+    store32(out + 20, 0)
+    return 1
+}
+
+fn app_cmdline() -> uint64 {
+    return fk_cmdline
+}

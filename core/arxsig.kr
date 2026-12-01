@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// ARX container signatures: the arithmetic half.
+//
+// core/arx.kr does the format -- where the SIGTAB is, that it is 96 bytes, that
+// it is the last thing in the file -- and calls out here for the answer, the way
+// core/blockdev.kr calls out to the encryption layer. The split is not tidiness:
+// arx.kr is imported by ten bare-metal harnesses that have no business carrying
+// Ed25519 and SHA-256, and one of them is the arm64 witness that could not build
+// when arx.kr contained x86 assembly.
+//
+// WHAT THIS IS FOR. The container checksum is FNV-1a, which catches a truncated
+// download and nothing else -- it is invertible, so anyone who can edit the file
+// fixes it in the same pass. That is fine for a program, which runs unprivileged
+// behind the page tables. It is not fine for a MODULE, which is entered at
+// kernel privilege with the kernel's own service table in its first argument,
+// out of a filesystem the operator can write.
+//
+// THE KEY ID IS A HASH OF THE PUBLIC KEY, not an index. An index would make the
+// meaning of a signed file depend on the order of a table that can change
+// between builds; a hash names the key itself. It also gives the verifier a
+// truthful refusal -- "signed by a key I do not hold" is a different thing from
+// "this signature is wrong", and an operator reading a log needs to tell a
+// container signed by last year's key from a tampered one.
+
+// NO IMPORTS, DELIBERATELY. sha256_hash and ed_verify are supplied by the
+// embedder, the same way core/arx.kr takes arena_alloc and ar_set_err from it:
+// both kernels already import std/sha256.kr and crypto/ed25519.kr once, and a
+// second import here would be a second copy of each. The cost is that this file
+// must be imported AFTER them, which is the same rule every other consumer of
+// those two already follows.
+
+static uint64 ARXSIG_KEYS_MAX = 4
+static u64[4] arxsig_key_ptr                  // pointers to 32-byte public keys
+static uint64 arxsig_key_n = 0
+static u8[128] arxsig_id_buf                  // key ids, 32 bytes each
+
+fn arxsig_keys_count() -> uint64 { return arxsig_key_n }
+
+// Register a trusted public key. The id is derived here rather than supplied, so
+// a caller cannot register a key under the wrong name.
+//
+// THE POINTER IS KEPT, NOT THE BYTES. Nothing is copied -- the caller's 32 bytes
+// must outlive the registration, which is why both shells keep their keys in a
+// static and not on the stack. A stack buffer here is a trusted key pointing at
+// memory the next command reuses.
+fn arxsig_trust(uint64 pk32) -> uint64 {
+    if arxsig_key_n >= ARXSIG_KEYS_MAX { return 0 }
+    arxsig_key_ptr[arxsig_key_n] = pk32
+    sha256_hash(pk32, 32, arxsig_id_buf + arxsig_key_n * 32)
+    arxsig_key_n = arxsig_key_n + 1
+    return 1
+}
+
+fn arxsig_forget_all() { arxsig_key_n = 0 }
+
+// Which trusted key has this id? 0xFFFFFFFF for none.
+fn arxsig_find(uint64 id32) -> uint64 {
+    uint64 i = 0
+    while i < arxsig_key_n {
+        uint64 base = arxsig_id_buf + i * 32
+        uint64 j = 0
+        uint64 same = 1
+        while j < 32 {
+            if load8(base + j) != load8(id32 + j) { same = 0  j = 32 }
+            else { j = j + 1 }
+        }
+        if same == 1 { return i }
+        i = i + 1
+    }
+    return 0xFFFFFFFF
+}
+
+// The verifier core/arx.kr installs.
+//
+//   1 = signed by a trusted key and the signature is good
+//   2 = the key id names no key this build trusts
+//   0 = a trusted key, and the signature does not check out
+//
+// TWO AND ZERO ARE DELIBERATELY DIFFERENT. Collapsing them would report an
+// unrecognised signer as a forgery, which sends whoever reads it to look for an
+// attacker instead of for a missing key.
+//
+// The message is the container's own bytes, [0, covered) -- everything in front
+// of the signature, so the header, the whole table directory including the
+// signature's own entry, and every segment. Nothing is copied: ed_verify reads
+// the buffer in place.
+fn arxsig_verify(uint64 buf, uint64 covered, uint64 id32, uint64 sig64) -> uint64 {
+    uint64 k = arxsig_find(id32)
+    if k == 0xFFFFFFFF { return 2 }
+    if ed_verify(arxsig_key_ptr[k], buf, covered, sig64) == 1 { return 1 }
+    return 0
+}

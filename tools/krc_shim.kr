@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: Apache-2.0
+// krc_shim.kr — appended to a hosted program's source so it can run as an ARX
+// container under ApexRift. Shared by krc and kr.
+//
+// It redirects the KernRift builtins a hosted program expects — write, file_*,
+// alloc, exit — onto ApexRift's kernel.
+//
+// ENTRY IS `int 0x80`, NOT THE SERVICES TABLE. The table handed the program a
+// list of kernel function pointers and the program `call_ptr`d them directly.
+// That cannot survive ring 3 (Stage 1b of docs/ISOLATION.md): a ring-3 program
+// can neither call into ring 0 nor read the table, which lives in kernel
+// memory. A trap number is the whole point — the program names an operation
+// instead of an address.
+//
+// Numbers are the twelve former slots in slot order. Kernel side they are
+// decoded as literals 1-12 by sys_dispatch in syscall.kr.
+//
+// THEY ARE ALSO IN KernRift's std/apexrift.kr, and that duplication is
+// STRUCTURAL rather than laziness: this file is CONCATENATED after a program
+// (it assigns cli_argc/cli_argv, statics the program declares), and an import
+// must precede every declaration in a file -- so this one can never import the
+// other. A program that does not need argv should use `import
+// "std/apexrift.kr"` and skip this file entirely.
+//
+// Drift between the two would be silent and would misroute every call, so
+// test.sh asserts the two tables agree rather than trusting them to.
+
+static uint64 SYS_CON_WRITE = 1
+static uint64 SYS_F_OPEN    = 2
+static uint64 SYS_F_READ    = 3
+static uint64 SYS_F_WRITE   = 4
+static uint64 SYS_F_CLOSE   = 5
+static uint64 SYS_F_SIZE    = 6
+static uint64 SYS_MEM_ALLOC = 7
+static uint64 SYS_MEM_FREE  = 8
+static uint64 SYS_PROC_EXIT = 9
+static uint64 SYS_CMDLINE   = 10
+static uint64 SYS_TIME_NS   = 11
+static uint64 SYS_PROGNAME  = 12
+
+// Argument 4 would go in r10, not rcx, matching the SYSCALL ABI so a later
+// migration is an entry-stub change rather than a rewrite of every call site.
+// Nothing here needs four arguments yet, so only these three forms exist.
+fn sys0(uint64 n) -> uint64 {
+    uint64 r = 0
+    asm { "int 0x80" } in(n -> rax) out(rax -> r) clobbers(rcx)
+    return r
+}
+fn sys1(uint64 n, uint64 a1) -> uint64 {
+    uint64 r = 0
+    asm { "int 0x80" } in(n -> rax, a1 -> rdi) out(rax -> r) clobbers(rcx)
+    return r
+}
+fn sys2(uint64 n, uint64 a1, uint64 a2) -> uint64 {
+    uint64 r = 0
+    asm { "int 0x80" } in(n -> rax, a1 -> rdi, a2 -> rsi) out(rax -> r) clobbers(rcx)
+    return r
+}
+fn sys3(uint64 n, uint64 a1, uint64 a2, uint64 a3) -> uint64 {
+    uint64 r = 0
+    asm { "int 0x80" } in(n -> rax, a1 -> rdi, a2 -> rsi, a3 -> rdx) out(rax -> r) clobbers(rcx)
+    return r
+}
+
+// KRC-SHIM-SHARED-BEGIN -- to KRC-SHIM-SHARED-END this is BYTE-IDENTICAL across tools/krc_shim.kr and tools/krc_shim_a64.kr (test.sh enforces); only the header, the sysN trap layer and _start differ by arch.
+@builtin_override
+fn write(uint64 fd, uint64 buf, uint64 len) -> uint64 {
+    return sys2(SYS_CON_WRITE, buf, len)
+}
+// TWO ABIs MEET HERE, AND THEY DISAGREE ABOUT FAILURE. ApexRift's handle table
+// is 1-based and svc_f_open returns 0 when it cannot open -- 0 is reserved for
+// exactly that. A hosted KernRift program is compiled against POSIX open(),
+// which returns -1, and krc tests `fd >= 0xFFFFFFFF` everywhere it opens a
+// file. It cannot test for 0 instead: on Linux 0 is stdin, a real handle.
+//
+// So an unmapped 0 reads back as a VALID handle. krc then reads zero bytes from
+// it, parses an empty source, finds no entry point, and reports
+//
+//     error: --emit=arx needs an entry function ('_start' or 'main')
+//
+// for a file that simply is not there. Observed from ApexRift's own shell on a
+// mistyped filename, where it sends the reader to look at the program instead
+// of at the name they typed. Translating here rather than changing either side:
+// the 1-based table is ApexRift's design and -1 is the hosted contract, and
+// this shim is the seam whose job is to bridge them.
+@builtin_override
+fn file_open(uint64 path, uint64 mode) -> uint64 {
+    uint64 h = sys2(SYS_F_OPEN, path, mode)
+    if h == 0 { return 0xFFFFFFFFFFFFFFFF }
+    return h
+}
+@builtin_override
+fn file_read(uint64 h, uint64 buf, uint64 len) -> uint64 {
+    return sys3(SYS_F_READ, h, buf, len)
+}
+@builtin_override
+fn file_write(uint64 h, uint64 buf, uint64 len) -> uint64 {
+    return sys3(SYS_F_WRITE, h, buf, len)
+}
+@builtin_override
+fn file_close(uint64 h) -> uint64 {
+    return sys1(SYS_F_CLOSE, h)
+}
+@builtin_override
+fn file_size(uint64 h) -> uint64 {
+    return sys1(SYS_F_SIZE, h)
+}
+
+// Print v as hex, one digit at a time, straight out of the digit table.
+//
+// No scratch buffer: this runs only after an allocation has just been refused,
+// so it must not need writable memory. A string literal is already an address,
+// so `HEX + d` points at the character and con_write takes it with length 1.
+//
+// The table is a LOCAL, not a static: `static uint64 X = "..."` is REJECTED by
+// this compiler -- a parse error that tells you to use a function instead. It
+// used to compile and read back as 0 (an earlier version of this printed empty
+// digits), which is why the note said that; either way a static is not an
+// option. This is unrelated to const-folding, which static initializers do do
+// (docs/KERNRIFT_GAPS.md G7).
+fn shim_put_hex(uint64 v) {
+    uint64 HEX = "0123456789abcdef"
+    if v == 0 { sys2(SYS_CON_WRITE, HEX, 1); return }
+    uint64 sh = 60
+    uint64 seen = 0
+    while sh < 64 {
+        uint64 d = (v >> sh) & 15
+        if d != 0 { seen = 1 }
+        if seen != 0 { sys2(SYS_CON_WRITE, HEX + d, 1) }
+        if sh == 0 { sh = 64 } else { sh = sh - 4 }
+    }
+}
+
+// FAILS LOUDLY. Returning 0 is not a polite refusal, it is a trap: every
+// KernRift program is compiled against an alloc that CANNOT fail — on Linux it
+// lowers to a lazy mmap — so nothing checks the result. krc reserved a 512 MB
+// register-allocator matrix and memset it immediately, which here meant a
+// memset from address ZERO across the page tables, with no exception possible
+// because the structures needed to deliver one were what got destroyed.
+@builtin_override
+fn alloc(uint64 n) -> uint64 {
+    // A zero-byte request is NOT an error. The kernel returns 0 for n == 0 by
+    // contract, and on Linux the same call hands back a valid pointer, so krc
+    // makes zero-size allocations without checking — and the loud failure below
+    // then killed a healthy compile with a bogus "out of memory". Ask for one
+    // byte: the caller gets a real, distinct, freeable pointer.
+    if n == 0 { n = 1 }
+    uint64 p = sys1(SYS_MEM_ALLOC, n)
+    if p == 0 {
+        sys2(SYS_CON_WRITE, "krc: out of memory, wanted 0x", 29)
+        shim_put_hex(n)
+        sys2(SYS_CON_WRITE, " bytes\n", 7)
+        sys1(SYS_PROC_EXIT, 137)
+    }
+    return p
+}
+@builtin_override
+fn dealloc(uint64 p) {
+    sys1(SYS_MEM_FREE, p)
+}
+@builtin_override
+fn exit(uint64 code) {
+    sys1(SYS_PROC_EXIT, code)
+}
+
+// Split the command line into argv IN PLACE, NUL-terminating each word. The
+// buffer belongs to the kernel's shell line, already a mutable copy of what the
+// user typed.
+//
+// NOTE for Stage 1b: this WRITES to a buffer the kernel owns. Under ring 3 that
+// is a fault, so the cmdline must be copied into the program's arena first —
+// see the five-allocation-sites table in docs/ISOLATION.md. It is correct today
+// only because the program still runs in ring 0.
+static uint64 shim_argv = 0
+fn shim_build_argv(uint64 line) -> uint64 {
+    shim_argv = sys1(SYS_MEM_ALLOC, 33 * 8)
+    if shim_argv == 0 { return 0 }
+    // Zeroed, so argv[argc] is NULL as on any hosted system. The kernel heap
+    // does not zero what it hands out, and a program that walks argv until NULL
+    // — or peeks at argv[1] before checking argc, as the runner does —
+    // otherwise dereferences whatever the last allocation left behind.
+    memset(shim_argv, 0, 33 * 8)
+    // argv[0] comes from the kernel, so each program names ITSELF. This shim is
+    // shared, and hardcoding "krc" made kr's usage text introduce itself as the
+    // compiler.
+    uint64 a0 = sys0(SYS_PROGNAME)
+    if a0 == 0 { a0 = "prog" }
+    store64(shim_argv, a0)
+    uint64 n = 1
+    uint64 p = line
+    while n < 32 {
+        while load8(p) == 32 { p = p + 1 }        // skip spaces
+        if load8(p) == 0 { break }
+        store64(shim_argv + n * 8, p)
+        n = n + 1
+        while load8(p) != 0 {
+            if load8(p) == 32 { store8(p, 0); p = p + 1; break }
+            p = p + 1
+        }
+    }
+    return n
+}
+
+// KRC-SHIM-SHARED-END
+// The ARX entry still takes one argument for compatibility with the loader's
+// WANTS_SERVICES flag, but it is IGNORED. Nothing here dereferences it: the
+// services table is a kernel pointer, and reading it from ring 3 will fault.
+@export
+fn _start(uint64 services) -> uint64 {
+    uint64 line = sys0(SYS_CMDLINE)
+    uint64 n = shim_build_argv(line)
+    if n == 0 { return 48881 }
+    cli_argc = n
+    cli_argv = shim_argv
+    main()
+    // Ring 3 will make this unreachable-by-contract: a program that returns
+    // instead of exiting pops a user-stack word and jumps to it. Exiting here
+    // rather than returning is what makes that moot.
+    sys1(SYS_PROC_EXIT, 0)
+    return 0
+}
+
+// krc creates a `.kernrift` cache directory with a RAW mkdir syscall, going
+// around the file_* builtins entirely. There is no OS to trap into and ArFS has
+// no notion of that cache, so this refuses.
+//
+// It returns a negative errno, not 0. Returning 0 is the tempting lie: to a
+// syscall caller 0 means SUCCESS, so the compiler would believe a directory
+// exists that does not. The one call site says "Ignore failure (likely
+// exists)", so a refusal is the behaviour it already handles.
+@builtin_override
+fn syscall_raw(uint64 nr, uint64 a0, uint64 a1, uint64 a2, uint64 a3, uint64 a4, uint64 a5) -> uint64 {
+    return 0xFFFFFFFFFFFFFFFF
+}
+
+// The compiler times its own phases. ApexRift's clock is the 100 Hz PIT tick,
+// so this is real but coarse: anything under 10 ms reports as 0 ns elapsed.
+@builtin_override
+fn time_ns() -> uint64 {
+    return sys0(SYS_TIME_NS)
+}
+
+// krc chmod +x's what it writes. ArFS has no permission bits at all, so there
+// is nothing to set. Reporting success is correct rather than a lie: the
+// caller's intent is "make this runnable", and on ApexRift a file in ArFS
+// already is.
+@builtin_override
+fn set_executable(uint64 path) -> uint64 {
+    return 1
+}
+
+// The runner re-execs an extracted binary on Termux/Android. ApexRift has no
+// process model — no fork, no exec, one address space — so this cannot be
+// backed, and --target=none refuses the builtin outright unless overridden.
+// Refusing is honest: pretending to exec would lose the program silently.
+@builtin_override
+fn exec_process(uint64 path) -> uint64 {
+    return 0xFFFFFFFFFFFFFFFF
+}
+@builtin_override
+fn exec_process_argv(uint64 path, uint64 argv) -> uint64 {
+    return 0xFFFFFFFFFFFFFFFF
+}

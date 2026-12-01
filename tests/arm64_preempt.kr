@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arm64_preempt.kr — can this architecture take the machine back from a program?
+//
+// EVERY OTHER PART OF THE PROGRAM BOUNDARY SHIPPED ON BOTH ARCHITECTURES AND
+// THIS ONE DID NOT. x86_64 preempts because it already had a timer interrupt --
+// a PIT, an IRQ0 and a stub -- and arm64 had none at all: mmu_arm64.kr's
+// irq_mask_all masks every asynchronous exception at boot, no controller is
+// programmed, and the vector table's four IRQ entries all lead to the fatal
+// reporter. A program that loops forever hangs this machine, and on the handset
+// the launcher disables the watchdog around every run because it cannot tell a
+// long compile from a hang.
+//
+// THREE THINGS HAVE TO BE TRUE AT ONCE and each fails silently on its own:
+//
+//   * the GICv3 has to be woken, its PPI enabled and its CPU interface switched
+//     to system registers -- miss the redistributor's ProcessorSleep bit and
+//     every register still reads back exactly what was written to it,
+//   * the timer has to be programmed and armed,
+//   * and DAIF has to be unmasked, or the CPU never takes the exception the
+//     controller is faithfully asserting.
+//
+// So the rows below check the tick COUNT advances before they check anything
+// about programs: an interrupt that is never delivered would make the preemption
+// rows fail for a reason that has nothing to do with preemption.
+//
+// GICv3 IS REQUESTED FROM QEMU (`-M virt,gic-version=3`) rather than taken as it
+// comes. The default is a GICv2, whose CPU interface is MMIO and whose driver
+// shares nothing with this one -- and begonia's MT6785 is a GICv3, so the
+// default would have meant gating a driver the handset does not run.
+import "../arch/arm64/arm64_heap.kr"
+import "../std/uart_pl011.kr"
+import "../std/cstr.kr"
+import "../core/heap_core.kr"
+import "../core/arena.kr"
+import "../core/blockdev.kr"
+import "../core/blockdev_noufs.kr"
+import "../core/blockdev_ram.kr"
+import "../core/blockdev_novirtio.kr"
+import "../core/errno.kr"
+import "../core/arfs.kr"
+import "../core/fsjournal.kr"
+import "../core/arx.kr"
+import "../core/arxsvc.kr"
+import "../arch/arm64/arxsvc_a64.kr"
+import "../arch/arm64/a64_vectors.kr"
+import "../arch/arm64/mmu_arm64.kr"
+import "../arch/arm64/a64_svc.kr"
+import "../arch/arm64/a64_gic.kr"
+
+@builtin_override
+fn alloc(uint64 n) -> uint64 {
+    uint64 want = (n + 15) & 0xFFFFFFFFFFFFFFF0
+    if want > A64_HEAP_LEN - a64_bump {
+        uint64 m = "preempt: heap exhausted\n"
+        write(1, m, str_len(m))
+        while 1 { }
+    }
+    uint64 p = A64_HEAP_BASE + a64_bump
+    a64_bump = a64_bump + want
+    return p
+}
+@builtin_override
+fn dealloc(uint64 _p) { }
+
+static uint64 A64_ARENA_BASE = 0x50000000
+static uint64 A64_ARENA_LEN  = 4194304
+fn ar_mm_set_nx(uint64 base, uint64 len) -> uint64 { return mmu_el0_protect(base, len, 1, 0) }
+fn ar_mm_sync_icache(uint64 base, uint64 len) { a64_vec_sync_icache(base, len) }
+fn ar_mm_protect(uint64 b, uint64 l, uint64 w, uint64 x) -> uint64 { return mmu_el0_protect(b, l, w, x) }
+fn arx_host_arch() -> uint64 { return 1 }
+static uint64 fs_ready = 0
+static uint64 rec_events = 0
+fn rec_event(uint64 _k, uint64 _c, uint64 _a) { rec_events = rec_events + 1 }
+
+static u8[32] NB
+static u8[32] HB
+static u8[8] ONEC
+fn putc(uint64 c) { store8(ONEC, c)  write(1, ONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+fn a64_dec(uint64 v) { uint64 n = fmt_uint(NB, v)  write(1, NB, n) }
+fn put_hex(uint64 v) { cstr_u64_hex0x(HB, 32, v, 8)  puts(HB) }
+@builtin_override
+fn print(uint64 v) -> uint64 { a64_dec(v)  return 0 }
+fn a64_fault_after_report() { putsn("PREEMPT DONE")  while 1 { } }
+
+static uint64 fails = 0
+fn row(uint64 name, uint64 ok) {
+    if ok != 0 { puts("PASS ") } else { puts("FAIL ")  fails = fails + 1 }
+    putsn(name)
+}
+
+// QEMU virt's GICv3, from its own device tree: intc@8000000 reg =
+// <0x8000000 0x10000  0x80a0000 0xf60000>. Distributor then redistributor.
+static uint64 VIRT_GICD = 0x8000000
+static uint64 VIRT_GICR = 0x80a0000
+
+// `b .` -- an EL0 program that loops forever and issues nothing. The only thing
+// that can end it is the timer.
+fn build_spinner() -> uint64 {
+    uint64 blk = arena_alloc(64)
+    if blk == 0 { return 0 }
+    uint64 p = (blk + 3) & 0xFFFFFFFFFFFFFFFC
+    store32(p, 0x14000000)
+    a64_vec_sync_icache(p, 4)
+    return p
+}
+
+// movz x0, #0x55 / movz x8, #9 / svc #0 -- exits cleanly, and quickly.
+fn build_exiter() -> uint64 {
+    uint64 blk = arena_alloc(64)
+    if blk == 0 { return 0 }
+    uint64 p = (blk + 3) & 0xFFFFFFFFFFFFFFFC
+    store32(p,      0xD2800AA0)
+    store32(p + 4,  0xD2800128)
+    store32(p + 8,  0xD4000001)
+    store32(p + 12, 0x14000000)
+    a64_vec_sync_icache(p, 16)
+    return p
+}
+
+// --- the redistributor search, against an array built in RAM ------------------
+//
+// QEMU virt HAS ONE CORE, so no row that boots it can catch the bug this exists
+// for. On the handset the redistributor array starts at 0x0c040000 with a
+// 0x20000 stride and eight frames; pointing at 0x0c080000 -- core 2's, powered
+// down -- passed the PIDR2 identity probe, accepted every write, read them all
+// back as zero, and delivered nothing. PIDR2 says "a GIC frame", not "yours",
+// and only the affinity in GICR_TYPER says whose.
+//
+// So the search is checked against frames written into memory here: four of
+// them, at the real stride, with the real register offsets, the last carrying
+// the Last bit. Nothing about it needs a GIC.
+static uint64 FAKE_STRIDE = 0x20000
+fn fake_frame(uint64 base, uint64 idx, uint64 aff, uint64 last) {
+    uint64 f = base + idx * FAKE_STRIDE
+    store32(f + 0xFFE8, 0x30)               // PIDR2: arch 3 in bits 7:4
+    store32(f + 0x000C, aff)                // GICR_TYPER[63:32] = affinity
+    store32(f + 0x0008, last)               // GICR_TYPER[31:0], bit 4 = Last
+}
+
+fn redist_search_selftest() -> uint64 {
+    uint64 bad = 0
+    uint64 raw = alloc(FAKE_STRIDE * 6)
+    if raw == 0 { return 99 }
+    uint64 b = (raw + FAKE_STRIDE) & 0xFFFFFFFFFFFE0000
+    uint64 z = 0
+    while z < FAKE_STRIDE * 4 { store32(b + z, 0)  z = z + 4 }
+    fake_frame(b, 0, 0x000, 0)
+    fake_frame(b, 1, 0x100, 0)
+    fake_frame(b, 2, 0x200, 0)
+    fake_frame(b, 3, 0x300, 0x10)           // Last
+    // The first frame -- the case a one-core machine cannot distinguish from
+    // "returns whatever it was handed".
+    if a64_gic_find_redist(b, 0x000) != b { bad = bad + 1 }
+    // AND THE ONES AFTER IT, which is the case the handset needed.
+    if a64_gic_find_redist(b, 0x100) != b + FAKE_STRIDE { bad = bad + 1 }
+    if a64_gic_find_redist(b, 0x200) != b + FAKE_STRIDE * 2 { bad = bad + 1 }
+    if a64_gic_find_redist(b, 0x300) != b + FAKE_STRIDE * 3 { bad = bad + 1 }
+    // An affinity that is not there is refused, not approximated: the Last bit
+    // is what stops the walk running off into whatever follows the array.
+    if a64_gic_find_redist(b, 0x400) != 0 { bad = bad + 1 }
+    // And a base that is not a GIC frame at all.
+    if a64_gic_find_redist(b + 0x800, 0x000) != 0 { bad = bad + 1 }
+    return bad
+}
+
+fn main() -> uint64 {
+    pl011_init()
+    putsn("=== arm64 preemption ===")
+    row("vectors-installed", a64_vectors_init() != 0)
+    row("running at EL1", a64_current_el() == 1)
+    mmu_setup()
+    row("mmu-on", (a64_sctlr() & 1) != 0)
+    row("el0-window", mmu_el0_window(A64_ARENA_BASE, A64_ARENA_LEN) != 0)
+    ar_arena_base = A64_ARENA_BASE
+    ar_arena_len  = A64_ARENA_LEN
+    arena_heap_init()
+    svc_init()
+    svc_stack_init()
+
+    // --- the controller, the timer, and the mask -----------------------------
+    // THE DEVICE TREE FIRST, and the hardcoded pair only as the fallback. This
+    // is the path begonia takes -- the handset's GIC is not at QEMU's address
+    // and nobody here can check a hardcoded MT6785 number against the silicon --
+    // so it is the path that has to be gated. QEMU leaves its DTB at the base of
+    // RAM; fdt_scan finds it the same way boards/begonia finds LK's.
+    row("redistributor search", redist_search_selftest() == 0)
+    puts("  my affinity ")  put_hex(a64_my_affinity())  nl()
+    uint64 dtb = fdt_scan(0x40000000, 0x4C000000)
+    puts("  dtb at ")  put_hex(dtb)  nl()
+    uint64 viafdt = 0
+    if dtb != 0 { viafdt = a64_gic_init_fdt(dtb) }
+    row("gic found in the device tree", viafdt != 0)
+    if viafdt == 0 { row("gic-init", a64_gic_init(VIRT_GICD, VIRT_GICR) != 0) }
+    else { row("gic-init", 1) }
+    row("gic-ready", a64_gic_ready() != 0)
+    row("irq-vectors-installed", a64_irq_install() != 0)
+    puts("  cntfrq ")  a64_dec(a64_cntfrq())  nl()
+    row("timer-start", a64_timer_start(100) != 0)
+    a64_irq_unmask()
+
+    // THE TICK COUNT BEFORE ANYTHING ELSE. Every row after this one assumes the
+    // interrupt is actually delivered; if it is not, they would all fail for a
+    // reason that has nothing to do with what they test.
+    uint64 t0 = a64_ticks_v()
+    uint64 spins = 0
+    while spins < 40000000 {
+        if a64_ticks_v() - t0 >= 3 { spins = 40000000 }
+        else { spins = spins + 1 }
+    }
+    puts("  ticks seen ")  a64_dec(a64_ticks_v() - t0)  nl()
+    puts("  spurious ")  a64_dec(a64_spurious_v())  nl()
+    row("the timer interrupt is delivered", a64_ticks_v() - t0 >= 3)
+
+    // --- a program that never exits -------------------------------------------
+    prog_budget_set(10)
+    uint64 sp = build_spinner()
+    row("spinner-built", sp != 0)
+    uint64 o0 = prog_overruns_v()
+    uint64 k0 = a64_ticks_v()
+    uint64 rc = a64_el0_run(sp, svc_stack_top(), 0)
+    uint64 k1 = a64_ticks_v()
+    puts("  spinner exit ")  put_hex(rc)
+    puts("  ticks ")  a64_dec(k1 - k0)  nl()
+    row("a spinning EL0 program is killed", rc == PROG_EXIT_OVERRUN)
+    row("and the overrun was counted", prog_overruns_v() - o0 == 1)
+
+    // --- and the machine is still here ----------------------------------------
+    prog_budget_set(3000)
+    uint64 ex = build_exiter()
+    uint64 erc = a64_el0_run(ex, svc_stack_top(), 0)
+    puts("  exiter exit ")  put_hex(erc)  nl()
+    row("still runs programs after a kill", erc == 0x55)
+    row("a normal program is NOT killed", prog_overruns_v() - o0 == 1)
+
+    puts("fails: ")  a64_dec(fails)  nl()
+    if fails == 0 { putsn("PREEMPT OK") }
+    putsn("PREEMPT DONE")
+    while 1 { }
+    return 0
+}
+
+// core/arx.kr asks the embedder for kernel memory when it is loading a MODULE.
+// This harness never loads one -- it has no kernel heap to put one in -- so the
+// refusal is the honest answer rather than a bump allocator that would make a
+// module look loadable here and not on a real machine.
+fn arx_mod_alloc(uint64 _n) -> uint64 { return 0 }
+fn arx_mod_free(uint64 _p) { }

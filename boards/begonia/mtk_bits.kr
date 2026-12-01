@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import "../../arch/arm64/a64_el.kr"
+
+// mtk_bits.kr — a delay for the MediaTek device drivers.
+//
+// THE BIT HELPERS THAT WERE HERE ARE KERNRIFT BUILTINS. `bit_set`, `bit_clear`,
+// `bit_get` and `bit_insert(v, shift, width, val)` all exist already, and krc
+// rejects a definition that shadows a builtin unless it is annotated
+// @builtin_override -- which is the right call: a hand-written copy would silently
+// win at every call site, and a subtly different mask in a read-modify-write
+// against a pin controller is not the kind of divergence anyone notices.
+//
+// phone-os-project's drivers call the same builtins, so the port is closer to the
+// original for having deleted the copies.
+
+// A DELAY IN MICROSECONDS, AGAINST A CLOCK.
+//
+// THIS USED TO BE short_spin(count), A NOP LOOP, and the header above used to
+// argue that asking for nop counts rather than microseconds meant nobody was
+// misled. That was wrong in the way that matters: the counts were tuned on a
+// core running with the instruction cache OFF, and when the cache was enabled
+// every delay in the touch driver collapsed to a fraction of its intended
+// length. The touch bring-up phase went from 0.55 s to 62 s -- the chip stopped
+// registering its own reset pulse and the firmware download retried its way
+// through a minute. Nobody was misled by the units; the units were the problem.
+//
+// The counts are converted at the call sites using the calibration the old
+// comments recorded: ~20000 nops was ~1 ms, so ~20 nops per microsecond.
+//
+// a64_delay_us reads CNTVCT_EL0, which is a fixed-frequency counter unaffected
+// by caches or by how fast the core is running. It falls back to a nop loop if
+// CNTFRQ_EL0 reads 0, which is the old behaviour and the old bug, kept only so
+// that a machine with no time base waits badly instead of forever.
+fn mtk_udelay(uint64 us) { a64_delay_us(us) }
+fn mtk_mdelay(uint64 ms) { a64_delay_us(ms * 1000) }

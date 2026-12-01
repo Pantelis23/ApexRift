@@ -1,0 +1,597 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// nvt.kr — Novatek NT36672A touch controller over SPI5.
+//
+// Ported from phone-os-project's kernel/nvt.kr, itself reverse-engineered from
+// MiCode/Xiaomi_Kernel_OpenSource@begonia-q-oss
+// drivers/input/touchscreen/NT36672A/nt36xxx.c (CTP_SPI_READ / CTP_SPI_WRITE /
+// nvt_set_page / nvt_get_fw_info).
+//
+// THE SAME CHIP DRIVES THE PANEL. begonia's display is `csot_fhd_nt36672a_dsi_vdo`
+// -- the NT36672A is a combined display-driver and touch IC. So the part is
+// already powered and clocked when we arrive, which is why reading its chip ID is
+// reachable before any PMIC work: the `vtp` rail (MT6360 LDO2) powers the touch
+// block specifically, and touching MT6360 is the operation that previously
+// bootlocked this handset into needing BROM plus mtkclient to recover. It is
+// therefore NOT done here. If the ID reads back as all-FF or all-00, that is the
+// evidence that the rail is required, and it can be added deliberately.
+//
+// ADDRESSING. The chip has a 24-bit space reached through a paging register:
+//   bits [23:15] page-high, bits [14:7] page-mid, bits [6:0] offset in page
+//
+//   set page  (3-byte write): [0xFF, (a >> 15) & 0xFF, (a >> 7) & 0xFF]
+//   read N    (N+2 duplex)  : TX [off & 0x7F, 0, 0, ...]
+//                             RX [junk, junk, d0, d1, ...]   -- two dummy bytes
+//   write D   (2-byte write): [(off & 0x7F) | 0x80, D]        -- MSB set = write
+//
+// The two dummy bytes are not optional and not padding: the chip needs that many
+// clocks after the command before it starts driving data. Dropping them yields a
+// plausible-looking buffer shifted by two, which reads as a wrong chip ID rather
+// than as an error.
+//
+// SCRATCH BUFFERS ARE STATICS, not the fixed DRAM addresses upstream used
+// (0x42010400 and friends). Those land inside this tree's 16 MiB heap at
+// 0x42000000, where the allocator would hand the same bytes to something else.
+
+static uint64 NVT_SPI_BASE = 0x11019000
+
+// SPI5 clock gating lives in INFRACFG_AO. MediaTek splits these into set/clear/
+// status registers: writing a 1 to SET gates the clock OFF, writing a 1 to CLR
+// ungates it. SPI5 is bit 26 of INFRA2_CG.
+//
+// This matters because MIUI GATES SPI5 ON SHUTDOWN. Without ungating, the bus
+// clock is dead and no signal reaches the chip -- while the controller's own
+// registers still read and write perfectly, because register access runs off a
+// different clock. The controller looks healthy and the transfer times out.
+static uint64 INFRA2_CG_SET = 0x100010A4
+static uint64 INFRA2_CG_CLR = 0x100010A8
+static uint64 INFRA2_CG_STA = 0x100010AC
+static uint64 INFRA2_SPI5_BIT = 26
+
+// Pin assignments, from the begonia device tree and MIUI's live pinctrl state.
+static uint64 NVT_GPIO_IRQ   = 1        // open-drain, needs a pull-up to idle high
+static uint64 NVT_GPIO_RESET = 2        // active low
+static uint64 NVT_SPI5_MO    = 35
+static uint64 NVT_SPI5_CSB   = 36
+static uint64 NVT_SPI5_MI    = 37
+static uint64 NVT_SPI5_CLK   = 38
+static uint64 NVT_SPI5_MODE  = 5        // alternate function 5 = SPI5_A
+
+// GPIO 1's pull-up/pull-down bits, per pinctrl-mt6785.c: iocfg_lt is 0x11F20000,
+// pin 1 uses bit 4 of PU at +0x0080 and of PD at +0x0060.
+static uint64 IOCFG_LT_PD = 0x11F20060
+static uint64 IOCFG_LT_PU = 0x11F20080
+static uint64 IOCFG_LT_PIN1_BIT = 4
+
+// 32-byte SPI FIFO, so no transfer here exceeds it.
+static u8[64] nvt_tx
+static u8[64] nvt_rx
+
+fn nvt_tx_buf() -> uint64 { return nvt_tx }
+fn nvt_rx_buf() -> uint64 { return nvt_rx }
+
+// --- the wire protocol --------------------------------------------------------
+
+fn nvt_set_page(uint64 addr) -> uint64 {
+    uint64 tx = nvt_tx_buf()
+    store8(tx,     0xFF)
+    store8(tx + 1, (addr >> 15) & 0xFF)
+    store8(tx + 2, (addr >> 7) & 0xFF)
+    return spi_xfer(NVT_SPI_BASE, tx, 3, nvt_rx_buf())
+}
+
+// Read n data bytes from `offset` in the current page into `dest`. The caller must
+// have set the page. n is bounded by the FIFO: n + 2 must fit in 32 bytes.
+fn nvt_read_bytes(uint64 offset, uint64 dest, uint64 n) -> uint64 {
+    if (n + 2) > 32 { return 0 }
+    uint64 tx = nvt_tx_buf()
+    uint64 rx = nvt_rx_buf()
+    uint64 total = n + 2
+
+    store8(tx, offset & 0x7F)
+    uint64 i = 1
+    while i < total {
+        store8(tx + i, 0)
+        i = i + 1
+    }
+
+    if spi_xfer(NVT_SPI_BASE, tx, total, rx) == 0 { return 0 }
+
+    // Skip the two dummy bytes the chip clocks out before real data.
+    uint64 j = 0
+    while j < n {
+        store8(dest + j, load8(rx + 2 + j))
+        j = j + 1
+    }
+    return 1
+}
+
+fn nvt_write_byte(uint64 offset, uint64 data) -> uint64 {
+    uint64 tx = nvt_tx_buf()
+    store8(tx,     (offset & 0x7F) | 0x80)
+    store8(tx + 1, data & 0xFF)
+    return spi_xfer(NVT_SPI_BASE, tx, 2, nvt_rx_buf())
+}
+
+fn nvt_write_addr(uint64 addr, uint64 data) -> uint64 {
+    if nvt_set_page(addr) == 0 { return 0 }
+    return nvt_write_byte(addr & 0x7F, data)
+}
+
+// --- bring-up -----------------------------------------------------------------
+
+// Engineering-reset key. The vendor driver writes this BEFORE releasing the
+// hardware reset, so the hardware reset latches the primed state; doing it after
+// leaves the chip in its normal boot path and it ignores subsequent SPI reads.
+fn nvt_eng_reset() -> uint64 {
+    return nvt_write_addr(0x7FFF80, 0x5A)
+}
+
+// Kick the MCU bootloader after the hardware reset, then turn SPI_RD_FAST off,
+// which is the safe state before reading the chip-ID block.
+fn nvt_bootloader_reset() -> uint64 {
+    if nvt_write_addr(0x03F0FE, 0x69) == 0 { return 0 }
+    mtk_udelay(5000)                            // the datasheet's ~5 ms
+    return nvt_write_addr(0x03F310, 0x00)
+}
+
+// Ungate the SPI5 controller clock. Reports the status register before and after
+// through the two out-params so the panel can show whether the write took.
+fn nvt_spi5_clock_ungate() -> uint64 {
+    uint64 before = load32(INFRA2_CG_STA)
+    store32(INFRA2_CG_CLR, 1 << INFRA2_SPI5_BIT)
+    return before
+}
+
+fn nvt_spi5_clock_status() -> uint64 { return load32(INFRA2_CG_STA) }
+
+// The touch IRQ line is open-drain: the chip pulls it low to assert and relies on
+// the SoC's internal pull-up to return it high at idle. MIUI's live pinctrl state
+// shows GPIO 1 with "input bias pull up" active. Without it the line floats and
+// may never present a valid logic high, which looks exactly like a chip that never
+// interrupts.
+fn nvt_irq_pin_pullup() {
+    store32(IOCFG_LT_PD, bit_clear(load32(IOCFG_LT_PD), IOCFG_LT_PIN1_BIT))
+    store32(IOCFG_LT_PU, bit_set(load32(IOCFG_LT_PU), IOCFG_LT_PIN1_BIT))
+}
+
+// THE DIVIDER, NAMED SO IT CAN BE TUNED AND REVERTED IN ONE LINE. 22 was
+// chosen during bring-up to match what MIUI uses -- a safe copy of a working
+// configuration when nothing else worked yet -- and then never revisited. It is
+// costing three separate things:
+//
+//   * ~62 s of a 99 s boot, pushing ~80 KB of firmware into the controller's
+//     SRAM 30 bytes at a time (measured with `boot`).
+//   * a ~7% per-transaction failure rate, which needed retries on both the
+//     frame read and the chip-id probe; a failed probe silently skips the whole
+//     touch bring-up.
+//   * the main loop, which runs at 84 Hz when reads succeed first time and
+//     39 Hz when retries pile up. The touch read is 65% of that loop.
+//
+// spi_set_speed halves the divider into a half-period, so SCK is roughly
+// parent/div: 11 is about twice 22. The NT36672A tolerates well above this in
+// the vendor driver, and the chip-id read is an immediate pass/fail signal, so
+// a value too high fails loudly at boot rather than corrupting anything.
+static uint64 NVT_SPI_DIV = 11
+
+// Mux the four SPI5 pins and start the controller.
+fn nvt_spi_bring_up() {
+    gpio_set_mode(NVT_SPI5_MO,  NVT_SPI5_MODE)
+    gpio_set_mode(NVT_SPI5_CSB, NVT_SPI5_MODE)
+    gpio_set_mode(NVT_SPI5_MI,  NVT_SPI5_MODE)
+    gpio_set_mode(NVT_SPI5_CLK, NVT_SPI5_MODE)
+    spi_init(NVT_SPI_BASE)
+    spi_set_speed(NVT_SPI_BASE, NVT_SPI_DIV)
+}
+
+// The reset dance, in the vendor's order. The vendor requests the reset GPIO as
+// output-low at probe, so the chip is ALREADY held in reset when eng_reset is
+// written; the release comes afterwards.
+fn nvt_reset_sequence() {
+    gpio_drive_low(NVT_GPIO_RESET)
+    mtk_udelay(10000)                           // hold reset low, ~10 ms
+    nvt_eng_reset()
+    mtk_udelay(1000)                            // settle, ~1 ms
+    gpio_drive_high(NVT_GPIO_RESET)             // release
+    mtk_udelay(10000)                           // let the MCU come out of reset
+}
+
+// The 6-byte chip-ID block, page 0x1F600 offset 0x4E.
+//
+// All-FF means no answer at all: chip asleep, unpowered, or the bus is not
+// actually clocking. All-00 usually means MISO is not muxed. Either way it is a
+// negative result that names its own likely cause, which is the most this machine
+// can offer.
+fn nvt_read_chip_id(uint64 dest) -> uint64 {
+    if nvt_set_page(0x1F600) == 0 { return 0 }
+    return nvt_read_bytes(0x4E, dest, 6)
+}
+
+// Everything up to and including the chip ID, in order. Returns 1 if the read
+// completed on the wire; the CALLER must still judge the bytes, because a
+// successful transfer of six 0xFF bytes is still a failure to find a chip.
+fn nvt_probe(uint64 id_dest) -> uint64 {
+    nvt_spi5_clock_ungate()
+    nvt_irq_pin_pullup()
+    nvt_spi_bring_up()
+    nvt_reset_sequence()
+    if nvt_bootloader_reset() == 0 { return 0 }
+    return nvt_read_chip_id(id_dest)
+}
+
+// Are these six bytes a plausible chip ID? Rejects the two all-same patterns that
+// mean "nothing answered" rather than "this is the silicon revision".
+fn nvt_id_plausible(uint64 id) -> uint64 {
+    uint64 all_ff = 1
+    uint64 all_00 = 1
+    uint64 i = 0
+    while i < 6 {
+        uint64 b = load8(id + i)
+        if b != 0xFF { all_ff = 0 }
+        if b != 0x00 { all_00 = 0 }
+        i = i + 1
+    }
+    if all_ff != 0 { return 0 }
+    if all_00 != 0 { return 0 }
+    return 1
+}
+
+// ============================================================================
+// Firmware download. The NT36672A is FLASHLESS: the host must load firmware into
+// its SRAM on every boot, program the bootload-CRC banks, and start the MCU.
+// Without it the chip answers its chip ID perfectly and then reports a permanently
+// invalid touch frame -- which is exactly what phone-os-project observed before it
+// reached this stage.
+//
+// Ported from MiCode begonia-q-oss nt36xxx_fw_update.c (the hw_crc path, selected
+// because our trim ID 0A 00 00 72 66 03 maps to NT36672A_memory_map with
+// hw_crc = 1).
+// ============================================================================
+
+// Where the build script places the blob. See tools/build-begonia-boot.sh: the
+// payload is zero-padded up to this address and the firmware appended, so it
+// arrives as part of the image the bootloader already loads -- no separate
+// partition, no filesystem, and no scratch-word handshake with a Rust shim like
+// upstream needed.
+// MOVED UP FROM 0x40200000 ON 2026-09-25 when the kernel grew past it. This
+// number and NVT_FW_ADDR in tools/build-begonia-boot.sh must agree; the build
+// script places the blob at its own value and this is where the driver looks
+// for it, so a disagreement is a handset with no touch and no error.
+static uint64 NVT_FW_BASE = 0x40300000
+static uint64 NVT_FW_LEN  = 118784
+
+// THE BLOB'S HEADER IS ITS OWN PARTITION TABLE, so nothing here is hardcoded.
+//
+// Upstream wrote out eight partitions as 24 literal constants "parsed at build
+// time". They are all readable from the file: ILM and DLM occupy fixed header
+// fields, and the info sections are 16-byte {sram, size, bin, crc} records from
+// offset 0x30. Verified by parsing novatek_nt36672a_g7_fw01.bin and comparing --
+// six info sections, zero discrepancies, and both CRCs matching the literals.
+//
+// Reading them instead of copying them means a different firmware file (fw02,
+// mp01) works unchanged, and removes two dozen numbers that could silently drift
+// out of step with the blob beside them.
+static uint64 NVT_HDR_ILM_BIN  = 0x00
+static uint64 NVT_HDR_ILM_SRAM = 0x04
+static uint64 NVT_HDR_ILM_SIZE = 0x08
+static uint64 NVT_HDR_DLM_BIN  = 0x0C
+static uint64 NVT_HDR_DLM_SRAM = 0x10
+static uint64 NVT_HDR_DLM_SIZE = 0x14
+static uint64 NVT_HDR_ILM_CRC  = 0x18
+static uint64 NVT_HDR_DLM_CRC  = 0x1C
+static uint64 NVT_HDR_INFO_0   = 0x30
+static uint64 NVT_HDR_INFO_N   = 13
+static uint64 NVT_HDR_INFO_STRIDE = 16
+
+// Little-endian 32-bit field out of the blob.
+fn nvt_fw_u32(uint64 off) -> uint64 {
+    uint64 p = NVT_FW_BASE + off
+    return load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16) | (load8(p + 3) << 24)
+}
+
+// Does the blob look like the firmware we expect? Cheap, and the alternative is
+// pushing 80 KB of whatever happened to be at that address into a chip's SRAM.
+// ILM must live at bin offset 0x100 with a plausible size, and every partition
+// must lie inside the blob.
+fn nvt_fw_present() -> uint64 {
+    if nvt_fw_u32(NVT_HDR_ILM_BIN) != 0x100 { return 0 }
+    uint64 ilm = nvt_fw_u32(NVT_HDR_ILM_SIZE)
+    if ilm == 0 { return 0 }
+    if (0x100 + ilm + 1) > NVT_FW_LEN { return 0 }
+    return 1
+}
+
+// Copy `size` bytes from blob offset `bin_addr` into chip SRAM at `sram_addr`.
+//
+// Chunked to 28 data bytes: the SPI FIFO holds 32 and each write spends one byte
+// on the command. The page is re-set every chunk because the page registers carry
+// the high bits of the address and the chip only auto-increments within a single
+// transfer.
+fn nvt_write_sram(uint64 sram_addr, uint64 size, uint64 bin_addr) {
+    uint64 tx = nvt_tx_buf()
+    uint64 rx = nvt_rx_buf()
+    uint64 rem = size
+    uint64 sa = sram_addr
+    uint64 bo = bin_addr
+    while rem > 0 {
+        uint64 chunk = rem
+        if chunk > 28 { chunk = 28 }
+        nvt_set_page(sa)
+        store8(tx, (sa & 0x7F) | 0x80)
+        uint64 k = 0
+        while k < chunk {
+            store8(tx + 1 + k, load8(NVT_FW_BASE + bo + k))
+            k = k + 1
+        }
+        spi_xfer(NVT_SPI_BASE, tx, chunk + 1, rx)
+        sa = sa + chunk
+        bo = bo + chunk
+        rem = rem - chunk
+    }
+}
+
+// Every partition in the blob, ILM and DLM first then the info sections. The
+// vendor writes size+1 bytes per partition, and so does this.
+fn nvt_write_firmware() {
+    nvt_write_sram(nvt_fw_u32(NVT_HDR_ILM_SRAM),
+                   nvt_fw_u32(NVT_HDR_ILM_SIZE) + 1,
+                   nvt_fw_u32(NVT_HDR_ILM_BIN))
+    nvt_write_sram(nvt_fw_u32(NVT_HDR_DLM_SRAM),
+                   nvt_fw_u32(NVT_HDR_DLM_SIZE) + 1,
+                   nvt_fw_u32(NVT_HDR_DLM_BIN))
+
+    uint64 i = 0
+    while i < NVT_HDR_INFO_N {
+        uint64 o = NVT_HDR_INFO_0 + (i * NVT_HDR_INFO_STRIDE)
+        uint64 sram = nvt_fw_u32(o)
+        uint64 size = nvt_fw_u32(o + 4)
+        uint64 bin  = nvt_fw_u32(o + 8)
+        // An all-zero record is an unused slot; fw01 uses 6 of the 13. A zero-size
+        // partition written anyway would push one byte to SRAM address 0.
+        if size != 0 {
+            nvt_write_sram(sram, size + 1, bin)
+        }
+        i = i + 1
+    }
+}
+
+// Program one bootload-CRC bank. DES, LENGTH and G_CHECKSUM all live in the same
+// 0x3F1xx page, so a single set_page covers all three writes. With hw_crc the
+// length field is two bytes.
+fn nvt_set_bld_crc_bank(uint64 des, uint64 sram, uint64 length_addr,
+                        uint64 size, uint64 gcrc, uint64 crc) {
+    uint64 tx = nvt_tx_buf()
+    uint64 rx = nvt_rx_buf()
+    nvt_set_page(des)
+
+    store8(tx,     (des & 0x7F) | 0x80)
+    store8(tx + 1, sram & 0xFF)
+    store8(tx + 2, (sram >> 8) & 0xFF)
+    store8(tx + 3, (sram >> 16) & 0xFF)
+    spi_xfer(NVT_SPI_BASE, tx, 4, rx)
+
+    store8(tx,     (length_addr & 0x7F) | 0x80)
+    store8(tx + 1, size & 0xFF)
+    store8(tx + 2, (size >> 8) & 0xFF)
+    spi_xfer(NVT_SPI_BASE, tx, 3, rx)
+
+    store8(tx,     (gcrc & 0x7F) | 0x80)
+    store8(tx + 1, crc & 0xFF)
+    store8(tx + 2, (crc >> 8) & 0xFF)
+    store8(tx + 3, (crc >> 16) & 0xFF)
+    store8(tx + 4, (crc >> 24) & 0xFF)
+    spi_xfer(NVT_SPI_BASE, tx, 5, rx)
+}
+
+// ILM and DLM banks, at the NT36672A_memory_map addresses. Sizes and CRCs come
+// from the blob, not from literals.
+fn nvt_set_bld_hw_crc() {
+    nvt_set_bld_crc_bank(0x3F128, nvt_fw_u32(NVT_HDR_ILM_SRAM), 0x3F118,
+                         nvt_fw_u32(NVT_HDR_ILM_SIZE), 0x3F100,
+                         nvt_fw_u32(NVT_HDR_ILM_CRC))
+    nvt_set_bld_crc_bank(0x3F12C, nvt_fw_u32(NVT_HDR_DLM_SRAM), 0x3F130,
+                         nvt_fw_u32(NVT_HDR_DLM_SIZE), 0x3F104,
+                         nvt_fw_u32(NVT_HDR_DLM_CRC))
+}
+
+// Enable the hardware bootload CRC: read-modify-write BLD_CRC_EN_ADDR, set bit 7.
+fn nvt_bld_crc_enable() {
+    u8[4] one
+    uint64 b = one
+    nvt_set_page(0x3F30E)
+    nvt_read_bytes(0x0E, b, 1)
+    nvt_write_byte(0x0E, load8(b) | 0x80)
+}
+
+// Clear the firmware reset status and ask for the firmware CRC check.
+fn nvt_fw_crc_enable() {
+    nvt_set_page(0x21C00)
+    nvt_write_byte(0x60, 0x00)          // EVENT_MAP_RESET_COMPLETE = 0
+    nvt_write_byte(0x50, 0xAE)          // EVENT_MAP_HOST_CMD = enable fw crc
+}
+
+// Tell the MCU the image is ready, and let it start.
+fn nvt_boot_ready() {
+    nvt_write_addr(0x3F10D, 1)
+    mtk_udelay(5000)
+}
+
+// The whole hw_crc flow. Returns the firmware reset-state byte: 0xA0..0xAF means
+// the MCU came up and is running what we loaded. Anything else is the last value
+// read, which is the most useful thing to put on the panel.
+fn nvt_download_firmware() -> uint64 {
+    if nvt_fw_present() == 0 { return 0xFE }
+
+    nvt_bootloader_reset()
+    nvt_write_firmware()
+    nvt_set_bld_hw_crc()
+    nvt_bld_crc_enable()
+    nvt_fw_crc_enable()
+    nvt_boot_ready()
+
+    u8[4] hb
+    uint64 h = hb
+    uint64 rst = 0
+    uint64 t = 0
+    while t < 50 {
+        nvt_set_page(0x21C00)
+        nvt_read_bytes(0x60, h, 1)
+        rst = load8(h)
+        if rst >= 0xA0 {
+            if rst <= 0xAF { return rst }
+        }
+        mtk_udelay(10000)
+        t = t + 1
+    }
+    return rst
+}
+
+// --- touch events -------------------------------------------------------------
+//
+// The chip stages a frame at EVENT_BUF 0x21C00. nvt_read_bytes already strips the
+// command and the two dummy bytes, so dest[0] is the first real byte and finger i
+// starts at dest[6*i] -- with NO leading header byte. Upstream records that as a
+// prior off-by-one bug, which is worth repeating here because the vendor driver
+// keeps its SPI address byte in the same buffer and so indexes 1+6*i.
+//
+//   +0 status  [7:3] = id (1-based), [2:0] = event (1 down, 2 move, 3 up)
+//   +1 x_hi    x[11:4]
+//   +2 y_hi    y[11:4]
+//   +3 xy_lo   [7:4] = x[3:0], [3:0] = y[3:0]
+//   +4 width
+//   +5 pressure
+fn nvt_read_event(uint64 dest) -> uint64 {
+    if nvt_set_page(0x21C00) == 0 { return 0 }
+    return nvt_read_bytes(0x00, dest, 7)
+}
+
+fn nvt_ev_status(uint64 buf, uint64 slot) -> uint64 {
+    return load8(buf + (slot * 6)) & 0xFF
+}
+fn nvt_ev_id(uint64 buf, uint64 slot) -> uint64 {
+    return (nvt_ev_status(buf, slot) >> 3) & 0x1F
+}
+fn nvt_ev_kind(uint64 buf, uint64 slot) -> uint64 {
+    return nvt_ev_status(buf, slot) & 0x07
+}
+fn nvt_ev_x(uint64 buf, uint64 slot) -> uint64 {
+    uint64 p = buf + (slot * 6)
+    return ((load8(p + 1) & 0xFF) << 4) | ((load8(p + 3) >> 4) & 0x0F)
+}
+fn nvt_ev_y(uint64 buf, uint64 slot) -> uint64 {
+    uint64 p = buf + (slot * 6)
+    return ((load8(p + 2) & 0xFF) << 4) | (load8(p + 3) & 0x0F)
+}
+fn nvt_ev_w(uint64 buf, uint64 slot) -> uint64 {
+    return load8(buf + (slot * 6) + 4) & 0xFF
+}
+
+// A finger is present for a down (1) or move (2) event with a 1-based id in range.
+// Upstream saw id=27 / event=up in an un-downloaded chip's buffer, so the id range
+// check is what rejects a stale or invalid frame rather than plotting it.
+fn nvt_ev_touching(uint64 buf, uint64 slot) -> uint64 {
+    uint64 k = nvt_ev_kind(buf, slot)
+    if k != 1 { if k != 2 { return 0 } }
+    uint64 id = nvt_ev_id(buf, slot)
+    if id == 0 { return 0 }
+    if id > 10 { return 0 }
+    return 1
+}
+
+// --- all ten fingers ----------------------------------------------------------
+//
+// NT36672A tracks 10 simultaneous contacts, 6 bytes each, so a frame is 60 bytes
+// at EVENT_BUF. The vendor driver pulls it in one SPI transfer; our controller is
+// in polled FIFO mode with a 32-byte ceiling, so a read carries at most 30 data
+// bytes and the frame needs two.
+//
+// SPLITTING AT 30 IS NOT ARBITRARY: 30 is exactly five 6-byte records, so the
+// boundary falls between finger 4 and finger 5 and no record is ever cut in half.
+// A split mid-record would combine the high bits of one frame's coordinate with
+// the low bits of the next, which does not look like corruption -- it looks like a
+// finger that jumped.
+//
+// The two reads can still straddle a frame update, so fingers 5..9 may be one
+// frame newer than 0..4. At a touch report rate of a few hundred hertz that is
+// invisible on a panel, and the alternative is a DMA path this driver does not
+// have. Stated rather than hidden.
+static uint64 NVT_MAX_FINGERS = 10
+static uint64 NVT_FRAME_BYTES = 60
+
+// HALF A FRAME, FOR CALLERS THAT ONLY WANT THE FIRST FINGERS. A full frame is
+// three SPI transactions -- a page set and two 30-byte reads -- and SPI is the
+// most expensive thing in begonia's main loop by a wide margin. The on-screen
+// keyboard reads slot 0 and needs a multi-contact check; both live in the first
+// 30 bytes, which is slots 0 through 4. Dropping the second read removes a
+// third of the cost of the single most frequent operation this board performs.
+//
+// The full-frame reader stays for the diagnostic plot, which really does want
+// all ten slots.
+// RETRIED, BECAUSE THE BUS FAILS 8% OF THE TIME. Measured on the handset: 158
+// of 2038 frame reads returned failure, which is spi_wait_done timing out --
+// the controller not raising STATUS0.done inside its 200000-spin bound. That is
+// a transient, not a fault: the chip id reads correctly and the firmware loads,
+// and the very next read usually succeeds.
+//
+// Left alone, an 8% loss rate is a keyboard that drops roughly one tap in
+// twelve on the first poll and compounds from there, because a keystroke needs
+// two agreeing reads. Three attempts takes the residual to about one in two
+// thousand, which is below the rate at which anyone notices.
+//
+// Each attempt re-sets the page: a failed transfer may have left the controller
+// mid-transaction, so resuming from a page nobody re-asserted is exactly the
+// kind of half-state that produces the plausible-but-wrong data this file has
+// been careful about elsewhere.
+static uint64 nvt_read_retries = 0
+fn nvt_read_retries_v() -> uint64 { return nvt_read_retries }
+
+fn nvt_read_frame_head(uint64 dest) -> uint64 {
+    uint64 tries = 0
+    while tries < 3 {
+        if nvt_set_page(0x21C00) != 0 {
+            if nvt_read_bytes(0, dest, 30) != 0 { return 1 }
+        }
+        tries = tries + 1
+        if tries < 3 { nvt_read_retries = nvt_read_retries + 1 }
+    }
+    return 0
+}
+fn nvt_head_fingers() -> uint64 { return 5 }
+
+fn nvt_read_frame(uint64 dest) -> uint64 {
+    if nvt_set_page(0x21C00) == 0 { return 0 }
+    // Offsets 0 and 30 both fit the 7-bit in-page offset, so the page stays set
+    // and only the command byte changes between the two reads.
+    if nvt_read_bytes(0, dest, 30) == 0 { return 0 }
+    return nvt_read_bytes(30, dest + 30, 30)
+}
+
+// How many slots report a live contact.
+fn nvt_frame_count(uint64 buf) -> uint64 {
+    uint64 n = 0
+    uint64 i = 0
+    while i < NVT_MAX_FINGERS {
+        if nvt_ev_touching(buf, i) != 0 { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// A distinct colour per finger id, so ten simultaneous contacts are individually
+// identifiable on the panel rather than ten dots of the same colour.
+//
+// EVERY ENTRY HAS ALPHA 0xFF. A zero top byte composites away entirely on this
+// device -- that single mistake cost five flash cycles earlier -- so the palette
+// is written out in full rather than computed, where a shift could drop it.
+fn nvt_finger_color(uint64 id) -> uint64 {
+    if id == 1 { return 0xFF40FF40 }        // green
+    if id == 2 { return 0xFF4080FF }        // blue
+    if id == 3 { return 0xFFFF4040 }        // red
+    if id == 4 { return 0xFFFFD040 }        // amber
+    if id == 5 { return 0xFFFF40FF }        // magenta
+    if id == 6 { return 0xFF40FFFF }        // cyan
+    if id == 7 { return 0xFFFF8000 }        // orange
+    if id == 8 { return 0xFFA060FF }        // violet
+    if id == 9 { return 0xFF80FF00 }        // lime
+    if id == 10 { return 0xFFFFFFFF }       // white
+    return 0xFF808080                       // out of range: grey, and visible
+}

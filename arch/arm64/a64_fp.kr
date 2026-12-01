@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arch/arm64/a64_fp.kr — turn Advanced SIMD and floating point on.
+//
+// A64 RESETS WITH CPACR_EL1.FPEN = 0, so every FP or SIMD instruction traps
+// with ESR EC 0x07. Nothing in KernRift's `--emit=image` startup stub touches
+// CPACR_EL1, and `krc` itself contains floating point -- so a compiler image
+// built for arm64 traps on its first FP instruction, and with no vector table
+// installed the CPU spins forever on the zeroed slot at VBAR+0x200.
+//
+// THAT LOOKS EXACTLY LIKE A SLOW EMULATOR. It is indistinguishable from one
+// without a debugger: 100% CPU, no output, no fault message. It is why
+// tools/build-krc-image.sh runs tests/fixtures/arm64_fp_witness.kr first and
+// drops the boot budget to 60 seconds when the witness comes back silent --
+// the alternative was fifteen minutes of nothing.
+//
+// TEXTUAL ASM, SINCE THE PIN MOVED TO KernRift 4403bb6.
+//
+// This tree recorded that "the arm64 inline assembler has no `msr` or `mrs`
+// form at all -- checked in src/codegen_aarch64.kr". That is wrong, and the
+// mistake was reading the wrong file: asm_emit_a64 lives in KernRift's
+// src/codegen.kr, and it has assembled `msr`/`mrs` against a table of system
+// registers for a long time. What the table did NOT have was `cpacr_el1`, and
+// an unknown name silently left the register field at 0 -- so the textual form
+// would have assembled cleanly into a write to a DIFFERENT system register.
+//
+// The pin now carries cpacr_el1 in that table, REFUSES an unknown register name
+// instead of encoding zero, and assembles the register operands this file used
+// to spell as raw words. So the three lines below are checked by the compiler:
+// a typo in a register name is an error now, where in hex it was three bytes
+// that assembled into something else.
+//
+// The previous form was:
+//
+//     asm { "0xD2A00600" }    // movz x0, #0x30, lsl #16
+//     asm { "0xD5181040" }    // msr cpacr_el1, x0
+//     asm { "0xD5033FDF" }    // isb
+//
+// and tests/fixtures/arm64_fp_witness.kr builds BYTE-IDENTICALLY from either --
+// which is what says the assembler agrees with the hand-derived encodings
+// rather than merely producing something that also boots.
+//
+// THE WITNESS, NOT boards/begonia. The first version of this check compared
+// begonia images and found them identical, which proved nothing at all:
+// begonia.kr does not import this file, so a64_fp_enable is not in that image
+// in either form. Only krcimg_arm64.kr and the witness import it. A byte
+// comparison of two artifacts that both lack the code under test is the
+// easiest green there is.
+//
+// RAW HEX IS NOT ARCH-CHECKED. A wrong word here assembles silently into
+// whatever it happens to encode, so all three were round-tripped through
+// llvm-mc rather than hand-derived:
+//
+//     movz x0, #0x30, lsl #16   ->  0xD2A00600    x0 = 0x300000, FPEN = 0b11
+//     msr  cpacr_el1, x0        ->  0xD5181040
+//     isb                       ->  0xD5033FDF
+//
+// FPEN is CPACR_EL1[21:20] and 0b11 means "trap neither EL0 nor EL1". The ISB
+// is required: without it the enable is not guaranteed to be visible to the
+// instructions that follow, and the failure it prevents is a trap on the first
+// FP instruction AFTER the register already reads correct -- which would send a
+// reader looking at the value they just wrote.
+//
+// EL1 ONLY, DELIBERATELY. This writes CPACR_EL1 and nothing else. QEMU's `-M
+// virt` with `-kernel` enters at EL1, which is what krcimg and
+// tests/arm64_selftest.kr run under, and CPACR_EL1 is the register that governs
+// FP there.
+//
+// IT WAS NOT ENOUGH ON begonia, AND NOW IT IS -- because the handset changed,
+// not this file. It used to run at EL2 with HCR_EL2.E2H = 0, where EL1 system
+// registers are writable and INERT, so this function would appear to succeed and
+// change nothing; the register that mattered there was CPTR_EL2 and its TFP bit,
+// which the bootloader left permissive. begonia drops to EL1 at entry now, so
+// CPACR_EL1 is live and this is exactly the right call -- made AFTER the drop,
+// because before it the write still goes nowhere.
+//
+// THE DROP ALSO BROKE FP ON THAT HANDSET FOR A WHILE, silently. At EL2 the
+// permissive CPTR_EL2 was doing the work; at EL1 the reset FPEN = 0b00 took over
+// and every FP instruction started trapping. Nothing caught it because the only
+// thing run afterwards was `krc --version`, which never reaches one. The first
+// real compile took EC 0x07. A capability that arrives by inheritance from a
+// bootloader is one nobody notices losing.
+fn a64_fp_enable() {
+    asm {
+        "movz x0, #0x30, lsl #16";
+        "msr cpacr_el1, x0";
+        "isb"
+    } clobbers(x0)
+}

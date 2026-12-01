@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: Apache-2.0
+// std/font_aa.kr -- Apex Sans text: UTF-8 decoding, glyph lookup, width, and 4-level
+// anti-aliased drawing into a std/fb.kr descriptor. Shared by apps, the host tools and
+// the phone kernel. NO IMPORTS: it reads the descriptor and the ARF1 blobs by their
+// byte layout (docs/FONT.md, plan D7), so a program links only the sizes it registers.
+//
+// ARF1 (little-endian): "ARF1", u16 px, u16 ascent, u16 descent, u16 line_h, u16 count,
+// u16 tofu_index; then `count` 12-byte records { u32 cp, u16 advance, i8 left bearing,
+// i8 top (rows above the baseline row), u8 w, u8 h, u16 bitmap offset / 4 }, sorted by
+// cp with the tofu record LAST (cp 0xFFFFFFFF); then the bitmaps, 2 bpp, pixel 0 in
+// bits 7:6, rows byte-padded, offsets relative to the bitmap area.
+//
+// std/fb.kr descriptor: [addr, width, height, stride in BYTES, bpp]; this draws 32 bpp.
+//
+// EVERY MULTI-BYTE READ IS BUILT FROM BYTES. begonia can run with the MMU off, where all
+// memory is Device memory and an unaligned load traps, and a record sits at blob + 16 +
+// 12 i, which is not 4-aligned for an odd blob address.
+
+// Registered blobs: slot = size / 8 (2, 3, 4), 16 bytes each { blob, len }.
+static u8[96] fa_reg
+
+fn fa_u16(uint64 p) -> uint64 {
+    return load8(p) | (load8(p + 1) << 8)
+}
+
+fn fa_u32(uint64 p) -> uint64 {
+    return fa_u16(p) | (fa_u16(p + 2) << 16)
+}
+
+// the slot address of a registered size, or 0
+fn fa_slot(uint64 size) -> uint64 {
+    if size != 16 && size != 24 && size != 32 { return 0 }
+    uint64 s = fa_reg + (size / 8) * 16
+    if load64(s) == 0 { return 0 }
+    return s
+}
+
+// A byte as a signed 64-bit value held in a u64 (two's complement).
+fn fa_s8(uint64 b) -> uint64 {
+    if b >= 128 { return b | 0xFFFFFFFFFFFFFF00 }
+    return b
+}
+
+// The next code point, packed as (bytes consumed << 32) | cp. Overlong forms,
+// surrogates, values above U+10FFFF and truncated sequences give U+FFFD and consume 1.
+fn fa_dec(uint64 p, uint64 len) -> uint64 {
+    if len == 0 { return (0 << 32) | 0xFFFD }
+    uint64 b0 = load8(p)
+    if b0 < 0x80 { return (1 << 32) | b0 }
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if len >= 2 {
+            uint64 b1 = load8(p + 1)
+            if (b1 & 0xC0) == 0x80 {
+                return (2 << 32) | ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+            }
+        }
+        return (1 << 32) | 0xFFFD
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if len >= 3 {
+            uint64 c1 = load8(p + 1)
+            uint64 c2 = load8(p + 2)
+            if (c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 {
+                uint64 cp3 = ((b0 & 0x0F) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F)
+                if cp3 >= 0x800 && (cp3 < 0xD800 || cp3 > 0xDFFF) {
+                    return (3 << 32) | cp3
+                }
+            }
+        }
+        return (1 << 32) | 0xFFFD
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if len >= 4 {
+            uint64 d1 = load8(p + 1)
+            uint64 d2 = load8(p + 2)
+            uint64 d3 = load8(p + 3)
+            if (d1 & 0xC0) == 0x80 && (d2 & 0xC0) == 0x80 && (d3 & 0xC0) == 0x80 {
+                uint64 cp4 = ((b0 & 0x07) << 18) | ((d1 & 0x3F) << 12) | ((d2 & 0x3F) << 6) | (d3 & 0x3F)
+                if cp4 >= 0x10000 && cp4 <= 0x10FFFF {
+                    return (4 << 32) | cp4
+                }
+            }
+        }
+        return (1 << 32) | 0xFFFD
+    }
+    return (1 << 32) | 0xFFFD
+}
+
+// Decode the code point at p (len bytes remain); store it as a u64 at out_cp; return the
+// bytes consumed (1..4; 0 only when len is 0, which stores U+FFFD).
+fn utf8_next(uint64 p, uint64 len, uint64 out_cp) -> uint64 {
+    uint64 r = fa_dec(p, len)
+    store64(out_cp, r & 0xFFFFFFFF)
+    return r >> 32
+}
+
+// Register the ARF1 blob for a size (16, 24 or 32). Returns 1, or 0 for another size, a
+// bad magic, a px field that is not the size, a count of 0, a tofu index out of range, or
+// a len too small for the header and the glyph table.
+fn font_register(uint64 size, uint64 blob, uint64 len) -> uint64 {
+    if size != 16 && size != 24 && size != 32 { return 0 }
+    if len < 16 { return 0 }
+    if fa_u32(blob) != 0x31465241 { return 0 }
+    if fa_u16(blob + 4) != size { return 0 }
+    uint64 count = fa_u16(blob + 12)
+    // a count of 0 is refused here too: no tofu index is below it
+    if fa_u16(blob + 14) >= count { return 0 }
+    if len < 16 + 12 * count { return 0 }
+    uint64 s = fa_reg + (size / 8) * 16
+    store64(s, blob)
+    store64(s + 8, len)
+    return 1
+}
+
+// the record of cp in a registered blob, else the tofu record
+fn fa_find(uint64 blob, uint64 cp) -> uint64 {
+    uint64 count = fa_u16(blob + 12)
+    uint64 lo = 0
+    uint64 hi = count - 1
+    while lo < hi {
+        uint64 mid = (lo + hi) / 2
+        if fa_u32(blob + 16 + 12 * mid) < cp {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < count - 1 {
+        if fa_u32(blob + 16 + 12 * lo) == cp { return blob + 16 + 12 * lo }
+    }
+    return blob + 16 + 12 * fa_u16(blob + 14)
+}
+
+// The record address of cp at a size, tofu when the font has none; 0 for an
+// unregistered size.
+fn font_glyph(uint64 size, uint64 cp) -> uint64 {
+    uint64 s = fa_slot(size)
+    if s == 0 { return 0 }
+    return fa_find(load64(s), cp)
+}
+
+fn font_ascent(uint64 size) -> uint64 {
+    uint64 s = fa_slot(size)
+    if s == 0 { return 0 }
+    return fa_u16(load64(s) + 6)
+}
+
+fn font_descent(uint64 size) -> uint64 {
+    uint64 s = fa_slot(size)
+    if s == 0 { return 0 }
+    return fa_u16(load64(s) + 8)
+}
+
+fn font_line_h(uint64 size) -> uint64 {
+    uint64 s = fa_slot(size)
+    if s == 0 { return 0 }
+    return fa_u16(load64(s) + 10)
+}
+
+// The advance of the text in px (0 for an unregistered size).
+fn font_text_width(uint64 size, uint64 p, uint64 len) -> uint64 {
+    uint64 s = fa_slot(size)
+    if s == 0 { return 0 }
+    uint64 blob = load64(s)
+    uint64 i = 0
+    uint64 w = 0
+    while i < len {
+        uint64 r = fa_dec(p + i, len - i)
+        w = w + fa_u16(fa_find(blob, r & 0xFFFFFFFF) + 4)
+        i = i + (r >> 32)
+    }
+    return w
+}
+
+// one palette entry: (fg k + bg (3 - k)) / 3 per channel, alpha 0xFF
+fn fa_mix(uint64 fg, uint64 bg, uint64 k) -> uint64 {
+    uint64 r = (((fg >> 16) & 255) * k + ((bg >> 16) & 255) * (3 - k)) / 3
+    uint64 g = (((fg >> 8) & 255) * k + ((bg >> 8) & 255) * (3 - k)) / 3
+    uint64 b = ((fg & 255) * k + (bg & 255) * (3 - k)) / 3
+    return 0xFF000000 | (r << 16) | (g << 8) | b
+}
+
+// Draw `len` bytes of UTF-8 at pen x, with the BASELINE ROW at screen row y: a bitmap's
+// first row lands at y - top. The palette is {bg, 1/3, 2/3, fg}; alpha is forced to 0xFF.
+// `clip` is 0 (the whole fb) or a u64[4] {x0, y0, x1, y1}, exclusive, intersected with
+// the fb. Returns the advance in px, whatever was clipped (0 for an unregistered size).
+//
+// IT NEVER READS THE TARGET (begonia's scanout is Device memory), so it cannot blend
+// over what is there: a level-0 pixel is NOT written, which leaves the caller's
+// background (and a guide line, a selection) showing, and keeps a glyph with a negative
+// left bearing from erasing its neighbour's solid ink with a blank (the 1/3 and 2/3
+// fringes are still stored opaque, so where two ink boxes overlap the later glyph's fringe
+// wins: a renderer that never reads cannot do better). A glyph's bitmap covers only its
+// ink box, so the CALLER MUST FILL THE TEXT'S RECT WITH `bg` BEFORE font_draw, or old text
+// shows through; `bg` is what the 1/3 and 2/3 levels mix toward, so it must be that
+// fill. Placement is signed: a baseline near
+// row 0 or a pen near column 0 puts rows and columns at negative coordinates, and every
+// one of them is clipped before an address is formed. A fb that is not 32 bpp, and a
+// bitmap that lies outside the registered data, draw nothing.
+fn font_draw(uint64 fb, uint64 size, uint64 x, uint64 y, uint64 p, uint64 len, uint64 fg, uint64 bg, uint64 clip) -> uint64 {
+    uint64 s = fa_slot(size)
+    if s == 0 { return 0 }
+    uint64 blob = load64(s)
+    uint64 blen = load64(s + 8)
+    uint64 count = fa_u16(blob + 12)
+    uint64 area = 16 + 12 * count
+    uint64 base = load64(fb)
+    uint64 fbw = load64(fb + 8)
+    uint64 fbh = load64(fb + 16)
+    uint64 fbs = load64(fb + 24)
+    uint64 can = 0
+    if load64(fb + 32) == 32 { can = 1 }
+    uint64 cx0 = 0
+    uint64 cy0 = 0
+    uint64 cx1 = fbw
+    uint64 cy1 = fbh
+    if clip != 0 {
+        uint64 qx0 = load64(clip)
+        uint64 qy0 = load64(clip + 8)
+        uint64 qx1 = load64(clip + 16)
+        uint64 qy1 = load64(clip + 24)
+        // INTERSECTED WITH THE FB, SIGNED: a clip may start left of or above the fb (a list
+        // item scrolled half out of view passes its own rect), and a negative origin is not
+        // a huge unsigned one. A clip x0 above fbw, or an x1 below 0, is already empty.
+        if signed_lt(qx0, 0) { qx0 = 0 }
+        if signed_lt(qy0, 0) { qy0 = 0 }
+        if signed_gt(qx1, fbw) { qx1 = fbw }
+        if signed_gt(qy1, fbh) { qy1 = fbh }
+        cx0 = qx0
+        cy0 = qy0
+        cx1 = qx1
+        cy1 = qy1
+    }
+    uint64 pal1 = fa_mix(fg, bg, 1)
+    uint64 pal2 = fa_mix(fg, bg, 2)
+    uint64 pal3 = 0xFF000000 | (fg & 0xFFFFFF)
+    uint64 pen = x
+    uint64 i = 0
+    while i < len {
+        uint64 r = fa_dec(p + i, len - i)
+        uint64 rec = fa_find(blob, r & 0xFFFFFFFF)
+        i = i + (r >> 32)
+        uint64 w = load8(rec + 8)
+        uint64 h = load8(rec + 9)
+        uint64 stride = (w + 3) / 4
+        uint64 off = fa_u16(rec + 10) * 4
+        if can != 0 && w != 0 && h != 0 && area + off + stride * h <= blen {
+            uint64 gx = pen + fa_s8(load8(rec + 6))
+            uint64 gy = y - fa_s8(load8(rec + 7))
+            uint64 r_lo = 0
+            if signed_lt(gy, cy0) { r_lo = cy0 - gy }
+            uint64 r_hi = h
+            if signed_ge(gy, cy1) {
+                r_hi = 0
+            } else if signed_gt(gy + h, cy1) {
+                r_hi = cy1 - gy
+            }
+            uint64 c_lo = 0
+            if signed_lt(gx, cx0) { c_lo = cx0 - gx }
+            uint64 c_hi = w
+            if signed_ge(gx, cx1) {
+                c_hi = 0
+            } else if signed_gt(gx + w, cx1) {
+                c_hi = cx1 - gx
+            }
+            uint64 bits = blob + area + off
+            uint64 row = r_lo
+            while row < r_hi {
+                uint64 line = base + (gy + row) * fbs
+                uint64 col = c_lo
+                while col < c_hi {
+                    uint64 lv = (load8(bits + row * stride + col / 4) >> (6 - 2 * (col & 3))) & 3
+                    if lv != 0 {
+                        uint64 color = pal3
+                        if lv == 1 { color = pal1 }
+                        if lv == 2 { color = pal2 }
+                        store32(line + (gx + col) * 4, color)
+                    }
+                    col = col + 1
+                }
+                row = row + 1
+            }
+        }
+        pen = pen + fa_u16(rec + 4)
+    }
+    return pen - x
+}

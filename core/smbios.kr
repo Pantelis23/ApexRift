@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// smbios.kr — the chassis the firmware says we are in.
+//
+// Rung 3 of machine.kr's ladder on x86_64. SMBIOS Type 3 (System Enclosure)
+// carries a chassis-type byte that names the form factor directly, which is
+// strictly better than inferring one from which devices happen to be present.
+//
+// THIS PARSES FIRMWARE-SUPPLIED DATA, and firmware is not trustworthy input
+// just because it is privileged: real machines ship SMBIOS tables with wrong
+// lengths, unterminated string sets, and chassis types that contradict the
+// hardware. Every walk here is bounded twice -- by the table length the entry
+// point declares AND by a structure count cap -- so a malformed table costs a
+// wrong answer, never a hang or a read out of the table.
+//
+// THE ENTRY POINT IS IN A DIFFERENT PLACE ON EACH BOOT PATH, which is the
+// whole reason this file has two discovery routines:
+//
+//   * multiboot/legacy -- the anchor lies somewhere in the BIOS area,
+//     0xF0000-0xFFFFF, found by scanning 16-byte boundaries.
+//   * UEFI -- there is NO anchor at 0xF0000 to find. It is published through
+//     the EFI configuration table under a GUID, and the legacy region may not
+//     even be mapped by the page tables we built. Scanning there under UEFI
+//     would not be a fallback, it would be a fault.
+//
+// (This is the same "three ways to answer one question about the machine" that
+// BOOT_PROTOCOL.md argues should collapse into a single handoff structure. Two
+// producers, one fact. Noted rather than solved here.)
+
+static uint64 SMB_ANCHOR_32   = 0x5F4D535F     // "_SM_"
+static uint64 SMB_ANCHOR_64   = 0x334D535F     // "_SM3" (the '_' is byte 4)
+static uint64 SMB_BIOS_START  = 0x000F0000
+static uint64 SMB_BIOS_END    = 0x00100000
+
+// EFI configuration table GUIDs, as two little-endian u64 halves.
+//   SMBIOS  EB9D2D31-2D88-11D3-9A16-0090273FC14D
+//   SMBIOS3 F2FD1544-9794-4A2C-992E-E5BBCF20E394
+static uint64 SMB_GUID_LO     = 0x11D32D88EB9D2D31
+static uint64 SMB_GUID_HI     = 0x4DC13F279000169A
+static uint64 SMB3_GUID_LO    = 0x4A2C9794F2FD1544
+static uint64 SMB3_GUID_HI    = 0x94E320CFBBE52E99
+
+// EFI system table: NumberOfTableEntries at 80, ConfigurationTable at 88.
+// Each entry is a 16-byte GUID followed by an 8-byte pointer.
+static uint64 EFI_ST_NRTABLES = 80
+static uint64 EFI_ST_CFGTABLE = 88
+static uint64 EFI_CFG_ENTSZ   = 24
+
+// A cap on the structure walk. The table length already bounds it; this bounds
+// it a second time, because a length field is exactly the thing a broken table
+// gets wrong.
+static uint64 SMB_MAX_STRUCTS = 512
+
+static uint64 smb_table    = 0        // structure table address
+static uint64 smb_len      = 0        // structure table length in bytes
+static uint64 smb_found    = 0
+static uint64 smb_source   = 0        // 1 = legacy scan, 2 = EFI config table
+
+fn smbios_found() -> uint64 { return smb_found }
+fn smbios_source() -> uint64 { return smb_source }
+
+// Sum of `n` bytes at `p`, low 8 bits. The SMBIOS entry point is defined to
+// checksum to zero; a region of BIOS ROM that merely happens to contain the
+// four anchor bytes will not.
+fn smb_checksum(uint64 p, uint64 n) -> uint64 {
+    uint64 sum = 0
+    uint64 i = 0
+    while i < n {
+        sum = sum + load8(p + i)
+        i = i + 1
+    }
+    return sum & 0xFF
+}
+
+// Read the 32-bit ("_SM_") entry point. Structure table address at 24 (u32),
+// length at 22 (u16).
+fn smb_take_32(uint64 p) -> uint64 {
+    if smb_checksum(p, load8(p + 5)) != 0 { return 0 }
+    smb_len = load16(p + 22)
+    smb_table = load32(p + 24)
+    if smb_table == 0 { return 0 }
+    if smb_len == 0 { return 0 }
+    return 1
+}
+
+// Read the 64-bit ("_SM3_") entry point. Max structure size at 12 (u32),
+// table address at 16 (u64). SMBIOS 3 reports a MAXIMUM rather than an exact
+// length, so the walk's terminator is the end-of-table structure (type 127)
+// and the cap, with this only as an upper bound.
+fn smb_take_64(uint64 p) -> uint64 {
+    if smb_checksum(p, load8(p + 6)) != 0 { return 0 }
+    smb_len = load32(p + 12)
+    smb_table = load64(p + 16)
+    if smb_table == 0 { return 0 }
+    if smb_len == 0 { return 0 }
+    return 1
+}
+
+// Scan the BIOS area on 16-byte boundaries. Legacy path only.
+fn smb_find_legacy() -> uint64 {
+    uint64 p = SMB_BIOS_START
+    while p < SMB_BIOS_END {
+        uint64 w = load32(p)
+        if w == SMB_ANCHOR_64 {
+            if load8(p + 4) == 0x5F {
+                if smb_take_64(p) != 0 { smb_source = 1; return 1 }
+            }
+        }
+        if w == SMB_ANCHOR_32 {
+            if smb_take_32(p) != 0 { smb_source = 1; return 1 }
+        }
+        p = p + 16
+    }
+    return 0
+}
+
+// Walk the EFI configuration table. UEFI path only.
+fn smb_find_uefi(uint64 st) -> uint64 {
+    if st == 0 { return 0 }
+    uint64 n = load64(st + EFI_ST_NRTABLES)
+    uint64 tbl = load64(st + EFI_ST_CFGTABLE)
+    if tbl == 0 { return 0 }
+    // A firmware reporting a preposterous entry count is malformed; bound the
+    // walk rather than trusting it.
+    if n > 256 { n = 256 }
+    uint64 i = 0
+    while i < n {
+        uint64 e = tbl + i * EFI_CFG_ENTSZ
+        uint64 lo = load64(e)
+        uint64 hi = load64(e + 8)
+        uint64 vt = load64(e + 16)
+        if vt != 0 {
+            if lo == SMB3_GUID_LO {
+                if hi == SMB3_GUID_HI {
+                    if smb_take_64(vt) != 0 { smb_source = 2; return 1 }
+                }
+            }
+            if lo == SMB_GUID_LO {
+                if hi == SMB_GUID_HI {
+                    if smb_take_32(vt) != 0 { smb_source = 2; return 1 }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn smbios_init(uint64 on_uefi, uint64 st) -> uint64 {
+    smb_found = 0
+    smb_source = 0
+    smb_table = 0
+    smb_len = 0
+    // NOT a scan-with-fallback. Under UEFI the legacy region may be unmapped by
+    // the page tables we built, so scanning it is a fault rather than a miss.
+    if on_uefi != 0 {
+        smb_found = smb_find_uefi(st)
+    } else {
+        smb_found = smb_find_legacy()
+    }
+    return smb_found
+}
+
+// Skip past one structure: its formatted area, then its string set. The set
+// ends with two consecutive NULs, and a structure with NO strings is still
+// followed by two, which is the case a naive scanner gets wrong.
+fn smb_next(uint64 p, uint64 end) -> uint64 {
+    uint64 q = p + load8(p + 1)          // past the formatted area
+    while q + 1 < end {
+        if load8(q) == 0 {
+            if load8(q + 1) == 0 { return q + 2 }
+        }
+        q = q + 1
+    }
+    return end
+}
+
+// The chassis-type byte of the first Type 3 structure, or 0 if there is none.
+//
+// Bit 7 is "chassis lock present", not part of the type, and masking it off is
+// not cosmetic: a locked desktop reports 0x83, which is not a defined chassis
+// type at all and would fall through every comparison below.
+fn smbios_chassis_type() -> uint64 {
+    if smb_found == 0 { return 0 }
+    uint64 p = smb_table
+    uint64 end = smb_table + smb_len
+    uint64 guard = 0
+    while p + 4 <= end {
+        if guard >= SMB_MAX_STRUCTS { return 0 }
+        guard = guard + 1
+        uint64 t = load8(p)
+        uint64 hlen = load8(p + 1)
+        // A header shorter than 4 bytes cannot be a structure; without this the
+        // walk below could stand still and only the guard would stop it.
+        if hlen < 4 { return 0 }
+        if t == 127 { return 0 }         // end-of-table
+        if t == 3 {
+            if hlen >= 6 { return load8(p + 5) & 0x7F }
+            return 0
+        }
+        p = smb_next(p, end)
+    }
+    return 0
+}
+
+// SMBIOS chassis type -> machine.kr's form factor vocabulary.
+//
+// Several SMBIOS values collapse onto one of ours on purpose: mini tower, tower
+// and all-in-one differ in ways a UI layout does not care about. What must NOT
+// collapse is tablet/convertible/handheld, because those are the ones that
+// change the answer.
+fn smbios_form_factor() -> uint64 {
+    uint64 c = smbios_chassis_type()
+    if c == 0 { return MF_UNKNOWN }
+    if c == 0x01 { return MF_UNKNOWN }       // "Other" -- says nothing
+    if c == 0x02 { return MF_UNKNOWN }       // "Unknown" -- says so
+    if c == 0x03 { return MF_DESKTOP }
+    if c == 0x04 { return MF_DESKTOP }       // low profile desktop
+    if c == 0x05 { return MF_DESKTOP }       // pizza box
+    if c == 0x06 { return MF_DESKTOP }       // mini tower
+    if c == 0x07 { return MF_DESKTOP }       // tower
+    if c == 0x08 { return MF_LAPTOP }        // portable
+    if c == 0x09 { return MF_LAPTOP }
+    if c == 0x0A { return MF_LAPTOP }        // notebook
+    if c == 0x0B { return MF_HANDSET }       // hand held
+    if c == 0x0D { return MF_DESKTOP }       // all in one
+    if c == 0x0E { return MF_LAPTOP }        // sub notebook
+    if c == 0x0F { return MF_DESKTOP }       // space-saving
+    if c == 0x10 { return MF_DESKTOP }       // lunch box
+    if c == 0x11 { return MF_SERVER }        // main server chassis
+    if c == 0x17 { return MF_SERVER }        // rack mount
+    if c == 0x18 { return MF_DESKTOP }       // sealed-case PC
+    if c == 0x1C { return MF_SERVER }        // blade
+    if c == 0x1D { return MF_SERVER }        // blade enclosure
+    if c == 0x1E { return MF_TABLET }
+    if c == 0x1F { return MF_CONVERTIBLE }
+    if c == 0x20 { return MF_CONVERTIBLE }   // detachable
+    if c == 0x21 { return MF_EMBEDDED }      // IoT gateway
+    if c == 0x22 { return MF_EMBEDDED }      // embedded PC
+    if c == 0x23 { return MF_DESKTOP }       // mini PC
+    if c == 0x24 { return MF_DESKTOP }       // stick PC
+    // A value the spec defines but this table does not know yet is UNKNOWN, not
+    // a guess. Same reason the firmware rung returned UNKNOWN before it existed.
+    return MF_UNKNOWN
+}
+
+fn smbios_source_name(uint64 s) -> uint64 {
+    if s == 1 { return "bios-scan" }
+    if s == 2 { return "efi-config" }
+    return "none"
+}

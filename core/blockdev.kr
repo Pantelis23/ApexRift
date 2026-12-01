@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// blockdev.kr — block device DISPATCHER. Selects a backend and forwards the
+// three primitives to it; FS code above never byte-addresses a device and
+// never knows which backend is live — everything goes through
+// bd_read_block/bd_write_block/bd_zero_block.
+//
+// The RAM ramdisk (core/blockdev_ram.kr) is the only backend today, and is
+// also the test backend: fstest/errtest reformat it eighteen times per run.
+// A real backend (e.g. virtio-blk / UFS) drops in as a second bdXXX_* set
+// plus one more arm in each dispatcher function below — but THIS FILE IS
+// NOT THE ONLY ONE THAT CHANGES. KernRift has no directory-wide
+// compilation: a file is only in the build if something imports it, so
+// every entry point that imports this file also needs the new backend's
+// file imported beside it, or the dispatcher's new arm fails to compile
+// with "use of undeclared identifier" — or worse, silently never links the
+// intended backend in on a target whose gate doesn't cover it. Today that
+// import must be added in FIVE places: kernel.kr, tests/arm64_selftest.kr,
+// krcimg/krcimg_x86.kr, krcimg/krcimg_arm64.kr, boards/begonia/begonia.kr
+// — grep each for `core/blockdev.kr` to find the exact line. Neither
+// ./test.sh nor ./test-arm64.sh compiles krcimg or begonia, so a missed
+// import there passes both gates and fails only on the actual target
+// (phone / krcimg build) — which is a bad place to discover it.
+
+static uint64 BLOCK_SIZE = 4096
+
+// Error codes 1-19 — block device. See docs/ERRORS.md (source of truth).
+// Declared here (not per-backend) because they name conditions the DEVICE
+// LAYER reports, regardless of which backend raises them — E_BD_NODEV is
+// raised both by the dispatcher itself (no backend selected) and by a
+// backend catching the same condition a different way (core/blockdev_ram.kr
+// raises it when bd_blocks == 0 with a backend still selected); see
+// docs/ERRORS.md:92 for both paths.
+static uint64 E_BD_RANGE         = 1
+static uint64 E_BD_NODEV         = 2
+static uint64 E_BD_TOO_SMALL     = 3
+static uint64 E_BD_CLAMPED       = 4
+static uint64 E_BD_IO_READ       = 5
+static uint64 E_BD_IO_WRITE      = 6
+static uint64 E_BD_NOT_READY     = 7
+static uint64 E_BD_TIMEOUT       = 8
+static uint64 E_BD_MEDIA_CHANGED = 9
+static uint64 E_BD_READONLY      = 10
+static uint64 E_BD_BLOCKSIZE     = 11
+static uint64 E_BD_CAPACITY      = 12
+static uint64 E_BD_QUEUE_FULL    = 13
+static uint64 E_BD_FLUSH         = 14
+static uint64 E_BD_DMA           = 15
+
+// Which backend is live. NONE until bd_init succeeds, so any call made before
+// (or after a failed) bd_init reports E_BD_NODEV rather than reaching into a
+// backend that never initialised.
+static uint64 BD_BACKEND_NONE   = 0
+static uint64 BD_BACKEND_RAM    = 1
+static uint64 BD_BACKEND_VIRTIO = 2
+static uint64 BD_BACKEND_UFS    = 3
+static uint64 bd_backend_sel  = 0
+fn bd_backend() -> uint64 { return bd_backend_sel }
+
+// VIRTIO FIRST, RAMDISK AS THE FALLBACK. A machine with a disk attached should
+// use it -- that is the whole point of a persistent backend -- and one without
+// should still boot, which is every gate run and every bare `qemu` invocation.
+// vblk_init returns 0 when no transitional virtio-blk device answers, so the
+// fallback is the no-device path rather than a probe that has to be configured.
+//
+// THE ORDER MATTERS FOR MORE THAN PREFERENCE. Selecting the ramdisk when a real
+// disk is present would silently discard every write at power-off, which is the
+// failure a persistent backend exists to prevent and the one hardest to notice.
+fn bd_init() -> uint64 {
+    if vblk_init() != 0 {
+        bd_backend_sel = BD_BACKEND_VIRTIO
+        return vblk_blocks()
+    }
+    uint64 n = bdram_init()
+    if n == 0 { bd_backend_sel = BD_BACKEND_NONE  return 0 }
+    bd_backend_sel = BD_BACKEND_RAM
+    return n
+}
+
+// SELECT THE UFS BACKEND, EXPLICITLY. Not reachable from bd_init, and
+// boards/begonia/blockdev_ufs.kr's header says at length why: `userdata` is not
+// an ArFS volume, so an auto-selected UFS backend takes boot_fs_bring_up to
+// E_FS_NOT_ARFS -- the one refusal whose documented remedy is to format.
+//
+// Returns the block count, or 0 leaving the PREVIOUS backend selected. A failed
+// bdufs_init must not strand the caller with no device: the ramdisk that was
+// live a moment ago still works, and dropping to BD_BACKEND_NONE on failure
+// would break a running filesystem to report a probe that did not succeed.
+fn bd_use_ufs() -> uint64 {
+    uint64 n = bdufs_init()
+    if n == 0 { return 0 }
+    bd_backend_sel = BD_BACKEND_UFS
+    return n
+}
+
+// Back to the ramdisk. The counterpart to the above and the reason it is safe
+// to try UFS at all from a live shell.
+fn bd_use_ram() -> uint64 {
+    uint64 n = bdram_blocks()
+    if n == 0 { return 0 }
+    bd_backend_sel = BD_BACKEND_RAM
+    return n
+}
+
+// Is the live backend safe to reformat? fstest and errtest call fs_mkfs
+// eighteen times between them; on a ramdisk that costs a test run, on a real
+// volume it costs the volume. Every caller that formats must ask first.
+fn bd_is_scratch() -> uint64 {
+    if bd_backend_sel == BD_BACKEND_RAM { return 1 }
+    return 0
+}
+
+// --- raw, and mapped ----------------------------------------------------------
+//
+// THE bd_raw_* SET IS THE DEVICE. The bd_* set is what the FILESYSTEM sees, and
+// when a volume is encrypted the two are not the same: core/blockdev_crypt.kr
+// sits between them, holds device block 0 for its header, and encrypts
+// everything else. Splitting them is what lets the crypto layer read and write
+// the device WITHOUT recursing back through itself -- which is the one mistake
+// this arrangement makes easy, and it would be an infinite loop rather than a
+// wrong answer.
+//
+// Every existing caller was reading and writing FILESYSTEM blocks, so they all
+// keep the bd_* names and get the mapping for free the day a volume is
+// encrypted. The only callers of bd_raw_* are the crypto layer, and the
+// probe/format paths that have to look at the device before there is a mapping.
+fn bd_raw_blocks() -> uint64 {
+    if bd_backend_sel == BD_BACKEND_RAM { return bdram_blocks() }
+    if bd_backend_sel == BD_BACKEND_VIRTIO { return vblk_blocks() }
+    if bd_backend_sel == BD_BACKEND_UFS { return bdufs_blocks() }
+    return 0
+}
+fn bd_raw_read(uint64 n, uint64 buf) -> uint64 {
+    if bd_backend_sel == BD_BACKEND_RAM { return bdram_read(n, buf) }
+    if bd_backend_sel == BD_BACKEND_VIRTIO { return vblk_read(n, buf) }
+    if bd_backend_sel == BD_BACKEND_UFS { return bdufs_read(n, buf) }
+    if buf != 0 { memset(buf, 0, BLOCK_SIZE) }
+    return ar_set_err(E_BD_NODEV)
+}
+fn bd_raw_write(uint64 n, uint64 buf) -> uint64 {
+    if bd_backend_sel == BD_BACKEND_RAM { return bdram_write(n, buf) }
+    if bd_backend_sel == BD_BACKEND_VIRTIO { return vblk_write(n, buf) }
+    if bd_backend_sel == BD_BACKEND_UFS { return bdufs_write(n, buf) }
+    return ar_set_err(E_BD_NODEV)
+}
+
+// --- the encryption hook, INSTALLED rather than imported ----------------------
+//
+// core/blockdev_crypt.kr needs AES, PBKDF2 and RFC 3394 key wrap. This file is
+// imported by TEN entries, and most of them are bare-metal witnesses with no
+// crypto and no room for any -- calling bdc_read() by name here would drag the
+// whole cipher suite into every one of them, and the file's own header note
+// above explains what a missing import costs on a target no gate compiles.
+//
+// So the layer registers itself. Four function pointers, null until something
+// installs them, and this file never learns what encryption is. Same
+// arrangement as arena_alloc and arx_mod_alloc: the piece that knows supplies
+// the piece that does not.
+static uint64 bd_cr_read   = 0
+static uint64 bd_cr_write  = 0
+static uint64 bd_cr_zero   = 0
+static uint64 bd_cr_blocks = 0
+
+fn bd_crypt_install(uint64 r, uint64 w, uint64 z, uint64 b) {
+    bd_cr_read = r
+    bd_cr_write = w
+    bd_cr_zero = z
+    bd_cr_blocks = b
+}
+// Removing the hook is how `crypt lock` stops the filesystem seeing plaintext.
+// It does NOT wipe the key -- that is the crypto layer's job and it does it --
+// but it does mean every subsequent read goes to the raw device and returns
+// ciphertext, which fs_mount then refuses as not-an-ArFS-volume. That refusal
+// is correct and is why lock also unmounts.
+fn bd_crypt_remove() {
+    bd_cr_read = 0
+    bd_cr_write = 0
+    bd_cr_zero = 0
+    bd_cr_blocks = 0
+}
+fn bd_crypt_installed() -> uint64 {
+    if bd_cr_read != 0 { return 1 }
+    return 0
+}
+
+fn bd_block_count() -> uint64 {
+    if bd_cr_blocks != 0 { return call_ptr(bd_cr_blocks) }
+    return bd_raw_blocks()
+}
+
+// The three device primitives return 1 on success and 0 on failure, setting
+// the specific code on the way out. A backendless call reports E_BD_NODEV,
+// not a range error: with no backend selected every index is technically
+// "out of range", but the honest diagnosis is "there is no device".
+//
+// A FAILED READ zeroes the caller's buffer, so a stale previous block can
+// never be parsed as this one. The buf != 0 guard is load-bearing: in the
+// E_BD_NODEV case the FS scratch buffers are still 0 (fs_bufs_init never ran)
+// and an unguarded memset(0, 0, 4096) would scribble over low memory.
+fn bd_read_block(uint64 n, uint64 buf) -> uint64 {
+    if bd_cr_read != 0 { return call_ptr(bd_cr_read, n, buf) }
+    return bd_raw_read(n, buf)
+}
+fn bd_write_block(uint64 n, uint64 buf) -> uint64 {
+    if bd_cr_write != 0 { return call_ptr(bd_cr_write, n, buf) }
+    return bd_raw_write(n, buf)
+}
+fn bd_zero_block(uint64 n) -> uint64 {
+    if bd_cr_zero != 0 { return call_ptr(bd_cr_zero, n) }
+    if bd_backend_sel == BD_BACKEND_RAM { return bdram_zero(n) }
+    if bd_backend_sel == BD_BACKEND_VIRTIO { return vblk_zero(n) }
+    if bd_backend_sel == BD_BACKEND_UFS { return bdufs_zero(n) }
+    return ar_set_err(E_BD_NODEV)
+}
+
+// Everything previously written is durable against power loss. ON THE RAM
+// BACKEND THIS IS A LIE THAT CANNOT BE MADE TRUE -- RAM has no such property --
+// so the backend logs the call and the tests assert its POSITION in the
+// sequence. A count would not: it passes whether the flush lands between the
+// data and metadata writes or after both, which is the only thing this
+// primitive exists to order.
+fn bd_flush() -> uint64 {
+    if bd_backend_sel == BD_BACKEND_RAM { return bdram_flush() }
+    if bd_backend_sel == BD_BACKEND_VIRTIO { return vblk_flush() }
+    if bd_backend_sel == BD_BACKEND_UFS { return bdufs_flush() }
+    return ar_set_err(E_BD_NODEV)
+}
