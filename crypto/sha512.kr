@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// sha512.kr — SHA-512, FIPS 180-4.
+//
+// Needed because Ed25519 is DEFINED over SHA-512 (RFC 8032): the private scalar,
+// the nonce r and the challenge hash all come from it. std/sha256.kr cannot stand
+// in -- a different digest gives different keys and different signatures, so
+// substituting it would produce a scheme that verifies against itself and nothing
+// else in the world.
+//
+// Same shape as std/sha256.kr: init / update (any number of times, any chunk size)
+// / final, with the context a caller-provided flat byte buffer rather than a struct,
+// because KernRift struct field writes through a function parameter do not reliably
+// persist.
+//
+// WHAT DIFFERS FROM SHA-256, since the two files look deceptively alike:
+//   * 64-bit words throughout, and here they are GENUINE 64-bit quantities -- the
+//     sha256 file carefully avoids ever needing one, this one cannot.
+//   * 128-byte blocks, not 64.
+//   * 80 rounds, not 64.
+//   * different rotation amounts, and a 512-bit digest.
+//
+// THE LENGTH COUNTER IS 64-BIT, NOT 128. FIPS 180-4 specifies a 128-bit bit-length
+// trailer; this carries the byte count in 64 bits and always writes the upper 64
+// bits of the trailer as zero. That caps a message at 2^61 - 1 bytes (2 exabytes).
+// Stated rather than hidden, because it is a real deviation from the standard -- and
+// it is the right trade here: Ed25519 hashes at most a few kilobytes, and a true
+// 128-bit counter would cost every update() call arithmetic that can never matter.
+//
+// CONSTANTS ARE DERIVED, NOT TRANSCRIBED. The 80 round constants are the first 64
+// bits of the fractional parts of the cube roots of the first 80 primes, and the 8
+// initial state words the same of the square roots of the first 8. Eighty-eight
+// hand-copied hex literals is eighty-eight chances for a typo that produces a
+// digest which is wrong but stable -- so tools/gen_sha512_consts.py computes them
+// with exact integer arithmetic, checks K[0], K[79], H[0] and H[7] against the
+// published values, and emits the table below.
+
+// ---------------------------------------------------------------------------
+// Context layout (SHA512_CTX_SIZE = 216 bytes):
+//
+//   offset   size   field
+//   0        64     H[0..7]  -- eight 64-bit state words
+//   64       128    block    -- partial-block scratch
+//   192      8      buflen   -- bytes buffered in `block` (0..127)
+//   200      8      len      -- total message length in bytes
+//   208      8      (reserved, keeps the size round)
+// ---------------------------------------------------------------------------
+
+static uint64 SHA512_CTX_SIZE = 216
+
+const u64 SHA512_OFF_H      = 0
+const u64 SHA512_OFF_BLOCK  = 64
+const u64 SHA512_OFF_BUFLEN = 192
+const u64 SHA512_OFF_LEN    = 200
+
+// Round constants, lazily allocated once and cached -- the std/font.kr pattern of a
+// static pointer plus a first-call guard, so repeated hashing does not repopulate.
+static u64 sha512_k_ptr = 0
+
+fn sha512_k_table() -> u64 {
+    if sha512_k_ptr != 0 { return sha512_k_ptr }
+    u64 k = alloc(640)
+    store64(k + 0, 0x428a2f98d728ae22)
+    store64(k + 8, 0x7137449123ef65cd)
+    store64(k + 16, 0xb5c0fbcfec4d3b2f)
+    store64(k + 24, 0xe9b5dba58189dbbc)
+    store64(k + 32, 0x3956c25bf348b538)
+    store64(k + 40, 0x59f111f1b605d019)
+    store64(k + 48, 0x923f82a4af194f9b)
+    store64(k + 56, 0xab1c5ed5da6d8118)
+    store64(k + 64, 0xd807aa98a3030242)
+    store64(k + 72, 0x12835b0145706fbe)
+    store64(k + 80, 0x243185be4ee4b28c)
+    store64(k + 88, 0x550c7dc3d5ffb4e2)
+    store64(k + 96, 0x72be5d74f27b896f)
+    store64(k + 104, 0x80deb1fe3b1696b1)
+    store64(k + 112, 0x9bdc06a725c71235)
+    store64(k + 120, 0xc19bf174cf692694)
+    store64(k + 128, 0xe49b69c19ef14ad2)
+    store64(k + 136, 0xefbe4786384f25e3)
+    store64(k + 144, 0x0fc19dc68b8cd5b5)
+    store64(k + 152, 0x240ca1cc77ac9c65)
+    store64(k + 160, 0x2de92c6f592b0275)
+    store64(k + 168, 0x4a7484aa6ea6e483)
+    store64(k + 176, 0x5cb0a9dcbd41fbd4)
+    store64(k + 184, 0x76f988da831153b5)
+    store64(k + 192, 0x983e5152ee66dfab)
+    store64(k + 200, 0xa831c66d2db43210)
+    store64(k + 208, 0xb00327c898fb213f)
+    store64(k + 216, 0xbf597fc7beef0ee4)
+    store64(k + 224, 0xc6e00bf33da88fc2)
+    store64(k + 232, 0xd5a79147930aa725)
+    store64(k + 240, 0x06ca6351e003826f)
+    store64(k + 248, 0x142929670a0e6e70)
+    store64(k + 256, 0x27b70a8546d22ffc)
+    store64(k + 264, 0x2e1b21385c26c926)
+    store64(k + 272, 0x4d2c6dfc5ac42aed)
+    store64(k + 280, 0x53380d139d95b3df)
+    store64(k + 288, 0x650a73548baf63de)
+    store64(k + 296, 0x766a0abb3c77b2a8)
+    store64(k + 304, 0x81c2c92e47edaee6)
+    store64(k + 312, 0x92722c851482353b)
+    store64(k + 320, 0xa2bfe8a14cf10364)
+    store64(k + 328, 0xa81a664bbc423001)
+    store64(k + 336, 0xc24b8b70d0f89791)
+    store64(k + 344, 0xc76c51a30654be30)
+    store64(k + 352, 0xd192e819d6ef5218)
+    store64(k + 360, 0xd69906245565a910)
+    store64(k + 368, 0xf40e35855771202a)
+    store64(k + 376, 0x106aa07032bbd1b8)
+    store64(k + 384, 0x19a4c116b8d2d0c8)
+    store64(k + 392, 0x1e376c085141ab53)
+    store64(k + 400, 0x2748774cdf8eeb99)
+    store64(k + 408, 0x34b0bcb5e19b48a8)
+    store64(k + 416, 0x391c0cb3c5c95a63)
+    store64(k + 424, 0x4ed8aa4ae3418acb)
+    store64(k + 432, 0x5b9cca4f7763e373)
+    store64(k + 440, 0x682e6ff3d6b2b8a3)
+    store64(k + 448, 0x748f82ee5defb2fc)
+    store64(k + 456, 0x78a5636f43172f60)
+    store64(k + 464, 0x84c87814a1f0ab72)
+    store64(k + 472, 0x8cc702081a6439ec)
+    store64(k + 480, 0x90befffa23631e28)
+    store64(k + 488, 0xa4506cebde82bde9)
+    store64(k + 496, 0xbef9a3f7b2c67915)
+    store64(k + 504, 0xc67178f2e372532b)
+    store64(k + 512, 0xca273eceea26619c)
+    store64(k + 520, 0xd186b8c721c0c207)
+    store64(k + 528, 0xeada7dd6cde0eb1e)
+    store64(k + 536, 0xf57d4f7fee6ed178)
+    store64(k + 544, 0x06f067aa72176fba)
+    store64(k + 552, 0x0a637dc5a2c898a6)
+    store64(k + 560, 0x113f9804bef90dae)
+    store64(k + 568, 0x1b710b35131c471b)
+    store64(k + 576, 0x28db77f523047d84)
+    store64(k + 584, 0x32caab7b40c72493)
+    store64(k + 592, 0x3c9ebe0a15c9bebc)
+    store64(k + 600, 0x431d67c49c100d4c)
+    store64(k + 608, 0x4cc5d4becb3e42b6)
+    store64(k + 616, 0x597f299cfc657e2a)
+    store64(k + 624, 0x5fcb6fab3ad6faec)
+    store64(k + 632, 0x6c44198c4a475817)
+    sha512_k_ptr = k
+    return k
+}
+
+// ---------------------------------------------------------------------------
+// Primitives. ROTR is a rotation, not a shift: the bits leaving the bottom
+// re-enter at the top. `n` is always 1..63 here, so the `64 - n` shift is never a
+// full-width shift, which is undefined on most hardware.
+// ---------------------------------------------------------------------------
+
+fn sha512_rotr(u64 x, u64 n) -> u64 {
+    return (x >> n) | (x << (64 - n))
+}
+
+fn sha512_ch(u64 e, u64 f, u64 g) -> u64 {
+    return (e & f) ^ ((e ^ 0xFFFFFFFFFFFFFFFF) & g)
+}
+
+fn sha512_maj(u64 a, u64 b, u64 c) -> u64 {
+    return (a & b) ^ (a & c) ^ (b & c)
+}
+
+// The four mixing functions. The rotation amounts are what distinguishes SHA-512
+// from SHA-256 -- getting one wrong yields a digest that is self-consistent and
+// matches nothing.
+//
+// NOT what distinguishes it from SHA-384, which this comment used to claim and
+// which is worth correcting where sha384_init now sits twelve lines below.
+// SHA-384 uses these rotations UNCHANGED, and the same constants, and the same
+// block size; it differs only in its initial state and in emitting six words
+// instead of eight. Believing otherwise would send anyone implementing it to
+// the one place that does not need touching.
+fn sha512_big_sigma0(u64 x) -> u64 {
+    return sha512_rotr(x, 28) ^ sha512_rotr(x, 34) ^ sha512_rotr(x, 39)
+}
+fn sha512_big_sigma1(u64 x) -> u64 {
+    return sha512_rotr(x, 14) ^ sha512_rotr(x, 18) ^ sha512_rotr(x, 41)
+}
+fn sha512_small_sigma0(u64 x) -> u64 {
+    return sha512_rotr(x, 1) ^ sha512_rotr(x, 8) ^ (x >> 7)
+}
+fn sha512_small_sigma1(u64 x) -> u64 {
+    return sha512_rotr(x, 19) ^ sha512_rotr(x, 61) ^ (x >> 6)
+}
+
+// Explicit big-endian 64-bit load/store. store64/load64 round-trip a value but
+// promise nothing about byte order, so they are used only for the context's own
+// internal scalars, never for anything that crosses the wire or the digest.
+fn sha512_store_be64(u64 p, u64 v) {
+    store8(p + 0, (v >> 56) & 0xFF)
+    store8(p + 1, (v >> 48) & 0xFF)
+    store8(p + 2, (v >> 40) & 0xFF)
+    store8(p + 3, (v >> 32) & 0xFF)
+    store8(p + 4, (v >> 24) & 0xFF)
+    store8(p + 5, (v >> 16) & 0xFF)
+    store8(p + 6, (v >> 8) & 0xFF)
+    store8(p + 7, v & 0xFF)
+}
+
+fn sha512_load_be64(u64 p) -> u64 {
+    u64 v = load8(p) << 56
+    v = v | (load8(p + 1) << 48)
+    v = v | (load8(p + 2) << 40)
+    v = v | (load8(p + 3) << 32)
+    v = v | (load8(p + 4) << 24)
+    v = v | (load8(p + 5) << 16)
+    v = v | (load8(p + 6) << 8)
+    v = v | load8(p + 7)
+    return v
+}
+
+// One 128-byte block folded into the running state.
+fn sha512_transform(u64 ctx, u64 block) {
+    u64 k = sha512_k_table()
+    u64[80] w
+    u64 wp = w
+
+    u64 i = 0
+    while i < 16 {
+        store64(wp + i * 8, sha512_load_be64(block + i * 8))
+        i = i + 1
+    }
+    while i < 80 {
+        u64 s0 = sha512_small_sigma0(load64(wp + (i - 15) * 8))
+        u64 s1 = sha512_small_sigma1(load64(wp + (i - 2) * 8))
+        store64(wp + i * 8,
+                load64(wp + (i - 16) * 8) + s0 + load64(wp + (i - 7) * 8) + s1)
+        i = i + 1
+    }
+
+    u64 a = load64(ctx + SHA512_OFF_H + 0)
+    u64 b = load64(ctx + SHA512_OFF_H + 8)
+    u64 c = load64(ctx + SHA512_OFF_H + 16)
+    u64 d = load64(ctx + SHA512_OFF_H + 24)
+    u64 e = load64(ctx + SHA512_OFF_H + 32)
+    u64 f = load64(ctx + SHA512_OFF_H + 40)
+    u64 g = load64(ctx + SHA512_OFF_H + 48)
+    u64 h = load64(ctx + SHA512_OFF_H + 56)
+
+    i = 0
+    while i < 80 {
+        u64 t1 = h + sha512_big_sigma1(e) + sha512_ch(e, f, g)
+                   + load64(k + i * 8) + load64(wp + i * 8)
+        u64 t2 = sha512_big_sigma0(a) + sha512_maj(a, b, c)
+        h = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+        i = i + 1
+    }
+
+    store64(ctx + SHA512_OFF_H + 0,  load64(ctx + SHA512_OFF_H + 0) + a)
+    store64(ctx + SHA512_OFF_H + 8,  load64(ctx + SHA512_OFF_H + 8) + b)
+    store64(ctx + SHA512_OFF_H + 16, load64(ctx + SHA512_OFF_H + 16) + c)
+    store64(ctx + SHA512_OFF_H + 24, load64(ctx + SHA512_OFF_H + 24) + d)
+    store64(ctx + SHA512_OFF_H + 32, load64(ctx + SHA512_OFF_H + 32) + e)
+    store64(ctx + SHA512_OFF_H + 40, load64(ctx + SHA512_OFF_H + 40) + f)
+    store64(ctx + SHA512_OFF_H + 48, load64(ctx + SHA512_OFF_H + 48) + g)
+    store64(ctx + SHA512_OFF_H + 56, load64(ctx + SHA512_OFF_H + 56) + h)
+}
+
+fn sha512_init(u64 ctx) {
+    store64(ctx + SHA512_OFF_H + 0, 0x6a09e667f3bcc908)
+    store64(ctx + SHA512_OFF_H + 8, 0xbb67ae8584caa73b)
+    store64(ctx + SHA512_OFF_H + 16, 0x3c6ef372fe94f82b)
+    store64(ctx + SHA512_OFF_H + 24, 0xa54ff53a5f1d36f1)
+    store64(ctx + SHA512_OFF_H + 32, 0x510e527fade682d1)
+    store64(ctx + SHA512_OFF_H + 40, 0x9b05688c2b3e6c1f)
+    store64(ctx + SHA512_OFF_H + 48, 0x1f83d9abfb41bd6b)
+    store64(ctx + SHA512_OFF_H + 56, 0x5be0cd19137e2179)
+    store64(ctx + SHA512_OFF_BUFLEN, 0)
+    store64(ctx + SHA512_OFF_LEN, 0)
+}
+
+fn sha512_update(u64 ctx, u64 data, u64 len) {
+    u64 buflen = load64(ctx + SHA512_OFF_BUFLEN)
+    store64(ctx + SHA512_OFF_LEN, load64(ctx + SHA512_OFF_LEN) + len)
+
+    u64 pos = 0
+    // Top up a partial block first, so an update that straddles a boundary is
+    // handled by the same path as one that does not.
+    if buflen != 0 {
+        u64 need = 128 - buflen
+        u64 take = len
+        if take > need { take = need }
+        u64 j = 0
+        while j < take {
+            store8(ctx + SHA512_OFF_BLOCK + buflen + j, load8(data + j))
+            j = j + 1
+        }
+        buflen = buflen + take
+        pos = take
+        if buflen == 128 {
+            sha512_transform(ctx, ctx + SHA512_OFF_BLOCK)
+            buflen = 0
+        }
+    }
+
+    // Whole blocks straight from the caller's buffer, no copy.
+    while (pos + 128) <= len {
+        sha512_transform(ctx, data + pos)
+        pos = pos + 128
+    }
+
+    // Whatever is left over is buffered for next time.
+    while pos < len {
+        store8(ctx + SHA512_OFF_BLOCK + buflen, load8(data + pos))
+        buflen = buflen + 1
+        pos = pos + 1
+    }
+    store64(ctx + SHA512_OFF_BUFLEN, buflen)
+}
+
+// Pad and emit the 64-byte digest.
+//
+// The trailer is 16 bytes and the 0x80 marker is 1, so a block with more than 111
+// bytes buffered cannot hold both and needs an extra block. That boundary -- 111,
+// 112 -- is the classic place to be off by one, which is why the gate hashes
+// messages of exactly those lengths.
+// THE PADDING, SHARED BY BOTH DIGEST LENGTHS. Split out when SHA-384 arrived,
+// because the alternative was a second copy of the 111/112 boundary -- the one
+// place in this file the header singles out as classic to get wrong. One copy
+// cannot drift from the other.
+fn sha512_pad(u64 ctx) {
+    u64 len = load64(ctx + SHA512_OFF_LEN)
+    u64 buflen = load64(ctx + SHA512_OFF_BUFLEN)
+
+    store8(ctx + SHA512_OFF_BLOCK + buflen, 0x80)
+    buflen = buflen + 1
+
+    if buflen > 112 {
+        while buflen < 128 {
+            store8(ctx + SHA512_OFF_BLOCK + buflen, 0)
+            buflen = buflen + 1
+        }
+        sha512_transform(ctx, ctx + SHA512_OFF_BLOCK)
+        buflen = 0
+    }
+    while buflen < 112 {
+        store8(ctx + SHA512_OFF_BLOCK + buflen, 0)
+        buflen = buflen + 1
+    }
+
+    // The high 64 bits of the 128-bit bit-length are always zero here; see the
+    // 2^61-byte cap in the header.
+    sha512_store_be64(ctx + SHA512_OFF_BLOCK + 112, 0)
+    sha512_store_be64(ctx + SHA512_OFF_BLOCK + 120, len << 3)
+    sha512_transform(ctx, ctx + SHA512_OFF_BLOCK)
+}
+
+// Emit `words` 64-bit words of the state, big-endian. SHA-512 takes all eight,
+// SHA-384 the first six -- which is the whole of the truncation, and it is a
+// PREFIX rather than a fold, so nothing is combined and nothing is lost beyond
+// the two words dropped.
+fn sha512_emit(u64 ctx, u64 out, u64 words) {
+    u64 i = 0
+    while i < words {
+        sha512_store_be64(out + i * 8, load64(ctx + SHA512_OFF_H + i * 8))
+        i = i + 1
+    }
+}
+
+fn sha512_final(u64 ctx, u64 out64) {
+    sha512_pad(ctx)
+    sha512_emit(ctx, out64, 8)
+}
+
+// One-shot. `out64` receives 64 bytes.
+fn sha512_hash(u64 data, u64 len, u64 out64) {
+    u8[216] ctx
+    u64 c = ctx
+    sha512_init(c)
+    sha512_update(c, data, len)
+    sha512_final(c, out64)
+}
+
+// --- SHA-384 ------------------------------------------------------------------
+//
+// THE SAME ALGORITHM WITH A DIFFERENT STARTING POINT. Identical block size,
+// identical round constants, identical rotations, identical padding -- so it
+// reuses sha512_update, sha512_transform and sha512_pad verbatim rather than
+// restating any of them. Only two things differ: the initial state, and that
+// six of the eight words are emitted.
+//
+// THE TRUNCATION IS WHY THE IV DIFFERS AT ALL. Running SHA-512 and keeping the
+// first 48 bytes would be a DIFFERENT function from SHA-384 and would agree
+// with nothing; FIPS 180-4 gives SHA-384 its own initial state precisely so the
+// truncated output is not a prefix of a SHA-512 digest of the same message.
+// That is the mistake this comment exists to prevent, and the gate's vectors
+// would catch it -- but only if someone runs them.
+//
+// WHY IT EXISTS NOW: kernrift.org's certificate chain is signed
+// ecdsa-with-SHA384 from the leaf upward, so without this the project cannot
+// verify a path to its own site's root. Measured on the live server, which
+// serves that chain regardless of what the client offers.
+//
+// The IV is FIPS 180-4 s5.3.4: the fractional parts of the square roots of the
+// 9th to 16th primes.
+fn sha384_init(u64 ctx) {
+    store64(ctx + SHA512_OFF_H + 0, 0xcbbb9d5dc1059ed8)
+    store64(ctx + SHA512_OFF_H + 8, 0x629a292a367cd507)
+    store64(ctx + SHA512_OFF_H + 16, 0x9159015a3070dd17)
+    store64(ctx + SHA512_OFF_H + 24, 0x152fecd8f70e5939)
+    store64(ctx + SHA512_OFF_H + 32, 0x67332667ffc00b31)
+    store64(ctx + SHA512_OFF_H + 40, 0x8eb44a8768581511)
+    store64(ctx + SHA512_OFF_H + 48, 0xdb0c2e0d64f98fa7)
+    store64(ctx + SHA512_OFF_H + 56, 0x47b5481dbefa4fa4)
+    store64(ctx + SHA512_OFF_BUFLEN, 0)
+    store64(ctx + SHA512_OFF_LEN, 0)
+}
+
+fn sha384_final(u64 ctx, u64 out48) {
+    sha512_pad(ctx)
+    sha512_emit(ctx, out48, 6)
+}
+
+// One-shot. `out48` receives 48 bytes.
+fn sha384_hash(u64 data, u64 len, u64 out48) {
+    u8[216] ctx
+    u64 c = ctx
+    sha384_init(c)
+    sha512_update(c, data, len)
+    sha384_final(c, out48)
+}

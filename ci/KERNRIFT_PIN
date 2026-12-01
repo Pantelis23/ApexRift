@@ -1,0 +1,738 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Pinned KernRift toolchain for ApexRift CI. One value per line, KEY=VALUE.
+#
+# ApexRift cannot be built by the newest KernRift *release*: the @naked
+# register-clobber fix (KernRift 295b512, 2026-08-12) landed 71 commits AFTER
+# v2.9.0, and without it every @naked IRQ stub in kernel.kr silently corrupts a
+# callee-saved register. That bug produced the intermittent #GP at rip=0x400daf
+# during window drags and a 15-20% fstest flake, and it was diagnosed as an FS
+# bug for a long time before the compiler was suspected. So the pin is a COMMIT,
+# not a release tag.
+#
+# SEED is a released binary used only to compile the pinned source; the compiler
+# that actually builds ApexRift is the self-compiled result. This keeps the
+# bootstrap free of Rust (KernRift's fallback bootstrap path goes through the
+# Rust kernriftc, which we do not want in the loop for a zero-Rust project).
+#
+# Moved to 4d3e5c0 for `int 0xNN` in the inline assembler. Stage 1a's trap gate
+# is entered with `int 0x80` from the program side, and only `int3` existed
+# before -- so ApexRift cannot compile against an older KernRift at all. This is
+# a hard dependency, not a preference.
+#
+# Moved to ceea55a for `rdrand`/`rdseed`/`setc`. core/rng.kr cannot be written without
+# them: a bare-metal machine has no conditioned entropy source other than the
+# CPU's, and the fallback is timing jitter, which measures 47-94 cycles of spread
+# under QEMU -- nearly nothing. Also a hard dependency rather than a preference:
+# without these instructions the tree does not compile at all.
+#
+# Moved to e12a004 for the 2048-static table cap (and, in the same range,
+# 4d96e0e: call_ptr_f64 returns in rax, not xmm0). Unlike every move above, this
+# one is a PREFERENCE and not a hard dependency: the tree compiles against
+# ceea55a and its 1024-static cap, but only because names were packed away to fit
+# -- crypto/rsa.kr keeps its scratch in one `rsa_arena` addressed by RSA_O_* byte
+# offsets instead of a static per buffer, and demand was 1033 against a ceiling
+# of 1024. That packing is a workaround for the compiler, not a design, and it is
+# what this move exists to let us unwind. Recorded as a preference so a future
+# reader does not mistake it for something the build cannot proceed without.
+#
+# Moved to 85b8a0b for the arr_elem_table per-function reset. A HARD dependency,
+# unlike the e12a004 move above, and for a reason worth stating precisely: the
+# ARTIFACT does not change at all -- kernel.kr compiles to a byte-identical
+# image under e12a004 and under 85b8a0b (932592 bytes, md5
+# 96b6cfdea85641df8feeef6d480f4e2b). What changes is what the tree is allowed
+# to contain.
+#
+# ir_lower_function never reset arr_elem_count, so the compiler's documented
+# per-function "max 512" array-element table was really a program-wide budget.
+# This tree reached 504 of it, and the last commit to hit the ceiling paid for
+# headroom by collapsing three one-word out-param arrays in crypto/der.kr into one
+# three-word array -- a workaround for a limit that should never have applied,
+# in the same family as the rsa_arena packing the e12a004 move existed to
+# unwind. Against e12a004 the next few local arrays anyone adds fail the build.
+#
+# The same missing reset was also a silent miscompile: arr_elem_lookup matches
+# on token TEXT scanning from index 0, so an array name reused in a later
+# function took the EARLIER function's element size, and that one stale entry
+# drives both the address stride and the access width -- so a value written and
+# read through the wrong scale round-trips unchanged and looks correct. This
+# tree has 24 array names declared at both 1 and 8 bytes; it escapes only
+# because it reaches those buffers through load8/store64 on raw pointers rather
+# than indexed access. That is a property of today's code, not a guarantee, and
+# it is the reason this move is recorded as hard rather than preferred.
+#
+# Moved to 9b3789d for import path normalization. A HARD dependency, and the
+# first one in this list that the tree's LAYOUT depends on rather than its code.
+#
+# import_resolve concatenated dirname(importer) with the spec and stopped there,
+# so a file in a subdirectory reaching back up produced a second name for a file
+# already imported: core/gdt.kr importing "../std/x86.kr" resolved to
+# "core/../std/x86.kr" while kernel.kr reached the same file as "std/x86.kr".
+# The include guard compares those as strings, so the file was pulled in twice
+# and every function in it became a redefinition.
+#
+# Nothing here noticed while every source sat in one directory, because imports
+# that only read downward never produce a `..` segment. The moment the tree was
+# organized into core/, crypto/, net/, tests/, boards/ and arch/, 14 files were
+# reachable under more than one key -- std/cstr.kr under five. There is no
+# root-relative import form to fall back on, so a nested file MUST spell it with
+# `..`: against 85b8a0b this tree does not compile at all.
+#
+# Same commit also adds shared_name_tables_reset, which gives arr_elem_table and
+# struct_var_table a single owner across both codegen paths. That part changes no
+# behaviour here -- it is the structural fix for how the 85b8a0b bug was able to
+# happen twice.
+#
+# Moved to 864551b. NOT a hard dependency -- this tree builds against 9b3789d --
+# and recorded as a preference so a future reader does not go looking for the
+# breakage that forced it. Two things come with it.
+#
+# The capacity diagnostics now name their scope and their function:
+#
+#     error: too many local arrays (max 512 per function, in fn x509_eku_server_auth)
+#
+# instead of "arr_elem_table overflow (max 512)". That matters HERE specifically,
+# because this tree is what the old message misled: it named an internal table
+# and a number, said nothing about the budget being per function, and the
+# reasonable reading of it -- that the limit was program-wide -- is what produced
+# the out-param packing in crypto/der.kr that stood until the compiler bug behind
+# it was found. A pin move for a better error message is worth it when this tree
+# already paid for the worse one.
+#
+# Also six wide-call ABI fixes in the LEGACY backends. Latent here: nothing in
+# this tree passes --legacy, so the IR path is the only one ApexRift compiles
+# through and those fixes change nothing it builds. Taken anyway, because the
+# alternative is letting the pin drift and making the next move a bigger one.
+#
+# Expected to change nothing in the artifact, and checked rather than assumed --
+# see the image hash recorded with the commit that moves this.
+#
+# Moved to 5823cfc, and this one is the first move that CHANGES AN ARTIFACT.
+#
+# --emit=uefi used to write one section flagged IMAGE_SCN_CNT_CODE with the
+# WRITE bit set, and the statics lived in it. Firmware that applies image
+# memory protection maps a CODE-flagged section read-only whatever that bit
+# says, so the first store to a static faults. Measured upstream on AAVMF
+# 2025.11: the arm64 sentinel prints both markers and then takes a Synchronous
+# Exception. BOOTX64.EFI now carries .text (0x60000020, RX) and .data
+# (0xC0000040, RW): 609 KB and 322 KB of this kernel respectively.
+#
+# NOT a hard dependency for the configuration this tree tests. OVMF has not
+# started enforcing image protection, so the old single-section BOOTX64.EFI
+# still boots under it and every UEFI row here was green before the move. It is
+# taken because "still boots on the firmware we happen to run" is a weaker
+# property than "does not depend on firmware declining to enforce its own
+# policy" -- and because real x86 firmware applying the same policy would fault
+# this kernel on its first static write, with no diagnostic beyond a triple
+# fault.
+#
+# CHECKED RATHER THAN ASSUMED, both halves:
+#   * the multiboot image is BYTE-IDENTICAL across the move -- 932952 bytes,
+#     md5 8cec1cca2249fc0a0c55ec729e59ef5a, the same hash the previous entry
+#     recorded. The page-alignment that makes the split cheap is gated on
+#     emit_mode 9, so --emit=image cannot see it.
+#   * BOOTX64.EFI is the same SIZE, 937984 bytes, and NOT the same file:
+#     md5 e8f87f6d36ed02ee36f17b627113b8c4 -> bd397fd9b54505e7f0f51945000d6eb1.
+#     The payload grew by the page padding and the file-alignment rounding
+#     absorbed it, which is exactly the shape to expect and exactly the shape
+#     that would hide a real change from a size check alone.
+#
+# Moved to e92e69d for idt_set_common_handler. A HARD dependency, and the first
+# one that is about the STDLIB rather than the compiler.
+#
+# ApexRift vendors KernRift's std/ byte-for-byte -- all 35 files, checked. A
+# ring-3 program that faults has to be killed while the machine keeps running,
+# and std/idt.kr sent all 32 of its runtime-built stubs to its own isr_common,
+# which halts. The hook lets a downstream kernel retarget them.
+#
+# The alternative was to re-implement the 16-byte stub encoding inside ApexRift
+# -- a second copy of a layout whose own comments warn that changing its
+# `sub rsp` constant breaks both the frame offsets and the call alignment -- or
+# to fork the vendored file, which ends the byte-for-byte property that makes
+# "vendored" mean anything. Recorded as hard because ApexRift's std/idt.kr now
+# contains the hook and the pin is what says where that file came from.
+#
+# THE COMPILER DOES NOT CHANGE, and unlike most entries here that is provable
+# rather than measured after the fact: the diff from 5823cfc to e92e69d is
+# README.md, std/idt.kr and tests/run_tests.sh -- nothing under src/, nothing in
+# the Makefile. Confirmed anyway rather than argued: ci/bootstrap-krc.sh rebuilt
+# krc2 at the new pin and it is byte-identical, md5
+# 7917b47454bfffea66c1efe545c2b2af, the same binary as before the move.
+#
+# SO THIS ENTRY RECORDS NO IMAGE HASH COMPARISON, and the reason is worth
+# stating rather than leaving as an omission. The image DID change in the commit
+# that moves this pin -- 955424 bytes, md5 3f77046fcd0f5dc4d9852a5553b9fe65 --
+# but every byte of that came from ApexRift's own sources (the ring-3 fault
+# handler, RSP0's stack, the RFLAGS fix). The pin move contributes nothing to
+# it, and that follows from the line above without needing a measurement: the
+# same compiler binary on the same sources cannot produce two images. The
+# entries above compare hashes because their compilers actually differed.
+#
+# std/ IS THE THING TO CHECK INSTEAD, and it is the reason this pin moved at
+# all: all 35 files under ApexRift's std/ are byte-identical to
+# ci/.krc/kernrift/std/ at e92e69d, idt.kr included. That property is what the
+# pin is for. A move that left them diverged would be worse than not moving.
+#
+# Moved to 4313e27 so --emit=arx splits code from statics. A HARD dependency,
+# and the first one where the COMPILER'S OUTPUT is what this tree needs rather
+# than the compiler's ability to build it.
+#
+# ARX has carried per-segment R/W/X since Stage 1 and this kernel ignored them,
+# with the format doc explaining why: "not enforced (no MMU)". That stopped
+# being true -- the kernel splits 2 MiB pages now and enforces per-page
+# permissions -- and enforcing revealed the real blocker was upstream. krc
+# emitted ONE segment, flagged R|X, covering the whole payload including the
+# writable statics, so honouring the flags faulted every program on its first
+# store. 4313e27 emits two:
+#
+#     krc.arx  seg0 R-X 0x124000 @0   seg1 RW- 0x1538 @0x124000
+#
+# THE ARTIFACT CHANGES, twice over, and both are expected rather than
+# regressions:
+#   * every .arx grows by up to a page of alignment padding -- krc.arx goes
+#     1201104 -> 1201464 bytes -- because the statics now start on a page
+#     boundary. The self-hosting checksum moves with it; selfhost-ring3.sh
+#     derives the expected value from the host build, so it tracks.
+#   * the committed byte-array fixtures under tests/fixtures/ MUST be
+#     regenerated. They were produced by the old compiler and declare R|X over
+#     memory they write, which is exactly the lie enforcement now catches:
+#     arxtest failed with `#PF err=0x7` (present, write, user) at
+#     e2e-rip-relative-result before they were rebuilt.
+#
+# Moved to 6fe15b4 for the atomic_store miscompile. A HARD dependency, and
+# the first pin move made because the compiler was producing WRONG CODE for this
+# tree rather than refusing to compile it.
+#
+# IR_ATOMIC_STORE lowered to `lock xchg [ptr], val`. xchg SWAPS: it writes val to
+# memory and loads the OLD memory contents back into val's register, and nothing
+# told the register allocator. core/record.kr's rec_event stores the sequence
+# number with atomic_store and then writes the same value to the header's ring
+# head on the next line -- so the header took the slot's PREVIOUS contents, which
+# rec_event has just zeroed. RH_RINGHEAD was written as 0 on every event.
+#
+# rec_init restores rec_seq from that field on a warm boot, so boot 2 resumed at
+# sequence 0 and the reader's `seq == s` filter rejected every entry: a ring that
+# was intact, reported warm, and was entirely unreadable. Reduced to nine lines
+# upstream; the fix lowers to a plain `mov`, which is a release store on x86-TSO
+# and matches what the arm64 backend already emitted (`stlr`).
+#
+# NOT CAUGHT BY ANY ROW HERE UNTIL NOW, and that is the part worth recording:
+# every existing row read the ring inside the boot that wrote it, where the
+# in-memory rec_seq is correct and the corrupted header is never consulted. The
+# gate now carries "the event ring survives a warm reset" -- one mark, a QMP
+# system_reset, and a read-back -- which reddens against the old compiler.
+#
+# Same commit adds save_flags_cli/restore_flags to std/x86.kr. std had cli() and
+# sti() and nothing that SAVED the flag, so ApexRift hand-rolled the pair inside
+# core/record.kr; that copy is deleted here and the vendored std/x86.kr carries
+# it. This is the second std/ move (after e92e69d's idt_set_common_handler) and
+# the vendoring property is what it exists to preserve: all 35 files under std/
+# are byte-identical to ci/.krc/kernrift/std/ at this ref, checked.
+#
+# THE ARTIFACT CHANGES and that is expected: apexrift.img 967168 -> 967160
+# bytes, the 8 bytes being the dropped F0 prefix and opcode change at the single
+# atomic_store site plus the deleted local helpers. Gate 617/0 with three new
+# rows; hard gate green before this bump, per the rule below.
+#
+# To move the pin: update KERNRIFT_REF, run ci/bootstrap-krc.sh, then
+# ./hardtest.sh. Do not bump it without a green hard gate.
+#
+# ============================================================================
+# PINNED TO A LOCAL, UNPUSHED COMMIT -- 2026-08-31, at the user's instruction.
+# ============================================================================
+#
+# RESOLVED, KEPT AS HISTORY: KernRift was pushed, and KERNRIFT_REPO is the
+# public GitHub URL again (the KEY=VALUE lines in this file are the current
+# state). Nothing below about a path on one machine applies any more.
+#
+# KERNRIFT_REPO IS A PATH ON THIS MACHINE, not a URL. KERNRIFT_REF names a
+# commit that exists only in that working tree. Everything below about the
+# chain still holds -- the seed release compiles the pinned source and the
+# self-compiled result is what builds ApexRift -- but the pin is no longer
+# reproducible anywhere else, and CI cannot resolve it at all.
+#
+# THIS IS A TEMPORARY STATE AND IT IS THE ONE THING TO UNDO FIRST when KernRift
+# is pushed: restore KERNRIFT_REPO to the URL below, leave KERNRIFT_REF at the
+# same hash, and delete ci/.krc/kernrift so the next bootstrap re-clones from
+# the remote. The hash does not change; only where it is fetched from.
+#
+#     KERNRIFT_REPO=https://github.com/Heniokhos-Systems/KernRift.git
+#
+# Moved again to 2e26c18 for arm64 inline-asm I/O CONSTRAINTS. A HARD
+# dependency for the EL0 work: a syscall stub has to put a number in x8 and
+# arguments in x0-x2, and before this `in(n -> x8)` was rejected on arm64 with a
+# list of x86 register names. There is no way to write one without it -- the
+# store-through-a-scratch-pointer idiom every other arch/arm64 file uses gets a
+# value OUT and cannot get one IN.
+#
+# WHY THE MOVE. 4403bb6 widens the arm64 inline assembler (mov/movz/movk/add/
+# sub/br/blr/ldr/str/stp/ldp), unifies the system-register table and adds
+# cpacr_el1 and the EL2 set, guards raw-hex width on both architectures, and
+# adds an opt-in --asm-strict. Without it arch/arm64/a64_fp.kr has to spell the
+# FPU enable as three raw hex words, and an unknown system-register name
+# encodes register 0 in silence.
+#
+# THE ARTIFACT DOES NOT CHANGE, checked rather than argued: kernel.kr and
+# boards/begonia/begonia.kr compile BYTE-IDENTICALLY under f2f45a9 and under
+# 4403bb6. The move buys the ability to WRITE things that were previously
+# unwritable; it changes nothing already written.
+#
+# std/ IS UNCHANGED ACROSS THE MOVE. 4403bb6 touches src/, tests/, docs/ and
+# README.md and nothing under std/, so the byte-for-byte vendoring property
+# this file exists to record is intact -- verified, not assumed.
+#
+# Moved to 15f446d for the GICv3 CPU-interface system registers. A HARD
+# dependency, and the first pin move made for an INTERRUPT CONTROLLER.
+#
+# GICv3 puts its CPU interface in system registers rather than MMIO -- that is
+# the whole difference from GICv2 -- so icc_sre_el1, icc_pmr_el1,
+# icc_igrpen1_el1, icc_iar1_el1 and icc_eoir1_el1 are the only way to reach it.
+# The assembler had none of them, and REFUSES an unknown system register rather
+# than silently encoding register 0 (the guard added at 4403bb6), so this was a
+# compile error rather than a controller quietly configured into nothing.
+#
+# WHAT IT BUYS: preemption on arm64. Every other part of the program boundary had
+# landed on both architectures and this one had not -- x86_64 preempts because it
+# already had a PIT and an IRQ0, and arm64 had no timer interrupt at all, so a
+# program that looped forever hung the handset and the launcher disabled the
+# watchdog around every run because it could not tell a compile from a hang.
+#
+# THE ARTIFACT CHANGES, and only where the new names are used: kernel.kr is
+# untouched by this move. std/ is unchanged across it -- the diff is src/ and
+# tests/ only -- so the byte-for-byte vendoring property holds, verified rather
+# than assumed.
+# REPO IS THE PUBLIC URL, NOT A LOCAL PATH. It was pointed at a working copy on
+# one developer's machine (0f87247) because the pinned commits had not been
+# pushed yet; every CI run since has failed in bootstrap, taking all 54 hard-gate
+# rows with it, because no runner has that directory. To build against a local
+# tree, use KRC_LOCAL=1 (see test.sh) -- that is the supported opt-in and it does
+# not break anyone else.
+#
+# The local-path pin of 2026-10-13 (portable-syscall-layer Task 14) is UNDONE
+# 2026-10-26: KernRift main was pushed through d8f2a56, so the pin is the public
+# repository again and CI can bootstrap it.
+KERNRIFT_REPO=https://github.com/Heniokhos-Systems/KernRift.git
+#
+# Moved to f2f45a9 for constant expressions, integer literals, string-initialised
+# statics, --emit=arx's own defaults, and two error messages that sent readers to
+# the wrong place.
+#
+# HARD FOR boards/begonia, SOFT FOR kernel.kr, and the split is worth stating
+# because the usual entry here is one or the other. kernel.kr compiles
+# BYTE-IDENTICALLY under 6fe15b4 and under this ref -- apexrift.img 1013040
+# bytes, md5 3cf855419bebb8c9bda74b18ac7e9a89, checked rather than argued.
+# boards/begonia does NOT compile under this ref without the commit before this
+# one: `static uint64 BEG_DTB_NEEDLE = "xiaomi,begonia"` is refused now, where
+# before it compiled and read back as 0. That refusal is the reason the move
+# happened when it did -- see below.
+#
+# THE COMPILER WAS SILENTLY WRONG in four places, which is why this is worth a
+# move rather than a wait. Array sizes and const/static initialisers each read
+# ONE token and ran it through parse_int_token, which digit-scans the token's
+# TEXT and does not stop at a non-digit:
+#
+#     const u64 N = 64
+#     static u8[N] a          reserved 32 bytes -- 'N' is ASCII 78, 78-48 = 30
+#
+# u8[Z] gave 48 and u8[NN] gave 336: the SIZE WAS A FUNCTION OF THE SPELLING of
+# the name. `static u64 X = 5 * 7` stored 5, `1 << 5` stored 1, and anything
+# starting with a name stored 0. The lexer had the same shape one layer down --
+# 0b1010 lexed as "0" plus an identifier `b1010` and read as 0, and `0x` alone
+# read as 72, being '0' then 'x' scanned as the digit 120-48.
+#
+# Nothing in this tree used any of those forms, which is exactly why it survived
+# them: kernel.kr writes every array size as a literal because the alternative
+# did not work, and the comment beside the six shell buffers says so. That
+# workaround can now be unwound -- `u8[ALIAS_MAX * ALIAS_NAME_CAP]` compiles --
+# and E_SHELL_BUF_CAP (244), which exists only to re-derive those products at
+# boot because the compiler could not, becomes retirable with it.
+#
+# A NULL NEEDLE ON THE HANDSET, which is what the string-static refusal found.
+# board_begonia.kr matched "xiaomi,begonia" against every device tree it scanned
+# to tell LK's edited copy -- the one carrying the framebuffer address -- from
+# any other blob, "including the unedited one inside our own boot image, which
+# parses perfectly and has no framebuffer address in it at all". The needle was
+# 0, fdt_contains dereferences it on its first line and then matches everything,
+# and the distinction was never made. Two files described the silent-zero as a
+# known quirk of the compiler; a quirk that costs a device its display is a
+# defect, and this ref turns it into a compile error naming the working form.
+#
+# --emit=arx ALSO STOPS ASKING FOR --target=none, and supplies ApexRift's
+# console: `krc --arch=x86_64 --emit=arx p.kr -o p.arx` compiles a program that
+# calls print() with no flags beyond the arch and no import at all. That matters
+# here specifically because krc running INSIDE ApexRift cannot resolve
+# std/apexrift.kr -- the guest filesystem holds /bin and nothing else -- so the
+# library-only provider was unavailable exactly where ARX is used most.
+# Measured in the guest: `run /bin/hello` prints "hello from arx", exit 0.
+#
+# ALSO IN THIS RANGE, and the reason the move happened today rather than later:
+# std/apexrift.kr's file_open returned ApexRift's 0-means-failure straight
+# through to callers written against POSIX's -1, so a missing file read back as
+# a valid handle. In krc that surfaced as "needs an entry function" for a file
+# that was never opened, reported from ApexRift's own shell on a mistyped name.
+# tools/krc_shim.kr carries the same fix on this side; the pin is what puts it
+# into /bin/krc.
+#
+# And entry_missing_die named `--emit=image` unconditionally, from four call
+# sites including the arx path -- so the one emit mode that matters inside
+# ApexRift was told about a flag it had not passed.
+#
+# std/ IS UNCHANGED ACROSS THE MOVE except for that one file: the diff from
+# 6fe15b4 to b4d17d6 touches src/, tests/, docs/ and README.md, plus
+# std/apexrift.kr. ApexRift vendors 38 of the 39 stdlib files; std/apexrift.kr
+# is the one it does not, because it describes ApexRift to OTHER programs and
+# this tree is not one of them.
+# Moved to 874422d because the compiler read memory it never wrote. A HARD
+# dependency for the handset, and the first pin move made for a bug that no
+# harness in either tree could reproduce.
+#
+# struct_add_field reads a struct entry's running offset back at base + 8 and
+# refuses the struct if total + field_size exceeds 65535. struct_register wrote
+# the name token at base + 0 and field_count at base + 4 and stopped there, so
+# every struct began life with whatever the allocator's memory last held.
+#
+# IT WAS CORRECT BY LUCK EVERYWHERE THIS TREE IS TESTED. alloc() promises
+# nothing about zeroed memory -- it is malloc-shaped, and grow_buf does not zero
+# its new tail either -- but on Linux it lowers to a lazy mmap whose pages the
+# kernel guarantees zero, and a QEMU machine starts with zeroed RAM. The host
+# compiler, qemu-user and ApexRift under QEMU all compiled krc's own source
+# clean and always had.
+#
+# ApexRift on begonia runs krc out of an arena in DRAM the bootloader has
+# already used. There the read came back nonzero and `struct Telemetry` --
+# thirteen uint64 fields, 104 bytes -- died with the compiler's own "error:
+# struct size overflow (max 65535)", deterministically, at a byte-identical
+# arena peak on every boot. With this ref krc self-compiles ON THE HANDSET in
+# 8776 ms and reproduces the container it was running from exactly:
+# 1029576 bytes, fnv1a 68da31448da175d3.
+#
+# THE ARTIFACT DOES NOT CHANGE, checked rather than argued -- see the hashes
+# recorded in the commit that moves this. The compiler binary does change (the
+# fix is in krc's own struct handling, and krc2 is self-compiled from this
+# source), but the IMAGES it produces do not: on Linux the memory it was reading
+# was zero anyway, so the offsets it computes are the ones it always computed.
+#
+# std/ IS UNCHANGED ACROSS THE MOVE. The diff from 15f446d to 874422d is
+# src/codegen.kr and nothing else -- 20 lines -- so the byte-for-byte vendoring
+# property this file exists to record is intact, verified rather than assumed.
+#
+# ONE THING THIS MOVE COSTS, recorded because it is easy to trip over later:
+# ApexRift 96c4179 (allocator poisoning) documents an A/B in which
+# tools/krc-on-arm64.sh --self REDDENS against the pinned compiler and passes
+# against the fixed one. That A/B relied on the pin standing at a commit which
+# still had the bug. After this move both halves pass, and the failing half is
+# no longer reproducible from the pinned tree -- which is exactly why no
+# mutation campaign was built on it.
+#
+# Moved to e10f4f9 for --emit=arxmod: ApexRift's LOADABLE KERNEL MODULE
+# container. A module is the same ARX file plus header flag bit 2 and a MODINFO
+# table (kind 6, MANDATORY) carrying the ABI it was built against, its version
+# and its name -- all of which the loader reads BEFORE it enters anything,
+# because a module discovers a mismatched ABI while it is already loaded and
+# already privileged, and that is too late to refuse.
+#
+# WHY THE COMPILER HAD TO MOVE AT ALL, rather than ApexRift patching the flag in
+# afterwards: that is what this tree used to do for WANTS_SERVICES, and the
+# KernRift commit that ended it said why -- a container the compiler emits must
+# be runnable AS EMITTED, or a compiler that cannot emit a runnable module
+# cannot bootstrap one on the handset. Post-hoc patching also means recomputing
+# the checksum outside the producer, which is the one place it must not live.
+#
+# SOFT FOR EVERYTHING THAT EXISTS TODAY. The plain --emit=arx path is unchanged
+# by construction and by test: `arx_is_not_a_module` in KernRift's suite pins a
+# plain container at one table with its segments at 88 and the MODULE bit clear,
+# which is exactly what it was before. Nothing in this tree passes the new flags
+# except tools/gen-modtest-fixture.sh.
+# Moved to 8822fb6 because the static table stopped having a ceiling. A
+# PREFERENCE and not a hard dependency, in exactly the sense the e12a004 move
+# above was one -- and for exactly the same reason, which is why that entry is
+# worth reading next to this one.
+#
+# THE TREE COMPILES AGAINST e10f4f9, BUT ONLY JUST, AND ONLY BECAUSE IT WAS BENT
+# TO FIT. boards/begonia/begonia.kr sits at EXACTLY 2048 statics, consts and
+# string literals -- measured by adding probe declarations until the build
+# failed, not estimated -- and the commit that reached it paid for its last few
+# slots by rewriting five constants in boards/begonia/pwrap.kr as functions
+# returning literals, because a function costs no slot. That is the third time
+# this has happened here: crypto/rsa.kr packed ten buffers into one rsa_arena
+# addressed by RSA_O_* offsets, crypto/der.kr collapsed three one-word out-param
+# arrays into one, and now a PMIC register map is a set of functions. None of
+# those programs had anything wrong with them.
+#
+# STRING LITERALS COST SLOTS, which is what made the ceiling arrive without
+# warning and is the part worth recording. The file that hit it was not carrying
+# two thousand constants; it was carrying the sentences its shell prints to the
+# person holding the phone. And the diagnostic named the number and nothing else
+# -- no file, no line, no count -- so on 15,000 lines and a hundred imports the
+# only way to find headroom was to delete things and rebuild.
+#
+# WHAT THE COMMIT ACTUALLY DOES. The six parallel static tables double on demand,
+# the way static_fixups already did -- which is what codegen_init's own comment
+# had asked for: "if this is reached again the honest fix is growth on demand".
+# Two things had to come with it, and both are the kind that do not announce
+# themselves:
+#
+#   * THE HASH INDEX OVER THE TABLE had to grow too. It was a fixed 4096 slots
+#     with linear probing and no load check, safe only while the table above it
+#     could not exceed 2048. Removing the cap without touching it turns a clean
+#     error into a HANG -- past 4096 statics the placement loop spins forever in
+#     a full table, with no diagnostic and no progress. Mutation-verified: pinned
+#     back at 4096, a 6000-static witness compiles forever and is killed at 60 s.
+#   * THE GROWN TAIL IS ZEROED. static_declare writes name, offset, array_size,
+#     init_value and fkind for each new index and does NOT write elem_size or
+#     kind; both are read back as "0 means unset". On Linux alloc() is a fresh
+#     mmap and always is. krc running on bare metal inside ApexRift takes its
+#     arena from DRAM the bootloader has already used, and there it is not --
+#     which is precisely the failure the 874422d move above exists for.
+#     static_elem_sizes drives address stride AND access width, so garbage there
+#     is a miscompile, not a crash.
+#
+# THE ARTIFACT DOES NOT CHANGE, checked rather than argued, both architectures,
+# same sources compiled by each compiler in turn:
+#   * boards/begonia/begonia.kr  1199080 bytes, md5 48afd4ac591f9a0a32533c7e120e0893
+#   * kernel.kr                  1344840 bytes, md5 b889cad16a797bfa1fd41121fb8790bc
+# Byte-identical under e10f4f9 and under 8822fb6. That follows from what the
+# change is -- a table that grows cannot alter the layout of a program that never
+# filled it -- but the entries above compare hashes precisely because that kind
+# of reasoning has been wrong here before.
+#
+# std/ IS UNCHANGED ACROSS THE MOVE. The diff from e10f4f9 to 8822fb6 is
+# src/codegen.kr, tests/run_tests.sh, tests/ir_reference_citations.txt,
+# docs/IR_REFERENCE.md and README.md -- nothing under std/ -- so the byte-for-byte
+# vendoring property this file exists to record is intact.
+#
+# ONE THING THIS MOVE COSTS. KernRift's own suite carried two rows asserting that
+# 2100 statics are REFUSED with the documented message. They are inverted rather
+# than deleted -- 2100 must now compile and READ BACK CORRECTLY -- because a table
+# that stops refusing without actually growing writes past its mapping, and
+# alloc() is a page-rounded mmap with slack, so "it compiled" is exactly what
+# such a build would still satisfy. A third row takes it to 6000, past both
+# doublings. Suite 1607/1610; the three failures are all present in a baseline
+# run of e10f4f9 with the unmodified compiler.
+# Moved to f86515b so the cache, TLB and system-instruction space has mnemonics.
+# A PREFERENCE by the letter of it -- the tree compiles against 8822fb6 -- and
+# the one entry here where that classification undersells the move, because what
+# it buys is a CHECK on the instructions this kernel is least able to test.
+#
+# G18 in docs/KERNRIFT_GAPS.md is the list: DC, IC, TLBI, the PSTATE writes,
+# smc/brk and four identification registers had no spelling, so 28 sites were
+# raw hex -- the one form krc does not architecture-check (G3) and did not
+# width-check before 4403bb6. rec_persist is `dc cvac` as a hex word, and
+# arch/arm64/a64_sysreg.kr records that it is "NOT GATED BY ANY AUTOMATED ROW":
+# no emulator here models a cache that drops dirty lines on reset, so a wrong
+# word does not fault, it leaves the crash record in a line the reset discards.
+# Raw hex was being used exactly where a check is worth most.
+#
+# THE UPSTREAM ROW ASSERTS AGAINST llvm-mc, NOT AGAINST ITSELF: 25 instructions
+# compiled twice, once as mnemonics and once as the words `llvm-mc
+# -triple=aarch64 -show-encoding` produced, required to give identical images.
+# It caught a real error while being written -- `tlbi alle1` and `tlbi alle2`
+# emitted the SAME word, ALLE1 being op2=4 and ALLE2 op2=0, which assembles
+# cleanly and invalidates the wrong TLBs.
+# Moved again to 25b105b, which finishes what f86515b started: AND/ORR/EOR/BIC
+# in both forms, the bitmask-immediate encoder they need, and x86
+# CLFLUSH/SFENCE. With it, the LAST FIVE raw hex words in this tree have
+# spellings -- two `orr` in mmu_arm64.kr, the `bic` in begonia_display.kr, and
+# the clflush/sfence pair in arch/x86_64/x86_cache.kr, which is the x86 half of
+# the very rec_persist the arm64 half of this work was about.
+#
+# THE BITMASK IMMEDIATE IS WHY THIS NEEDED A SECOND COMMIT. AArch64 does not
+# carry a logical immediate as a field -- it encodes (N, immr, imms), a rotated
+# run of ones repeated at some element size, and most 64-bit values have NO
+# encoding. `and x16, x16, #~4` is N=1 immr=61 imms=62, which is not something
+# anyone reads off the page. The encoder refuses unrepresentable values rather
+# than computing a plausible triple, and the upstream row checks that refusal
+# alongside a value that must still be accepted -- a build that refused every
+# immediate would otherwise pass it.
+
+# Moved to bb5b5762d for `hvc` and the PMU cycle-counter registers (PMCR_EL0,
+# PMCNTENSET_EL0, PMCCNTR_EL0, PMUSERENR_EL0, PMCCFILTR_EL0).
+#
+# `hvc`: PSCI is reached through whichever conduit the platform publishes.
+# begonia's firmware has an EL3 monitor and answers `smc`; QEMU's -M virt
+# publishes PSCI over `hvc` when the guest runs at EL1 with no EL3. Without
+# `hvc` the arm64 SMP bring-up (arch/arm64/a64_smp.kr) has NO EMULATED HOME, so
+# every iteration of the one thing that starts a second CPU costs a flash cycle
+# on the handset. Four bugs were found that way, at about two minutes each.
+#
+# The PMU registers: cntvct_el0 counts a FIXED 13 MHz on this handset, so it
+# measures wall time and cannot say how fast a core is running. Cycles over
+# ticks is the actual frequency, which is the question left open by a secondary
+# core that comes up 6x slower than the boot core (docs/BENCHMARKS.md).
+#
+# Moved again to 795fa321d for `cpuectlr_el1` (S3_1_C15_C2_1 on Cortex-A55/A76). Bit 6
+# is SMPEN: with it clear a core's data cache does not participate in coherency,
+# so a secondary runs with its caches effectively off and looks 5x to 300x
+# slower than the boot core for what appears to be a clock reason. Every SMP
+# bring-up has to write it, and arch/arm64/a64_smp.kr could not.
+#
+# (THAT SMPEN REASONING WAS WRONG. The secondaries were slow because PSCI starts
+# them at EL2, where the EL1 registers they adopted were inert; see
+# docs/BENCHMARKS.md. The register stays in the table, and nothing writes it.)
+#
+# Moved to 63ac12ece for `icc_sgi1r_el1`. A secondary that waits for work
+# in WFE can sleep through `sev` -- measured on begonia's A76 -- and a GIC SGI
+# stays pending until the core acknowledges it, so it is how
+# arch/arm64/a64_smp.kr wakes a core for a posted job. Without the register the
+# only way to raise one is a raw word, which krc does not arch-check.
+#
+# UNPUSHED, AND THAT IS A REAL CONSTRAINT. bb5b576, 795fa32 and this commit are
+# in the local KernRift clone this pin names (795fa32 and bb5b576 used to exist
+# only in the cache under ci/.krc; they were fast-forwarded into the clone so
+# the pin's repository actually holds them). A fresh checkout on another machine
+# cannot bootstrap against it until they are pushed. Recorded here rather than
+# discovered by a red CI run.
+# Moved to a0e0567d1 for std/: the IntelliMouse wheel in std/mouse.kr and
+# vga_set_pos in std/vga_text.kr, both copied into this tree's std/ unchanged.
+# The compiler source is the same as 63ac12e; the pin moves so that "std/ is
+# KernRift's at the pin" stays true.
+# Moved to ebab81931: krc fails the build on a short write to its output file.
+# A full ramdisk on the phone had truncated a self-compile's output with exit 0.
+# Moved to fec00fe: an assignment to an undeclared variable is a compile error.
+# It used to create a local silently; this tree had two -- a store to a static
+# removed long ago (redir_over) and an undeclared `m` in arxtest -- and a review
+# found a third before it merged. Hard dependency in the useful direction: the
+# tree builds with either compiler, but only this one refuses the next such typo.
+#
+# Moved to 7d23940 for the arm64 fn_addr() range fix, and this one is a SILENT
+# MISCOMPILE rather than a missing feature. resolve_fnaddr_fixups_a64 patched
+# `ADR x0` -- reach +/-1 MB -- with the displacement masked to 21 bits and no
+# range check, so a fn_addr() further than that from its target compiled
+# cleanly into the address of something else. Measured at fec00fe: a 1.29 MB
+# arm64 image pointed a forward reference 803 KB BEHIND its own start, and
+# call_ptr through it segfaulted under qemu-aarch64. begonia.kr's code segment
+# is 1.45 MB today and uses fn_addr for the IRQ and SVC dispatchers, so this
+# board is one layout change away from installing a wrong handler with no
+# diagnostic. 7d23940 fills the ADRP+ADD pair both backends already reserve,
+# with the page arithmetic resolve_static_fixups_a64 uses, and makes a target
+# beyond ADRP's +/-4 GB a compile error.
+#
+# WHAT MOVES IN THE ARTIFACT, verified rather than assumed: the begonia image
+# is byte-identical except at its 33 fn_addr sites, where ADR+NOP becomes
+# ADRP+ADD. Same targets, same destination registers -- checked site by site
+# before and after this move.
+# Moved to bab664c for `sysret`/`sysretq`, and this is a HARD DEPENDENCY for
+# the x86 SYSCALL fast path rather than a preference: the kernel half cannot be
+# written at all without the return instruction.
+#
+# WHAT WAS ACTUALLY MISSING, which is worth recording because it looked like a
+# working feature. `syscall`, `swapgs`, `wrmsr` and `rdmsr` all assembled, and
+# KernRift's parser.kr ALREADY NAMED `sysret` and `sysretq` in its asm-return
+# list -- so a function using one outside @naked was correctly diagnosed ("an
+# assembly return in a function that is not @naked") and the same instruction
+# inside @naked was reported as unrecognized. The compiler refused by name an
+# instruction its encoder did not have.
+#
+# THE TWO FORMS ARE SEPARATE AND NOT ALIASED. `sysretq` (REX.W + 0F 07) returns
+# to 64-bit mode; `sysret` (0F 07) returns to 32-bit COMPATIBILITY mode. A
+# 64-bit kernel that emits the short one truncates the high half of every
+# register and does not fault where the mistake is -- so which one gets emitted
+# is the caller's decision, made by what they type. KernRift's
+# x86_sysret_mnemonics compares each against its raw bytes AND requires the two
+# to differ, because the test passes with both wired to one encoding otherwise.
+#
+# ALSO PICKED UP IN THIS RANGE, all already on origin/main before the move:
+# 26c3d51 (CI installs the cross-target tooling so the skipped rows run),
+# e9eca5f (the arm64 job's six failures), 91cf290 (grammar: an array size is a
+# constant expression). The pin was three commits behind origin/main, which is
+# why `rev-list PIN..HEAD` reads four and only one of them was unpushed.
+# Moved to bb19189 for GS-relative absolute moves, the other half of the same
+# dependency. `swapgs` had been assemblable for a long time and was useless
+# alone: it swaps the GS base and nothing could then ADDRESS through it.
+#
+# WHY A SYSCALL STUB CANNOT BE WRITTEN WITHOUT THEM. SYSCALL leaves no free
+# register -- rcx holds the return RIP, r11 the flags, rax and rdi/rsi/rdx/r10/
+# r8/r9 the call -- and does not switch stacks, so the kernel arrives on the
+# caller's stack with nothing to spare and no trustworthy place to put it.
+# Reaching a per-CPU save slot in that state is exactly what segment-relative
+# addressing exists for. There is no alternative encoding and no workaround
+# that is not "push to a stack the caller controls".
+# Moved to 1b6b326 for `push gs:[disp]`, which is the same dependency again and
+# worth one more line because of what it REMOVES. The first working stub parked
+# rax in the per-CPU block, carried each frame selector through it and fetched
+# rax back -- five instructions and a slot, spent entirely on borrowing a
+# register in the one place on the machine where none is free. Pushing the
+# memory operand directly costs one instruction per field and leaves every
+# incoming register exactly as SYSCALL delivered it.
+# Moved to 038855f (local, see the 2026-10-13 block above): std/sys.kr,
+# std/win32.kr, std/args.kr, Windows arms for std/net, time and alloc, PE
+# imports routed by name, a UCRT argv parser in the Windows main prologue, and
+# duplicate static/const declarations refused (C8). ApexRift's three C8 fixes
+# (ansi_state, begonia dedups, tick_count) are already on main.
+# Moved to 3ad52e6 (local, same branch): std/sys.kr gains the public
+# sys_net_init(), so tools/arshcli.kr no longer reaches into std/win32.kr's
+# private _kr_w32_ensure to tell a Winsock start failure (E394) apart.
+# Moved to c2ecc49 (local, same branch): the arsh Stage 1b + discovery std batch
+# (sys_connect_timeout, sys_last_errno, and the calls Tasks 1-3 added).
+# Moved to d8f2a56 (local, branch net-ifaces fast-forwarded into main):
+# sys_net_ifaces, the IPv4 interface list (SIOCGIFCONF on Linux, WSAIoctl
+# SIO_GET_INTERFACE_LIST on Windows). tools/arshcli.kr needs it to send a
+# directed broadcast on every interface: a multi-homed Windows host sends
+# 255.255.255.255 only out of its default route, so bare `arsh find` missed a
+# phone on WiFi while a wired link was up. A hard dependency.
+# Moved to 9371dbe (local, KernRift main 2026-11-23; origin/main is still
+# 295cf76, so CI cannot bootstrap this ref until KernRift is pushed): 423
+# commits, v2.11.0 and the unreleased v2.11.1. NOT a feature dependency this
+# time -- the reason is that the compiler ApexRift was verified against had
+# fallen a whole release behind the one its fixes land in, and several of
+# those fixes are about code this tree contains. The ones that touch it:
+#   - oversized integer literals are an error (v2.11.0). begonia.kr carried one
+#     80-bit hlog tag the old lexer wrapped to its low 64 bits; spelled as
+#     those bits now, byte-identical under the old compiler (a10bf38).
+#   - the inline-asm register contract (#214): every register a block writes
+#     must be named. 83 blocks wrote one they did not; annotated, with zero
+#     bytes changed on any target (90f55b8). std/x86.kr is again byte-for-byte
+#     the pinned std/x86.kr.
+#   - unused memory reads are kept (#199): no ApexRift function gains a load.
+#   - a volatile store is fenced after as well (edeafc59): one DSB SY per
+#     vstore on arm64, only in std/pci_ecam.kr, std/fw_cfg_mmio.kr and a
+#     fixture -- QEMU-virt code; begonia has no vstore.
+#   - `loop` no longer reads a placeholder token (#247): every function with a
+#     `loop` has a 16-byte smaller frame.
+#   - the inliner declines a call whose argument has side effects (daf57b72):
+#     beg_vproc_set, beg_sh_exec and four x86 sites (cmd_dnstest 3,
+#     cmd_lsmod 1) now call a one-line helper instead of inlining it; in the
+#     arm64 test kernels the stub ar_mm_protect is now really called (the old
+#     inliner dropped the call AND its argument reads).
+#   - the inliner walks bottom-up (d4c0aa78): arm64_rec_witness loses a
+#     helper, -48 B.
+#   - fmt_uint invalidates CSE of a static's address (3df4f325): dec/a64_dec
+#     gain 3 instructions in every test kernel using fmt_uint, batload's main 6.
+#   - Windows PE images carry .pdata/.xdata (#143): arshcli.exe +10.5 KiB
+#     x86_64, +6.5 KiB arm64.
+# (Corrected in the fix round after review: an earlier version of this
+# paragraph missed d4c0aa78 and 3df4f325, counted three x86 inline sites, and
+# ended "everything else is backends ApexRift does not use", which was false.)
+# The rest of the range is backends ApexRift does not use (--legacy, -c,
+# --emit=lkm, riscv32, xtensa) or CLI flag checks no ApexRift build trips.
+# Moved to 23ee9d8 (local, KernRift main 2026-11-30: ps2-pop-zero merged on
+# 4bf522ed; NOT pushed -- KernRift must be pushed, and a clean-clone
+# `KRC_BUILD_DIR=$(mktemp -d) ci/bootstrap-krc.sh` must succeed, before
+# ApexRift is). 25 commits on 9371dbe, the final pin of the krc-repin branch;
+# 9371dbe was the intermediate step that isolated the v2.11 delta. Why:
+#   - atomics (#351, #101, #341, 16155ef1): x86_64 atomic_cas through a
+#     spilled pointer swapped at the expected value AS AN ADDRESS; atomic_add
+#     changed its delta operand; atomic_store was a plain mov, not
+#     sequentially consistent (now xchg); arm64 atomics used x16/w17 in place
+#     of registers an @naked body owns. ApexRift runs these: core/spin.kr's
+#     spin_trylock (arm64: stlxr status w12 -> w17, the only begonia function
+#     that changes) and three x86 atomic_store sites (mov -> xchg).
+#   - bare-metal entry stubs enable FP (#340): every --emit=image arm64 build
+#     gains 20 words that run FIRST on every boot -- CurrentEL dispatch; EL1
+#     sets CPACR_EL1.FPEN; EL2 opens CPTR_EL2 in the layout HCR_EL2.E2H
+#     selects; EL3 parks in wfe -- using x9 only, before the stack is set.
+#     x86_64 multiboot images set CR4 OSFXSR|OSXMMEXCPT and clear CR0.EM/TS.
+#     KernRift's own commit says of the arm64 stub that real hardware is
+#     reasoned, not run; begonia's handset pass (kexec AND a cold LK boot) is
+#     that run.
+#   - token and AST caps 2^21 with located overflow errors (#338, #373,
+#     #374): no ApexRift build was near the old 524288-token cap, but the
+#     compiler's own source and self_begonia.kr were growing toward it.
+#   - std/ps2.kr (ps2_kbd_pop zeroes the slot it pops; Shift/Ctrl/Alt
+#     tracked per key, right Ctrl and AltGr no longer lost; ps2_feed split
+#     out) and std/console.kr (console_readline zeroes dst[n..cap)). ApexRift
+#     carries both as byte copies and they are re-synced in the same commit.
+# 74 of 219 sweep builds change, and every change is one of the classes
+# above; ARX and hosted builds of code with no atomics are byte-identical.
+KERNRIFT_REF=23ee9d8055e755ef5f8d842bb0599c1e16ac6d89
+SEED_RELEASE=v2.9.0
+SEED_ASSET=krc-linux-x86_64

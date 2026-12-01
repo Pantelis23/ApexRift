@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// fdt_witness.kr — fdt.kr against a device tree it did not author.
+//
+// WHY A WITNESS AND NOT A UNIT TEST. fdt.kr exists for exactly one purpose: to
+// read the framebuffer address that MediaTek's LK leaves for us on a phone with
+// no console, where a wrong answer is a black screen and a runaway loop is also a
+// black screen. A test built from a blob this repo synthesised would agree with
+// whatever the parser happens to do, including agreeing about a shared
+// misunderstanding of the format. That is the failure mode that matters here.
+//
+// So this parses QEMU's OWN generated device tree, on real arm64, with no -dtb of
+// ours involved. The producer is independent of the consumer, and the ground truth
+// comes from a third place again: test-fdt.sh dumps the same blob with
+// `-machine dumpdtb` and walks it with an independent Python implementation, then
+// compares that walk to what this guest printed. Three parties have to agree.
+//
+// The blob is 4-byte-aligned somewhere in low DRAM, so it is FOUND rather than
+// assumed -- which incidentally exercises the rejection path over megabytes of
+// non-device-tree memory, the same path that protects the phone from parsing a
+// stray pointer as a device tree.
+
+import "../../arch/arm64/arm64_heap.kr"
+import "../../std/uart_pl011.kr"
+import "../../std/cstr.kr"
+import "../../arch/arm64/fdt.kr"
+
+// The same bump allocator arm64_selftest.kr uses, and the same admission that
+// dealloc reclaims nothing: this run allocates once.
+@builtin_override
+fn alloc(uint64 n) -> uint64 {
+    uint64 want = (n + 15) & 0xFFFFFFFFFFFFFFF0
+    if want > A64_HEAP_LEN - a64_bump { return 0 }
+    uint64 p = A64_HEAP_BASE + a64_bump
+    a64_bump = a64_bump + want
+    return p
+}
+@builtin_override
+fn dealloc(uint64 _p) { }
+
+fn puts(uint64 p) { write(1, p, str_len(p)) }
+fn nl() { pl011_putc(10) }
+fn putsn(uint64 p) { puts(p); nl() }
+fn putc(uint64 c) { pl011_putc(c) }
+
+fn hx(uint64 v, uint64 w) {
+    u8[24] b
+    uint64 p = b
+    cstr_u64_hex(p, 24, v, w)
+    puts(p)
+}
+
+// Print a NUL-terminated string property, with non-printables shown as '.' so a
+// wrong offset cannot masquerade as a plausible name.
+fn show(uint64 p, uint64 n) {
+    uint64 i = 0
+    while i < n {
+        uint64 c = load8(p + i)
+        if c == 0 { break }
+        if c < 32 { putc(46) } else { putc(c) }
+        i = i + 1
+    }
+}
+
+// THE SEARCH ITSELF IS THE CODE THE PHONE WILL RUN. fdt_scan and fdt_scan_model
+// live in fdt.kr rather than here, so that what this witnesses on real arm64 is
+// the same function begonia.kr calls -- a copy in the harness would witness the
+// copy.
+
+// Write a 32-bit big-endian word. Only the malformed-blob builder needs this:
+// everything else in this file reads.
+fn fw_be32(uint64 p, uint64 v) {
+    store8(p,     (v >> 24) & 0xFF)
+    store8(p + 1, (v >> 16) & 0xFF)
+    store8(p + 2, (v >> 8) & 0xFF)
+    store8(p + 3, v & 0xFF)
+}
+
+// A DEVICE TREE THAT IS WELL-FORMED EXCEPT FOR ONE ENORMOUS PROPERTY LENGTH.
+//
+// Built by hand because no producer will emit one, and because the truncated-tree
+// case above does NOT cover this: there the walk stops on the loop's own `p <
+// limit`, so the explicit length bound is never what saves it. MUTATION TESTING
+// FOUND THAT -- deleting `if (val + plen) > limit` left every row green.
+//
+// The property is deliberately NAMED `compatible`, the thing we then ask for. A
+// parser without the bound therefore does not merely walk past the end: it
+// RETURNS SUCCESS, handing back a valid-looking pointer with a length of 256 MiB
+// attached. That is the shape of the failure that matters -- the caller reads
+// whatever follows the blob and calls it a framebuffer address.
+fn fw_bad_len_blob() -> uint64 {
+    uint64 b = alloc(256)
+    if b == 0 { return 0 }
+    memset(b, 0, 256)
+    fw_be32(b,      0xD00DFEED)
+    fw_be32(b + 4,  256)          // totalsize: plausible, and the real bound
+    fw_be32(b + 8,  64)           // off_dt_struct
+    fw_be32(b + 12, 160)          // off_dt_strings
+    fw_be32(b + 16, 48)           // off_mem_rsvmap
+    fw_be32(b + 20, 17)           // version
+    fw_be32(b + 24, 16)           // last_comp_version
+    fw_be32(b + 32, 16)           // size_dt_strings
+    fw_be32(b + 36, 40)           // size_dt_struct
+
+    fw_be32(b + 64, 1)            // FDT_BEGIN_NODE
+    fw_be32(b + 68, 0)            // the root's name: empty, already 4-aligned
+    fw_be32(b + 72, 3)            // FDT_PROP
+    fw_be32(b + 76, 0x10000000)   // length: 256 MiB, off the end of everything
+    fw_be32(b + 80, 0)            // name offset 0 -> "compatible"
+    // value would start at b+80+8 = b+88 and run to b+0x10000088.
+
+    uint64 nm = "compatible"
+    memcpy(b + 160, nm, 11)
+    return b
+}
+
+fn main() -> uint64 {
+    pl011_init()
+    putsn("=== fdt.kr witness (arm64) ===")
+
+    // DRAM on -M virt starts at 0x40000000; the image sits at 0x40080000 and the
+    // heap at 0x41000000. QEMU does NOT place the device tree near the kernel --
+    // the first attempt scanned the low 128 MiB and found nothing, because
+    // hw/arm/boot.c puts the DTB near the TOP of RAM when it fits. So the window
+    // is all 512 MiB of it. Read-only, so crossing our own image and stack is
+    // harmless.
+    uint64 blob = fdt_scan(0x40000000, 0x60000000)
+    if blob == 0 {
+        putsn("FAIL: no device tree found in low DRAM")
+        while 1 { }
+    }
+    puts("blob at "); hx(blob, 16); nl()
+    puts("totalsize "); hx(fdt_totalsize(blob), 8); nl()
+
+    // 1. THE ROOT'S `compatible`. An empty needle matches the first node, which is
+    //    the root -- the one lookup whose answer is fixed by the machine type
+    //    ("linux,dummy-virt") and so cannot be explained by a lucky offset.
+    uint64 v = fdt_find_prop(blob, "", "compatible")
+    puts("root compatible: ")
+    if v == 0 { puts("<none>") } else { show(v, fdt_prop_len()) }
+    nl()
+
+    // 2. A NUMERIC PROPERTY, read as big-endian. #address-cells is 2 on virt.
+    //    This is the byte order the phone's framebuffer address depends on, and a
+    //    parser that got it backwards would still return a plausible number.
+    puts("root #address-cells: "); hx(fdt_u32(blob, "", "#address-cells", 999), 8); nl()
+    puts("root #size-cells:    "); hx(fdt_u32(blob, "", "#size-cells", 999), 8); nl()
+
+    // 3. A NAMED SUBNODE, found by substring the way `mblock-15-framebuffer` will
+    //    have to be found on the phone -- "psci" here, whose `method` is a string
+    //    QEMU chooses.
+    v = fdt_find_prop(blob, "psci", "method")
+    puts("psci method: ")
+    if v == 0 { puts("<none>") } else { show(v, fdt_prop_len()) }
+    nl()
+
+    // 4. A `reg` PROPERTY READ AS A 64-BIT BIG-ENDIAN ADDRESS. This is the exact
+    //    operation begonia_fb_discover() performs on the reserved-memory node, so
+    //    it is the one row that witnesses the phone's fallback path rather than
+    //    something merely similar. The PL011 this guest is printing through lives
+    //    at 0x9000000, which makes the expected answer independently known.
+    v = fdt_find_prop(blob, "pl011", "reg")
+    puts("pl011 reg len "); hx(fdt_prop_len(), 4)
+    puts(" addr ")
+    if v == 0 { puts("<none>") } else { hx(fdt_be64(v), 16) }
+    nl()
+
+    // 4b. A NODE WHOSE CHILDREN HAVE THE PROPERTY AND WHICH DOES NOT.
+    //     /cpus has no `reg`; every /cpus/cpu@N under it does. So the answer is
+    //     "none" only if a match is confined to the matched node's OWN
+    //     properties. Without that restriction this returns cpu@0's reg and looks
+    //     entirely plausible -- which on the phone is how a request for /chosen's
+    //     framebuffer address gets answered by something else in /chosen's
+    //     subtree. No other row here distinguishes the two behaviours.
+    v = fdt_find_prop(blob, "cpus", "reg")
+    puts("cpus reg (want none): ")
+    if v == 0 { puts("none") } else { hx(fdt_be64(v), 16) }
+    nl()
+
+    // 5. A PROPERTY THAT DOES NOT EXIST, and a NODE that does not exist. A parser
+    //    that returns the last thing it saw, or walks off the end, fails here and
+    //    nowhere above -- every check so far rewards finding something.
+    puts("absent prop: "); hx(fdt_u32(blob, "", "no-such-property", 0xDEAD), 4); nl()
+    puts("absent node: "); hx(fdt_u32(blob, "zzz-no-such-node", "compatible", 0xBEEF), 4); nl()
+
+    // 6. REJECTION. A blob that is not a blob, and one whose header claims an
+    //    absurd size. On the phone these are the difference between "the device
+    //    tree was not there" and an unbounded walk of arbitrary memory.
+    puts("valid(0x40000000+1)="); hx(fdt_valid(0x40000001), 1)
+    puts(" valid(blob+4)="); hx(fdt_valid(blob + 4), 1)
+    nl()
+
+    // 7. A TRUNCATED TREE. Copy the header, keep the magic, and declare a
+    //    totalsize far smaller than the structure block -- every offset check in
+    //    the walk is then load-bearing, and an unbounded implementation hangs
+    //    here instead of returning.
+    uint64 fake = alloc(256)
+    if fake != 0 {
+        memcpy(fake, blob, 64)
+        // totalsize = 128: valid by the plausibility test, far too small to hold
+        // the struct block the header still points at.
+        store8(fake + 4, 0); store8(fake + 5, 0)
+        store8(fake + 6, 0); store8(fake + 7, 128)
+        puts("truncated: valid="); hx(fdt_valid(fake), 1)
+        puts(" find="); hx(fdt_find_prop(fake, "", "compatible"), 1)
+        nl()
+        dealloc(fake)
+    }
+
+    // 8. THE MODEL-VERIFIED SCAN, which is how the phone will identify LK's tree
+    //    among however many device trees are lying in its DRAM. Here the needle
+    //    is "dummy-virt", from the root `compatible` QEMU writes -- so a hit
+    //    proves the scan matched on content and not merely on the magic number.
+    uint64 byname = fdt_scan_model(0x40000000, 0x60000000, "dummy-virt")
+    puts("scan_model(dummy-virt) = "); hx(byname, 16)
+    if byname == blob { puts("  same blob") } else { puts("  MISMATCH") }
+    nl()
+
+    // 9. AND IT MUST COME UP EMPTY for a device that is not here. Without this
+    //    row, a scan that returned the first valid tree regardless of name would
+    //    pass row 8 exactly as well -- which is the bug that would hand the phone
+    //    an unedited device tree with no framebuffer address in it.
+    puts("scan_model(xiaomi,begonia) = ")
+    hx(fdt_scan_model(0x40000000, 0x60000000, "xiaomi,begonia"), 16); nl()
+
+    // 10. THE FINE STRIDE still works, over a window narrow enough to afford it.
+    //     The scans above step a page at a time on the stated assumption that a
+    //     bootloader page-aligns the tree; this row is the one that would notice
+    //     if fdt_scan_stride's loop were broken for any stride but 4096.
+    puts("scan_stride(4) = ")
+    hx(fdt_scan_stride(blob - 65536, blob + 65536, 4), 16); nl()
+
+    // 11. THE OVERLONG PROPERTY. Must be refused, not returned with a 256 MiB
+    //     length attached. Added because mutation testing showed the bound that
+    //     refuses it was covered by nothing.
+    uint64 bad = fw_bad_len_blob()
+    if bad != 0 {
+        puts("badlen: valid="); hx(fdt_valid(bad), 1)
+        uint64 bv = fdt_find_prop(bad, "", "compatible")
+        if bv == 0 { puts(" refused") } else { puts(" RETURNED len="); hx(fdt_prop_len(), 8) }
+        nl()
+    }
+
+    // 12. A MATCHED NODE THAT LACKS THE PROPERTY MUST NOT HAND OFF TO ITS OWN
+    //     DESCENDANTS. /cpus contains "cpu" and has no `reg`; /cpus/cpu@0 and
+    //     /cpus/cpu@1 both contain "cpu" and both have one. So the correct answer
+    //     is "none", and a parser that ends its match at the first END_NODE it
+    //     sees instead of its own re-matches on cpu@1 and answers with that.
+    //
+    //     This needs two CPUs to discriminate, which is why the harness passes
+    //     -smp 2: with one CPU there is no second sibling to re-match and the row
+    //     passes either way. Mutation testing is what showed the row was needed.
+    v = fdt_find_prop(blob, "cpu", "reg")
+    puts("cpu reg (want none): ")
+    if v == 0 { puts("none") } else { hx(fdt_be64(v), 16) }
+    nl()
+
+    putsn("FDT WITNESS DONE")
+    while 1 { }
+    return 0
+}

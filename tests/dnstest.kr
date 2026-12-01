@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// dnstest.kr — synthesised DNS replies, fed to the real parser.
+//
+// WHY. A working resolver sends well-formed replies, so nothing a real lookup
+// can do reaches the parser's refusals. And DNS is the one protocol here where
+// the refusals are the security boundary rather than a tidiness measure: the
+// reply arrives over UDP from whoever answers first, so every field in it is
+// attacker-controlled if an attacker can guess a port and an id.
+//
+// The two that matter most and that no server will ever produce:
+//   * a COMPRESSION POINTER LOOP. Two bytes, and an unbounded parser spins on
+//     it forever. It costs one packet to build.
+//   * a pointer or a record length that runs PAST THE END of the message, which
+//     is a read out of bounds in a buffer filled from the network.
+
+static uint64 DT_ID = 0x1234
+
+static uint64 dt_pass = 0
+static uint64 dt_fail = 0
+
+fn dt_check(uint64 name, uint64 got, uint64 want) {
+    if got == want {
+        dt_pass = dt_pass + 1
+        return
+    }
+    dt_fail = dt_fail + 1
+    puts("  dnstest FAIL: ")
+    puts(name)
+    puts(" (got ")
+    print(got)
+    puts(", want ")
+    print(want)
+    putsn(")")
+}
+
+// Sixteen distinct names for the eviction case. Built as a table rather than
+// concatenated at runtime because there is no string building here, and a
+// sixteen-way if is worse to read than sixteen strings.
+fn dt_slotname(uint64 i) -> uint64 {
+    if i == 0 { return "s0.test" }
+    if i == 1 { return "s1.test" }
+    if i == 2 { return "s2.test" }
+    if i == 3 { return "s3.test" }
+    if i == 4 { return "s4.test" }
+    if i == 5 { return "s5.test" }
+    if i == 6 { return "s6.test" }
+    if i == 7 { return "s7.test" }
+    if i == 8 { return "s8.test" }
+    if i == 9 { return "s9.test" }
+    if i == 10 { return "s10.test" }
+    if i == 11 { return "s11.test" }
+    if i == 12 { return "s12.test" }
+    if i == 13 { return "s13.test" }
+    if i == 14 { return "s14.test" }
+    return "s15.test"
+}
+
+// Header plus a question for "gate.test". Returns the offset after the question.
+fn dt_head(uint64 m, uint64 id, uint64 flags, uint64 qd, uint64 an) -> uint64 {
+    memset(m, 0, 512)
+    net_put16(m + 0, id)
+    net_put16(m + 2, flags)
+    net_put16(m + 4, qd)
+    net_put16(m + 6, an)
+    net_put16(m + 8, 0)
+    net_put16(m + 10, 0)
+    uint64 n = dns_put_name(m + 12, 400, "gate.test")
+    net_put16(m + 12 + n, DNS_TYPE_A)
+    net_put16(m + 14 + n, DNS_CLASS_IN)
+    return 16 + n
+}
+
+// An A record whose owner name is a compression pointer to `ptr`.
+fn dt_answer(uint64 m, uint64 off, uint64 ptr, uint64 rtype, uint64 rdlen, uint64 addr) -> uint64 {
+    store8(m + off, 0xC0 | ((ptr >> 8) & 0x3F))
+    store8(m + off + 1, ptr & 0xFF)
+    net_put16(m + off + 2, rtype)
+    net_put16(m + off + 4, DNS_CLASS_IN)
+    net_put32(m + off + 6, 300)
+    net_put16(m + off + 10, rdlen)
+    net_put32(m + off + 12, addr)
+    return off + 12 + rdlen
+}
+
+// A whole ethernet+IP+UDP frame from a fake peer, so the path exercised is the
+// real one: net_dispatch -> ip_handle -> udp_handle.
+fn dt_udp(uint64 f, uint64 sport, uint64 dport, uint64 plen, uint64 ckbreak) -> uint64 {
+    uint64 dlen = 8 + plen
+    uint64 iplen = IP_HDR_LEN + dlen
+    uint64 wire = ETH_HDR_LEN + iplen
+    if wire < 60 { wire = 60 }
+    memset(f, 0, wire)
+    uint64 i = 0
+    while i < 6 { store8(f + i, e1k_mac_byte(i)); i = i + 1 }
+    i = 0
+    while i < 6 { store8(f + 6 + i, 0x99); i = i + 1 }
+    net_put16(f + 12, ETHERTYPE_IPV4)
+
+    uint64 h = f + ETH_HDR_LEN
+    store8(h + 0, IP_VER_IHL)
+    net_put16(h + 2, iplen)
+    net_put16(h + 4, 0x3333)
+    store8(h + 8, 64)
+    store8(h + 9, IP_PROTO_UDP)
+    net_put32(h + 12, 0x0A000203)
+    net_put32(h + 16, net_ip())
+    net_put16(h + 10, ip_checksum(h, IP_HDR_LEN))
+
+    uint64 d = h + IP_HDR_LEN
+    net_put16(d + 0, sport)
+    net_put16(d + 2, dport)
+    net_put16(d + 4, dlen)
+    net_put16(d + 6, 0)
+    i = 0
+    while i < plen { store8(d + 8 + i, 65 + (i % 26)); i = i + 1 }
+    uint64 ck = udp_checksum(d, 0x0A000203, net_ip(), dlen)
+    // udp_checksum wrote a pseudo-header over the IP header's tail; restore it.
+    store8(h + 0, IP_VER_IHL)
+    store8(h + 1, 0)
+    net_put16(h + 2, iplen)
+    net_put16(h + 4, 0x3333)
+    net_put16(h + 6, 0)
+    store8(h + 8, 64)
+    store8(h + 9, IP_PROTO_UDP)
+    net_put16(h + 10, 0)
+    net_put32(h + 12, 0x0A000203)
+    net_put32(h + 16, net_ip())
+    net_put16(h + 10, ip_checksum(h, IP_HDR_LEN))
+    net_put16(d + 6, udp_ck_wire(ck) ^ ckbreak)
+    return wire
+}
+
+fn cmd_dnstest() {
+    dt_pass = 0
+    dt_fail = 0
+    uint64 m = alloc(1024)
+    if m == 0 { putsn("dnstest: out of memory"); return }
+
+    // --- the happy path, with the compression pointer a real server sends ------
+    uint64 off = dt_head(m, DT_ID, 0x8180, 1, 1)
+    uint64 n = dt_answer(m, off, 12, DNS_TYPE_A, 4, 0xC0000201)
+    dt_check("a well-formed reply resolves", dns_parse(m, n, DT_ID, "gate.test"), 1)
+    dt_check("... to the address in the record", dns_result(), 0xC0000201)
+
+    // --- the transaction id ----------------------------------------------------
+    //
+    // WITHOUT THIS CHECK any datagram reaching the bound port is the answer,
+    // which is exactly how off-path poisoning works. It is one comparison.
+    off = dt_head(m, DT_ID + 1, 0x8180, 1, 1)
+    n = dt_answer(m, off, 12, DNS_TYPE_A, 4, 0xDEADBEEF)
+    dt_check("a reply with the wrong id is refused", dns_parse(m, n, DT_ID, "gate.test"), 0)
+    dt_check("... and does not leave an address behind", dns_result(), 0)
+
+    // --- it must be an answer to OUR question ----------------------------------
+    off = dt_head(m, DT_ID, 0x8180, 1, 1)
+    n = dt_answer(m, off, 12, DNS_TYPE_A, 4, 0xC0000201)
+    dt_check("a reply echoing another name is refused",
+             dns_parse(m, n, DT_ID, "other.test"), 0)
+
+    // --- flags -----------------------------------------------------------------
+    off = dt_head(m, DT_ID, 0x0100, 1, 1)            // QR clear: a query, not a reply
+    n = dt_answer(m, off, 12, DNS_TYPE_A, 4, 0xC0000201)
+    dt_check("a query is not mistaken for a reply", dns_parse(m, n, DT_ID, "gate.test"), 0)
+
+    off = dt_head(m, DT_ID, 0x8380, 1, 1)            // TC set
+    n = dt_answer(m, off, 12, DNS_TYPE_A, 4, 0xC0000201)
+    dns_parse(m, n, DT_ID, "gate.test")
+    // Refused rather than parsed: the record that mattered may be the one that
+    // was cut off, and there is no TCP fallback here to go and fetch it.
+    dt_check("a truncated reply is refused as truncated", ar_errno(), E_DNS_TRUNCATED)
+
+    off = dt_head(m, DT_ID, 0x8183, 1, 0)            // rcode 3, NXDOMAIN
+    dns_parse(m, off, DT_ID, "gate.test")
+    dt_check("nxdomain is its own answer", ar_errno(), E_DNS_NAME_ERROR)
+
+    // --- the pointer loop ------------------------------------------------------
+    //
+    // THE CASE THAT HANGS AN UNBOUNDED PARSER. The question's name is replaced
+    // by a pointer to itself; following it is an infinite walk. Reaching this
+    // line at all is the assertion -- if the bound were missing the machine
+    // would simply stop here and the gate would time out.
+    memset(m, 0, 512)
+    net_put16(m + 0, DT_ID)
+    net_put16(m + 2, 0x8180)
+    net_put16(m + 4, 1)
+    net_put16(m + 6, 0)
+    store8(m + 12, 0xC0)
+    store8(m + 13, 12)                                // points at itself
+    net_put16(m + 14, DNS_TYPE_A)
+    net_put16(m + 16, DNS_CLASS_IN)
+    dt_check("a self-referential pointer terminates", dns_parse(m, 18, DT_ID, "gate.test"), 0)
+
+    // A two-step cycle, in case the bound only catches the trivial case.
+    memset(m, 0, 512)
+    net_put16(m + 0, DT_ID)
+    net_put16(m + 2, 0x8180)
+    net_put16(m + 4, 1)
+    store8(m + 12, 0xC0)
+    store8(m + 13, 14)
+    store8(m + 14, 0xC0)
+    store8(m + 15, 12)
+    net_put16(m + 16, DNS_TYPE_A)
+    net_put16(m + 18, DNS_CLASS_IN)
+    dt_check("a two-step pointer cycle terminates", dns_parse(m, 20, DT_ID, "gate.test"), 0)
+
+    // --- out of bounds ---------------------------------------------------------
+    memset(m, 0, 512)
+    net_put16(m + 0, DT_ID)
+    net_put16(m + 2, 0x8180)
+    net_put16(m + 4, 1)
+    store8(m + 12, 0xC0)
+    store8(m + 13, 200)                               // past the end of the message
+    net_put16(m + 14, DNS_TYPE_A)
+    net_put16(m + 16, DNS_CLASS_IN)
+    dt_check("a pointer past the message is refused", dns_parse(m, 18, DT_ID, "gate.test"), 0)
+
+    // A record whose data length runs past what was received. Believing it reads
+    // out of the buffer the network filled.
+    off = dt_head(m, DT_ID, 0x8180, 1, 1)
+    n = dt_answer(m, off, 12, DNS_TYPE_A, 400, 0xC0000201)
+    dt_check("an overlong record is refused", dns_parse(m, off + 16, DT_ID, "gate.test"), 0)
+
+    // --- records that are not what they claim ----------------------------------
+    //
+    // AN A RECORD IS EXACTLY FOUR BYTES. A type-A record of any other length is
+    // not an address, whatever the type field says, and reading four bytes out
+    // of it anyway is how a parser invents one.
+    off = dt_head(m, DT_ID, 0x8180, 1, 1)
+    n = dt_answer(m, off, 12, DNS_TYPE_A, 16, 0xC0000201)
+    dns_parse(m, n, DT_ID, "gate.test")
+    dt_check("a sixteen-byte A record is not an address", ar_errno(), E_DNS_NO_ADDRESS)
+
+    off = dt_head(m, DT_ID, 0x8180, 1, 1)
+    n = dt_answer(m, off, 12, DNS_TYPE_CNAME, 4, 0xC0000201)
+    dns_parse(m, n, DT_ID, "gate.test")
+    dt_check("a CNAME alone yields no address", ar_errno(), E_DNS_NO_ADDRESS)
+
+    // A CNAME followed by an A: the address is in the second record, so a parser
+    // that stops at the first record it does not understand finds nothing.
+    off = dt_head(m, DT_ID, 0x8180, 1, 2)
+    off = dt_answer(m, off, 12, DNS_TYPE_CNAME, 4, 0x01020304)
+    n = dt_answer(m, off, 12, DNS_TYPE_A, 4, 0xC0000205)
+    dt_check("an A after a CNAME is still found", dns_parse(m, n, DT_ID, "gate.test"), 1)
+    dt_check("... with the right address", dns_result(), 0xC0000205)
+
+    // --- names on the way out ---------------------------------------------------
+    uint64 wire = alloc(512)
+    if wire != 0 {
+        // A LABEL OVER 63 BYTES cannot be encoded: the top two bits of the
+        // length byte are the compression marker, so a longer label does not
+        // truncate, it becomes a pointer to somewhere arbitrary.
+        uint64 longname = alloc(128)
+        uint64 k = 0
+        while k < 70 { store8(longname + k, 97); k = k + 1 }
+        store8(longname + 70, 0)
+        dt_check("an over-long label is refused", dns_put_name(wire, 512, longname), 0)
+        dt_check("an empty label is refused", dns_put_name(wire, 512, "a..b"), 0)
+        dt_check("an ordinary name encodes", dns_put_name(wire, 512, "gate.test"), 11)
+        dealloc(longname)
+        dealloc(wire)
+    }
+
+    // --- the udp checksum that folds to zero -----------------------------------
+    //
+    // ONE DATAGRAM IN 65536. It never happens in this gate's traffic, so the
+    // rule is settled by CONSTRUCTING the case instead of waiting for it: search
+    // a two-byte word until the sum comes out zero, which proves the case is
+    // reachable, then check what would be transmitted for it.
+    uint64 raw = alloc(64)
+    if raw != 0 {
+        uint64 d = raw + 12
+        uint64 dlen = 16
+        uint64 found = 0
+        uint64 v = 0
+        while v < 65536 {
+            memset(d, 0, dlen)
+            net_put16(d + 0, 4444)
+            net_put16(d + 2, 53)
+            net_put16(d + 4, dlen)
+            net_put16(d + 6, 0)
+            net_put16(d + 8, 0xABCD)
+            net_put16(d + 10, v)
+            net_put16(d + 12, 0x1234)
+            net_put16(d + 14, 0x5678)
+            if udp_checksum(d, 0x0A00020F, 0x0A000203, dlen) == 0 {
+                found = 1
+                v = 65536
+            } else {
+                v = v + 1
+            }
+        }
+        dt_check("a datagram whose checksum folds to zero exists", found, 1)
+        // ... and it must go on the wire as 0xFFFF, not as "unchecked".
+        dt_check("a zero fold is transmitted as all ones", udp_ck_wire(0), 0xFFFF)
+        dt_check("any other value passes through", udp_ck_wire(0x1234), 0x1234)
+        dealloc(raw)
+    }
+
+    // --- a pointer past the first 256 bytes -------------------------------------
+    //
+    // A COMPRESSION POINTER IS FOURTEEN BITS: six in the low half of the first
+    // byte, eight in the second. Every other message in this file is under 256
+    // bytes long, so the high six are always zero and a parser that drops them
+    // behaves identically -- MEASURED, that mutation survived the whole suite.
+    // Real replies are routinely larger, and there the same bug follows a
+    // pointer to the wrong offset entirely and resolves the wrong name.
+    memset(m, 0, 1024)
+    net_put16(m + 0, DT_ID)
+    net_put16(m + 2, 0x8180)
+    net_put16(m + 4, 1)
+    net_put16(m + 6, 1)
+    // The question's name is a pointer to offset 300, which needs all fourteen
+    // bits to express.
+    store8(m + 12, 0xC0 | ((300 >> 8) & 0x3F))
+    store8(m + 13, 300 & 0xFF)
+    net_put16(m + 14, DNS_TYPE_A)
+    net_put16(m + 16, DNS_CLASS_IN)
+    n = dt_answer(m, 18, 12, DNS_TYPE_A, 4, 0xC000020B)
+    dns_put_name(m + 300, 64, "gate.test")
+    dt_check("a pointer above 255 is followed to the right place",
+             dns_parse(m, 320, DT_ID, "gate.test"), 1)
+    dt_check("... and yields that record's address", dns_result(), 0xC000020B)
+
+    // --- inbound udp, which no working resolver will get wrong -------------------
+    uint64 uf = alloc(2048)
+    if uf != 0 {
+        udp_bind(4444)
+        udp_forget()
+        uint64 un = dt_udp(uf, 53, 4444, 12, 0)
+        net_dispatch(uf, un)
+        dt_check("a datagram for the bound port arrives", udp_have_datagram(), 1)
+        dt_check("... with its payload intact", udp_reply_len(), 12)
+
+        udp_forget()
+        un = dt_udp(uf, 53, 4445, 12, 0)
+        net_dispatch(uf, un)
+        // A datagram for a port nobody bound belongs to nobody. Accepting it is
+        // how one exchange's reply satisfies another's wait.
+        dt_check("a datagram for another port is refused", udp_have_datagram(), 0)
+
+        udp_forget()
+        un = dt_udp(uf, 53, 4444, 12, 0x0001)
+        net_dispatch(uf, un)
+        dt_check("a corrupt udp checksum is refused", udp_have_datagram(), 0)
+        udp_unbind()
+        dealloc(uf)
+    }
+
+    // --- the two cases that a careless test cannot tell apart --------------------
+    //
+    // MEASURED: the earlier "overlong record" case did not distinguish anything.
+    // With rdlen=400 the record is not four bytes, so it is skipped as not-an-
+    // address whether or not the length is bounded, and both paths return zero.
+    // The case that DOES distinguish is a well-formed four-byte A record whose
+    // data sits past the end of what was received: bounded, it is refused;
+    // unbounded, four bytes are read out of the buffer and returned as an
+    // address the network never sent.
+    off = dt_head(m, DT_ID, 0x8180, 1, 1)
+    n = dt_answer(m, off, 12, DNS_TYPE_A, 4, 0xC0000209)
+    dt_check("an A record whose data is past the end is refused",
+             dns_parse(m, n - 4, DT_ID, "gate.test"), 0)
+
+    // A record in a class we did not ask about is not our answer, whatever its
+    // type says.
+    off = dt_head(m, DT_ID, 0x8180, 1, 1)
+    n = dt_answer(m, off, 12, DNS_TYPE_A, 4, 0xC000020A)
+    net_put16(m + off + 4, 3)                    // class CH, not IN
+    dns_parse(m, n, DT_ID, "gate.test")
+    dt_check("a record in another class is not an address", ar_errno(), E_DNS_NO_ADDRESS)
+
+    // --- the cache -------------------------------------------------------------
+    //
+    // No network is involved in any of this. The cache is a table with a clock,
+    // and the cases that matter are the ones a working resolver never produces:
+    // a zero TTL, a TTL that overflows, two long names sharing a prefix, and an
+    // entry whose lifetime has run out.
+    dns_cache_flush()
+    dns_stats_reset()
+
+    dt_check("a fresh cache misses", dns_cache_lookup("gate.test"), 0)
+    dt_check("... and counts the miss", dns_cache_misses(), 1)
+
+    dt_check("an answer with a real ttl is stored",
+             dns_cache_put("gate.test", 0xC0000201, 300, 0), 1)
+    dt_check("... and is found again", dns_cache_lookup("gate.test"), 1)
+    dt_check("... with the address that was stored",
+             dns_cache_ip(dns_cache_find("gate.test")), 0xC0000201)
+
+    // RFC 4343: names are case-insensitive. Two entries for one name is not a
+    // wrong answer, it is a cache that quietly does not work.
+    dt_check("a lookup ignores case", dns_cache_lookup("GATE.Test"), 1)
+    dt_check("... without storing a second entry", dns_cache_inserts(), 1)
+
+    // RFC 2181 section 8. A zero TTL is the server asking not to be cached, and
+    // honouring it is what keeps a load-balanced name from being pinned.
+    dt_check("a zero ttl is not cached", dns_cache_put("zero.test", 0xC0000202, 0, 0), 0)
+    dt_check("... and is not findable", dns_cache_lookup("zero.test"), 0)
+    // The same rule for a TTL with the top bit set, which is where an unclamped
+    // seconds-to-ticks multiply overflows.
+    dt_check("a ttl with the top bit set is not cached",
+             dns_cache_put("big.test", 0xC0000203, 2147483648, 0), 0)
+    dt_check("... nor one at the very top",
+             dns_cache_put("big.test", 0xC0000203, 4294967295, 0), 0)
+    dt_check("... and both were counted as refused", dns_cache_uncached(), 3)
+
+    // A long TTL is clamped rather than refused: the answer is usable, the
+    // 68-year promise is not.
+    dt_check("a huge ttl is stored", dns_cache_put("long.test", 0xC0000204, 999999999, 0), 1)
+    // Read as the stored lifetime rather than through dns_cache_remaining: that
+    // divides by the tick rate, so one timer interrupt landing between the store
+    // and the read turns 86400 into 86399 and the row into a coin flip.
+    dt_check("... clamped to a day",
+             load64(dns_cent(dns_cache_find("long.test")) + 72), 8640000)
+
+    // THE COLLISION CASE. Two names that differ only past the key length must
+    // not become one entry -- that is a lookup for one host answered with
+    // another host's address, which is worse than a cache miss by any measure.
+    dt_check("a name too long for the key is not cached",
+             dns_cache_put("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.one.test", 0xC0000205, 300, 0), 0)
+    dt_check("... nor its near-twin",
+             dns_cache_put("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.two.test", 0xC0000206, 300, 0), 0)
+    dt_check("... and neither resolves to the other",
+             dns_cache_lookup("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.one.test"), 0)
+
+    // A name that does not exist is an answer worth remembering.
+    dt_check("nxdomain is cached", dns_cache_put("nope.test", 0, 0, 1), 1)
+    dt_check("... and reads back as negative", dns_cache_lookup("nope.test"), 2)
+    dt_check("... with no address attached", dns_cache_ip(dns_cache_find("nope.test")), 0)
+
+    // EXPIRY, forced by moving the entry's stamp into the past rather than by
+    // waiting: the test is of the comparison, and a test that sleeps for its
+    // subject is a test that gets deleted the first time the gate gets slow.
+    store64(dns_cent(dns_cache_find("gate.test")) + 64, sys_ticks() - 100000)
+    dt_check("an entry past its ttl is gone", dns_cache_lookup("gate.test"), 0)
+    dt_check("... and counted as expired, not evicted", dns_cache_expires(), 1)
+    dt_check("... with the eviction count untouched", dns_cache_evicts(), 0)
+
+    // Filling the table must push the OLDEST entry out, not a fixed slot.
+    dns_cache_flush()
+    dns_stats_reset()
+    uint64 ci = 0
+    while ci < 16 {
+        dns_cache_put(dt_slotname(ci), 0xC0000300 + ci, 300, 0)
+        ci = ci + 1
+    }
+    dt_check("sixteen entries fill the table", dns_cache_inserts(), 16)
+    dt_check("... with no eviction yet", dns_cache_evicts(), 0)
+    dns_cache_put("late.test", 0xC00003FF, 300, 0)
+    dt_check("the seventeenth evicts", dns_cache_evicts(), 1)
+    dt_check("... and it is the seventeenth that is present",
+             dns_cache_lookup("late.test"), 1)
+
+    dns_cache_flush()
+    dt_check("a flush empties the table", dns_cache_lookup("late.test"), 0)
+
+    // --- resolving from the cache, with no network at all ------------------------
+    //
+    // dns_resolve is reached here without a link, which is the point: if the
+    // cache is consulted first then this returns an address, and if it is not
+    // then it tries to transmit and fails. Nothing else distinguishes them.
+    dns_cache_flush()
+    dns_stats_reset()
+    dns_cache_put("cached.test", 0xC0000207, 300, 0)
+    // Aged by 100.5 seconds before it is read, so "300" and "199" are different
+    // answers and only one of them is the remaining lifetime. The half second is
+    // slack: it puts the division's boundary in the middle of the window rather
+    // than on it, so a tick landing mid-test cannot change the row.
+    store64(dns_cent(dns_cache_find("cached.test")) + 64, sys_ticks() - 10050)
+    dt_check("dns_resolve answers from the cache", dns_resolve("cached.test", 10), 1)
+    dt_check("... with the cached address", dns_result(), 0xC0000207)
+    dt_check("... and says so", dns_was_cached(), 1)
+    dt_check("... reporting the REMAINING ttl, not the stored one", dns_ttl(), 199)
+
+    dns_cache_put("gone.test", 0, 0, 1)
+    dt_check("a cached nxdomain fails without asking", dns_resolve("gone.test", 10), 0)
+    dt_check("... with the name error", ar_errno(), E_DNS_NAME_ERROR)
+    dt_check("... from the cache", dns_was_cached(), 1)
+
+    // --- upstreams ---------------------------------------------------------------
+    dns_upstream_clear()
+    uint64 saved_sv = dns_server_of()
+    dns_set_server(0x0A000203)
+    dt_check("one upstream to start", dns_upstream_count(), 1)
+    dt_check("... which is the primary", dns_upstream(0), 0x0A000203)
+    dt_check("a second is added", dns_upstream_add(0x08080808), 1)
+    // A failover list holding one address twice fails over to itself.
+    dt_check("a duplicate is refused", dns_upstream_add(0x08080808), 0)
+    dt_check("... and the primary counts as a duplicate too", dns_upstream_add(0x0A000203), 0)
+    dt_check("a third is added", dns_upstream_add(0x01010101), 1)
+    dt_check("a fourth is added", dns_upstream_add(0x09090909), 1)
+    dt_check("a fifth is refused", dns_upstream_add(0x04040404), 0)
+    dt_check("... leaving exactly four", dns_upstream_count(), 4)
+    // Setting the primary must not silently drop a configured secondary.
+    dns_set_server(0x0A000204)
+    dt_check("setting the primary keeps the rest", dns_upstream_count(), 4)
+    dt_check("... and changes only entry zero", dns_upstream(0), 0x0A000204)
+    dt_check("... leaving the second alone", dns_upstream(1), 0x08080808)
+
+    // TWO UNREACHABLE UPSTREAMS, so every attempt fails the same way and this is
+    // a test of the loop rather than of the network. Two upstreams must cost two
+    // attempts; a resolver that gives up after the first reports one, and "it
+    // failed" on its own cannot tell those apart.
+    //
+    // The addresses are inside QEMU's own 10.0.2.0/24 with nobody home, NOT
+    // absent-network and NOT a documentation range. Written first as "with no
+    // link" it passed alone and failed in the gate, which runs dnstest WITH a
+    // netdev: a real resolver answered NXDOMAIN for the made-up name, so the row
+    // measured the host's DNS. And slirp forwards port 53 to the host whatever
+    // the destination, so 192.0.2.1 -- unroutable by definition -- answers too.
+    // Only an address slirp must ARP for and cannot find is actually dead.
+    dns_upstream_clear()
+    dns_cache_flush()
+    dns_set_server(0x0A000262)
+    dns_upstream_add(0x0A000263)
+    uint64 f0 = dns_upstream_fails()
+    dt_check("a lookup whose upstreams are all unreachable fails",
+             dns_resolve("nolink.test", 2), 0)
+    dt_check("... reporting no reply", ar_errno(), E_DNS_NO_REPLY)
+    dt_check("... having tried both upstreams", dns_upstream_fails() - f0, 2)
+    // And a failure is NOT cached: caching "I could not reach anyone" pins the
+    // name to a failure for as long as the entry lives, so the name stays broken
+    // after the network comes back.
+    dt_check("... and cached nothing", dns_cache_lookup("nolink.test"), 0)
+
+    dns_upstream_clear()
+    dns_set_server(saved_sv)
+    dns_cache_flush()
+    dns_stats_reset()
+
+    dealloc(m)
+    puts("  dnstest: ")
+    print(dt_pass)
+    puts(" passed, ")
+    print(dt_fail)
+    nl()
+    if dt_fail == 0 { putsn("DNSTEST OK") } else { putsn("DNSTEST FAILED") }
+}

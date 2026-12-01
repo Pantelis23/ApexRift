@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_pmu.kr -- the cycle counter, which is the only way to ask a core how fast
+// it is actually running.
+//
+// cntvct_el0 IS NOT A SPEEDOMETER. It counts a fixed rate -- 13 MHz on begonia,
+// read from cntfrq_el0 rather than assumed -- so it measures WALL TIME and is
+// identical on every core in the system. That is exactly what makes it good for
+// comparing two cores and useless for characterising one: a loop that takes
+// twice as long tells you nothing about whether the core is half as fast or
+// running at half the clock.
+//
+// Cycles over ticks answers it. PMCCNTR_EL0 counts THIS core's cycles, so
+// cycles / (ticks / 13e6) is its frequency in Hz, with no constant assumed
+// anywhere and nothing to calibrate.
+//
+// THE QUESTION THIS WAS BUILT FOR: begonia's secondary cores come up 6x slower
+// than the boot core (docs/BENCHMARKS.md) and there is no device tree to read an
+// OPP table out of -- `dtreg cpu` reports "no dtb". Without a cycle counter,
+// "the secondary is slow" cannot be separated from "the secondary is clocked
+// low", and the second is the one DVFS would fix.
+//
+// EVERY ACCESSOR GOES THROUGH MEMORY, following a64_sysreg.kr's convention and
+// for a reason this tree learned the hard way: an `asm` block that uses a
+// register as scratch inside a normal function clobbers whatever the compiler
+// had live there. Register-scratch asm belongs in @naked stubs.
+
+import "a64_sysreg.kr"
+
+fn a64_st_pmcr(uint64 dst)  { asm { "mrs x1, pmcr_el0"; "str x1, [x0]" } clobbers(x1) }
+fn a64_ld_pmcr(uint64 _v)   { asm { "msr pmcr_el0, x0" } }
+fn a64_ld_pmcnten(uint64 _v){ asm { "msr pmcntenset_el0, x0" } }
+fn a64_st_pmccntr(uint64 dst) { asm { "mrs x1, pmccntr_el0"; "str x1, [x0]" } clobbers(x1) }
+
+// PMCR_EL0: E enables the counters, C resets the cycle counter, D divides it by
+// 64. D MUST BE CLEAR or every frequency computed from it is 64x too low --
+// which looks like a plausible answer rather than an obviously broken one, and
+// is the trap this register is known for.
+//
+// `scratch` is eight writable bytes; the caller owns them.
+fn a64_pmu_enable(uint64 scratch) {
+    a64_st_pmcr(scratch)
+    uint64 v = load64(scratch)
+    v = v | 1                              // E: counters run
+    v = v | 4                              // C: reset the cycle counter to 0
+    v = v & 0xFFFFFFFFFFFFFFF7             // D: clear, so it counts every cycle
+    a64_ld_pmcr(v)
+    a64_ld_pmcnten(0x80000000)             // bit 31 is the cycle counter itself
+    asm { "isb" }
+}
+
+fn a64_pmu_cycles(uint64 scratch) -> uint64 {
+    a64_st_pmccntr(scratch)
+    return load64(scratch)
+}
+
+// Hz, from a cycle delta and a tick delta on the same interval. The timer
+// frequency is READ, not assumed: begonia is 13 MHz and QEMU's virt is 62.5 MHz,
+// and hardcoding either would silently mis-scale the other.
+fn a64_pmu_hz(uint64 cycles, uint64 ticks, uint64 scratch) -> uint64 {
+    if ticks == 0 { return 0 }
+    a64_st_cntfrq(scratch)
+    uint64 hz = load64(scratch)
+    // Ordered to keep the intermediate inside 64 bits: a 3 GHz core over a
+    // second is 3e9 cycles, and 3e9 * 13e6 would overflow.
+    return (cycles / ticks) * hz + ((cycles % ticks) * hz) / ticks
+}

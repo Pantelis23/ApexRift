@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// uefi_probe.kr — does ApexRift's UEFI entry work at all?
+//
+// Stage U1 groundwork. Standalone on purpose: it answers three questions that
+// the whole UEFI port rests on, and answers each SEPARATELY so a failure names
+// which one broke rather than just "nothing appeared".
+//
+//   1. Does main() run at all?              -> COM1 marker, no ABI involved
+//   2. Do the entry arguments survive?      -> the system table's signature
+//   3. Does an MS x64 call work?            -> ConOut->OutputString
+//
+// The COM1 line is the control. OVMF on q35 prints its own BdsDxe lines through
+// that same 16550, so if OUR marker is missing while the firmware's are present,
+// the image loaded and main() did not run -- a different bug from a broken call.
+//
+// THE ABI IS THE WHOLE PROBLEM. UEFI is MS x64: arguments in rcx/rdx/r8/r9 with
+// 32 bytes of shadow space the caller must reserve, and KernRift emits SysV
+// (rdi/rsi/rdx/rcx). Nothing in the compiler adapts between them -- KernRift's
+// own uefi_sentinel_x86.kr avoids the issue entirely by taking no arguments and
+// calling nothing.
+
+import "../std/serial.kr"
+import "../std/x86.kr"
+
+// --- MS x64 thunk -----------------------------------------------------------
+//
+// SysV hands us (f, a1, a2, a3, a4) in rdi, rsi, rdx, rcx, r8.
+// MS wants                (a1, a2, a3, a4) in rcx, rdx, r8,  r9.
+//
+// Shuffled HIGHEST FIRST so no move destroys a source it has not read yet:
+// r9 <- r8, then r8 <- rcx, then rcx <- rsi. rdx is already correct and is
+// deliberately not touched.
+//
+// FIVE pushes, not four. Shadow space is 32 bytes, but alignment decides the
+// count: at entry rsp is 8 mod 16 (the return address), and MS x64 requires
+// rsp 16-aligned at the point of the call. Four pushes leave it 8 mod 16 and
+// firmware that touches SSE faults on the misalignment; five make it 0 and the
+// extra 8 bytes are simply padding below the shadow area.
+@naked
+fn ms_call4(uint64 f, uint64 a1, uint64 a2, uint64 a3, uint64 a4) -> uint64 {
+    asm { "mov r9, r8" }
+    asm { "mov r8, rcx" }
+    asm { "mov rcx, rsi" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "call rdi" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "ret" }
+    // Unreachable: the `ret` above leaves. Present because the compiler
+    // requires a value-returning function to return on all paths, and it must
+    // come AFTER the ret so it never executes -- rax already holds the
+    // callee's result and assigning here would destroy it.
+    return 0
+}
+
+// Five arguments. MS x64 puts 1-4 in registers and the FIFTH ON THE STACK at
+// [rsp+32] -- immediately above the 32-byte shadow area, not instead of it.
+//
+// So a5 is pushed FIRST and the four shadow pushes go on top, which lands it at
+// exactly rsp+32 and keeps the total at five pushes, which is also what holds
+// the 16-byte alignment. The two constraints happen to agree; that is luck
+// worth stating rather than a design.
+//
+// a5 must be read out of r9 before the r9 <- r8 shuffle overwrites it, so the
+// push comes before any move.
+@naked
+fn ms_call5(uint64 f, uint64 a1, uint64 a2, uint64 a3, uint64 a4, uint64 a5) -> uint64 {
+    asm { "push r9" }
+    asm { "mov r9, r8" }
+    asm { "mov r8, rcx" }
+    asm { "mov rcx, rsi" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "call rdi" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "ret" }
+    return 0
+}
+
+fn ms_call2(uint64 f, uint64 a1, uint64 a2) -> uint64 {
+    return ms_call4(f, a1, a2, 0, 0)
+}
+
+// --- system table layout (x86_64) -------------------------------------------
+static uint64 ST_SIGNATURE   = 0        // "IBI SYST" = 0x5453595320494249
+static uint64 ST_CONOUT      = 64
+static uint64 ST_BOOTSERVICES = 96
+static uint64 CONOUT_OUTPUTSTRING = 8
+
+static uint64 EFI_ST_SIG = 0x5453595320494249
+
+// EFI_BOOT_SERVICES: 24-byte table header, then function pointers in the order
+// the spec lists them. LocateProtocol is the 38th slot.
+static uint64 BS_GETMEMORYMAP     = 56
+static uint64 BS_EXITBOOTSERVICES = 232
+static uint64 BS_LOCATEPROTOCOL   = 320
+
+// EFI_GRAPHICS_OUTPUT_PROTOCOL, then its Mode and that Mode's Info.
+static uint64 GOP_MODE      = 24
+static uint64 MODE_INFO     = 8
+static uint64 MODE_FBBASE   = 24
+static uint64 MODE_FBSIZE   = 32
+static uint64 INFO_HRES     = 4
+static uint64 INFO_VRES     = 8
+static uint64 INFO_PIXFMT   = 12
+static uint64 INFO_PPSL     = 32
+
+static u8[16] gop_guid
+static u8[8]  gop_out
+
+// The memory map. 32 KiB holds ~680 descriptors at 48 bytes each; a real
+// machine reports a few dozen. The size cell is IN/OUT -- the firmware writes
+// back what it actually needed -- so an undersized buffer reports its own
+// requirement instead of silently truncating.
+static u8[32768] mmap_buf
+static u8[8] mmap_size
+static u8[8] mmap_key
+static u8[8] mmap_dsz
+static u8[8] mmap_dver
+
+// EFI_MEMORY_DESCRIPTOR. DescriptorSize comes FROM THE CALL and is not
+// necessarily 48: the spec explicitly allows the firmware to grow it, and
+// striding by a hardcoded size is the classic way to read a garbage map.
+static uint64 MD_TYPE   = 0
+static uint64 MD_PSTART = 8
+static uint64 MD_PAGES  = 24
+static uint64 EFI_CONVENTIONAL_MEMORY = 7
+
+// UEFI strings are UTF-16. KernRift literals are bytes, so widen into a buffer.
+static u8[256] wbuf
+fn widen(uint64 s) -> uint64 {
+    uint64 i = 0
+    while load8(s + i) != 0 {
+        if i >= 126 { break }
+        store16(wbuf + i * 2, load8(s + i))
+        i = i + 1
+    }
+    store16(wbuf + i * 2, 0)
+    return wbuf
+}
+
+// `print` is a hosted builtin and --target=none refuses it, so decimals go out
+// through the same serial path as everything else here.
+static u8[24] decbuf
+fn dec(uint64 v) {
+    if v == 0 { serial_putc(48); return }
+    uint64 i = 0
+    while v > 0 {
+        store8(decbuf + i, 48 + (v % 10))
+        v = v / 10
+        i = i + 1
+    }
+    while i > 0 {
+        i = i - 1
+        serial_putc(load8(decbuf + i))
+    }
+}
+
+fn hex64(uint64 v) {
+    uint64 HEX = "0123456789abcdef"
+    uint64 sh = 60
+    while sh < 64 {
+        serial_putc(load8(HEX + ((v >> sh) & 15)))
+        if sh == 0 { sh = 64 } else { sh = sh - 4 }
+    }
+}
+
+static uint64 saved_handle = 0
+static uint64 saved_st = 0
+
+fn main() -> uint64 {
+    // Captured FIRST, before anything can clobber them. UEFI passes the image
+    // handle in rcx and the system table in rdx; KernRift's main() expects SysV
+    // and so reads neither as a parameter.
+    // Locals, not the statics directly: asm out() operands must be local
+    // variables. Copied out immediately so nothing later can clobber them.
+    uint64 h0 = 0
+    uint64 st0 = 0
+    asm { "nop" } out(rcx -> h0)
+    asm { "nop" } out(rdx -> st0)
+    saved_handle = h0
+    saved_st = st0
+
+    uart_init_probe()
+    serial_puts("KRUEFI-APEX marker\r\n")
+
+    serial_puts("  handle = ") hex64(saved_handle) serial_puts("\r\n")
+    serial_puts("  systab = ") hex64(saved_st)     serial_puts("\r\n")
+
+    // Question 2: is that actually a system table? The signature is the check
+    // that distinguishes "rdx held the table" from "rdx held anything at all".
+    uint64 sig = 0
+    if saved_st != 0 { sig = load64(saved_st + ST_SIGNATURE) }
+    serial_puts("  sig    = ") hex64(sig)
+    if sig == EFI_ST_SIG { serial_puts("  OK\r\n") } else { serial_puts("  BAD\r\n") }
+
+    if sig != EFI_ST_SIG {
+        serial_puts("KRUEFI-APEX abort: no system table\r\n")
+        return 1
+    }
+
+    // Question 3: an actual MS x64 call into firmware.
+    uint64 conout = load64(saved_st + ST_CONOUT)
+    uint64 outstr = load64(conout + CONOUT_OUTPUTSTRING)
+    serial_puts("  conout = ") hex64(conout) serial_puts("\r\n")
+    uint64 r = ms_call2(outstr, conout, widen("KRUEFI-APEX conout\r\n"))
+    serial_puts("  outstr ret = ") hex64(r) serial_puts("\r\n")
+
+    uint64 bs = load64(saved_st + ST_BOOTSERVICES)
+    serial_puts("  bootsvc = ") hex64(bs) serial_puts("\r\n")
+
+    // --- the actual point of Stage U1: a linear framebuffer -----------------
+    //
+    // GOP is what replaces ramfb (a QEMU device that does not exist on real
+    // hardware) and VGA text (CSM emulation, which is where the display and GPU
+    // weirdness comes from). It hands back the same shape fb.kr already renders
+    // to, so the existing GUI stack should work over it unchanged.
+    store64(gop_guid, 0x4a3823dc9042a9de)
+    store64(gop_guid + 8, 0x6a5180d0de7afb96)
+    uint64 lp = load64(bs + BS_LOCATEPROTOCOL)
+    uint64 st2 = ms_call4(lp, gop_guid, 0, gop_out, 0)
+    serial_puts("  locate ret = ") hex64(st2) serial_puts("\r\n")
+    if st2 != 0 {
+        serial_puts("KRUEFI-APEX no GOP\r\n")
+        return 2
+    }
+    uint64 gop = load64(gop_out)
+    uint64 mode = load64(gop + GOP_MODE)
+    uint64 info = load64(mode + MODE_INFO)
+    uint64 fb   = load64(mode + MODE_FBBASE)
+    uint64 fbsz = load64(mode + MODE_FBSIZE)
+    uint64 w    = load32(info + INFO_HRES)
+    uint64 h    = load32(info + INFO_VRES)
+    uint64 pps  = load32(info + INFO_PPSL)
+    uint64 pfmt = load32(info + INFO_PIXFMT)
+    serial_puts("  gop    = ") hex64(gop)  serial_puts("\r\n")
+    serial_puts("  fb     = ") hex64(fb)   serial_puts("  size=") hex64(fbsz) serial_puts("\r\n")
+    serial_puts("  res    = ") dec(w) serial_puts("x") dec(h)
+    serial_puts("  pitch=") dec(pps) serial_puts("  fmt=") dec(pfmt) serial_puts("\r\n")
+
+    // Prove the mapping is writable and correctly strided: a diagonal. A solid
+    // fill would still look right with a wrong pitch; a diagonal would skew.
+    if fb != 0 {
+        uint64 i = 0
+        while i < h {
+            if i >= w { break }
+            store32(fb + (i * pps + i) * 4, 0x00FF7F00)
+            i = i + 1
+        }
+        serial_puts("  drew diagonal of ") dec(i) serial_puts(" px\r\n")
+    }
+    // --- the real memory map, which is what retires the CMOS guesswork ------
+    uint64 gmm = load64(bs + BS_GETMEMORYMAP)
+    store64(mmap_size, 32768)
+    uint64 mst = ms_call5(gmm, mmap_size, mmap_buf, mmap_key, mmap_dsz, mmap_dver)
+    serial_puts("  getmmap ret = ") hex64(mst) serial_puts("\r\n")
+    if mst != 0 {
+        serial_puts("  needed = ") dec(load64(mmap_size)) serial_puts(" bytes\r\n")
+        serial_puts("KRUEFI-APEX mmap too big\r\n")
+        loop { asm { "hlt" } }
+    }
+    uint64 msz = load64(mmap_size)
+    uint64 dsz = load64(mmap_dsz)
+    serial_puts("  mmap   = ") dec(msz) serial_puts(" bytes, desc=") dec(dsz)
+    serial_puts(", entries=") dec(msz / dsz) serial_puts("\r\n")
+
+    uint64 usable = 0
+    uint64 below4g = 0
+    uint64 biggest = 0
+    uint64 bigat = 0
+    uint64 biggest_end = 0
+    uint64 off = 0
+    while off + dsz <= msz {
+        uint64 d = mmap_buf + off
+        if load32(d + MD_TYPE) == EFI_CONVENTIONAL_MEMORY {
+            uint64 bytes = load64(d + MD_PAGES) * 4096
+            uint64 start = load64(d + MD_PSTART)
+            usable = usable + bytes
+            if start + bytes <= 0x100000000 { below4g = below4g + bytes }
+            if bytes > biggest { biggest = bytes  bigat = start }
+            if start + bytes > biggest_end { biggest_end = start + bytes }
+        }
+        off = off + dsz
+    }
+    serial_puts("  usable = ") dec(usable / 1048576) serial_puts(" MiB")
+    serial_puts("  below4g=") dec(below4g / 1048576) serial_puts(" MiB\r\n")
+    serial_puts("  largest= ") dec(biggest / 1048576) serial_puts(" MiB at ") hex64(bigat)
+    serial_puts("\r\n")
+
+    // --- ExitBootServices: the point of no return ---------------------------
+    //
+    // After this the firmware is gone. No ConOut, no LocateProtocol, no
+    // allocator. Everything we still need must already be in hand: the GOP
+    // framebuffer ADDRESS (the surface is plain memory and survives), the
+    // memory map, and serial, which is raw port I/O and never depended on
+    // firmware in the first place.
+    //
+    // The MapKey must match the CURRENT map. Anything that allocates -- printing
+    // through ConOut included -- can invalidate it, so the map is re-fetched
+    // immediately before the call rather than reusing the one parsed above, and
+    // a single retry covers a map that changed underneath us anyway. Retrying
+    // FOREVER would be wrong: if it keeps failing, something is allocating on
+    // every pass and looping just hides that.
+    uint64 ebs = load64(bs + BS_EXITBOOTSERVICES)
+    uint64 est = 1
+    uint64 tries = 0
+    while tries < 2 {
+        store64(mmap_size, 32768)
+        if ms_call5(gmm, mmap_size, mmap_buf, mmap_key, mmap_dsz, mmap_dver) != 0 { break }
+        est = ms_call2(ebs, saved_handle, load64(mmap_key))
+        if est == 0 { tries = 2 } else { tries = tries + 1 }
+    }
+    serial_puts("  exitbs ret = ") hex64(est) serial_puts("\r\n")
+    if est != 0 {
+        serial_puts("KRUEFI-APEX exitbs FAILED\r\n")
+        loop { asm { "hlt" } }
+    }
+    // Firmware timers may still be armed against an IDT that is about to stop
+    // being ours to trust.
+    asm { "cli" }
+    serial_puts("KRUEFI-APEX post-exit: serial alive\r\n")
+
+    // The framebuffer is the real question: it is firmware-published memory,
+    // and if it stopped being writable here the whole UEFI plan would need a
+    // different display story. A second diagonal, mirrored, so it cannot be
+    // confused with the one drawn before the exit.
+    if fb != 0 {
+        uint64 j = 0
+        while j < h {
+            if j >= w { break }
+            store32(fb + (j * pps + (w - 1 - j)) * 4, 0x000080FF)
+            j = j + 1
+        }
+        serial_puts("  post-exit framebuffer write ok\r\n")
+    }
+
+    // --- our own page tables, over all of RAM -------------------------------
+    //
+    // The firmware's tables are still loaded and still valid, but they live in
+    // memory the map now says is ours to reclaim, and they map what the
+    // firmware cared about rather than what we do. So we build our own before
+    // touching anything above 4 GiB.
+    //
+    // 2 MiB pages, because they need no CPUID check -- 1 GiB pages would be
+    // fewer tables but are an optional feature, and the saving is 136 KiB.
+    //
+    // The tables are carved from the TOP of the largest conventional region:
+    // the bottom of it is where a heap would go, and putting page tables at the
+    // low end would put a permanent hole in the middle of the usable span.
+    uint64 gib = (biggest_end + 0x3FFFFFFF) / 0x40000000
+    if gib > 64 { gib = 64 }
+    uint64 need = 8192 + gib * 4096
+    uint64 pt = (bigat + biggest - need) & 0xFFFFFFFFFFFFF000
+    serial_puts("  pgtbl  = ") hex64(pt) serial_puts("  covering ") dec(gib)
+    serial_puts(" GiB\r\n")
+
+    memset(pt, 0, need)
+    uint64 pdpt = pt + 4096
+    store64(pt, pdpt | 3)                      // PML4[0] -> PDPT, 0..512 GiB
+    uint64 i = 0
+    while i < gib {
+        uint64 pd = pt + 8192 + i * 4096
+        store64(pdpt + i * 8, pd | 3)
+        uint64 j = 0
+        while j < 512 {
+            // P | W | PS. Identity, so physical == virtual and every pointer
+            // we already hold -- code, stack, framebuffer -- stays valid across
+            // the CR3 load. Anything else would fault on the instruction after.
+            store64(pd + j * 8, (i * 0x40000000 + j * 0x200000) | 0x83)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    write_cr3(pt)
+    serial_puts("  cr3 loaded, still running\r\n")
+
+    // The whole point: memory above 4 GiB, which CMOS could not even see and
+    // the old identity map did not reach. Write a pattern near the top of the
+    // largest region and read it back -- a read-back, not just a write, because
+    // a write into an unmapped or aliased page can look like it succeeded.
+    uint64 hi = (bigat + biggest - 0x200000) & 0xFFFFFFFFFFFFF000
+    if hi > 0x100000000 {
+        store64(hi, 0x5A5AC0FFEE5A5A5A)
+        store64(hi + 8, hi)
+        uint64 ok = 0
+        if load64(hi) == 0x5A5AC0FFEE5A5A5A {
+            if load64(hi + 8) == hi { ok = 1 }
+        }
+        serial_puts("  high mem @ ") hex64(hi)
+        if ok != 0 { serial_puts("  read-back OK\r\n") } else { serial_puts("  MISMATCH\r\n") }
+    } else {
+        serial_puts("  high mem: none above 4 GiB on this machine\r\n")
+    }
+
+    serial_puts("KRUEFI-APEX done\r\n")
+    // HALT rather than return. Returning hands control back to the firmware,
+    // which boots UiApp and clears the screen -- so the diagonal would be gone
+    // before anyone could look at it, and "the writes did not fault" is a much
+    // weaker claim than "there is an image".
+    loop { asm { "hlt" } }
+    return 0
+}
+
+// The 16550 is already initialised by OVMF on q35; re-initialising it is
+// harmless and makes the probe independent of that assumption.
+fn uart_init_probe() {
+    serial_init()
+}

@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arch/x86_64/arxsvc_x86.kr — the x86_64 half of the ARX service layer.
+//
+// SPLIT OUT OF core/arxsvc.kr so that file can be built for arm64. It held 63
+// x86_64 inline-asm blocks and was excluded from every arm64 entry by hand,
+// with a comment in tests/fixtures/arm64_witness.kr explaining that the svc_*
+// entry points there were stubs "for the same reason". A hand-maintained
+// exclusion list is what an arch split is for.
+//
+// WHAT IS ACTUALLY ARCHITECTURE-SPECIFIC turned out to be small: two
+// trampolines and a fault handler. Everything else in that 859-line file --
+// handles, the pointer and path guards, the file and memory services, the
+// service table, cmdline, progname — never mentions a register.
+//
+// So an entry imports EXACTLY ONE of these, next to core/arxsvc.kr:
+//
+//     x86_64  ->  arch/x86_64/arxsvc_x86.kr   (this file)
+//     arm64   ->  arch/arm64/arxsvc_a64.kr
+//
+// THE RING-3 HALF HAS AN arm64 COUNTERPART NOW, AND IT IS A DIFFERENT
+// MECHANISM RATHER THAN A PORT. ring3_trampoline, ring3_thunk and ring3_run drop
+// to CPL 3 through an iretq frame with GDT selectors; the arm64 file erets to
+// EL0 against page tables that grant the program its arena and nothing else.
+// This comment used to say that side had "no privilege separation and no MMU
+// yet" and refused the calls -- true when written, and long false by the time
+// anyone read it. Both architectures now run programs unprivileged, with W^X per
+// segment and a faulting program killed rather than the machine.
+//
+// apex_fault_common reads the trap frame std/idt.kr's stubs build, at the four
+// offsets that file documents. arm64 takes faults through
+// arch/arm64/a64_vectors.kr instead, which is a different mechanism with a
+// different frame, so it stays here too.
+
+@naked
+fn svc_trampoline(uint64 entry, uint64 arg, uint64 stack_top, uint64 save_fn) -> uint64 {
+    asm { "push rbx" }
+    asm { "push rbp" }
+    asm { "push r12" }
+    asm { "push r13" }
+    asm { "push r14" }
+    asm { "mov rbx, rdi" }        // entry      -- callee-saved: survives calls
+    asm { "mov rbp, rsi" }        // arg
+    asm { "mov r12, rdx" }        // stack_top
+    asm { "mov r10, rcx" }        // save_fn: caller-saved is fine, used at once
+    asm { "mov r13, rsp" }        // the kernel stack, exactly where the exit
+                                  // path must resume: five saved registers and
+                                  // then our return address
+    asm { "mov rdi, r13" }
+    asm { "pushfq" }              // the launcher's RFLAGS, for the exit path
+    asm { "pop rsi" }
+    asm { "mov rdx, rbp" }        // the program's argument, returned in rax
+    asm { "call r10" }            // hand all three to the static, for proc_exit
+    asm { "mov rsp, r12" }        // switch to the program's stack
+    asm { "mov rdi, rbp" }        // the program's first argument
+    asm { "call rbx" }
+    asm { "mov rsp, r13" }        // back: the program restored r13 per the ABI
+    asm { "pop r14" }
+    asm { "pop r13" }
+    asm { "pop r12" }
+    asm { "pop rbp" }
+    asm { "pop rbx" }
+    asm { "ret" }
+    // Unreachable; the checker cannot see that the asm already returned.
+    return 0
+}
+
+// ENTER A PROGRAM IN RING 3.
+//
+// svc_trampoline's twin, and deliberately the same five-register shape: both
+// paths leave through svc_exit_asm, so the register discipline has to match or
+// the exit unwinds a stack the entry never built.
+//
+// The difference is the last five instructions. svc_trampoline switches stacks
+// and CALLs; there is no call into a lower privilege level, so this builds an
+// interrupt frame and RETURNS into ring 3 through iretq -- the same trick
+// gdt_reload_cs uses to reload CS, which is the only way this assembler can
+// change CS at all. Selectors go through registers because that idiom is what
+// the assembler is known to accept; `push imm` is not used anywhere in this
+// tree and this is not the file to find out in.
+//
+// RFLAGS = 0x202: IF set, and bit 1 which is reserved-must-be-1. Clearing IF
+// here would enter ring 3 with interrupts off and no way for the program to be
+// preempted -- and the timer that drives the shell would stop.
+//
+// THERE IS NO RETURN PATH THROUGH THIS FUNCTION. A ring-3 program leaves by
+// int 0x80 -> svc_proc_exit -> svc_exit_asm, which restores r13 and pops the
+// same five registers pushed here. `ret` after `iretq` is unreachable and the
+// compiler cannot see that, which is why the trailing `return 0` exists.
+// @naked IS LOad-BEARING, not tidiness. svc_exit_asm unwinds by `mov rsp, r13`
+// then popping exactly five registers and `ret` -- so the stack at r13 must be
+// those five pushes with a return address directly beneath them. A compiler
+// prologue underneath (this one emitted push rbp/r15/r14/r13/r12/rbx and
+// sub rsp,0x38) leaves the `ret` popping the middle of a frame. Measured: the
+// drop to ring 3 succeeded, the program issued its int 0x80, and the kernel
+// then executed address 0x2f and took a #UD. svc_trampoline carries the same
+// attribute for the same reason.
+@naked
+fn ring3_trampoline(uint64 entry, uint64 stack_top, uint64 save_fn,
+                    uint64 ss_sel, uint64 cs_sel, uint64 arg) -> uint64 {
+    asm { "push rbx" }
+    asm { "push rbp" }
+    asm { "push r12" }
+    asm { "push r13" }
+    asm { "push r14" }
+    asm { "mov rbx, rdi" }        // entry
+    asm { "mov r12, rsi" }        // stack_top
+    asm { "mov r10, rdx" }        // save_fn -- caller-saved, used at once
+    asm { "mov rbp, rcx" }        // SS  ) callee-saved on purpose: the call
+    asm { "mov r14, r8" }         // CS  ) below is free to clobber rcx and r8
+    asm { "mov r13, rsp" }        // where svc_exit_asm must resume
+    asm { "mov rdi, r13" }
+    asm { "pushfq" }              // the launcher's RFLAGS, for the exit path
+    asm { "pop rsi" }
+    // r9 still holds the 6th argument: nothing has been called since entry, so
+    // a caller-saved register is still good here and will not be after.
+    asm { "mov rdx, r9" }
+    asm { "call r10" }            // record both, for proc_exit
+    asm { "mov rdi, rax" }        // the program's argument, out of save_fn
+    asm { "push rbp" }            // SS
+    asm { "push r12" }            // RSP
+    asm { "pushfq" }              // RFLAGS
+    asm { "push r14" }            // CS
+    asm { "push rbx" }            // RIP
+    asm { "iretq" }
+    return 0
+}
+
+// CLEARING svc_kernel_rsp ON THE WAY OUT is what makes the fault handler's
+// `svc_kernel_rsp != 0` test mean something. Left set, it says only "a program
+// was launched at some point in this boot" -- true forever after the first one
+// -- and a handler that trusted it would unwind onto a frame that no longer
+// exists. Cleared, it says "a launcher is live right now", which is the actual
+// precondition for unwinding to one.
+//
+// Nothing can reach that path today: ring 3 is entered only here, so a CPL-3
+// fault always has a live launcher. The clear is here so the guard is honest
+// rather than decorative, and so it stays correct when something else learns to
+// enter ring 3.
+// THE EXIT THUNK: twelve bytes of ring-3 code that turn a RETURN into an exit.
+//
+//     mov rdi, rax      48 89 C7      the program's return value ...
+//     mov rax, 9        48 C7 C0 09 00 00 00   ... becomes proc_exit's argument
+//     int 0x80          CD 80
+//
+// In ring 0 a program may simply return: svc_trampoline called it, so `ret`
+// lands back in the trampoline. There is no call into ring 3 -- entry is by
+// iretq -- so a returning program pops whatever the user stack happens to hold.
+// Measured, with an empty stack: `#PF err=0x5 rip=0x0`, a jump to address zero.
+// The kill was correct and the shell survived, but "your program returned" is
+// not a page fault and should not be reported as one.
+//
+// Pushing this address as the return address makes ring 3 behave like ring 0 for
+// a program that returns, and it does so IN THE PROGRAM'S OWN PRIVILEGE LEVEL:
+// the thunk lives in the arena and runs at CPL 3, so a program that jumps to it
+// early, or returns twice, gets an ordinary exit rather than anything special.
+//
+// It is not a security boundary and is not meant as one. A hostile program can
+// overwrite the return address; the answer to that is the same as in ring 0 --
+// it is only hurting itself, because everything it can reach is its own.
+static uint64 ring3_thunk_addr = 0
+// THE BLOCK, not the aligned address inside it. svc_arena_reclaim's keep-set
+// compares BLOCK PAYLOAD pointers, and ring3_thunk_addr is an interior pointer
+// (blk rounded up to a page), so it never matched -- the sweep freed the thunk's
+// block on the way out of every launch while ring3_thunk_addr went on pointing
+// at it. The next allocation then wrote over the thunk, and the launch after
+// that returned into whatever had replaced it.
+//
+// Measured, and it hid behind allocation order: with arxtest first the thunk
+// lands ABOVE the image and the reused image block stops short of it, so it
+// survived by luck; with a ring3* command first the thunk lands at the bottom of
+// the heap and the next image lands squarely on top of it.
+// ring3_thunk_blk IS DECLARED IN core/arxsvc.kr, not here, and that is not
+// tidiness. svc_arena_reclaim -- which is architecture-neutral and stays in
+// that file -- names it in the sweep, so the arm64 build needs the slot to
+// exist even though nothing there ever sets it. Declaring it here would make
+// core/arxsvc.kr fail to compile for arm64 on a name that has nothing to do
+// with the architecture.
+
+fn ring3_thunk() -> uint64 {
+    if ring3_thunk_addr != 0 { return ring3_thunk_addr }
+    // A PAGE OF ITS OWN, and 8192 to get one: arena_alloc returns 16-byte
+    // alignment, so only over-allocating by a page guarantees a whole aligned
+    // page inside the block.
+    //
+    // Twelve bytes do not need 8 KiB. What they need is to not SHARE a page
+    // with anything a program can protect. Permissions are per page and a
+    // segment's last page is partial, so a program whose RW data segment ended
+    // in the thunk's page would mark it no-execute -- and the next program's
+    // exit would fault on a thunk that had worked for every program before it.
+    uint64 blk = arena_alloc(8192)
+    if blk == 0 { return 0 }
+    uint64 p = (blk + 4095) & 0xFFFFFFFFFFFFF000
+    store8(p + 0,  0x48); store8(p + 1,  0x89); store8(p + 2,  0xC7)
+    store8(p + 3,  0x48); store8(p + 4,  0xC7); store8(p + 5,  0xC0)
+    store8(p + 6,  0x09); store8(p + 7,  0x00); store8(p + 8,  0x00)
+    store8(p + 9,  0x00)
+    store8(p + 10, 0xCD); store8(p + 11, 0x80)
+    ring3_thunk_blk = blk
+    ring3_thunk_addr = p
+    return p
+}
+
+@export
+fn ring3_run(uint64 entry, uint64 stack_top, uint64 arg) -> uint64 {
+    // GS IS PUT BACK BEFORE EVERY LAUNCH, not after the last one. A program
+    // that exits through the SYSCALL door leaves the entry stub's closing
+    // `swapgs` unexecuted -- svc_proc_exit unwinds to the launcher rather than
+    // returning -- so the balance cannot be trusted. Same reasoning as
+    // svc_save_ksp's zeroing of the service count, and the same failure shape:
+    // it only bites the NEXT program.
+    sysfast_gs_reset()
+    uint64 t = ring3_thunk()
+    if t == 0 { return ar_set_err(E_RING3_NO_THUNK) }
+    // ALIGNMENT, and this is a fix rather than bookkeeping. SysV says a function
+    // sees rsp = 8 (mod 16) at entry, because the call that reached it pushed a
+    // return address. Entering ring 3 with a 16-aligned rsp and nothing on it
+    // gave the program 0 (mod 16) and no return address -- wrong on both counts,
+    // and the first is the kind of thing that shows up as a misaligned SSE store
+    // deep inside a program rather than here.
+    uint64 sp = (stack_top & 0xFFFFFFFFFFFFFFF0) - 8
+    store64(sp, t)
+    uint64 r = ring3_trampoline(entry, sp, fn_addr("svc_save_ksp"),
+                                SEL_UDATA, SEL_UCODE, arg)
+    svc_kernel_rsp = 0
+    svc_arena_reclaim()
+    return r
+}
+
+// The exit path. Restores the kernel stack to the SAME point the normal return
+// uses, then unwinds the identical five registers -- so both paths leave the
+// trampoline through one sequence and cannot drift.
+@naked
+fn svc_exit_asm(uint64 code, uint64 ksp, uint64 flags) -> uint64 {
+    asm { "mov rax, rdi" }        // the program's exit code becomes the result
+    asm { "mov rcx, rdx" }        // flags, out of the way of the rsp switch
+    asm { "mov rsp, rsi" }
+    asm { "pop r14" }
+    asm { "pop r13" }
+    asm { "pop r12" }
+    asm { "pop rbp" }
+    asm { "pop rbx" }
+    // RFLAGS LAST, and after the pops rather than before: this is the only
+    // instruction that can turn interrupts back on, and everything above it
+    // runs on a half-restored stack. popfq is the iretq this path never gets
+    // to execute. An interrupt between here and the `ret` is fine -- rsp is
+    // the launcher's, with its return address on top, which is the same state
+    // any function returns in.
+    asm { "push rcx" }
+    asm { "popfq" }
+    asm { "ret" }
+    return 0
+}
+
+
+// --- a fault in ring 3 kills the PROGRAM, not the machine -------------------
+//
+// std/idt.kr's default reporter prints the fault and halts, which is right for
+// a program -- a fault means the machine is in a state nobody designed. It is
+// wrong for a kernel that runs other people's code: a #PF from a bad pointer is
+// the most ordinary thing an unprivileged program does, and halting on it hands
+// any program a reset button. So this replaces the reporter, through the hook
+// std/idt.kr grew for it (idt_set_common_handler).
+//
+// WHAT DECIDES IS CS, NOT THE VECTOR. Every vector here can arrive from either
+// privilege level, and a #PF in the kernel is a kernel bug that must still stop
+// the machine. `cs & 3` is the CPL of the interrupted code, read out of the
+// frame the stubs built, and 3 is the only value that means "a program did
+// this". Deciding by vector instead would silently convert kernel bugs into
+// "program killed" lines and let the kernel keep running on a broken heap.
+//
+// THE EXIT PATH IS THE ONE proc_exit ALREADY USES, deliberately: svc_exit_asm
+// restores svc_kernel_rsp and unwinds the five registers ring3_trampoline
+// pushed. A fault is an involuntary exit and shares every byte of the voluntary
+// one, so the two cannot drift apart. If svc_kernel_rsp is 0 nothing launched a
+// program, so a CPL-3 fault is impossible and the frame is not to be trusted --
+// halt instead of jumping to a frame that has been returned through -- the
+// launchers clear it on the way out, so this is a live check and not a
+// once-per-boot latch.
+//
+// Error 237 (E_FAULT_USER). The code the launcher sees is 0xF000 + vector: far
+// outside anything a program in this tree returns, and it names the vector, so
+// `run: exit=61454` is a #PF and not a mystery.
+static u8[32] fault_numbuf
+
+fn fault_report(uint64 vec, uint64 err, uint64 rip) {
+    uint64 b = fault_numbuf
+    puts("fault: ")
+    puts(idt_mnemonic(vec))
+    puts(" err=")
+    cstr_u64_hex0x(b, 32, err, 0)
+    puts(b)
+    puts(" rip=")
+    cstr_u64_hex0x(b, 32, rip, 0)
+    puts(b)
+    putsn("  -- program killed")
+}
+
+@noreturn
+fn apex_fault_dispatch(uint64 vec, uint64 err, uint64 rip, uint64 cs) {
+    // FIRST, AND BEFORE THE CPL TEST. Both privilege levels land in the slot;
+    // the reader decides what to do with CPL, not the writer -- a writer that
+    // filtered here would leave a ring-3 kill with no record at all, and `rec
+    // last` would answer "no fault recorded" over three of them in this
+    // kernel's own gate session.
+    //
+    // CR2 IS READ HERE, at the top, because it is only valid until the next
+    // page fault -- including one taken inside this handler. It is meaningful
+    // only for #PF; for every other vector it is whatever the last page fault
+    // left behind, which is why the slot records the vector beside it.
+    rec_fault(vec, err, rip, cs, read_cr2())
+    if (cs & 3) == 3 {
+        if svc_kernel_rsp != 0 {
+            fault_report(vec, err, rip)
+            svc_proc_exit(FAULT_EXIT_BASE + vec)
+        }
+    }
+    // TEST-ONLY STATE IN A PRODUCTION PATH, and named as such rather than left
+    // to be discovered. rec_reboot_armed is set by `rec crash` and by nothing
+    // else -- record.kr has no other writer, and its one writer faults on the
+    // next instruction -- so on any boot where that command was not typed this
+    // branch is a load and a not-taken jump. The precedent is already here:
+    // ring3fault, rectest and errtest's injection hooks all put deliberate
+    // failure triggers in shipping code, because a failure path that can only
+    // be reached by breaking the kernel cannot otherwise be tested.
+    //
+    // WHY IT HAS TO BE HERE and not in the shell: the reset must happen AFTER
+    // rec_fault has written the slot -- that is the thing the next boot reads --
+    // and BEFORE idt_report, which never returns. Those two lines are the only
+    // window, and both of them are in this function.
+    //
+    // The 8042 pulse rather than a triple fault: the warm-reset rows already
+    // prove this one preserves the region. If it returns before the reset
+    // lands, idt_report below halts and the reset arrives during the hlt loop,
+    // which is the same outcome one instant later.
+    if rec_reboot_pending() != 0 { ps2_reboot() }
+    // Ring 0, or ring 3 with nowhere to go. Falling through to the stock
+    // reporter rather than duplicating it keeps one halting path in the tree,
+    // and it is also the backstop if svc_exit_asm ever returns.
+    idt_report(vec, err, rip)
+}
+
+// isr_common's contract, and only that: @naked, the frame at [rsp+0x100], RSP
+// 8 mod 16 on entry so the call below is aligned. The four offsets are the ones
+// std/idt.kr documents above isr_common; +0x118 is CS, which is the field this
+// handler exists to read and the one the stock handler never looks at.
+@naked
+fn apex_fault_common() {
+    uint64 vec = 0
+    uint64 err = 0
+    uint64 rip = 0
+    uint64 cs = 0
+    asm { "mov rax, [rsp+0x100]" } out(rax -> vec)
+    asm { "mov rax, [rsp+0x108]" } out(rax -> err)
+    asm { "mov rax, [rsp+0x110]" } out(rax -> rip)
+    asm { "mov rax, [rsp+0x118]" } out(rax -> cs)
+    apex_fault_dispatch(vec, err, rip, cs)
+}
+
+// RUN A LOADED PAYLOAD UNPRIVILEGED, on the architecture where that is both
+// possible and necessary. Moved out of core/arx.kr when arm64 gained a
+// launcher: the choice of mechanism is architecture, not policy.
+fn arx_run_payload(uint64 entry, uint64 arg) -> uint64 {
+    return ring3_run(entry, svc_stack_top(), arg)
+}
+
+// The PIT tick, scaled -- core/arxsvc.kr's svc_time_ns on this architecture.
+// 100 Hz, so it advances in 10 ms steps: coarse, and honest about it. A program
+// timing something shorter sees 0 elapsed and can tell the difference between a
+// clock that did not move and one that is not there, which is exactly what the
+// arm64 side could not do while this function's body was the shared one.
+//
+// AT THE END OF THE FILE, for the reason arch/arm64/arxsvc_a64.kr's twin gives
+// at length: written above svc_trampoline, it landed between that function and
+// its `@naked` and took the attribute with it. The same edit, made the same way
+// in both halves, broke both. tools/check_naked.py is the gate that now refuses
+// it, and it found this copy -- the arm64 one had already cost a hung phone.
+fn svc_time_ns_arch() -> uint64 { return tick_count * 10000000 }

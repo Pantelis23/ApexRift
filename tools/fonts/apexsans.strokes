@@ -1,0 +1,2115 @@
+# Apex Sans -- the source. SPEC section 6.2 is the grammar; docs/FONT.md "Design guide"
+# is how a glyph is drawn. Every coordinate is a pen CENTRELINE: the ink extends one
+# pen radius (45) beyond it, so a centreline x must be >= 45, <= adv - 45, and y
+# between bottom + 45 = -205 and top - 45 = 915 (E457). The descender metric is -205
+# for that reason: a descender stem ends ON the anchor, and its ink reaches -250.
+font "Apex Sans"
+em 1000
+metrics bottom -250 descender -205 xheight 500 cap 700 ascender 740 top 960
+pen 90 round round
+const capdy 200
+
+# TASK F3: Latin basic U+0020-007E complete (95); F4 the Latin letters; F5 Greek (73); F6 the symbols (52).
+# The style was approved by the user on 2026-11-10 on this ASCII set (docs/FONT.md "Style
+# sample"). F4-F6 added the rest; with F6 the set is complete (coverage: complete).
+
+# ---- parts ---------------------------------------------------------------------
+# Greek tonos (F5): a steep acute, about 70 degrees from horizontal (40 across, 110 up), drawn
+# about x 0 in the lowercase position like the F4 marks. tonos.cap is the same stroke at cap
+# height (`use tonos dy -60`: centreline 590..700, ink top 745 = H's), used LEFT of a capital, never above it (H5.9).
+part tonos
+  stroke M -20 650 L 20 760
+end
+
+part tonos.cap
+  use tonos dy -60
+end
+
+# dialytika tonos (U+0385 and the letters with both): two dots with the tonos above and between
+part dialytikatonos
+  dot -100 640
+  dot 100 640
+  use tonos dy 140
+end
+
+# the dotless stem of i (and later of U+0131)
+part stem.i
+  stroke M 130 0 L 130 500
+end
+
+# the dot above, in its lowercase position over a stem at x 130
+part dotabove
+  dot 130 670
+end
+
+# ---- mark parts (F4) ----------------------------------------------------------------------
+# Lowercase marks sit in their lowercase position (above the x-height 500 and the i-dot at y 670):
+# ink bottom 620, top 835 at most. Each is drawn about x 0 and `use`d with dx = the base's centre.
+# The *.cap variants are flattened so that, shifted by `dy @capdy` (200), their ink stays under
+# top 960 (E457) and clears the capital's ink top (745) by about 45 units.
+
+part commabelow
+  stroke M 20 -110 L -15 -200
+end
+
+part acute
+  stroke M -50 665 L 60 790
+end
+
+part grave
+  stroke M -60 790 L 50 665
+end
+
+part circumflex
+  stroke M -85 665 L 0 785 L 85 665
+end
+
+part caron
+  stroke M -85 785 L 0 665 L 85 785
+end
+
+part tilde
+  stroke M -125 705 C -100 785 -45 790 5 752 C 55 715 100 720 125 790
+end
+
+part diaeresis
+  dot -85 700
+  dot 85 700
+end
+
+part ring
+  stroke M 65 735 C 65 771 36 800 0 800 C -36 800 -65 771 -65 735 C -65 699 -36 670 0 670 C 36 670 65 699 65 735 Z
+end
+
+part macron
+  stroke M -80 705 L 80 705
+end
+
+part breve
+  stroke M -90 785 Q 0 640 90 785
+end
+
+part doubleacute
+  stroke M -125 665 L -35 790
+  stroke M 35 665 L 125 790
+end
+
+part commaabove
+  stroke M 25 790 Q 28 740 -22 685
+end
+
+part cedilla
+  stroke M 0 0 L 0 -85 Q 105 -85 105 -150 Q 105 -205 25 -200
+end
+
+part ogonek
+  stroke M 0 0 Q -60 -60 -35 -125 Q -10 -190 55 -170
+end
+
+part apos
+  stroke M 0 720 L 0 560
+end
+
+part acute.cap
+  stroke M -45 650 L 60 715
+end
+
+part grave.cap
+  stroke M -60 715 L 45 650
+end
+
+part circumflex.cap
+  stroke M -85 645 L 0 715 L 85 645
+end
+
+part caron.cap
+  stroke M -85 715 L 0 645 L 85 715
+end
+
+part tilde.cap
+  stroke M -120 665 C -95 715 -45 715 0 695 C 45 675 95 665 120 715
+end
+
+part diaeresis.cap
+  dot -85 680
+  dot 85 680
+end
+
+part ring.cap
+  stroke M 40 675 C 40 697 22 715 0 715 C -22 715 -40 697 -40 675 C -40 653 -22 635 0 635 C 22 635 40 653 40 675 Z
+end
+
+part macron.cap
+  stroke M -80 670 L 80 670
+end
+
+part breve.cap
+  stroke M -90 715 Q 0 625 90 715
+end
+
+part doubleacute.cap
+  stroke M -150 650 L -70 715
+  stroke M 70 650 L 150 715
+end
+
+part dotabove.cap
+  dot 130 675
+end
+
+# the dotless j: ĵ cannot use U+006A (its dot would stay under the circumflex)
+part stem.j
+  stroke M 150 500 L 150 -90 Q 150 -205 50 -205
+end
+
+# ---- space ----------------------------------------------------------------------
+glyph U+0020 adv 280           # space
+end
+
+# ---- Latin capitals ---------------------------------------------------------------
+glyph U+0041 adv 660           # A
+  stroke M 80 0 L 330 700 L 580 0
+  stroke M 162 230 L 498 230
+end
+
+glyph U+0042 adv 620           # B
+  stroke M 105 0 L 105 700 L 315 700 C 420 700 480 645 480 545 C 480 440 415 380 315 380 L 105 380
+  stroke M 315 380 C 440 380 515 310 515 195 C 515 75 440 0 320 0 L 105 0
+end
+
+glyph U+0043 adv 640           # C
+  stroke M 555 590 C 510 665 440 700 365 700 C 205 700 95 545 95 350 C 95 155 205 0 365 0 C 440 0 510 35 555 110
+end
+
+glyph U+0044 adv 700           # D
+  stroke M 105 0 L 105 700 L 295 700 C 480 700 600 555 600 350 C 600 145 480 0 295 0 Z
+end
+
+glyph U+0045 adv 590           # E
+  stroke M 500 700 L 105 700 L 105 0 L 510 0
+  stroke M 105 355 L 460 355
+end
+
+glyph U+0046 adv 570           # F
+  stroke M 500 700 L 105 700 L 105 0
+  stroke M 105 345 L 455 345
+end
+
+glyph U+0047 adv 700           # G
+  stroke M 575 590 C 530 665 455 700 375 700 C 205 700 95 545 95 350 C 95 155 205 0 375 0 C 465 0 545 30 600 80 L 600 330 L 400 330
+end
+
+glyph U+0048 adv 680           # H
+  stroke M 105 0 L 105 700
+  stroke M 575 0 L 575 700
+  stroke M 105 350 L 575 350
+end
+
+glyph U+0049 adv 360           # I (with bars, unlike l and 1)
+  stroke M 180 0 L 180 700
+  stroke M 75 700 L 285 700
+  stroke M 75 0 L 285 0
+end
+
+glyph U+004A adv 480           # J
+  stroke M 380 700 L 380 200 C 380 70 310 0 215 0 C 145 0 95 35 65 95
+end
+
+glyph U+004B adv 630           # K
+  stroke M 105 0 L 105 700
+  stroke M 535 700 L 105 285
+  stroke M 260 435 L 570 0
+end
+
+glyph U+004C adv 550           # L
+  stroke M 105 700 L 105 0 L 490 0
+end
+
+glyph U+004D adv 820           # M
+  stroke M 105 0 L 105 700 L 410 170 L 715 700 L 715 0
+end
+
+glyph U+004E adv 700           # N
+  stroke M 105 0 L 105 700 L 595 0 L 595 700
+end
+
+glyph U+004F adv 740           # O
+  stroke M 370 700 C 525 700 650 543 650 350 C 650 157 525 0 370 0 C 215 0 90 157 90 350 C 90 543 215 700 370 700 Z
+end
+
+glyph U+0050 adv 610           # P
+  stroke M 105 0 L 105 700 L 320 700 C 440 700 510 625 510 510 C 510 395 440 320 320 320 L 105 320
+end
+
+glyph U+0051 adv 740           # Q
+  stroke M 370 700 C 525 700 650 543 650 350 C 650 157 525 0 370 0 C 215 0 90 157 90 350 C 90 543 215 700 370 700 Z
+  stroke M 430 170 L 640 -70
+end
+
+glyph U+0052 adv 640           # R
+  stroke M 105 0 L 105 700 L 320 700 C 440 700 510 630 510 520 C 510 410 440 340 320 340 L 105 340
+  stroke M 320 340 L 555 0
+end
+
+glyph U+0053 adv 590           # S
+  stroke M 500 600 C 460 665 390 700 300 700 C 185 700 110 635 110 520 C 110 415 190 385 300 355 C 420 322 495 280 495 175 C 495 65 410 0 295 0 C 195 0 120 35 85 110
+end
+
+glyph U+0054 adv 600           # T
+  stroke M 55 700 L 545 700
+  stroke M 300 700 L 300 0
+end
+
+glyph U+0055 adv 680           # U
+  stroke M 105 700 L 105 245 C 105 90 200 0 340 0 C 480 0 575 90 575 245 L 575 700
+end
+
+glyph U+0056 adv 640           # V
+  stroke M 75 700 L 320 0 L 565 700
+end
+
+glyph U+0057 adv 940           # W
+  stroke M 75 700 L 262 0 L 470 640 L 678 0 L 865 700
+end
+
+glyph U+0058 adv 620           # X
+  stroke M 85 700 L 535 0
+  stroke M 535 700 L 85 0
+end
+
+glyph U+0059 adv 620           # Y
+  stroke M 70 700 L 310 340 L 550 700
+  stroke M 310 340 L 310 0
+end
+
+glyph U+005A adv 600           # Z
+  stroke M 90 700 L 510 700 L 90 0 L 515 0
+end
+
+# ---- Latin small ------------------------------------------------------------------
+glyph U+0061 adv 540           # a (double storey)
+  stroke M 90 400 C 130 470 195 500 265 500 C 365 500 430 445 430 340 L 430 0
+  stroke M 430 255 C 380 275 330 280 270 280 C 160 280 95 220 95 140 C 95 60 155 0 250 0 C 340 0 400 40 430 90
+end
+
+glyph U+0062 adv 580           # b
+  stroke M 95 740 L 95 0
+  stroke M 290 500 C 398 500 485 388 485 250 C 485 112 398 0 290 0 C 182 0 95 112 95 250 C 95 388 182 500 290 500 Z
+end
+
+glyph U+0063 adv 520           # c
+  stroke M 445 405 C 410 468 350 500 285 500 C 165 500 90 395 90 250 C 90 105 165 0 285 0 C 350 0 410 32 445 95
+end
+
+glyph U+0064 adv 580           # d
+  stroke M 485 740 L 485 0
+  stroke M 290 500 C 182 500 95 388 95 250 C 95 112 182 0 290 0 C 398 0 485 112 485 250 C 485 388 398 500 290 500 Z
+end
+
+glyph U+0065 adv 560           # e
+  stroke M 90 250 L 470 250 C 470 395 390 500 280 500 C 170 500 90 395 90 250 C 90 105 170 0 280 0 C 360 0 425 35 465 95
+end
+
+glyph U+0066 adv 340           # f
+  stroke M 145 0 L 145 580 Q 145 740 295 740
+  stroke M 50 500 L 290 500
+end
+
+glyph U+0067 adv 580           # g (single storey)
+  stroke M 485 500 L 485 -50 C 485 -140 420 -205 295 -205 C 205 -205 140 -175 105 -120
+  stroke M 290 500 C 398 500 485 388 485 250 C 485 112 398 0 290 0 C 182 0 95 112 95 250 C 95 388 182 500 290 500 Z
+end
+
+glyph U+0068 adv 560           # h
+  stroke M 95 740 L 95 0
+  stroke M 95 340 Q 95 500 280 500 Q 465 500 465 330 L 465 0
+end
+
+glyph U+0069 adv 260           # i
+  use stem.i
+  use dotabove
+end
+
+glyph U+006A adv 280           # j
+  use stem.j
+  use dotabove dx 20
+end
+
+glyph U+006B adv 545           # k
+  stroke M 95 740 L 95 0
+  stroke M 450 500 L 95 195
+  stroke M 225 305 L 475 0
+end
+
+glyph U+006C adv 290           # l (with a tail, unlike I and 1)
+  stroke M 115 740 L 115 120 Q 115 0 230 0
+end
+
+glyph U+006D adv 840           # m
+  stroke M 95 0 L 95 500
+  stroke M 95 340 Q 95 500 257 500 Q 420 500 420 330 L 420 0
+  stroke M 420 340 Q 420 500 582 500 Q 745 500 745 330 L 745 0
+end
+
+glyph U+006E adv 560           # n
+  stroke M 95 0 L 95 500
+  stroke M 95 340 Q 95 500 280 500 Q 465 500 465 330 L 465 0
+end
+
+glyph U+006F adv 580           # o
+  stroke M 290 500 C 400 500 490 388 490 250 C 490 112 400 0 290 0 C 180 0 90 112 90 250 C 90 388 180 500 290 500 Z
+end
+
+glyph U+0070 adv 580           # p
+  stroke M 95 500 L 95 -205
+  stroke M 290 500 C 398 500 485 388 485 250 C 485 112 398 0 290 0 C 182 0 95 112 95 250 C 95 388 182 500 290 500 Z
+end
+
+glyph U+0071 adv 580           # q
+  stroke M 485 500 L 485 -205
+  stroke M 290 500 C 182 500 95 388 95 250 C 95 112 182 0 290 0 C 398 0 485 112 485 250 C 485 388 398 500 290 500 Z
+end
+
+glyph U+0072 adv 380           # r
+  stroke M 95 0 L 95 500
+  stroke M 95 330 Q 95 500 310 500
+end
+
+glyph U+0073 adv 480           # s
+  stroke M 405 430 C 375 478 320 500 250 500 C 160 500 105 455 105 375 C 105 300 165 275 245 255 C 335 233 395 205 395 125 C 395 40 330 0 240 0 C 165 0 110 25 80 85
+end
+
+glyph U+0074 adv 340           # t
+  stroke M 140 650 L 140 120 Q 140 0 270 0 L 290 0
+  stroke M 45 500 L 290 500
+end
+
+glyph U+0075 adv 560           # u
+  stroke M 465 500 L 465 0
+  stroke M 95 500 L 95 170 Q 95 0 280 0 Q 465 0 465 160
+end
+
+glyph U+0076 adv 520           # v
+  stroke M 70 500 L 260 0 L 450 500
+end
+
+glyph U+0077 adv 780           # w
+  stroke M 60 500 L 215 0 L 390 470 L 565 0 L 720 500
+end
+
+glyph U+0078 adv 520           # x
+  stroke M 105 500 L 415 0
+  stroke M 415 500 L 105 0
+end
+
+glyph U+0079 adv 520           # y
+  stroke M 70 500 L 260 0
+  stroke M 450 500 L 260 0 L 205 -145 Q 185 -205 110 -205
+end
+
+glyph U+007A adv 500           # z
+  stroke M 95 500 L 410 500 L 90 0 L 420 0
+end
+
+# ---- digits (tabular: all ten take 560) ---------------------------------------------------
+glyph U+0030 adv 560           # 0 (a narrow oval; O is 740 and round)
+  stroke M 280 700 C 379 700 460 543 460 350 C 460 157 379 0 280 0 C 181 0 100 157 100 350 C 100 543 181 700 280 700 Z
+end
+
+glyph U+0031 adv 560           # 1 (flag and foot, unlike I and l)
+  stroke M 135 570 L 305 700 L 305 0
+  stroke M 135 0 L 465 0
+end
+
+glyph U+0032 adv 560           # 2
+  stroke M 110 565 C 135 650 205 700 285 700 C 385 700 450 635 450 540 C 450 455 405 400 330 325 L 100 0 L 465 0
+end
+
+glyph U+0033 adv 560           # 3
+  stroke M 110 615 C 145 670 205 700 280 700 C 375 700 435 645 435 550 C 435 455 370 395 250 395
+  stroke M 250 395 C 385 395 465 325 465 205 C 465 75 385 0 270 0 C 190 0 125 30 90 95
+end
+
+glyph U+0034 adv 560           # 4
+  stroke M 390 0 L 390 700 L 75 215 L 490 215
+end
+
+glyph U+0035 adv 560           # 5
+  stroke M 445 700 L 155 700 L 130 395 C 175 420 220 430 270 430 C 390 430 465 345 465 220 C 465 85 385 0 265 0 C 190 0 125 30 90 95
+end
+
+glyph U+0036 adv 560           # 6
+  stroke M 420 670 C 385 690 340 700 300 700 C 175 700 100 560 100 300 L 100 215
+  stroke M 283 430 C 383 430 465 333 465 215 C 465 97 383 0 283 0 C 183 0 100 97 100 215 C 100 333 183 430 283 430 Z
+end
+
+glyph U+0037 adv 560           # 7
+  stroke M 95 700 L 465 700 L 210 0
+end
+
+glyph U+0038 adv 560           # 8
+  stroke M 280 700 C 365 700 435 640 435 535 C 435 430 365 370 280 370 C 195 370 125 430 125 535 C 125 640 195 700 280 700 Z
+  stroke M 280 370 C 380 370 460 300 460 190 C 460 80 380 0 280 0 C 180 0 100 80 100 190 C 100 300 180 370 280 370 Z
+end
+
+glyph U+0039 adv 560           # 9
+  stroke M 277 700 C 377 700 460 603 460 485 C 460 367 377 270 277 270 C 177 270 95 367 95 485 C 95 603 177 700 277 700 Z
+  stroke M 460 485 L 460 400 C 460 140 385 0 260 0 C 215 0 170 10 140 30
+end
+
+# ---- punctuation and symbols --------------------------------------------------------------
+glyph U+0021 adv 280           # !
+  stroke M 140 700 L 140 215
+  dot 140 45
+end
+
+glyph U+0022 adv 380           # "
+  stroke M 125 720 L 125 520
+  stroke M 255 720 L 255 520
+end
+
+glyph U+0023 adv 640           # #
+  stroke M 245 680 L 205 20
+  stroke M 435 680 L 395 20
+  stroke M 85 455 L 570 455
+  stroke M 70 245 L 555 245
+end
+
+glyph U+0024 adv 560           # $
+  stroke M 455 580 C 420 635 360 660 285 660 C 185 660 120 610 120 515 C 120 425 185 395 285 370 C 390 343 460 305 460 205 C 460 105 385 45 280 45 C 195 45 135 75 100 135
+  stroke M 285 760 L 285 -60
+end
+
+glyph U+0025 adv 760           # %
+  stroke M 185 700 C 245 700 290 630 290 545 C 290 460 245 390 185 390 C 125 390 80 460 80 545 C 80 630 125 700 185 700 Z
+  stroke M 575 310 C 635 310 680 240 680 155 C 680 70 635 0 575 0 C 515 0 470 70 470 155 C 470 240 515 310 575 310 Z
+  stroke M 560 700 L 200 0
+end
+
+glyph U+0026 adv 680           # &
+  stroke M 620 0 L 250 440 C 195 500 170 545 170 595 C 170 655 220 700 285 700 C 355 700 400 655 400 595 C 400 530 350 485 265 435 C 160 375 95 310 95 205 C 95 80 180 0 300 0 C 415 0 500 75 570 250
+end
+
+glyph U+0027 adv 250           # '
+  stroke M 125 720 L 125 520
+end
+
+glyph U+0028 adv 320           # (
+  stroke M 255 760 C 135 640 95 450 95 280 C 95 110 135 -80 255 -200
+end
+
+glyph U+0029 adv 320           # )
+  stroke M 65 760 C 185 640 225 450 225 280 C 225 110 185 -80 65 -200
+end
+
+glyph U+002A adv 480           # *
+  stroke M 240 720 L 240 440
+  stroke M 115 650 L 365 510
+  stroke M 365 650 L 115 510
+end
+
+glyph U+002B adv 580           # +
+  stroke M 290 560 L 290 120
+  stroke M 70 340 L 510 340
+end
+
+glyph U+002C adv 260           # ,
+  stroke M 140 45 L 100 -140
+end
+
+glyph U+002D adv 380           # -
+  stroke M 75 300 L 305 300
+end
+
+glyph U+002E adv 260           # .
+  dot 130 45
+end
+
+glyph U+002F adv 420           # /
+  stroke M 345 740 L 75 -100
+end
+
+glyph U+003A adv 260           # :
+  dot 130 455
+  dot 130 45
+end
+
+glyph U+003B adv 280           # ;
+  dot 140 455
+  stroke M 140 45 L 100 -140
+end
+
+glyph U+003C adv 580           # <
+  stroke M 500 560 L 80 340 L 500 120
+end
+
+glyph U+003D adv 580           # =
+  stroke M 80 465 L 500 465
+  stroke M 80 215 L 500 215
+end
+
+glyph U+003E adv 580           # >
+  stroke M 80 560 L 500 340 L 80 120
+end
+
+glyph U+003F adv 480           # ?
+  stroke M 85 590 C 115 665 180 700 250 700 C 345 700 405 640 405 555 C 405 475 360 435 300 400 C 250 370 235 340 235 280 L 235 215
+  dot 235 45
+end
+
+glyph U+0040 adv 900           # @
+  stroke M 430 480 C 505 480 560 410 560 330 C 560 250 505 180 430 180 C 355 180 300 250 300 330 C 300 410 355 480 430 480 Z
+  stroke M 560 470 L 560 240 C 560 185 600 160 650 160 C 740 160 810 260 810 380 C 810 580 660 700 460 700 C 250 700 95 545 95 330 C 95 115 250 -40 470 -40 C 560 -40 640 -15 700 25
+end
+
+glyph U+005B adv 330           # [
+  stroke M 255 760 L 120 760 L 120 -200 L 255 -200
+end
+
+glyph U+005C adv 420           # backslash
+  stroke M 75 740 L 345 -100
+end
+
+glyph U+005D adv 330           # ]
+  stroke M 75 760 L 210 760 L 210 -200 L 75 -200
+end
+
+glyph U+005E adv 560           # ^
+  stroke M 100 400 L 280 700 L 460 400
+end
+
+glyph U+005F adv 520           # _
+  stroke M 50 -150 L 470 -150
+end
+
+glyph U+0060 adv 300           # `
+  stroke M 100 740 L 200 600
+end
+
+glyph U+007B adv 360           # {
+  stroke M 285 760 Q 175 760 175 660 L 175 385 Q 175 285 90 280 Q 175 275 175 175 L 175 -100 Q 175 -200 285 -200
+end
+
+glyph U+007C adv 300           # |
+  stroke M 150 760 L 150 -200
+end
+
+glyph U+007D adv 360           # }
+  stroke M 75 760 Q 185 760 185 660 L 185 385 Q 185 285 270 280 Q 185 275 185 175 L 185 -100 Q 185 -200 75 -200
+end
+
+glyph U+007E adv 580           # ~
+  stroke M 80 290 C 120 360 180 380 245 350 L 335 310 C 400 280 460 300 500 370
+end
+
+# ---- Latin-1 letters U+00C0-00FF (62), F4 --------------------------------------------------
+glyph U+00C0 adv 660           # À
+  use U+0041
+  use grave.cap dx 338 dy @capdy
+end
+
+glyph U+00C1 adv 660           # Á
+  use U+0041
+  use acute.cap dx 322 dy @capdy
+end
+
+glyph U+00C2 adv 660           # Â
+  use U+0041
+  use circumflex.cap dx 330 dy @capdy
+end
+
+glyph U+00C3 adv 660           # Ã
+  use U+0041
+  use tilde.cap dx 330 dy @capdy
+end
+
+glyph U+00C4 adv 660           # Ä
+  use U+0041
+  use diaeresis.cap dx 330 dy @capdy
+end
+
+glyph U+00C5 adv 660           # Å
+  use U+0041
+  use ring.cap dx 330 dy @capdy
+end
+
+glyph U+00C6 adv 960           # Æ
+  stroke M 50 0 L 445 700 L 445 0
+  stroke M 445 700 L 900 700
+  stroke M 445 355 L 840 355
+  stroke M 445 0 L 910 0
+  stroke M 185 240 L 445 240
+end
+
+glyph U+00C7 adv 640           # Ç
+  use U+0043
+  use cedilla dx 308
+end
+
+glyph U+00C8 adv 590           # È
+  use U+0045
+  use grave.cap dx 315 dy @capdy
+end
+
+glyph U+00C9 adv 590           # É
+  use U+0045
+  use acute.cap dx 300 dy @capdy
+end
+
+glyph U+00CA adv 590           # Ê
+  use U+0045
+  use circumflex.cap dx 308 dy @capdy
+end
+
+glyph U+00CB adv 590           # Ë
+  use U+0045
+  use diaeresis.cap dx 308 dy @capdy
+end
+
+glyph U+00CC adv 360           # Ì
+  use U+0049
+  use grave.cap dx 188 dy @capdy
+end
+
+glyph U+00CD adv 360           # Í
+  use U+0049
+  use acute.cap dx 172 dy @capdy
+end
+
+glyph U+00CE adv 360           # Î
+  use U+0049
+  use circumflex.cap dx 180 dy @capdy
+end
+
+glyph U+00CF adv 360           # Ï
+  use U+0049
+  use diaeresis.cap dx 180 dy @capdy
+end
+
+glyph U+00D0 = U+0110           # Ð (eth is the same shape as Đ)
+
+glyph U+00D1 adv 700           # Ñ
+  use U+004E
+  use tilde.cap dx 350 dy @capdy
+end
+
+glyph U+00D2 adv 740           # Ò
+  use U+004F
+  use grave.cap dx 378 dy @capdy
+end
+
+glyph U+00D3 adv 740           # Ó
+  use U+004F
+  use acute.cap dx 362 dy @capdy
+end
+
+glyph U+00D4 adv 740           # Ô
+  use U+004F
+  use circumflex.cap dx 370 dy @capdy
+end
+
+glyph U+00D5 adv 740           # Õ
+  use U+004F
+  use tilde.cap dx 370 dy @capdy
+end
+
+glyph U+00D6 adv 740           # Ö
+  use U+004F
+  use diaeresis.cap dx 370 dy @capdy
+end
+
+glyph U+00D8 adv 740           # Ø
+  use U+004F
+  stroke M 130 20 L 610 680
+end
+
+glyph U+00D9 adv 680           # Ù
+  use U+0055
+  use grave.cap dx 348 dy @capdy
+end
+
+glyph U+00DA adv 680           # Ú
+  use U+0055
+  use acute.cap dx 332 dy @capdy
+end
+
+glyph U+00DB adv 680           # Û
+  use U+0055
+  use circumflex.cap dx 340 dy @capdy
+end
+
+glyph U+00DC adv 680           # Ü
+  use U+0055
+  use diaeresis.cap dx 340 dy @capdy
+end
+
+glyph U+00DD adv 620           # Ý
+  use U+0059
+  use acute.cap dx 302 dy @capdy
+end
+
+glyph U+00DE adv 620           # Þ
+  stroke M 105 0 L 105 700
+  stroke M 105 570 L 300 570 C 460 570 540 510 540 410 C 540 310 460 250 300 250 L 105 250
+end
+
+glyph U+00DF adv 560           # ß
+  stroke M 100 0 L 100 590 C 100 690 165 740 270 740 C 370 740 420 680 420 610 C 420 540 370 485 285 485
+  stroke M 285 485 C 400 485 480 420 480 300 C 480 110 405 0 270 0 C 215 0 170 20 140 50
+end
+
+glyph U+00E0 adv 540           # à
+  use U+0061
+  use grave dx 265
+end
+
+glyph U+00E1 adv 540           # á
+  use U+0061
+  use acute dx 255
+end
+
+glyph U+00E2 adv 540           # â
+  use U+0061
+  use circumflex dx 260
+end
+
+glyph U+00E3 adv 540           # ã
+  use U+0061
+  use tilde dx 260
+end
+
+glyph U+00E4 adv 540           # ä
+  use U+0061
+  use diaeresis dx 260
+end
+
+glyph U+00E5 adv 540           # å
+  use U+0061
+  use ring dx 260
+end
+
+glyph U+00E6 adv 880           # æ
+  use U+0061
+  use U+0065 dx 340
+end
+
+glyph U+00E7 adv 520           # ç
+  use U+0063
+  use cedilla dx 232
+end
+
+glyph U+00E8 adv 560           # è
+  use U+0065
+  use grave dx 285
+end
+
+glyph U+00E9 adv 560           # é
+  use U+0065
+  use acute dx 275
+end
+
+glyph U+00EA adv 560           # ê
+  use U+0065
+  use circumflex dx 280
+end
+
+glyph U+00EB adv 560           # ë
+  use U+0065
+  use diaeresis dx 280
+end
+
+glyph U+00EC adv 260           # ì
+  use U+0131
+  use grave dx 135
+end
+
+glyph U+00ED adv 260           # í
+  use U+0131
+  use acute dx 125
+end
+
+glyph U+00EE adv 300           # î
+  use U+0131 dx 20
+  use circumflex dx 150
+end
+
+glyph U+00EF adv 300           # ï
+  use U+0131 dx 20
+  use diaeresis dx 150
+end
+
+glyph U+00F0 adv 600           # ð
+  use U+006F
+  stroke M 485 250 L 485 620 C 485 690 440 730 360 740
+  stroke M 345 625 L 545 625
+end
+
+glyph U+00F1 adv 560           # ñ
+  use U+006E
+  use tilde dx 280
+end
+
+glyph U+00F2 adv 580           # ò
+  use U+006F
+  use grave dx 295
+end
+
+glyph U+00F3 adv 580           # ó
+  use U+006F
+  use acute dx 285
+end
+
+glyph U+00F4 adv 580           # ô
+  use U+006F
+  use circumflex dx 290
+end
+
+glyph U+00F5 adv 580           # õ
+  use U+006F
+  use tilde dx 290
+end
+
+glyph U+00F6 adv 580           # ö
+  use U+006F
+  use diaeresis dx 290
+end
+
+glyph U+00F8 adv 580           # ø
+  use U+006F
+  stroke M 135 40 L 445 460
+end
+
+glyph U+00F9 adv 560           # ù
+  use U+0075
+  use grave dx 285
+end
+
+glyph U+00FA adv 560           # ú
+  use U+0075
+  use acute dx 275
+end
+
+glyph U+00FB adv 560           # û
+  use U+0075
+  use circumflex dx 280
+end
+
+glyph U+00FC adv 560           # ü
+  use U+0075
+  use diaeresis dx 280
+end
+
+glyph U+00FD adv 520           # ý
+  use U+0079
+  use acute dx 255
+end
+
+glyph U+00FE adv 580           # þ
+  use U+0070
+  stroke M 95 740 L 95 500
+end
+
+glyph U+00FF adv 520           # ÿ
+  use U+0079
+  use diaeresis dx 260
+end
+
+# ---- Latin Extended-A U+0100-017F (128), F4 ------------------------------------------------
+glyph U+0100 adv 660           # Ā
+  use U+0041
+  use macron.cap dx 330 dy @capdy
+end
+
+glyph U+0101 adv 540           # ā
+  use U+0061
+  use macron dx 260
+end
+
+glyph U+0102 adv 660           # Ă
+  use U+0041
+  use breve.cap dx 330 dy @capdy
+end
+
+glyph U+0103 adv 540           # ă
+  use U+0061
+  use breve dx 260
+end
+
+glyph U+0104 adv 692           # Ą
+  use U+0041
+  use ogonek dx 572
+end
+
+glyph U+0105 adv 552           # ą
+  use U+0061
+  use ogonek dx 432
+end
+
+glyph U+0106 adv 640           # Ć
+  use U+0043
+  use acute.cap dx 318 dy @capdy
+end
+
+glyph U+0107 adv 520           # ć
+  use U+0063
+  use acute dx 262
+end
+
+glyph U+0108 adv 640           # Ĉ
+  use U+0043
+  use circumflex.cap dx 325 dy @capdy
+end
+
+glyph U+0109 adv 520           # ĉ
+  use U+0063
+  use circumflex dx 268
+end
+
+glyph U+010A adv 640           # Ċ
+  use U+0043
+  use dotabove.cap dx 195 dy @capdy
+end
+
+glyph U+010B adv 520           # ċ
+  use U+0063
+  use dotabove dx 138
+end
+
+glyph U+010C adv 640           # Č
+  use U+0043
+  use caron.cap dx 325 dy @capdy
+end
+
+glyph U+010D adv 520           # č
+  use U+0063
+  use caron dx 268
+end
+
+glyph U+010E adv 700           # Ď
+  use U+0044
+  use caron.cap dx 352 dy @capdy
+end
+
+glyph U+010F adv 695           # ď
+  use U+0064
+  use apos dx 630 dy 20
+end
+
+glyph U+0110 adv 730           # Đ
+  use U+0044 dx 30
+  stroke M 50 350 L 300 350
+end
+
+glyph U+0111 adv 640           # đ
+  use U+0064
+  stroke M 385 600 L 585 600
+end
+
+glyph U+0112 adv 590           # Ē
+  use U+0045
+  use macron.cap dx 308 dy @capdy
+end
+
+glyph U+0113 adv 560           # ē
+  use U+0065
+  use macron dx 280
+end
+
+glyph U+0114 adv 590           # Ĕ
+  use U+0045
+  use breve.cap dx 308 dy @capdy
+end
+
+glyph U+0115 adv 560           # ĕ
+  use U+0065
+  use breve dx 280
+end
+
+glyph U+0116 adv 590           # Ė
+  use U+0045
+  use dotabove.cap dx 178 dy @capdy
+end
+
+glyph U+0117 adv 560           # ė
+  use U+0065
+  use dotabove dx 150
+end
+
+glyph U+0118 adv 592           # Ę
+  use U+0045
+  use ogonek dx 472
+end
+
+glyph U+0119 adv 560           # ę
+  use U+0065
+  use ogonek dx 412
+end
+
+glyph U+011A adv 590           # Ě
+  use U+0045
+  use caron.cap dx 308 dy @capdy
+end
+
+glyph U+011B adv 560           # ě
+  use U+0065
+  use caron dx 280
+end
+
+glyph U+011C adv 700           # Ĝ
+  use U+0047
+  use circumflex.cap dx 348 dy @capdy
+end
+
+glyph U+011D adv 580           # ĝ
+  use U+0067
+  use circumflex dx 290
+end
+
+glyph U+011E adv 700           # Ğ
+  use U+0047
+  use breve.cap dx 348 dy @capdy
+end
+
+glyph U+011F adv 580           # ğ
+  use U+0067
+  use breve dx 290
+end
+
+glyph U+0120 adv 700           # Ġ
+  use U+0047
+  use dotabove.cap dx 218 dy @capdy
+end
+
+glyph U+0121 adv 580           # ġ
+  use U+0067
+  use dotabove dx 160
+end
+
+glyph U+0122 adv 700           # Ģ
+  use U+0047
+  use commabelow dx 372
+end
+
+glyph U+0123 adv 580           # ģ
+  use U+0067
+  use commaabove dx 287
+end
+
+glyph U+0124 adv 680           # Ĥ
+  use U+0048
+  use circumflex.cap dx 340 dy @capdy
+end
+
+glyph U+0125 adv 560           # ĥ
+  use U+0068
+  use circumflex dx 315
+end
+
+glyph U+0126 adv 680           # Ħ
+  use U+0048
+  stroke M 45 570 L 635 570
+end
+
+glyph U+0127 adv 560           # ħ
+  use U+0068
+  stroke M 45 620 L 215 620
+end
+
+glyph U+0128 adv 370           # Ĩ
+  use U+0049 dx 5
+  use tilde.cap dx 185 dy @capdy
+end
+
+glyph U+0129 adv 380           # ĩ
+  use U+0131 dx 60
+  use tilde dx 190
+end
+
+glyph U+012A adv 360           # Ī
+  use U+0049
+  use macron.cap dx 180 dy @capdy
+end
+
+glyph U+012B adv 290           # ī
+  use U+0131 dx 15
+  use macron dx 145
+end
+
+glyph U+012C adv 360           # Ĭ
+  use U+0049
+  use breve.cap dx 180 dy @capdy
+end
+
+glyph U+012D adv 310           # ĭ
+  use U+0131 dx 25
+  use breve dx 155
+end
+
+glyph U+012E adv 378           # Į
+  use U+0049
+  use ogonek dx 258
+end
+
+glyph U+012F adv 260           # į
+  use U+0069
+  use ogonek dx 132
+end
+
+glyph U+0130 adv 360           # İ
+  use U+0049
+  use dotabove.cap dx 50 dy @capdy
+end
+
+glyph U+0131 adv 260           # ı (dotless i)
+  use stem.i
+end
+
+glyph U+0132 adv 810           # Ĳ
+  use U+0049
+  use U+004A dx 330
+end
+
+glyph U+0133 adv 520           # ĳ
+  use U+0069
+  use U+006A dx 240
+end
+
+glyph U+0134 adv 480           # Ĵ
+  use U+004A
+  use circumflex.cap dx 330 dy @capdy
+end
+
+glyph U+0135 adv 320           # ĵ
+  use stem.j dx 30
+  use circumflex dx 170
+end
+
+glyph U+0136 adv 635           # Ķ
+  use U+004B
+  use commabelow dx 328
+end
+
+glyph U+0137 adv 545           # ķ
+  use U+006B
+  use commabelow dx 282
+end
+
+glyph U+0138 adv 545           # ĸ
+  stroke M 95 0 L 95 500
+  stroke M 450 500 L 95 195
+  stroke M 225 305 L 475 0
+end
+
+glyph U+0139 adv 555           # Ĺ
+  use U+004C
+  use acute.cap dx 290 dy @capdy
+end
+
+glyph U+013A adv 375           # ĺ
+  use U+006C
+  use acute.cap dx 250 dy @capdy
+end
+
+glyph U+013B adv 555           # Ļ
+  use U+004C
+  use commabelow dx 295
+end
+
+glyph U+013C adv 295           # ļ
+  use U+006C
+  use commabelow dx 170
+end
+
+glyph U+013D adv 555           # Ľ
+  use U+004C
+  use apos dx 255
+end
+
+glyph U+013E adv 325           # ľ
+  use U+006C
+  use apos dx 260 dy 20
+end
+
+glyph U+013F adv 640           # Ŀ
+  use U+004C
+  dot 530 300
+end
+
+glyph U+0140 adv 350           # ŀ
+  use U+006C
+  dot 275 300
+end
+
+glyph U+0141 adv 550           # Ł
+  use U+004C
+  stroke M 50 270 L 240 450
+end
+
+glyph U+0142 adv 290           # ł
+  use U+006C
+  stroke M 50 330 L 190 460
+end
+
+glyph U+0143 adv 700           # Ń
+  use U+004E
+  use acute.cap dx 342 dy @capdy
+end
+
+glyph U+0144 adv 560           # ń
+  use U+006E
+  use acute dx 275
+end
+
+glyph U+0145 adv 700           # Ņ
+  use U+004E
+  use commabelow dx 348
+end
+
+glyph U+0146 adv 560           # ņ
+  use U+006E
+  use commabelow dx 278
+end
+
+glyph U+0147 adv 700           # Ň
+  use U+004E
+  use caron.cap dx 350 dy @capdy
+end
+
+glyph U+0148 adv 560           # ň
+  use U+006E
+  use caron dx 280
+end
+
+glyph U+0149 adv 710           # ŉ
+  use U+006E dx 150
+  use apos dx 70 dy -10
+end
+
+glyph U+014A adv 700           # Ŋ
+  stroke M 105 0 L 105 700 L 595 0
+  stroke M 595 700 L 595 -90 Q 595 -205 495 -205
+end
+
+glyph U+014B adv 560           # ŋ
+  stroke M 95 0 L 95 500
+  stroke M 95 340 Q 95 500 280 500 Q 465 500 465 330 L 465 -90 Q 465 -205 365 -205
+end
+
+glyph U+014C adv 740           # Ō
+  use U+004F
+  use macron.cap dx 370 dy @capdy
+end
+
+glyph U+014D adv 580           # ō
+  use U+006F
+  use macron dx 290
+end
+
+glyph U+014E adv 740           # Ŏ
+  use U+004F
+  use breve.cap dx 370 dy @capdy
+end
+
+glyph U+014F adv 580           # ŏ
+  use U+006F
+  use breve dx 290
+end
+
+glyph U+0150 adv 740           # Ő
+  use U+004F
+  use doubleacute.cap dx 370 dy @capdy
+end
+
+glyph U+0151 adv 580           # ő
+  use U+006F
+  use doubleacute dx 290
+end
+
+glyph U+0152 adv 1130          # Œ
+  use U+004F
+  use U+0045 dx 540
+end
+
+glyph U+0153 adv 955           # œ
+  use U+006F
+  use U+0065 dx 395
+end
+
+glyph U+0154 adv 640           # Ŕ
+  use U+0052
+  use acute.cap dx 322 dy @capdy
+end
+
+glyph U+0155 adv 380           # ŕ
+  use U+0072
+  use acute dx 195
+end
+
+glyph U+0156 adv 640           # Ŗ
+  use U+0052
+  use commabelow dx 328
+end
+
+glyph U+0157 adv 380           # ŗ
+  use U+0072
+  use commabelow dx 198
+end
+
+glyph U+0158 adv 640           # Ř
+  use U+0052
+  use caron.cap dx 330 dy @capdy
+end
+
+glyph U+0159 adv 380           # ř
+  use U+0072
+  use caron dx 200
+end
+
+glyph U+015A adv 590           # Ś
+  use U+0053
+  use acute.cap dx 285 dy @capdy
+end
+
+glyph U+015B adv 480           # ś
+  use U+0073
+  use acute dx 238
+end
+
+glyph U+015C adv 590           # Ŝ
+  use U+0053
+  use circumflex.cap dx 292 dy @capdy
+end
+
+glyph U+015D adv 480           # ŝ
+  use U+0073
+  use circumflex dx 242
+end
+
+glyph U+015E adv 590           # Ş
+  use U+0053
+  use cedilla dx 242
+end
+
+glyph U+015F adv 480           # ş
+  use U+0073
+  use cedilla dx 188
+end
+
+glyph U+0160 adv 590           # Š
+  use U+0053
+  use caron.cap dx 292 dy @capdy
+end
+
+glyph U+0161 adv 480           # š
+  use U+0073
+  use caron dx 242
+end
+
+glyph U+0162 adv 620           # Ţ
+  use U+0054 dx 10
+  use cedilla dx 258
+end
+
+glyph U+0163 adv 418           # ţ
+  use U+0074 dx 20
+  use cedilla dx 248
+end
+
+glyph U+0164 adv 620           # Ť
+  use U+0054 dx 10
+  use caron.cap dx 310 dy @capdy
+end
+
+glyph U+0165 adv 385           # ť
+  use U+0074 dx 20
+  use apos dx 320 dy 80
+end
+
+glyph U+0166 adv 600           # Ŧ
+  use U+0054
+  stroke M 195 330 L 405 330
+end
+
+glyph U+0167 adv 340           # ŧ
+  use U+0074
+  stroke M 50 260 L 235 260
+end
+
+glyph U+0168 adv 680           # Ũ
+  use U+0055
+  use tilde.cap dx 340 dy @capdy
+end
+
+glyph U+0169 adv 560           # ũ
+  use U+0075
+  use tilde dx 280
+end
+
+glyph U+016A adv 680           # Ū
+  use U+0055
+  use macron.cap dx 340 dy @capdy
+end
+
+glyph U+016B adv 560           # ū
+  use U+0075
+  use macron dx 280
+end
+
+glyph U+016C adv 680           # Ŭ
+  use U+0055
+  use breve.cap dx 340 dy @capdy
+end
+
+glyph U+016D adv 560           # ŭ
+  use U+0075
+  use breve dx 280
+end
+
+glyph U+016E adv 680           # Ů
+  use U+0055
+  use ring.cap dx 340 dy @capdy
+end
+
+glyph U+016F adv 560           # ů
+  use U+0075
+  use ring dx 280
+end
+
+glyph U+0170 adv 680           # Ű
+  use U+0055
+  use doubleacute.cap dx 340 dy @capdy
+end
+
+glyph U+0171 adv 560           # ű
+  use U+0075
+  use doubleacute dx 280
+end
+
+glyph U+0172 adv 680           # Ų
+  use U+0055
+  use ogonek dx 472
+end
+
+glyph U+0173 adv 588           # ų
+  use U+0075
+  use ogonek dx 468
+end
+
+glyph U+0174 adv 940           # Ŵ
+  use U+0057
+  use circumflex.cap dx 470 dy @capdy
+end
+
+glyph U+0175 adv 790           # ŵ
+  use U+0077 dx 5
+  use circumflex dx 395
+end
+
+glyph U+0176 adv 620           # Ŷ
+  use U+0059
+  use circumflex.cap dx 310 dy @capdy
+end
+
+glyph U+0177 adv 520           # ŷ
+  use U+0079
+  use circumflex dx 260
+end
+
+glyph U+0178 adv 620           # Ÿ
+  use U+0059
+  use diaeresis.cap dx 310 dy @capdy
+end
+
+glyph U+0179 adv 600           # Ź
+  use U+005A
+  use acute.cap dx 295 dy @capdy
+end
+
+glyph U+017A adv 500           # ź
+  use U+007A
+  use acute dx 250
+end
+
+glyph U+017B adv 600           # Ż
+  use U+005A
+  use dotabove.cap dx 172 dy @capdy
+end
+
+glyph U+017C adv 500           # ż
+  use U+007A
+  use dotabove dx 125
+end
+
+glyph U+017D adv 600           # Ž
+  use U+005A
+  use caron.cap dx 302 dy @capdy
+end
+
+glyph U+017E adv 500           # ž
+  use U+007A
+  use caron dx 255
+end
+
+glyph U+017F adv 340           # ſ (long s)
+  stroke M 145 0 L 145 580 Q 145 740 295 740
+end
+
+
+# ---- Greek U+037E and the 72 monotonic codepoints (F5) ------------------------------------------
+# The capitals that ARE Latin letters are aliases (H5.5); Gamma Delta Theta Lambda Xi Pi Sigma Phi
+# Psi Omega are drawn. The tonos is a steep acute (about 70 degrees) over a lowercase letter and
+# STANDS TO THE LEFT of a capital at cap height (H5.9): the capital is `use`d with dx = the tonos
+# width and its advance is widened by the same amount. Dialytika is the F4 diaeresis (two dots).
+glyph U+037E = U+003B           # the Greek question mark is the semicolon
+
+glyph U+0384 adv 300            # ΄ (tonos)
+  use tonos dx 150
+end
+glyph U+0385 adv 380            # ΅ (dialytika tonos)
+  use dialytikatonos dx 190
+end
+glyph U+0387 adv 260            # · (ano teleia)
+  dot 130 330
+end
+
+# capitals with a tonos (the tonos left of the letter at cap height)
+glyph U+0386 adv 760            # Ά
+  use tonos.cap dx 70
+  use U+0391 dx 100
+end
+glyph U+0388 adv 720            # Έ
+  use tonos.cap dx 70
+  use U+0395 dx 130
+end
+glyph U+0389 adv 810            # Ή
+  use tonos.cap dx 70
+  use U+0397 dx 130
+end
+glyph U+038A adv 525            # Ί
+  use tonos.cap dx 70
+  use U+0399 dx 165
+end
+glyph U+038C adv 845            # Ό
+  use tonos.cap dx 70
+  use U+039F dx 105
+end
+glyph U+038E adv 780            # Ύ
+  use tonos.cap dx 70
+  use U+03A5 dx 160
+end
+glyph U+038F adv 820            # Ώ
+  use tonos.cap dx 70
+  use U+03A9 dx 100
+end
+
+glyph U+0390 adv 330            # ΐ
+  use U+03B9 dx 60
+  use dialytikatonos dx 165
+end
+
+# capitals that are Latin letters
+glyph U+0391 = U+0041           # Α
+glyph U+0392 = U+0042           # Β
+glyph U+0393 adv 500            # Γ
+  stroke M 105 0 L 105 700 L 455 700
+end
+glyph U+0394 adv 700            # Δ
+  stroke M 75 0 L 350 700 L 625 0 Z
+end
+glyph U+0395 = U+0045           # Ε
+glyph U+0396 = U+005A           # Ζ
+glyph U+0397 = U+0048           # Η
+glyph U+0398 adv 740            # Θ
+  use U+004F
+  stroke M 230 350 L 510 350
+end
+glyph U+0399 = U+0049           # Ι
+glyph U+039A = U+004B           # Κ
+glyph U+039B adv 660            # Λ
+  stroke M 80 0 L 330 700 L 580 0
+end
+glyph U+039C = U+004D           # Μ
+glyph U+039D = U+004E           # Ν
+glyph U+039E adv 600            # Ξ
+  stroke M 90 700 L 510 700
+  stroke M 165 350 L 435 350
+  stroke M 90 0 L 510 0
+end
+glyph U+039F = U+004F           # Ο
+glyph U+03A0 adv 680            # Π
+  stroke M 105 0 L 105 700 L 575 700 L 575 0
+end
+glyph U+03A1 = U+0050           # Ρ
+glyph U+03A3 adv 600            # Σ
+  stroke M 520 700 L 95 700 L 320 350 L 95 0 L 525 0
+end
+glyph U+03A4 = U+0054           # Τ
+glyph U+03A5 = U+0059           # Υ
+glyph U+03A6 adv 760            # Φ
+  stroke M 380 700 L 380 0
+  stroke M 380 580 C 540 580 660 480 660 350 C 660 220 540 120 380 120 C 220 120 100 220 100 350 C 100 480 220 580 380 580 Z
+end
+glyph U+03A7 = U+0058           # Χ
+glyph U+03A8 adv 760            # Ψ
+  stroke M 380 0 L 380 700
+  stroke M 105 700 L 105 300 C 105 150 230 120 380 120 C 530 120 655 150 655 300 L 655 700
+end
+glyph U+03A9 adv 720            # Ω
+  stroke M 85 0 L 240 0 C 130 90 85 200 85 330 C 85 540 205 700 360 700 C 515 700 635 540 635 330 C 635 200 590 90 480 0 L 635 0
+end
+glyph U+03AA adv 360            # Ϊ
+  use U+0399
+  use diaeresis.cap dx 180 dy @capdy
+end
+glyph U+03AB adv 620            # Ϋ
+  use U+03A5
+  use diaeresis.cap dx 310 dy @capdy
+end
+
+# lowercase with a tonos
+glyph U+03AC adv 580            # ά
+  use U+03B1
+  use tonos dx 310
+end
+glyph U+03AD adv 480            # έ
+  use U+03B5
+  use tonos dx 260
+end
+glyph U+03AE adv 560            # ή
+  use U+03B7
+  use tonos dx 280
+end
+glyph U+03AF adv 280            # ί
+  use U+03B9
+  use tonos dx 105
+end
+glyph U+03B0 adv 540            # ΰ
+  use U+03C5
+  use dialytikatonos dx 275
+end
+
+# lowercase
+glyph U+03B1 adv 580            # α (one bowl, a tail on the right)
+  stroke M 275 500 C 375 500 455 388 455 250 C 455 112 375 0 275 0 C 175 0 95 112 95 250 C 95 388 175 500 275 500 Z
+  stroke M 455 500 L 455 110 C 455 40 485 0 525 0
+end
+glyph U+03B2 adv 580            # β
+  stroke M 110 -205 L 110 540 C 110 680 190 740 290 740 C 400 740 470 680 470 590 C 470 500 400 440 290 410
+  stroke M 290 410 C 420 410 505 330 505 205 C 505 80 415 0 295 0 C 220 0 160 30 110 85
+end
+glyph U+03B3 adv 540            # γ
+  stroke M 70 500 L 270 90 L 270 -205
+  stroke M 470 500 L 270 90
+end
+glyph U+03B4 adv 540            # δ
+  stroke M 275 440 C 375 440 460 340 460 220 C 460 100 375 0 275 0 C 175 0 90 100 90 220 C 90 340 175 440 275 440 Z
+  stroke M 275 440 L 275 560 C 275 680 330 740 440 740
+end
+glyph U+03B5 adv 480            # ε (two bowls)
+  stroke M 405 430 C 375 478 320 500 255 500 C 165 500 105 455 105 385 C 105 320 165 270 250 255
+  stroke M 250 255 C 165 240 95 190 95 125 C 95 50 165 0 260 0 C 335 0 385 25 420 80
+end
+glyph U+03B6 adv 460            # ζ
+  stroke M 400 740 L 215 740 C 145 740 110 650 110 540 C 110 400 180 330 260 270 C 330 215 370 165 370 110 C 370 40 320 0 250 0
+  stroke M 250 0 C 330 0 360 -60 360 -130
+end
+glyph U+03B7 adv 560            # η
+  stroke M 95 0 L 95 500
+  stroke M 95 340 Q 95 500 280 500 Q 465 500 465 330 L 465 -205
+end
+glyph U+03B8 adv 560            # θ
+  stroke M 280 740 C 395 740 475 580 475 370 C 475 160 395 0 280 0 C 165 0 85 160 85 370 C 85 580 165 740 280 740 Z
+  stroke M 175 370 L 385 370
+end
+glyph U+03B9 adv 280            # ι
+  stroke M 105 500 L 105 120 Q 105 0 215 0
+end
+glyph U+03BA adv 545            # κ
+  stroke M 95 500 L 95 0
+  stroke M 450 500 L 95 195
+  stroke M 225 305 L 475 0
+end
+glyph U+03BB adv 540            # λ
+  stroke M 90 740 L 460 0
+  stroke M 80 0 L 260 400
+end
+glyph U+03BC adv 560            # μ
+  stroke M 95 -205 L 95 500
+  stroke M 95 170 Q 95 0 280 0 Q 465 0 465 160
+  stroke M 465 500 L 465 0
+end
+glyph U+03BD adv 500            # ν
+  stroke M 65 500 L 250 0 L 435 500
+end
+glyph U+03BE adv 460            # ξ
+  stroke M 400 740 L 215 740 C 145 740 115 690 115 630 C 115 560 160 520 245 505
+  stroke M 245 505 C 160 495 105 440 105 375 C 105 305 160 260 250 245 C 160 230 95 170 95 110 C 95 40 160 0 245 0
+  stroke M 245 0 C 330 0 360 -60 360 -130
+end
+glyph U+03BF = U+006F           # ο
+glyph U+03C0 adv 640            # π
+  stroke M 65 500 L 575 500
+  stroke M 195 500 L 195 0
+  stroke M 450 500 L 450 120 Q 450 0 540 0
+end
+glyph U+03C1 adv 560            # ρ
+  stroke M 100 -205 L 100 250
+  stroke M 285 500 C 395 500 475 390 475 250 C 475 110 395 0 285 0 C 195 0 100 110 100 250 C 100 390 195 500 285 500 Z
+end
+glyph U+03C2 adv 500            # ς (final sigma)
+  stroke M 420 500 L 270 500 C 160 500 90 395 90 250 C 90 105 165 0 270 0 C 350 0 400 -45 405 -120
+end
+glyph U+03C3 adv 580            # σ
+  stroke M 270 500 C 370 500 450 388 450 250 C 450 112 370 0 270 0 C 170 0 90 112 90 250 C 90 388 170 500 270 500 Z
+  stroke M 270 500 L 520 500
+end
+glyph U+03C4 adv 440            # τ
+  stroke M 55 500 L 395 500
+  stroke M 225 500 L 225 110 Q 225 0 335 0
+end
+glyph U+03C5 adv 540            # υ
+  stroke M 75 500 L 90 190 C 95 70 170 0 270 0 C 380 0 455 75 460 200 L 470 500
+end
+glyph U+03C6 adv 640            # φ
+  stroke M 320 -205 L 320 740
+  stroke M 320 500 C 480 500 575 390 575 250 C 575 110 480 0 320 0 C 160 0 65 110 65 250 C 65 390 160 500 320 500 Z
+end
+glyph U+03C7 adv 540            # χ
+  stroke M 70 500 L 460 -205
+  stroke M 460 500 L 70 -205
+end
+glyph U+03C8 adv 700            # ψ
+  stroke M 350 -205 L 350 500
+  stroke M 90 500 L 90 230 C 90 80 210 0 350 0 C 490 0 610 80 610 230 L 610 500
+end
+glyph U+03C9 adv 760            # ω
+  stroke M 90 500 C 90 150 150 0 235 0 C 320 0 380 120 380 330 C 380 120 440 0 525 0 C 610 0 670 150 670 500
+end
+glyph U+03CA adv 310            # ϊ
+  use U+03B9 dx 45
+  use diaeresis dx 150
+end
+glyph U+03CB adv 540            # ϋ
+  use U+03C5
+  use diaeresis dx 275
+end
+glyph U+03CC adv 580            # ό
+  use U+03BF
+  use tonos dx 290
+end
+glyph U+03CD adv 540            # ύ
+  use U+03C5
+  use tonos dx 275
+end
+glyph U+03CE adv 760            # ώ
+  use U+03C9
+  use tonos dx 380
+end
+
+# ==== F6: symbols, coverage complete (52 records: U+00A0-00BF, x, the divide sign, 17 punctuation, U+FFFD) ====
+# Reuse by `use` where a symbol is built from pieces that already exist (c for the cent, C for the euro, Y for the yen, +
+# for the plus-minus, - for the divide sign, quote.r (dropped by 640) for the low quotes, the F4 marks for the spacing accents), so a
+# restyle of the piece propagates. The two aliases are canonical twins (H5.5): the micro sign is mu, the middle dot is
+# the ano teleia.
+
+# ---- parts (F6) ------------------------------------------------------------------------------------
+# the multiplication sign's cross, centred at (290, 340) like the plus
+part times
+  stroke M 135 495 L 445 185
+  stroke M 445 495 L 135 185
+end
+
+# the guillemet chevrons: one chevron each way, drawn at the x-height, `use`d with a dx (one for a single
+# guillemet, two for a double one)
+part chev.l
+  stroke M 190 440 L 70 270 L 190 100
+end
+
+part chev.r
+  stroke M 70 440 L 190 270 L 70 100
+end
+
+# curly quotes: the closing mark (upright at the head, the tail curls down and left) and its half-turn, the opening mark
+part quote.r
+  stroke M 165 715 Q 165 600 90 505
+end
+
+part quote.l
+  stroke M 95 505 Q 95 620 170 715
+end
+
+# superscript digits, 160 wide (x 45..205) and 300 high (y 410..710); the fractions put them at dy -410 for the
+# denominator
+part sup1
+  stroke M 55 640 L 125 710 L 125 410
+  stroke M 45 410 L 205 410
+end
+
+part sup2
+  stroke M 55 640 C 70 685 100 710 135 710 C 180 710 205 680 205 640 C 205 600 185 575 155 545 L 50 410 L 210 410
+end
+
+part sup3
+  stroke M 55 670 C 75 700 105 710 130 710 C 175 710 200 685 200 645 C 200 605 175 565 120 565
+  stroke M 120 565 C 190 565 210 530 210 485 C 210 440 175 410 125 410 C 90 410 65 425 50 450
+end
+
+part sup4
+  stroke M 160 410 L 160 710 L 50 500 L 205 500
+end
+
+# ---- U+00A0-00BF ---------------------------------------------------------------------------------------
+glyph U+00A0 adv 280           # no-break space: the space
+end
+
+glyph U+00A1 adv 280           # ¡ (the ! turned over about the middle of the ascender-descender span, so it hangs below the baseline and is never an i)
+  stroke M 140 280 L 140 -205
+  dot 140 450
+end
+
+glyph U+00A2 adv 520           # ¢ (the x-height c with a bar; a capital C with a bar would be the cedi sign)
+  use U+0063
+  stroke M 270 610 L 270 -110
+end
+
+glyph U+00A3 adv 580           # £
+  stroke M 480 610 C 450 670 395 700 325 700 C 225 700 170 635 170 535 L 170 0
+  stroke M 75 0 L 500 0
+  stroke M 65 340 L 330 340
+end
+
+glyph U+00A4 adv 560           # ¤
+  stroke M 280 480 C 352 480 410 422 410 350 C 410 278 352 220 280 220 C 208 220 150 278 150 350 C 150 422 208 480 280 480 Z
+  stroke M 188 442 L 115 515
+  stroke M 372 442 L 445 515
+  stroke M 188 258 L 115 185
+  stroke M 372 258 L 445 185
+end
+
+glyph U+00A5 adv 620           # ¥
+  use U+0059
+  stroke M 150 230 L 470 230
+  stroke M 150 80 L 470 80
+end
+
+glyph U+00A6 adv 300           # ¦
+  stroke M 150 760 L 150 360
+  stroke M 150 140 L 150 -200
+end
+
+glyph U+00A7 adv 560           # §
+  stroke M 420 625 C 390 675 340 705 280 705 C 200 705 145 665 145 605 C 145 545 195 515 265 485 C 335 455 405 420 405 345 C 405 300 385 270 350 250
+  stroke M 140 450 C 175 430 205 415 215 415
+  stroke M 140 90 C 170 40 220 10 280 10 C 360 10 415 50 415 110 C 415 170 365 200 295 230 C 225 260 155 295 155 370 C 155 415 175 440 210 460
+end
+
+glyph U+00A8 adv 380           # ¨
+  use diaeresis dx 190
+end
+
+glyph U+00A9 adv 800           # ©
+  stroke M 400 680 C 582 680 730 532 730 350 C 730 168 582 20 400 20 C 218 20 70 168 70 350 C 70 532 218 680 400 680 Z
+  stroke M 530 467 C 482 521 405 539 337 513 C 270 487 225 422 225 350 C 225 278 270 213 337 187 C 405 161 482 179 530 233
+end
+
+glyph U+00AA adv 340           # ª
+  stroke M 170 705 C 215 705 255 649 255 580 C 255 511 215 455 170 455 C 125 455 85 511 85 580 C 85 649 125 705 170 705 Z
+  stroke M 255 705 L 255 470 Q 255 445 290 450
+  stroke M 50 285 L 290 285
+end
+
+glyph U+00AB adv 530           # «
+  use chev.l dx 20
+  use chev.l dx 230
+end
+
+glyph U+00AC adv 580           # ¬
+  stroke M 70 400 L 510 400 L 510 180
+end
+
+glyph U+00AD adv 380           # soft hyphen: nothing to draw, the hyphen's advance
+end
+
+glyph U+00AE adv 800           # ®
+  stroke M 400 680 C 582 680 730 532 730 350 C 730 168 582 20 400 20 C 218 20 70 168 70 350 C 70 532 218 680 400 680 Z
+  stroke M 305 230 L 305 470
+  stroke M 305 470 L 395 470 C 455 470 490 442 490 408 C 490 374 455 346 395 346 L 305 346
+  stroke M 395 346 L 495 230
+end
+
+glyph U+00AF adv 380           # ¯
+  use macron dx 190
+end
+
+glyph U+00B0 adv 360           # °
+  stroke M 180 700 C 244 700 295 649 295 585 C 295 521 244 470 180 470 C 116 470 65 521 65 585 C 65 649 116 700 180 700 Z
+end
+
+glyph U+00B1 adv 580           # ±
+  use U+002B dy 130
+  stroke M 70 70 L 510 70
+end
+
+glyph U+00B2 adv 300           # ²
+  use sup2 dx 25
+end
+
+glyph U+00B3 adv 300           # ³
+  use sup3 dx 25
+end
+
+glyph U+00B4 adv 300           # ´
+  use acute dx 140
+end
+
+glyph U+00B5 = U+03BC          # µ: the micro sign is mu
+
+glyph U+00B6 adv 560           # ¶
+  stroke M 400 700 L 400 0
+  stroke M 270 700 L 270 0
+  stroke M 270 700 L 230 700 C 130 700 80 640 80 550 C 80 460 130 400 230 400 L 270 400
+  stroke M 270 700 L 480 700
+end
+
+glyph U+00B7 = U+0387          # ·: the middle dot is the ano teleia
+
+glyph U+00B8 adv 320           # ¸
+  use cedilla dx 90
+end
+
+glyph U+00B9 adv 300           # ¹
+  use sup1 dx 25
+end
+
+glyph U+00BA adv 340           # º
+  stroke M 170 720 C 222 720 265 657 265 580 C 265 503 222 440 170 440 C 118 440 75 503 75 580 C 75 657 118 720 170 720 Z
+  stroke M 50 285 L 290 285
+end
+
+glyph U+00BB adv 530           # »
+  use chev.r dx 20
+  use chev.r dx 230
+end
+
+glyph U+00BC adv 730           # ¼
+  use sup1
+  stroke M 460 730 L 230 -30
+  use sup4 dx 430 dy -410
+end
+
+glyph U+00BD adv 730           # ½
+  use sup1
+  stroke M 460 730 L 230 -30
+  use sup2 dx 430 dy -410
+end
+
+glyph U+00BE adv 730           # ¾
+  use sup3
+  stroke M 460 730 L 230 -30
+  use sup4 dx 430 dy -410
+end
+
+glyph U+00BF adv 480           # ¿ (turned like ¡)
+  stroke M 395 -95 C 365 -170 300 -205 230 -205 C 135 -205 75 -145 75 -60 C 75 20 120 60 180 95 C 230 125 245 155 245 215 L 245 280
+  dot 245 450
+end
+
+# ---- the two operators ----------------------------------------------------------------------------
+glyph U+00D7 adv 580           # ×
+  use times
+end
+
+glyph U+00F7 adv 580           # ÷: the hyphen moved to the plus's axis, and two dots
+  use U+002D dx 100 dy 40
+  dot 290 560
+  dot 290 120
+end
+
+# ---- punctuation (17) ------------------------------------------------------------------------------
+glyph U+2013 adv 560           # –
+  stroke M 50 300 L 510 300
+end
+
+glyph U+2014 adv 880           # —
+  stroke M 50 300 L 830 300
+end
+
+glyph U+2018 adv 260           # ‘
+  use quote.l
+end
+
+glyph U+2019 adv 260           # ’
+  use quote.r
+end
+
+glyph U+201A adv 260           # ‚
+  use quote.r dy -640
+end
+
+glyph U+201C adv 400           # “
+  use quote.l
+  use quote.l dx 140
+end
+
+glyph U+201D adv 400           # ”
+  use quote.r
+  use quote.r dx 140
+end
+
+glyph U+201E adv 400           # „
+  use quote.r dy -640
+  use quote.r dx 140 dy -640
+end
+
+glyph U+2020 adv 560           # †
+  stroke M 280 760 L 280 -100
+  stroke M 130 560 L 430 560
+end
+
+glyph U+2021 adv 560           # ‡
+  stroke M 280 760 L 280 -100
+  stroke M 130 560 L 430 560
+  stroke M 130 160 L 430 160
+end
+
+glyph U+2022 adv 380           # •
+  stroke M 190 390 C 218 390 240 368 240 340 C 240 312 218 290 190 290 C 162 290 140 312 140 340 C 140 368 162 390 190 390 Z
+end
+
+glyph U+2026 adv 700           # …
+  use U+002E
+  use U+002E dx 220
+  use U+002E dx 440
+end
+
+glyph U+2030 adv 940           # ‰
+  stroke M 175 700 C 215 700 260 635 260 545 C 260 455 215 390 175 390 C 135 390 90 455 90 545 C 90 635 135 700 175 700 Z
+  stroke M 480 310 C 520 310 565 245 565 155 C 565 65 520 0 480 0 C 440 0 395 65 395 155 C 395 245 440 310 480 310 Z
+  stroke M 760 310 C 800 310 845 245 845 155 C 845 65 800 0 760 0 C 720 0 675 65 675 155 C 675 245 720 310 760 310 Z
+  stroke M 500 700 L 150 0
+end
+
+glyph U+2039 adv 300           # ‹
+  use chev.l dx 20
+end
+
+glyph U+203A adv 300           # ›
+  use chev.r dx 20
+end
+
+glyph U+20AC adv 640           # €
+  use U+0043
+  stroke M 45 440 L 420 440
+  stroke M 45 260 L 420 260
+end
+
+glyph U+2122 adv 640           # ™
+  stroke M 50 700 L 270 700
+  stroke M 160 700 L 160 400
+  stroke M 350 400 L 350 700 L 455 490 L 560 700 L 560 400
+end
+
+glyph U+FFFD adv 850           # the replacement character: a diamond with a question mark
+  stroke M 425 820 L 800 350 L 425 -120 L 50 350 Z
+  stroke M 340 490 C 350 545 385 575 430 575 C 485 575 520 545 520 495 C 520 450 490 430 460 405 C 435 385 430 365 430 330
+  dot 430 215
+end

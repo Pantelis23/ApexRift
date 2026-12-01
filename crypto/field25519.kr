@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// field25519.kr — arithmetic modulo p = 2^255 - 19.
+//
+// The foundation for X25519 and Ed25519, and therefore for TLS and SSH. Nothing
+// here is borrowed, for the same reason nothing else in this tree is.
+//
+// WHY THIS REPRESENTATION. Ten limbs, alternating 26 and 25 bits, all UNSIGNED:
+//
+//   value = sum h[i] * 2^off[i],  off = 0, 26, 51, 77, 102, 128, 153, 179, 204, 230
+//   widths                             26  25  26  25   26   25   26   25   26   25
+//
+// The two canonical portable implementations -- ref10 and curve25519-donna-32 --
+// CANNOT be transcribed into this language: both keep signed limbs and propagate
+// carries with an arithmetic shift right, and KernRift has no signed integer types
+// at all. So the scheme is chosen to work unsigned, and the one place that hurts
+// (subtraction) is handled by adding a multiple of p first.
+//
+// It also needs no 128-bit arithmetic anywhere: a 26x26 product is 52 bits, times
+// the 19 folding factor is ~56.3, and ten of those summed is ~59.6 -- inside
+// uint64 with five bits of headroom. The 5x51 radix would be faster but every
+// product would need a 64x64 -> 128 multiply synthesised from 32-bit halves.
+//
+// VERIFIED BEFORE IT WAS WRITTEN. tools/f25519_model.py implements this exact
+// scheme in Python and checks it against arbitrary-precision integers: the 2p
+// constant is confirmed to BE 2p and to dominate every carried limb, add/sub/mul
+// match on 500 random pairs and 169 edge pairs (0, 1, p-1, p, p+1, 2^255-1),
+// inversion satisfies a * a^-1 == 1, the worst-case all-limbs-at-maximum operands
+// reduce correctly, and the second carry pass is shown to be REQUIRED rather than
+// belt-and-braces. That mattered because this code runs where a wrong carry is not
+// an error, just a number that is wrong by 2^26.
+//
+// A FIELD ELEMENT IS A POINTER TO TEN uint64 (80 bytes). Callers own the storage.
+// Every binary operation accumulates into scratch and writes the destination last,
+// so `d` may safely alias `a` or `b`.
+
+static uint64 F25_M26 = 0x3FFFFFF          // 2^26 - 1
+static uint64 F25_M25 = 0x1FFFFFF          // 2^25 - 1
+
+// Limb widths and masks alternate by index parity.
+fn f25_width(uint64 i) -> uint64 {
+    if (i & 1) == 0 { return 26 }
+    return 25
+}
+fn f25_mask(uint64 i) -> uint64 {
+    if (i & 1) == 0 { return F25_M26 }
+    return F25_M25
+}
+
+// The bit offset of limb i: ceil(25.5 * i). Written as a table rather than computed,
+// because the closed form needs a division that rounds the way this one does.
+fn f25_off(uint64 i) -> uint64 {
+    if i == 0 { return 0 }
+    if i == 1 { return 26 }
+    if i == 2 { return 51 }
+    if i == 3 { return 77 }
+    if i == 4 { return 102 }
+    if i == 5 { return 128 }
+    if i == 6 { return 153 }
+    if i == 7 { return 179 }
+    if i == 8 { return 204 }
+    return 230
+}
+
+fn f25_get(uint64 h, uint64 i) -> uint64      { return load64(h + (i * 8)) }
+fn f25_set(uint64 h, uint64 i, uint64 v)      { store64(h + (i * 8), v) }
+
+fn f25_zero(uint64 d) {
+    uint64 i = 0
+    while i < 10 { f25_set(d, i, 0); i = i + 1 }
+}
+
+fn f25_one(uint64 d) {
+    f25_zero(d)
+    f25_set(d, 0, 1)
+}
+
+fn f25_copy(uint64 d, uint64 a) {
+    uint64 i = 0
+    while i < 10 { f25_set(d, i, f25_get(a, i)); i = i + 1 }
+}
+
+// Propagate carries until every limb is back under its width.
+//
+// TWO PASSES, AND THE SECOND IS NOT OPTIONAL. The carry out of limb 9 re-enters
+// limb 0 multiplied by 19, because 2^255 = 19 (mod p) -- and that can overflow limb
+// 0 again. The model demonstrates it: with all-limbs-at-maximum operands, one pass
+// leaves limb 0 wide.
+fn f25_carry(uint64 h) {
+    uint64 pass = 0
+    while pass < 2 {
+        uint64 c = 0
+        uint64 i = 0
+        while i < 10 {
+            uint64 v = f25_get(h, i) + c
+            c = v >> f25_width(i)
+            f25_set(h, i, v & f25_mask(i))
+            i = i + 1
+        }
+        f25_set(h, 0, f25_get(h, 0) + (19 * c))
+        pass = pass + 1
+    }
+}
+
+fn f25_add(uint64 d, uint64 a, uint64 b) {
+    uint64 i = 0
+    while i < 10 {
+        f25_set(d, i, f25_get(a, i) + f25_get(b, i))
+        i = i + 1
+    }
+    f25_carry(d)
+}
+
+// 2p as limbs, each large enough to dominate any carried limb.
+//
+// THIS IS WHAT MAKES UNSIGNED SUBTRACTION WORK. `a - b` would underflow, so 2p is
+// added first: every limb of this vector exceeds the largest value a carried limb
+// can hold, so no limb difference is ever negative. The vector is confirmed by the
+// model to sum to exactly 2p -- an "almost 2p" constant would still produce
+// plausible numbers that are wrong by a multiple of p.
+//   limb 0    : 2^27 - 38
+//   odd limbs : 2^26 - 2
+//   even > 0  : 2^27 - 2
+fn f25_2p(uint64 i) -> uint64 {
+    if i == 0 { return 134217690 }
+    if (i & 1) == 0 { return 134217726 }
+    return 67108862
+}
+
+fn f25_sub(uint64 d, uint64 a, uint64 b) {
+    uint64 i = 0
+    while i < 10 {
+        f25_set(d, i, (f25_get(a, i) + f25_2p(i)) - f25_get(b, i))
+        i = i + 1
+    }
+    f25_carry(d)
+}
+
+// Schoolbook multiply, with the two corrections this radix requires.
+//
+//   1. ODD x ODD PRODUCTS ARE DOUBLED. off[i] + off[j] falls one bit short of
+//      off[i+j] when i and j are both odd -- off[1]+off[1] is 52 while off[2] is 51
+//      -- so such a product carries an extra factor of two into limb i+j.
+//   2. EVERYTHING AT OR ABOVE 2^255 FOLDS BACK 19x, which is exactly t[10..18].
+//
+// The destination is written only at the end, so d may alias a or b.
+fn f25_mul(uint64 d, uint64 a, uint64 b) {
+    u64[19] t
+    uint64 tp = t
+    uint64 i = 0
+    while i < 19 { store64(tp + (i * 8), 0); i = i + 1 }
+
+    i = 0
+    while i < 10 {
+        uint64 ai = f25_get(a, i)
+        uint64 j = 0
+        while j < 10 {
+            uint64 prod = ai * f25_get(b, j)
+            if (i & 1) != 0 {
+                if (j & 1) != 0 { prod = prod * 2 }
+            }
+            uint64 k = (i + j) * 8
+            store64(tp + k, load64(tp + k) + prod)
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    i = 10
+    while i < 19 {
+        uint64 lo = (i - 10) * 8
+        store64(tp + lo, load64(tp + lo) + (19 * load64(tp + (i * 8))))
+        i = i + 1
+    }
+
+    i = 0
+    while i < 10 { f25_set(d, i, load64(tp + (i * 8))); i = i + 1 }
+    f25_carry(d)
+}
+
+fn f25_sq(uint64 d, uint64 a) { f25_mul(d, a, a) }
+
+// Multiply by a small word. Used for the ladder's a24 = 121665 constant, where a
+// full field multiply would be wasteful. A 26-bit limb times 121665 is under 2^43,
+// well inside what f25_carry handles.
+fn f25_mul_word(uint64 d, uint64 a, uint64 w) {
+    uint64 i = 0
+    while i < 10 { f25_set(d, i, f25_get(a, i) * w); i = i + 1 }
+    f25_carry(d)
+}
+
+// Reduce carried limbs to the unique representative in [0, p).
+//
+// After a carry every limb is under its width, so the value V is in [0, 2^255), and
+// V >= p exactly when V + 19 >= 2^255. So: add 19, run ONE carry pass, and read the
+// carry out of bit 255.
+//   carry 1 -> V + 19 - 2^255 == V - p, which is the answer already sitting in t
+//   carry 0 -> V was already below p, leave it alone
+// One pass is enough because limb 0 is under 2^26 and adding 19 propagates at most
+// a single carry.
+fn f25_canonical(uint64 h) {
+    f25_carry(h)
+    u64[10] t
+    uint64 tp = t
+    uint64 i = 0
+    while i < 10 { store64(tp + (i * 8), f25_get(h, i)); i = i + 1 }
+    store64(tp, load64(tp) + 19)
+
+    uint64 c = 0
+    i = 0
+    while i < 10 {
+        uint64 v = load64(tp + (i * 8)) + c
+        c = v >> f25_width(i)
+        store64(tp + (i * 8), v & f25_mask(i))
+        i = i + 1
+    }
+    if c != 0 {
+        i = 0
+        while i < 10 { f25_set(h, i, load64(tp + (i * 8))); i = i + 1 }
+    }
+}
+
+// Extract nbits starting at bitoff from a 32-byte little-endian buffer.
+//
+// FOUR BYTES ALWAYS SUFFICE and never read past the buffer: the largest offset is
+// limb 9 at bit 230, whose byte index is 28, and 28+3 = 31. With a shift of at most
+// 7, four bytes give 25 usable bits for the odd limbs and 26 for the even ones.
+fn f25_bits(uint64 p, uint64 bitoff, uint64 nbits) -> uint64 {
+    uint64 b = bitoff >> 3
+    uint64 sh = bitoff & 7
+    uint64 v = load8(p + b)
+    v = v | (load8(p + b + 1) << 8)
+    v = v | (load8(p + b + 2) << 16)
+    v = v | (load8(p + b + 3) << 24)
+    return (v >> sh) & ((1 << nbits) - 1)
+}
+
+// Decode 32 little-endian bytes.
+//
+// BIT 255 IS IGNORED, as RFC 7748 s5 requires ("the most significant bit of the
+// final byte is always masked off"). No masking code is needed: limb 9 covers bits
+// 230..254, so bit 255 is simply never read. Stated because it looks like an
+// omission otherwise.
+fn f25_frombytes(uint64 d, uint64 p) {
+    uint64 i = 0
+    while i < 10 {
+        f25_set(d, i, f25_bits(p, f25_off(i), f25_width(i)))
+        i = i + 1
+    }
+}
+
+// Encode to 32 little-endian bytes, fully reduced -- so one field element has
+// exactly one encoding.
+fn f25_tobytes(uint64 out, uint64 a) {
+    u64[10] h
+    uint64 hp = h
+    f25_copy(hp, a)
+    f25_canonical(hp)
+
+    uint64 i = 0
+    while i < 32 { store8(out + i, 0); i = i + 1 }
+
+    i = 0
+    while i < 10 {
+        uint64 bitoff = f25_off(i)
+        uint64 b = bitoff >> 3
+        uint64 val = f25_get(hp, i) << (bitoff & 7)
+        uint64 k = 0
+        while k < 5 {
+            if (b + k) < 32 {
+                store8(out + b + k,
+                       load8(out + b + k) | ((val >> (k * 8)) & 0xFF))
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+}
+
+// Constant-time conditional swap, for the Montgomery ladder. `bit` must be 0 or 1.
+//
+// NO BRANCH ON THE SECRET. The ladder's swap decision is a bit of the private
+// scalar, so branching on it would leak the key through timing. `0 - bit` wraps to
+// all-ones for 1 and stays 0 for 0.
+fn f25_cswap(uint64 a, uint64 b, uint64 bit) {
+    uint64 mask = 0 - bit
+    uint64 i = 0
+    while i < 10 {
+        uint64 x = f25_get(a, i)
+        uint64 y = f25_get(b, i)
+        uint64 t = (x ^ y) & mask
+        f25_set(a, i, x ^ t)
+        f25_set(b, i, y ^ t)
+        i = i + 1
+    }
+}
+
+// The shared rung of the addition chain: a^(2^250 - 1), with a^11 handed back too.
+//
+// BOTH the inverse and the square root need this. Verified in Python that one rung
+// serves both: (z250)^(2^5) * a^11 == a^(p-2), and ((z250)^2 * a)^2 == a^((p+3)/8).
+// Factored out rather than written twice, because two copies of a 40-step chain
+// drift apart and the second copy is the one nobody tests.
+fn f25_pow_z250(uint64 d, uint64 a, uint64 z11_out) {
+    u64[10] z2
+    u64[10] z9
+    u64[10] z5_0
+    u64[10] z10_0
+    u64[10] z20_0
+    u64[10] z50_0
+    u64[10] z100_0
+    u64[10] t
+    uint64 p2 = z2
+    uint64 p9 = z9
+    uint64 p5 = z5_0
+    uint64 p10 = z10_0
+    uint64 p20 = z20_0
+    uint64 p50 = z50_0
+    uint64 p100 = z100_0
+    uint64 pt = t
+    uint64 i = 0
+
+    f25_sq(p2, a)                       // a^2
+    f25_sq(pt, p2)                      // a^4
+    f25_sq(pt, pt)                      // a^8
+    f25_mul(p9, pt, a)                  // a^9
+    f25_mul(z11_out, p9, p2)            // a^11
+    f25_sq(pt, z11_out)                 // a^22
+    f25_mul(p5, pt, p9)                 // 2^5 - 1
+
+    f25_sq(pt, p5)
+    i = 1
+    while i < 5 { f25_sq(pt, pt); i = i + 1 }
+    f25_mul(p10, pt, p5)                // 2^10 - 1
+
+    f25_sq(pt, p10)
+    i = 1
+    while i < 10 { f25_sq(pt, pt); i = i + 1 }
+    f25_mul(p20, pt, p10)               // 2^20 - 1
+
+    f25_sq(pt, p20)
+    i = 1
+    while i < 20 { f25_sq(pt, pt); i = i + 1 }
+    f25_mul(pt, pt, p20)                // 2^40 - 1
+
+    i = 0
+    while i < 10 { f25_sq(pt, pt); i = i + 1 }
+    f25_mul(p50, pt, p10)               // 2^50 - 1
+
+    f25_sq(pt, p50)
+    i = 1
+    while i < 50 { f25_sq(pt, pt); i = i + 1 }
+    f25_mul(p100, pt, p50)              // 2^100 - 1
+
+    f25_sq(pt, p100)
+    i = 1
+    while i < 100 { f25_sq(pt, pt); i = i + 1 }
+    f25_mul(pt, pt, p100)               // 2^200 - 1
+
+    i = 0
+    while i < 50 { f25_sq(pt, pt); i = i + 1 }
+    f25_mul(d, pt, p50)                 // 2^250 - 1
+}
+
+// 1/a, by exponentiation to p-2. Returns garbage for a == 0, as every such routine
+// does; the callers here never invert zero.
+fn f25_inv(uint64 d, uint64 a) {
+    u64[10] z250
+    u64[10] z11
+    uint64 p250 = z250
+    uint64 p11 = z11
+    f25_pow_z250(p250, a, p11)
+    uint64 i = 0
+    while i < 5 { f25_sq(p250, p250); i = i + 1 }
+    f25_mul(d, p250, p11)               // 2^255 - 21 == p - 2
+}
+
+// a^((p+3)/8), the candidate square root for p = 5 mod 8.
+//
+// (p+3)/8 is exactly 2^252 - 2, and 2^252 - 2 = 2 * (2 * (2^250 - 1) + 1), which is
+// why this is three operations on top of the shared rung rather than its own chain.
+// The CALLER must still check the result squares back to its input: for p = 5 mod 8
+// this candidate can be off by a factor of sqrt(-1), and a y with no root at all
+// produces a plausible-looking value that is simply not a square root.
+fn f25_pow_p3_8(uint64 d, uint64 a) {
+    u64[10] z250
+    u64[10] z11
+    uint64 p250 = z250
+    uint64 p11 = z11
+    f25_pow_z250(p250, a, p11)
+    f25_sq(p250, p250)                  // 2^251 - 2
+    f25_mul(p250, p250, a)              // 2^251 - 1
+    f25_sq(d, p250)                     // 2^252 - 2
+}
+
+// Are two field elements equal? Compares canonical encodings, so two different limb
+// representations of the same value compare equal -- which is the only comparison
+// that means anything here.
+fn f25_eq(uint64 a, uint64 b) -> uint64 {
+    u8[32] ba
+    u8[32] bb
+    uint64 pa = ba
+    uint64 pb = bb
+    f25_tobytes(pa, a)
+    f25_tobytes(pb, b)
+    uint64 diff = 0
+    uint64 i = 0
+    while i < 32 {
+        diff = diff | (load8(pa + i) ^ load8(pb + i))
+        i = i + 1
+    }
+    if diff == 0 { return 1 }
+    return 0
+}
+
+// Is this element zero?
+fn f25_is_zero(uint64 a) -> uint64 {
+    u8[32] b
+    uint64 pb = b
+    f25_tobytes(pb, a)
+    uint64 acc = 0
+    uint64 i = 0
+    while i < 32 { acc = acc | load8(pb + i); i = i + 1 }
+    if acc == 0 { return 1 }
+    return 0
+}
+
+// The low bit of the canonical encoding -- the "sign" of x in Ed25519's point
+// compression. Must be taken from the CANONICAL form: a non-reduced representation
+// of the same element can have a different low limb.
+fn f25_is_odd(uint64 a) -> uint64 {
+    u8[32] b
+    uint64 pb = b
+    f25_tobytes(pb, a)
+    return load8(pb) & 1
+}
+
+// Negate: 0 - a.
+fn f25_neg(uint64 d, uint64 a) {
+    u64[10] z
+    uint64 pz = z
+    f25_zero(pz)
+    f25_sub(d, pz, a)
+}

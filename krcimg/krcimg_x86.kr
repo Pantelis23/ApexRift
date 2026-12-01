@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// krcimg_x86.kr — the x86_64 import list for the compiler image. NOTHING ELSE.
+//
+// tools/build-krc-image.sh concatenates this file, then krc.kr, then
+// krcimg.kr, into one compilation unit. This one must come first and must
+// contain ONLY imports, because a mid-file `import` in this language is
+// SILENTLY IGNORED -- no diagnostic, just "use of undeclared identifier" later
+// for things the imported file plainly defines. krc.kr itself has zero imports
+// (checked: `grep -c '^import' build/krc.kr` is 0), which is what makes the
+// concatenation legal.
+//
+// The order matters twice over:
+//   * krcimg_board_x86.kr first -- it declares `ar_heap_len`, a STATIC that
+//     blockdev.kr reads, and statics must be declared before use.
+//   * krcimg_prog.kr anywhere before krcimg.kr -- it is generated, and it
+//     declares KRCIMG_PROG_LEN, again a static.
+import "krcimg_board_x86.kr"
+import "../core/heap_core.kr"
+import "../std/uart_16550.kr"
+import "../std/cstr.kr"
+import "../core/blockdev.kr"
+import "../core/blockdev_ram.kr"
+import "../core/blockdev_novirtio.kr"
+import "../core/blockdev_noufs.kr"
+import "../core/errno.kr"
+import "../core/arfs.kr"
+import "../core/fsjournal.kr"
+import "../tests/fixtures/krcimg_prog.kr"

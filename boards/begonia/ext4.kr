@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/ext4.kr — a READ-ONLY ext4 reader, for the vendor partition.
+//
+// WHY THIS EXISTS. begonia's WiFi and Bluetooth are one SoC-integrated CONNAC
+// subsystem, and bringing it up needs two things that are not published
+// anywhere: the firmware the radio runs, and the CONSYS power/clock/reset
+// sequence. Neither is in Xiaomi's open kernel release, neither is in the boot
+// kernel (checked: no consys_hw, wmt_plat or conn_hw_ver symbols in the 35 MB
+// image), and MT6785 is absent from mainline's mtk-scpsys.c. Both live on the
+// `vendor` partition -- the firmware as a blob, the sequence inside a prebuilt
+// .ko. So reading that partition is the thing standing between this tree and a
+// radio, and this file is that.
+//
+// READ-ONLY IS STRUCTURAL, NOT A PROMISE. There is no write path here at all --
+// no allocator, no bitmap update, no journal. The UFS write window is untouched
+// and still confines writes to `userdata`; reads were never what it guarded
+// (ufs_write_allowed gates ufs_write10 and nothing else). A bug in this file
+// can return wrong bytes; it cannot damage the phone's own system.
+//
+// SEPARATE FROM core/arfs.kr AND FROM THE BLOCK LAYER, deliberately. ArFS is
+// ApexRift's own filesystem and core/blockdev.kr is its device; this is a
+// reader for someone else's filesystem on a partition ApexRift does not own.
+// Routing it through the block layer would mean pointing that layer at
+// something other than `userdata`, which is the one property blockdev_ufs.kr
+// exists to guarantee. It reads absolute LBAs through ufs_read10 instead.
+//
+// --- what this handset's `vendor` actually is ---------------------------------
+//
+// Measured, not assumed -- `ufs peek 235520 1024` on the live phone:
+//
+//     s_inodes_count      96768        s_log_block_size    2  -> 4096 bytes
+//     s_blocks_count      387503       s_blocks_per_group  32768
+//     s_first_data_block  0            s_inodes_per_group  8064
+//     s_magic             0xEF53       s_inode_size        256
+//     s_state             1 (clean)    s_first_ino         11
+//     s_feature_incompat  0x42         s_feature_ro_compat 0x7b
+//
+// THE BLOCK SIZE EQUALS THE UFS BLOCK SIZE, which is why this file has no
+// block-splitting arithmetic anywhere: filesystem block N is absolute LBA
+// (partition_first + N), one read, no remainder. A 1024- or 2048-byte
+// filesystem would need that arithmetic and is refused rather than mis-read.
+//
+// INCOMPAT 0x42 IS FILETYPE|EXTENTS AND NOTHING ELSE. In particular 64BIT
+// (0x80) is clear, so group descriptors are 32 bytes and every block number is
+// 32 bits. META_BG and FLEX_BG do not change how a reader finds things. The
+// mount refuses any incompat bit it does not understand, because an unknown
+// incompat bit is exactly the case where guessing produces plausible garbage.
+
+import "ufs.kr"
+
+static uint64 EXT4_MAGIC        = 0xEF53
+static uint64 EXT4_ROOT_INO     = 2
+static uint64 EXT4_EXTENTS_FL   = 0x80000
+static uint64 EXT4_EXTENT_MAGIC = 0xF30A
+// FILETYPE | EXTENTS. Anything outside this mask is refused at mount.
+static uint64 EXT4_INCOMPAT_SUPPORTED = 0x42
+
+// Error codes 262..265. See docs/ERRORS.md.
+static uint64 E_EXT4_NOT_EXT4   = 262
+static uint64 E_EXT4_UNSUPPORTED = 263
+static uint64 E_EXT4_READ       = 264
+static uint64 E_EXT4_CORRUPT    = 265
+
+static uint64 ext4_part_lba   = 0    // absolute LBA of filesystem block 0
+static uint64 ext4_ready      = 0
+static uint64 ext4_block_size = 0
+static uint64 ext4_blocks_per_group = 0
+static uint64 ext4_inodes_per_group = 0
+static uint64 ext4_inode_size = 0
+static uint64 ext4_first_data_block = 0
+static uint64 ext4_inodes_count = 0
+static uint64 ext4_blocks_count = 0
+static uint64 ext4_groups      = 0
+
+// ONE BLOCK OF OUR OWN. ufs_read10 lands in the driver's buffer, and every
+// helper here that reads a second block while still using the first would
+// otherwise be reading its own feet. Callers copy out of this immediately.
+static u8[4096] EXT4_BUF
+// A second, for walking a directory while holding an inode.
+static u8[4096] EXT4_BUF2
+static u8[256]  EXT4_INODE
+
+fn ext4_is_ready() -> uint64      { return ext4_ready }
+fn ext4_block_size_v() -> uint64  { return ext4_block_size }
+fn ext4_groups_v() -> uint64      { return ext4_groups }
+fn ext4_inodes_count_v() -> uint64 { return ext4_inodes_count }
+fn ext4_blocks_count_v() -> uint64 { return ext4_blocks_count }
+
+fn ext4_le16(uint64 p) -> uint64 { return load8(p) | (load8(p + 1) << 8) }
+fn ext4_le32(uint64 p) -> uint64 {
+    return load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16) | (load8(p + 3) << 24)
+}
+
+// Read filesystem block `n` into `dst`. One UFS block, no arithmetic, because
+// the two block sizes are equal and ext4_mount refuses the case where they are
+// not.
+fn ext4_read_block(uint64 n, uint64 dst) -> uint64 {
+    if ufs_read10(BDUFS_LUN, ext4_part_lba + n, 1, 4096) == 0 {
+        return ar_set_err(E_EXT4_READ)
+    }
+    memcpy(dst, ufs_buf(), 4096)
+    return 1
+}
+
+fn ext4_mount(uint64 part_first_lba) -> uint64 {
+    ext4_ready = 0
+    ext4_part_lba = part_first_lba
+    if ufs_read10(BDUFS_LUN, part_first_lba, 1, 4096) == 0 { return ar_set_err(E_EXT4_READ) }
+    uint64 sb = ufs_buf() + 1024
+
+    if ext4_le16(sb + 56) != EXT4_MAGIC { return ar_set_err(E_EXT4_NOT_EXT4) }
+
+    uint64 logbs = ext4_le32(sb + 24)
+    // 1024 << logbs, and only 4096 is accepted -- see the header. Written as a
+    // comparison on logbs rather than a shift so the refusal names the case.
+    if logbs != 2 { return ar_set_err(E_EXT4_UNSUPPORTED) }
+    ext4_block_size = 4096
+
+    uint64 incompat = ext4_le32(sb + 96)
+    // AN UNKNOWN INCOMPAT BIT IS REFUSED, not ignored. That is what "incompat"
+    // means: a reader that does not implement the feature will read plausible
+    // nonsense rather than fail, which is the worst available outcome.
+    if (incompat & ~EXT4_INCOMPAT_SUPPORTED) != 0 { return ar_set_err(E_EXT4_UNSUPPORTED) }
+
+    ext4_inodes_count     = ext4_le32(sb + 0)
+    ext4_blocks_count     = ext4_le32(sb + 4)
+    ext4_first_data_block = ext4_le32(sb + 20)
+    ext4_blocks_per_group = ext4_le32(sb + 32)
+    ext4_inodes_per_group = ext4_le32(sb + 40)
+    ext4_inode_size       = ext4_le16(sb + 88)
+
+    if ext4_blocks_per_group == 0 { return ar_set_err(E_EXT4_CORRUPT) }
+    if ext4_inodes_per_group == 0 { return ar_set_err(E_EXT4_CORRUPT) }
+    if ext4_inode_size < 128 { return ar_set_err(E_EXT4_CORRUPT) }
+
+    // Round up: the last group is normally short.
+    ext4_groups = (ext4_blocks_count - ext4_first_data_block + ext4_blocks_per_group - 1) / ext4_blocks_per_group
+    if ext4_groups == 0 { return ar_set_err(E_EXT4_CORRUPT) }
+
+    ext4_ready = 1
+    return 1
+}
+
+// The inode table's first block for a group, from the group descriptor table.
+// That table starts at the block after the superblock's own, and descriptors
+// are 32 bytes because 64BIT is refused at mount.
+fn ext4_group_inode_table(uint64 g) -> uint64 {
+    if g >= ext4_groups { return 0 }
+    uint64 gd_block = ext4_first_data_block + 1
+    // 128 descriptors of 32 bytes fit in one 4096-byte block, and this
+    // filesystem has 12 groups, so the descriptor never leaves the first.
+    // Bounded rather than assumed: a group beyond the first block is refused
+    // instead of read from the wrong place.
+    if g >= 128 { return 0 }
+    if ext4_read_block(gd_block, EXT4_BUF2) == 0 { return 0 }
+    return ext4_le32(EXT4_BUF2 + g * 32 + 8)
+}
+
+// Load inode `ino` into EXT4_INODE. Inodes are 1-based.
+fn ext4_read_inode(uint64 ino) -> uint64 {
+    if ext4_ready == 0 { return 0 }
+    if ino == 0 { return ar_set_err(E_EXT4_CORRUPT) }
+    if ino > ext4_inodes_count { return ar_set_err(E_EXT4_CORRUPT) }
+    uint64 g   = (ino - 1) / ext4_inodes_per_group
+    uint64 idx = (ino - 1) % ext4_inodes_per_group
+    uint64 tbl = ext4_group_inode_table(g)
+    if tbl == 0 { return ar_set_err(E_EXT4_CORRUPT) }
+    uint64 byteoff = idx * ext4_inode_size
+    uint64 blk = tbl + byteoff / 4096
+    uint64 within = byteoff % 4096
+    if ext4_read_block(blk, EXT4_BUF) == 0 { return 0 }
+    memcpy(EXT4_INODE, EXT4_BUF + within, 256)
+    return 1
+}
+
+fn ext4_inode_mode() -> uint64  { return ext4_le16(EXT4_INODE + 0) }
+fn ext4_inode_size_of() -> uint64 {
+    // i_size_lo plus i_size_high. The high half is only meaningful for regular
+    // files (for directories it is i_dir_acl), and nothing here reads a
+    // directory bigger than 4 GiB, so it is taken only when the mode says file.
+    uint64 lo = ext4_le32(EXT4_INODE + 4)
+    if (ext4_inode_mode() & 0xF000) == 0x8000 {
+        return lo | (ext4_le32(EXT4_INODE + 108) << 32)
+    }
+    return lo
+}
+fn ext4_inode_is_dir() -> uint64  { if (ext4_inode_mode() & 0xF000) == 0x4000 { return 1 }  return 0 }
+fn ext4_inode_is_file() -> uint64 { if (ext4_inode_mode() & 0xF000) == 0x8000 { return 1 }  return 0 }
+fn ext4_inode_flags() -> uint64   { return ext4_le32(EXT4_INODE + 32) }
+
+// Map file block `fblk` of the loaded inode to a filesystem block, walking the
+// extent tree.
+//
+// EXTENTS ONLY, AND THE OLD BLOCK MAP IS REFUSED. incompat says EXTENTS is set
+// for this filesystem, so every inode on it should carry the flag; one that
+// does not is either corrupt or a case this reader does not implement, and
+// both deserve a refusal rather than an attempt to read i_block as direct
+// pointers.
+//
+// DEPTH IS WALKED, NOT ASSUMED ZERO. A vendor partition holds files far larger
+// than four extents -- the WiFi firmware alone is hundreds of kilobytes -- and
+// an inode whose extents do not fit in the 60 bytes of i_block grows an index
+// node. Refusing depth > 0 would work on this handset today and fail on the
+// exact file this reader exists to fetch.
+fn ext4_bmap(uint64 fblk) -> uint64 {
+    if (ext4_inode_flags() & EXT4_EXTENTS_FL) == 0 { return ar_set_err(E_EXT4_UNSUPPORTED) }
+    uint64 node = EXT4_INODE + 40
+    uint64 guard = 0
+    while 1 == 1 {
+        if ext4_le16(node + 0) != EXT4_EXTENT_MAGIC { return ar_set_err(E_EXT4_CORRUPT) }
+        uint64 entries = ext4_le16(node + 2)
+        uint64 depth   = ext4_le16(node + 6)
+        if depth == 0 {
+            uint64 i = 0
+            while i < entries {
+                uint64 e = node + 12 + i * 12
+                uint64 ee_block = ext4_le32(e + 0)
+                uint64 ee_len   = ext4_le16(e + 4)
+                // The high bit of ee_len marks an UNWRITTEN extent -- allocated
+                // but never written, and it reads as zeros. Masked off so the
+                // length is right; the caller gets the zeros, which is correct.
+                if ee_len > 32768 { ee_len = ee_len - 32768 }
+                if fblk >= ee_block {
+                    if fblk < ee_block + ee_len {
+                        uint64 start = ext4_le32(e + 8) | (ext4_le16(e + 6) << 32)
+                        return start + (fblk - ee_block)
+                    }
+                }
+                i = i + 1
+            }
+            // A hole. Not an error: a sparse file reads as zeros there, and 0
+            // is not a legal data block on ext4 (block 0 holds the superblock),
+            // so it is an unambiguous answer.
+            return 0
+        }
+        // An index node: find the last entry whose ei_block <= fblk.
+        uint64 pick = 0
+        uint64 j = 0
+        while j < entries {
+            uint64 ix = node + 12 + j * 12
+            if ext4_le32(ix + 0) <= fblk { pick = ix }
+            j = j + 1
+        }
+        if pick == 0 { return ar_set_err(E_EXT4_CORRUPT) }
+        uint64 leaf = ext4_le32(pick + 4) | (ext4_le16(pick + 8) << 32)
+        if ext4_read_block(leaf, EXT4_BUF2) == 0 { return 0 }
+        node = EXT4_BUF2
+        // A malformed tree could point an index at itself. Bounded, because a
+        // filesystem is untrusted input and this loop is the one place a cycle
+        // would hang the shell with the watchdog armed.
+        guard = guard + 1
+        if guard > 8 { return ar_set_err(E_EXT4_CORRUPT) }
+    }
+    return 0
+}
+
+// Read `len` bytes at `off` from the loaded inode into `dst`. Returns bytes read.
+fn ext4_read_file(uint64 off, uint64 dst, uint64 len) -> uint64 {
+    if ext4_ready == 0 { return 0 }
+    uint64 sz = ext4_inode_size_of()
+    if off >= sz { return 0 }
+    if off + len > sz { len = sz - off }
+    uint64 done = 0
+    while done < len {
+        uint64 fblk   = (off + done) / 4096
+        uint64 within = (off + done) % 4096
+        uint64 chunk  = 4096 - within
+        if chunk > len - done { chunk = len - done }
+        uint64 phys = ext4_bmap(fblk)
+        if phys == 0 {
+            // A hole reads as zeros rather than as a short read.
+            memset(dst + done, 0, chunk)
+        } else {
+            if ext4_read_block(phys, EXT4_BUF) == 0 { return done }
+            memcpy(dst + done, EXT4_BUF + within, chunk)
+        }
+        done = done + chunk
+    }
+    return done
+}
+
+// --- directories --------------------------------------------------------------
+//
+// ext4_dir_entry_2: inode(u32) rec_len(u16) name_len(u8) file_type(u8) name[].
+// rec_len IS THE STRIDE AND name_len IS THE NAME, and conflating them is the
+// classic way to walk a directory into the middle of an entry: rec_len is
+// padded to four bytes and the final entry's rec_len runs to the end of the
+// block regardless of how short its name is.
+
+static u8[256] EXT4_NAME
+fn ext4_name_ptr() -> uint64 { return EXT4_NAME }
+
+// Find `want` in the directory whose inode is loaded. Returns its inode, or 0.
+fn ext4_dir_find(uint64 want) -> uint64 {
+    if ext4_inode_is_dir() == 0 { return 0 }
+    uint64 sz = ext4_inode_size_of()
+    uint64 b = 0
+    while b * 4096 < sz {
+        uint64 phys = ext4_bmap(b)
+        if phys != 0 {
+            if ext4_read_block(phys, EXT4_BUF) == 0 { return 0 }
+            uint64 o = 0
+            while o < 4088 {
+                uint64 ent = EXT4_BUF + o
+                uint64 ino = ext4_le32(ent + 0)
+                uint64 rl  = ext4_le16(ent + 4)
+                // A zero or unaligned rec_len would make this loop spin or
+                // step into the middle of a record. Both mean a corrupt block,
+                // and stopping is the only safe response.
+                if rl < 8 { o = 4088 }
+                else {
+                    if (rl & 3) != 0 { o = 4088 }
+                    else {
+                        if ino != 0 {
+                            uint64 nl = load8(ent + 6)
+                            if nl < 255 {
+                                memcpy(EXT4_NAME, ent + 8, nl)
+                                store8(EXT4_NAME + nl, 0)
+                                if cstr_eq(EXT4_NAME, want) != 0 { return ino }
+                            }
+                        }
+                        o = o + rl
+                    }
+                }
+            }
+        }
+        b = b + 1
+    }
+    return 0
+}
+
+// Resolve an absolute path. Returns the inode, or 0.
+static u8[256] EXT4_COMP
+fn ext4_resolve(uint64 path) -> uint64 {
+    if ext4_ready == 0 { return 0 }
+    uint64 ino = EXT4_ROOT_INO
+    uint64 i = 0
+    while 1 == 1 {
+        // Skip any run of slashes, so "//a///b" and "/a/b" resolve alike and a
+        // trailing slash names the directory rather than an empty component.
+        while load8(path + i) == 47 { i = i + 1 }
+        if load8(path + i) == 0 { return ino }
+        uint64 n = 0
+        while 1 == 1 {
+            uint64 c = load8(path + i)
+            if c == 0 { break }
+            if c == 47 { break }
+            if n > 254 { return 0 }
+            store8(EXT4_COMP + n, c)
+            n = n + 1
+            i = i + 1
+        }
+        store8(EXT4_COMP + n, 0)
+        if ext4_read_inode(ino) == 0 { return 0 }
+        ino = ext4_dir_find(EXT4_COMP)
+        if ino == 0 { return 0 }
+    }
+    return ino
+}
+
+// --- iterating a directory ----------------------------------------------------
+//
+// RE-READS THE DIRECTORY INODE ON EVERY STEP, which is slower than holding it
+// and is the reason this is correct. EXT4_INODE is a single slot: any caller
+// that loads another inode between two steps -- which is exactly what listing a
+// directory and stat-ing its entries does -- would otherwise have the iterator
+// walking whatever inode was loaded last. Three block reads per entry is
+// nothing against a UFS device and a shell command.
+static uint64 ext4_it_dir  = 0
+static uint64 ext4_it_blk  = 0
+static uint64 ext4_it_off  = 0
+static uint64 ext4_ent_ino = 0
+static uint64 ext4_ent_type = 0
+
+fn ext4_ent_ino_v() -> uint64  { return ext4_ent_ino }
+fn ext4_ent_type_v() -> uint64 { return ext4_ent_type }
+
+fn ext4_dir_open(uint64 dino) -> uint64 {
+    if ext4_read_inode(dino) == 0 { return 0 }
+    if ext4_inode_is_dir() == 0 { return 0 }
+    ext4_it_dir = dino
+    ext4_it_blk = 0
+    ext4_it_off = 0
+    return 1
+}
+
+// 1 with the name in EXT4_NAME and the inode in ext4_ent_ino, or 0 at the end.
+fn ext4_dir_next() -> uint64 {
+    if ext4_it_dir == 0 { return 0 }
+    while 1 == 1 {
+        if ext4_read_inode(ext4_it_dir) == 0 { return 0 }
+        uint64 sz = ext4_inode_size_of()
+        if ext4_it_blk * 4096 >= sz { return 0 }
+        uint64 phys = ext4_bmap(ext4_it_blk)
+        if phys == 0 {
+            ext4_it_blk = ext4_it_blk + 1
+            ext4_it_off = 0
+        } else {
+            if ext4_read_block(phys, EXT4_BUF) == 0 { return 0 }
+            while ext4_it_off < 4088 {
+                uint64 ent = EXT4_BUF + ext4_it_off
+                uint64 ino = ext4_le32(ent + 0)
+                uint64 rl  = ext4_le16(ent + 4)
+                if rl < 8 { ext4_it_off = 4088 }
+                else {
+                    if (rl & 3) != 0 { ext4_it_off = 4088 }
+                    else {
+                        uint64 nl = load8(ent + 6)
+                        uint64 ty = load8(ent + 7)
+                        ext4_it_off = ext4_it_off + rl
+                        if ino != 0 {
+                            if nl < 255 {
+                                memcpy(EXT4_NAME, ent + 8, nl)
+                                store8(EXT4_NAME + nl, 0)
+                                ext4_ent_ino = ino
+                                ext4_ent_type = ty
+                                return 1
+                            }
+                        }
+                    }
+                }
+            }
+            ext4_it_blk = ext4_it_blk + 1
+            ext4_it_off = 0
+        }
+    }
+    return 0
+}

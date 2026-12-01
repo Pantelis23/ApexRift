@@ -1,0 +1,723 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// ============================================================================
+// core/fsjournal.kr -- a write-ahead REDO journal engine for ArFS metadata.
+//
+// STATUS: the engine and its crash-injection self-test. It is deliberately NOT
+// yet wired into the live fs_create/fs_write/fs_unlink path or into the
+// superblock/mkfs layout -- that integration changes the on-disk format and the
+// write path and is the single most dangerous change one can make to a
+// filesystem, so it waits for a human's review. Until then the shipping FS is
+// byte-for-byte unchanged and this file only runs when `fsjrn` is typed.
+//
+// WHAT IT BUYS. ArFS today is crash-SAFE by ordering: a crash mid-operation
+// leaves at worst a recoverable leak (storage marked used, reachable from
+// nothing), never a dangling pointer, and fsck now repairs those leaks. It is
+// not crash-CONSISTENT: a single logical op touches several metadata blocks
+// (bitmap + inode + directory) and a crash between them leaves a disagreement.
+// A redo journal makes that atomic -- either all of an op's metadata lands or
+// none of it does, and recovery is automatic on mount.
+//
+// THE SCHEME (physical redo logging, one transaction in flight at a time):
+//   region = [jbase .. jbase+jcap).  jbase is the HEADER block; jbase+1+i holds
+//   the i-th logged block's new image; targets[] (the home block numbers) live
+//   in the header.  A transaction is written, then COMMITTED by one header write
+//   that carries a checksum over the whole transaction, then APPLIED to the home
+//   blocks, then the header is cleared.  Replay on mount reads the header: an
+//   uncommitted or torn transaction is discarded (home is untouched -- apply
+//   happens strictly after commit), a committed-and-intact one is redone (idem-
+//   potently, so a crash mid-apply or mid-replay is harmless).  A single 4096 B
+//   header write is NOT atomic on real hardware, so validity never rests on the
+//   state flag alone: the checksum covers the seq, block count, targets and
+//   every data block, and a torn header or torn data fails it and is discarded.
+//
+// Everything here is raw block I/O (bd_read_block / bd_write_block / bd_flush)
+// on a caller-supplied region, so the self-test drives it on a scratch area of
+// whatever device is mounted without touching any real filesystem structure.
+// ============================================================================
+
+static uint64 JFS_MAGIC          = 0x4a465331     // "JFS1" in the header's first word
+static uint64 JFS_STATE_EMPTY    = 0
+static uint64 JFS_STATE_COMMIT   = 1
+
+static uint64 JFS_MAX_BLK        = 16             // metadata blocks per transaction
+
+// Header block field offsets (within the 4096-byte header block).
+static uint64 JH_MAGIC   = 0                      // u32
+static uint64 JH_STATE   = 4                      // u32
+static uint64 JH_SEQ     = 8                      // u64
+static uint64 JH_NBLK    = 16                     // u32
+static uint64 JH_CKSUM   = 24                     // u64
+static uint64 JH_TARGETS = 32                     // JFS_MAX_BLK * u32  (ends at 96)
+
+// In-memory transaction being built. JFS_DATA holds up to JFS_MAX_BLK block
+// images back to back; JFS_TGT holds their home block numbers as u32.
+static u8[65536] JFS_DATA                         // 16 * 4096
+static u8[64]    JFS_TGT                          // 16 * 4
+static uint64 jfs_nstaged  = 0
+static uint64 jfs_seq      = 1                    // monotonic; diagnostic + folded into the checksum
+
+static u8[4096] JFS_HDR                           // scratch for the header block
+static u8[4096] JFS_VBUF                          // scratch for verification reads (self-test)
+
+// CRASH INJECTION (self-test only). 0 runs a commit to completion. Otherwise
+// jfs_commit stops after a chosen phase and returns JFS_CRASHED, modelling a
+// power loss at that exact point; the same in-memory device then persists into
+// jfs_replay, so recovery is exercised without a real reboot.
+//   1 = after the data blocks are written, BEFORE the commit header
+//   2 = after the commit header, BEFORE any home block is applied
+//   3 = after HALF the home blocks are applied (a torn apply)
+//   4 = after ALL home blocks are applied, BEFORE the header is cleared
+static uint64 jfs_crash_after = 0
+static uint64 jfs_fail_apply  = 0                 // test hook: fail the apply once (device-error model, not a crash)
+static uint64 JFS_CRASHED = 2                     // jfs_commit's injected-crash return
+// jfs_commit: the commit header is durable but a later APPLY write failed. The
+// transaction WILL be finished by the next mount's replay -- the caller must NOT
+// treat this as a failure to abort or compensate, because the record is on disk.
+static uint64 JFS_APPLY_PENDING = 3
+// jfs_replay: a device READ failed mid-recovery. Distinct from 0 ("nothing
+// pending") so a caller (fs_mount) refuses the volume rather than proceeding over
+// a transaction it could not inspect.
+static uint64 JFS_REPLAY_READERR = 4
+// jfs_commit found the slot already holding an unreplayed committed record. Should
+// be impossible (mount replays, every commit resolves), so the caller treats it
+// as an inconsistency to recover from, not a routine outcome.
+static uint64 JFS_SLOT_BUSY = 5
+
+// ---- checksum: FNV-1a over seq, nblk, targets[] and every data block --------
+// The multiply and the xor are fully parenthesised: in KernRift `&|^` bind
+// tighter than `+ - << >>`, so an unparenthesised `x >> n & m` or `h ^ b * k`
+// would regroup silently.
+fn jfs_fold8(uint64 h, uint64 v, uint64 nbytes) -> uint64 {
+    uint64 j = 0
+    while j < nbytes {
+        uint64 b = ((v >> (j * 8)) & 0xFF)
+        h = ((h ^ b)) * 0x100000001b3
+        j = j + 1
+    }
+    return h
+}
+// The checksum covers a per-format NONCE, the state word and magic in addition to
+// seq+nblk+targets+data. The nonce is why a prior filesystem's committed record,
+// sitting at the same tail offset after a same-geometry reformat, cannot validate
+// against the new volume: its nonce differs, so the recomputed hash never matches.
+fn jfs_cksum(uint64 nonce, uint64 seq, uint64 nblk) -> uint64 {
+    uint64 h = 0xcbf29ce484222325
+    h = jfs_fold8(h, JFS_MAGIC, 4)
+    h = jfs_fold8(h, JFS_STATE_COMMIT, 4)
+    h = jfs_fold8(h, nonce, 8)
+    h = jfs_fold8(h, seq, 8)
+    h = jfs_fold8(h, nblk, 4)
+    uint64 i = 0
+    while i < nblk {
+        h = jfs_fold8(h, load32(JFS_TGT + i * 4), 4)
+        uint64 d = JFS_DATA + i * 4096
+        uint64 k = 0
+        while k < 4096 {
+            h = ((h ^ load8(d + k))) * 0x100000001b3
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return h
+}
+
+// ---- building a transaction -------------------------------------------------
+fn jfs_begin() {
+    jfs_nstaged = 0
+}
+// Stage one metadata block (its NEW image) for home block `target`. If `target`
+// is already staged its image is overwritten -- the LAST write in a transaction
+// wins, exactly as it would on the real device, and it does not consume a second
+// slot. Returns 1, or 0 if the transaction is already full.
+fn jfs_stage(uint64 target, uint64 src) -> uint64 {
+    uint64 i = 0
+    while i < jfs_nstaged {
+        if load32(JFS_TGT + i * 4) == target {
+            memcpy(JFS_DATA + i * 4096, src, 4096)
+            return 1
+        }
+        i = i + 1
+    }
+    if jfs_nstaged >= JFS_MAX_BLK { return 0 }
+    store32(JFS_TGT + jfs_nstaged * 4, target)
+    memcpy(JFS_DATA + jfs_nstaged * 4096, src, 4096)
+    jfs_nstaged = jfs_nstaged + 1
+    return 1
+}
+fn jfs_staged() -> uint64 { return jfs_nstaged }
+
+// Write a header with state=EMPTY: the journal slot is free. Keeping the magic
+// lets replay tell "a journal that has been used and is now empty" from "raw
+// blocks that were never a journal" (magic absent) -- only the former is ours
+// to clear.
+fn jfs_clear_header(uint64 jbase) -> uint64 {
+    memset(JFS_HDR, 0, 4096)
+    store32(JFS_HDR + JH_MAGIC, JFS_MAGIC)
+    store32(JFS_HDR + JH_STATE, JFS_STATE_EMPTY)
+    // Record the last-used sequence even in the EMPTY header, so a remount can
+    // seed jfs_seq from it and stay monotonic across reboots (jfs_seq otherwise
+    // restarts at 1 each boot). Not load-bearing for the single-slot design's
+    // correctness, but it costs nothing and is needed the day this goes multi-slot.
+    store64(JFS_HDR + JH_SEQ, jfs_seq)
+    if bd_write_block(jbase, JFS_HDR) == 0 { return 0 }
+    return bd_flush()
+}
+
+// Discard a transaction under construction WITHOUT touching the device: apply
+// happens only in jfs_commit, so before commit the disk is still the
+// pre-transaction state and there is nothing to undo on it. But bmp_set/bmp_clear
+// flip BMP_BUF in memory BEFORE staging, so an aborted flip has dirtied the
+// resident bitmap cache; drop it so the next read reloads the true on-disk bitmap.
+// (bmp_resident / BMP_NONE come from core/arfs.kr, imported before this file.)
+fn jfs_abort() {
+    jfs_nstaged = 0
+    bmp_resident = BMP_NONE
+}
+
+// ---- the metadata write overlay (Stage B+) ----------------------------------
+// While a transaction is open, ArFS metadata reads and writes route through
+// md_read/md_write instead of bd_read_block/bd_write_block. A write STAGES the
+// block image (nothing reaches home until commit); a read of a block already
+// staged returns that staged image, so read-your-writes holds within the
+// transaction (the mkdir cross-link the review caught). When no transaction is
+// open (jfs_txn_active==0 -- an unjournalled volume, or any op not yet wrapped)
+// both are byte-identical to the raw block calls, so nothing else changes.
+static uint64 jfs_txn_active = 0
+
+// Index of `blk` in the staged set, or JFS_MAX_BLK if absent.
+fn jfs_staged_find(uint64 blk) -> uint64 {
+    uint64 i = 0
+    while i < jfs_nstaged {
+        if load32(JFS_TGT + i * 4) == blk { return i }
+        i = i + 1
+    }
+    return JFS_MAX_BLK
+}
+fn md_write(uint64 blk, uint64 buf) -> uint64 {
+    if jfs_txn_active != 0 {
+        if jfs_stage(blk, buf) == 0 { return ar_set_err(E_FS_TXN_FULL) }
+        return 1
+    }
+    return bd_write_block(blk, buf)
+}
+fn md_read(uint64 blk, uint64 buf) -> uint64 {
+    if jfs_txn_active != 0 {
+        uint64 s = jfs_staged_find(blk)
+        if s < jfs_nstaged { memcpy(buf, JFS_DATA + s * 4096, 4096)  return 1 }
+    }
+    return bd_read_block(blk, buf)
+}
+
+// ---- filesystem-level transaction control -----------------------------------
+// fs_txn_begin opens a transaction ONLY on a journalled volume (sb_journal_blks
+// from core/arfs.kr); on an unjournalled one it is a no-op and md_* pass through.
+// The op's metadata writes then stage; fs_txn_commit writes+applies them
+// atomically, fs_txn_abort discards them (nothing reached home). Nesting is a
+// bug -- one op, one transaction -- so begin refuses to re-open.
+fn fs_txn_begin() -> uint64 {
+    if sb_journal_blks == 0 { return 0 }          // unjournalled: no transaction
+    if jfs_txn_active != 0 { return 0 }            // already open (must not nest)
+    jfs_begin()
+    jfs_txn_active = 1
+    return 1
+}
+fn fs_txn_commit() -> uint64 {
+    if jfs_txn_active == 0 { return 1 }            // nothing was staged
+    uint64 r = jfs_commit(sb_journal_start, sb_journal_blks, sb_format_nonce)
+    jfs_txn_active = 0
+    if r == 1 { jfs_nstaged = 0  return 1 }        // clean: home == staged, cache valid
+    // From here the staged set and the resident bitmap cache may not match home,
+    // so drop both. (A pre-commit failure never touched home; an apply-pending
+    // record touched some of it.)
+    bmp_resident = BMP_NONE
+    jfs_nstaged = 0
+    if r == JFS_APPLY_PENDING {
+        // The commit record is (or may be) durable but the apply did not finish.
+        // We must NOT return to normal operation with it pending: an unwrapped op
+        // would write home and the next mount's replay would then clobber it (the
+        // review's ship-blocker). No other op has run since the commit, so finish
+        // it IN PLACE now -- idempotent redo, safe. rr==1 means it fully landed;
+        // rr==0 means the header was not actually durable (a flush-fail before it
+        // reached media) so the op did not happen and home is untouched; a read
+        // failure means the device is unreliable and the only honest answer is to
+        // unmount so nothing runs over the pending record.
+        uint64 rr = jfs_replay(sb_journal_start, sb_journal_blks, sb_format_nonce)
+        if rr == 1 { return 1 }
+        if rr == 0 { return 0 }
+        fs_ready = 0
+        return 0
+    }
+    if r == JFS_SLOT_BUSY {
+        // A committed record was already in the slot -- an inconsistency that
+        // should be unreachable (mount replays, every commit resolves). The safe
+        // response is to STOP: unmount so no op runs over the pending record, and
+        // let a remount replay it. The new transaction was never written.
+        fs_ready = 0
+        ar_set_err(E_FS_JOURNAL_BUSY)
+        return 0
+    }
+    return 0                                        // r == 0 (pre-header) or JFS_CRASHED (test): home untouched
+}
+fn fs_txn_abort() {
+    if jfs_txn_active == 0 { return }
+    jfs_txn_active = 0
+    jfs_abort()
+}
+// Force "no transaction is open" -- called at the top of fs_mount and fs_mkfs so
+// replay/format never runs with a stale txn flag (which would make their bd_*
+// stage instead of hit home). By construction, not by audit.
+fn jfs_reset_txn() {
+    jfs_txn_active = 0
+    jfs_nstaged = 0
+}
+// A mid-operation failure. On a journalled volume the transaction is aborted --
+// nothing reached home, so there is nothing to undo on disk. On an unjournalled
+// one the old per-step rollback runs (ar_rollback_bi from core/arfs.kr). Returns
+// 0, the op's failure sentinel, either way.
+fn fs_txn_fail(uint64 b, uint64 n) -> uint64 {
+    if jfs_txn_active != 0 { fs_txn_abort()  return 0 }
+    return ar_rollback_bi(b, n)
+}
+
+// ---- commit -----------------------------------------------------------------
+// Returns 1 on a completed commit, JFS_CRASHED (2) if a crash was injected
+// mid-way, JFS_APPLY_PENDING (3) if the commit is durable but an apply write
+// failed (do NOT abort -- the next mount finishes it), 0 on a PRE-commit failure
+// (safe to abort; the disk is untouched). `nonce` is the volume's SB_FORMAT_NONCE,
+// folded into the checksum.
+fn jfs_commit(uint64 jbase, uint64 jcap, uint64 nonce) -> uint64 {
+    if jfs_nstaged == 0 { return 1 }                       // nothing to do
+    // Need one header block plus one journal block per staged block.
+    if jfs_nstaged + 1 > jcap { return 0 }
+
+    // THE SLOT MUST BE EMPTY. Mount's replay and every checkpoint leave it so, so
+    // this normally passes silently. A COMMITTED record here means a prior
+    // transaction is durable-but-unapplied and was not replayed. We must NOT
+    // overwrite it -- that would strand it half applied (the corruption the review
+    // caught) -- and we cannot replay it in place, because jfs_replay reloads the
+    // very staging buffers this new transaction occupies. So REFUSE: the caller
+    // aborts (nothing is written, the pending record is untouched) and the next
+    // mount's replay finishes it. Returning 0 is the safe pre-commit signal.
+    if bd_read_block(jbase, JFS_HDR) == 0 { return 0 }
+    if load32(JFS_HDR + JH_MAGIC) == JFS_MAGIC {
+        if load32(JFS_HDR + JH_STATE) == JFS_STATE_COMMIT {
+            putsn("jfs_commit: refusing -- an unreplayed transaction occupies the slot")
+            return JFS_SLOT_BUSY
+        }
+    }
+
+    // Phase 1: the data blocks into the journal, then flush. Nothing here is
+    // reachable yet -- no commit header vouches for them.
+    uint64 i = 0
+    while i < jfs_nstaged {
+        if bd_write_block(jbase + 1 + i, JFS_DATA + i * 4096) == 0 { return 0 }
+        i = i + 1
+    }
+    if bd_flush() == 0 { return 0 }
+    if jfs_crash_after == 1 { return JFS_CRASHED }
+
+    // Phase 2: the commit header. This one write makes the transaction real; the
+    // checksum over magic+state+nonce+seq+nblk+targets+data means a torn version
+    // of it fails validation and is discarded rather than half-applied.
+    uint64 seq = jfs_seq
+    memset(JFS_HDR, 0, 4096)
+    store32(JFS_HDR + JH_MAGIC, JFS_MAGIC)
+    store32(JFS_HDR + JH_STATE, JFS_STATE_COMMIT)
+    store64(JFS_HDR + JH_SEQ, seq)
+    store32(JFS_HDR + JH_NBLK, jfs_nstaged)
+    i = 0
+    while i < jfs_nstaged {
+        store32(JFS_HDR + JH_TARGETS + i * 4, load32(JFS_TGT + i * 4))
+        i = i + 1
+    }
+    store64(JFS_HDR + JH_CKSUM, jfs_cksum(nonce, seq, jfs_nstaged))
+    if bd_write_block(jbase, JFS_HDR) == 0 { return 0 }     // pre-commit still: header not durable
+    // The header write has been ISSUED. A flush failure here is INDETERMINATE --
+    // the header may already be on durable media -- so it is NOT a pre-commit "0"
+    // (which the caller reads as "home untouched, safe to abort"). It is
+    // apply-pending class: the caller must finish-or-recover, never keep running
+    // with a record that might replay later over newer writes.
+    if bd_flush() == 0 { return JFS_APPLY_PENDING }
+    jfs_seq = jfs_seq + 1
+    if jfs_crash_after == 2 { return JFS_CRASHED }
+
+    // The commit is now DURABLE. From here a write failure is NOT a pre-commit
+    // failure: the transaction has happened and the next mount's replay finishes
+    // it, so we report JFS_APPLY_PENDING, never 0 (which the caller reads as
+    // "safe to abort").
+    // TEST HOOK: model a device that fails the apply while the header is durable
+    // (a running machine, not a crash), so the caller's finish-or-recover path is
+    // exercised. One-shot: it clears itself so an in-place replay can then succeed.
+    if jfs_fail_apply != 0 { jfs_fail_apply = 0  return JFS_APPLY_PENDING }
+    uint64 half = jfs_nstaged / 2
+    i = 0
+    while i < jfs_nstaged {
+        if bd_write_block(load32(JFS_TGT + i * 4), JFS_DATA + i * 4096) == 0 { return JFS_APPLY_PENDING }
+        i = i + 1
+        if jfs_crash_after == 3 {
+            if i == half {
+                if bd_flush() == 0 { return JFS_APPLY_PENDING }
+                return JFS_CRASHED
+            }
+        }
+    }
+    if bd_flush() == 0 { return JFS_APPLY_PENDING }
+    if jfs_crash_after == 4 { return JFS_CRASHED }
+
+    // Phase 4: checkpoint -- the transaction is fully on its home blocks, so free
+    // the journal slot. A crash before this just means replay redoes an already-
+    // applied transaction, which is idempotent.
+    if jfs_clear_header(jbase) == 0 { return JFS_APPLY_PENDING }
+    return 1
+}
+
+// ---- replay (mount-time recovery) -------------------------------------------
+// Returns 0 (nothing pending / never a journal), 1 (a committed transaction was
+// redone), 2 (a torn/invalid transaction was found and discarded), or
+// JFS_REPLAY_READERR (4, a device read failed -- the caller must REFUSE the
+// volume, not proceed). After 1 or 2 the journal slot is empty. `nonce` is the
+// volume's SB_FORMAT_NONCE.
+fn jfs_replay(uint64 jbase, uint64 jcap, uint64 nonce) -> uint64 {
+    if bd_read_block(jbase, JFS_HDR) == 0 { return JFS_REPLAY_READERR }
+    if load32(JFS_HDR + JH_MAGIC) != JFS_MAGIC { return 0 }     // never a journal
+    // Seed the sequence from the header (EMPTY or COMMITTED both carry the last
+    // seq) so numbers stay monotonic across reboots.
+    uint64 hseq = load64(JFS_HDR + JH_SEQ)
+    if hseq + 1 > jfs_seq { jfs_seq = hseq + 1 }
+    if load32(JFS_HDR + JH_STATE) != JFS_STATE_COMMIT { return 0 }  // empty slot
+
+    uint64 nblk = load32(JFS_HDR + JH_NBLK)
+    if nblk == 0 { jfs_clear_header(jbase)  return 2 }
+    if nblk > JFS_MAX_BLK { jfs_clear_header(jbase)  return 2 }
+    if nblk + 1 > jcap { jfs_clear_header(jbase)  return 2 }
+    uint64 seq = hseq
+    uint64 stored = load64(JFS_HDR + JH_CKSUM)
+
+    // Reload the transaction into the staging buffers so jfs_cksum can re-hash it
+    // over exactly the same bytes the commit did. A read failure here is NOT
+    // "nothing pending" -- surface it so mount refuses.
+    uint64 i = 0
+    while i < nblk {
+        store32(JFS_TGT + i * 4, load32(JFS_HDR + JH_TARGETS + i * 4))
+        if bd_read_block(jbase + 1 + i, JFS_DATA + i * 4096) == 0 { return JFS_REPLAY_READERR }
+        i = i + 1
+    }
+    if jfs_cksum(nonce, seq, nblk) != stored {
+        // Torn commit, torn data, or a PRIOR filesystem's record (different nonce):
+        // the transaction did not fully land against THIS volume, and the home
+        // blocks were never touched. Discard it.
+        jfs_clear_header(jbase)
+        return 2
+    }
+
+    // Intact and committed: redo every block onto its home location, then free
+    // the slot. Redo is idempotent, so a crash during this loop is recovered by
+    // the next replay.
+    i = 0
+    while i < nblk {
+        if bd_write_block(load32(JFS_TGT + i * 4), JFS_DATA + i * 4096) == 0 { return JFS_REPLAY_READERR }
+        i = i + 1
+    }
+    if bd_flush() == 0 { return JFS_REPLAY_READERR }
+    jfs_clear_header(jbase)
+    return 1
+}
+
+// ============================================================================
+// jfstest -- crash-injection self-test for the engine above.
+//
+// It drives the engine over a scratch region near the TOP of whatever block
+// device is mounted (raw blocks, no filesystem structure touched below), and
+// for each crash point asserts the recovered state. Every scenario stages three
+// DISTINCT block images to three distinct home blocks, so a swap that applied a
+// block to the wrong home, dropped a block, or half-applied one is caught -- not
+// just "something changed". This is destructive to those scratch blocks, the
+// same bargain jrtest makes with the ramdisk.
+//
+// The "crash" is modelled by stopping jfs_commit after a chosen phase; the same
+// in-memory device then persists into jfs_replay, which is exactly a power loss
+// followed by a remount on that device. On the RAM backend bd_flush is a no-op,
+// so what a scenario proves is ORDERING (home not touched until after commit)
+// and RECOVERY, which is all the engine is responsible for.
+// ============================================================================
+
+static uint64 jfs_ok = 1
+fn jfs_assert(uint64 cond, uint64 name) -> uint64 {
+    if cond == 0 { puts("JFSTEST FAIL: ")  putsn(name)  jfs_ok = 0  return 0 }
+    return 1
+}
+
+// A 4096-byte image tagged so a wrong/partial/wrong-target copy is detectable:
+// the tag at the front, its complement at the back, and the tag's low byte
+// filling the middle.
+fn jfs_fill(uint64 buf, uint64 tag) {
+    memset(buf, (tag & 0xFF), 4096)
+    store32(buf + 0, tag)
+    store32(buf + 4092, (tag ^ 0xFFFFFFFF))
+}
+fn jfs_check(uint64 dev_blk, uint64 tag) -> uint64 {
+    if bd_read_block(dev_blk, JFS_VBUF) == 0 { return 0 }
+    if load32(JFS_VBUF + 0) != tag { return 0 }
+    if load32(JFS_VBUF + 4092) != (tag ^ 0xFFFFFFFF) { return 0 }
+    if load8(JFS_VBUF + 2048) != (tag & 0xFF) { return 0 }
+    return 1
+}
+fn jfs_setup_old(uint64 HB, uint64 oldbase) {
+    uint64 b = 0
+    while b < 3 { jfs_fill(JFS_VBUF, oldbase + b)  bd_write_block(HB + b, JFS_VBUF)  b = b + 1 }
+    bd_flush()
+}
+fn jfs_stage_new(uint64 HB, uint64 newbase) {
+    jfs_begin()
+    uint64 b = 0
+    while b < 3 { jfs_fill(JFS_VBUF, newbase + b)  jfs_stage(HB + b, JFS_VBUF)  b = b + 1 }
+}
+fn jfs_count_new(uint64 HB, uint64 newbase) -> uint64 {
+    uint64 n = 0  uint64 b = 0
+    while b < 3 { if jfs_check(HB + b, newbase + b) != 0 { n = n + 1 }  b = b + 1 }
+    return n
+}
+fn jfs_count_old(uint64 HB, uint64 oldbase) -> uint64 {
+    uint64 n = 0  uint64 b = 0
+    while b < 3 { if jfs_check(HB + b, oldbase + b) != 0 { n = n + 1 }  b = b + 1 }
+    return n
+}
+
+fn jfstest() -> uint64 {
+    jfs_ok = 1
+    uint64 N = bd_block_count()
+    if N < 128 { putsn("JFSTEST SKIP: no device, or too small for a scratch region"); return 0 }
+    uint64 HB    = N - 60                 // three home blocks: HB, HB+1, HB+2
+    uint64 jbase = N - 40                 // journal region: header + up to 16 data
+    uint64 jcap  = 20
+    uint64 nz    = 0xC0FFEE99C0FFEE99      // stands in for the volume's SB_FORMAT_NONCE
+
+    // ---- clean commit: fully applied, journal freed, nothing left to replay --
+    jfs_clear_header(jbase)
+    jfs_setup_old(HB, 0xA0000000)
+    jfs_stage_new(HB, 0xE0000000)
+    jfs_crash_after = 0
+    jfs_assert(jfs_commit(jbase, jcap, nz) == 1, "clean commit reports success")
+    jfs_assert(jfs_count_new(HB, 0xE0000000) == 3, "clean commit applied all three blocks")
+    jfs_assert(jfs_replay(jbase, jcap, nz) == 0, "clean commit leaves nothing to replay")
+    jfs_assert(jfs_count_new(HB, 0xE0000000) == 3, "and replay did not disturb them")
+
+    // ---- crash BEFORE commit: the transaction never happened -----------------
+    jfs_clear_header(jbase)
+    jfs_setup_old(HB, 0xA0000100)
+    jfs_stage_new(HB, 0xE0000100)
+    jfs_crash_after = 1
+    jfs_assert(jfs_commit(jbase, jcap, nz) == JFS_CRASHED, "crash-before-commit stops the commit")
+    jfs_assert(jfs_count_old(HB, 0xA0000100) == 3, "crash-before-commit left home untouched")
+    jfs_assert(jfs_replay(jbase, jcap, nz) == 0, "crash-before-commit has nothing to replay")
+    jfs_assert(jfs_count_old(HB, 0xA0000100) == 3, "and home is still the old data")
+
+    // ---- crash AFTER commit, before apply: replay redoes the whole thing ----
+    jfs_clear_header(jbase)
+    jfs_setup_old(HB, 0xA0000200)
+    jfs_stage_new(HB, 0xE0000200)
+    jfs_crash_after = 2
+    jfs_assert(jfs_commit(jbase, jcap, nz) == JFS_CRASHED, "crash-after-commit stops before applying")
+    jfs_assert(jfs_count_old(HB, 0xA0000200) == 3, "crash-after-commit has NOT touched home yet (atomicity)")
+    jfs_assert(jfs_replay(jbase, jcap, nz) == 1, "replay redoes a committed transaction")
+    jfs_assert(jfs_count_new(HB, 0xE0000200) == 3, "and home now holds the new data (durability)")
+    jfs_assert(jfs_replay(jbase, jcap, nz) == 0, "a second replay finds nothing (idempotent)")
+    jfs_assert(jfs_count_new(HB, 0xE0000200) == 3, "and leaves the new data in place")
+
+    // ---- crash mid-apply (half the blocks): replay completes it --------------
+    jfs_clear_header(jbase)
+    jfs_setup_old(HB, 0xA0000300)
+    jfs_stage_new(HB, 0xE0000300)
+    jfs_crash_after = 3
+    jfs_assert(jfs_commit(jbase, jcap, nz) == JFS_CRASHED, "crash-mid-apply stops partway")
+    jfs_assert(jfs_count_new(HB, 0xE0000300) == 1, "crash-mid-apply left exactly the first block applied")
+    jfs_assert(jfs_replay(jbase, jcap, nz) == 1, "replay finishes a half-applied transaction")
+    jfs_assert(jfs_count_new(HB, 0xE0000300) == 3, "and all three home blocks are the new data")
+
+    // ---- crash after apply, before checkpoint: replay is a harmless redo -----
+    jfs_clear_header(jbase)
+    jfs_setup_old(HB, 0xA0000400)
+    jfs_stage_new(HB, 0xE0000400)
+    jfs_crash_after = 4
+    jfs_assert(jfs_commit(jbase, jcap, nz) == JFS_CRASHED, "crash-after-apply stops before the checkpoint")
+    jfs_assert(jfs_count_new(HB, 0xE0000400) == 3, "crash-after-apply had applied all three")
+    jfs_assert(jfs_replay(jbase, jcap, nz) == 1, "replay redoes the already-applied transaction")
+    jfs_assert(jfs_count_new(HB, 0xE0000400) == 3, "and the data is unchanged (idempotent redo)")
+
+    // ---- torn transaction: a committed record whose data does not checksum ---
+    jfs_crash_after = 2
+    jfs_clear_header(jbase)
+    jfs_setup_old(HB, 0xA0000500)
+    jfs_stage_new(HB, 0xE0000500)
+    jfs_commit(jbase, jcap, nz)                              // committed, home still old
+    jfs_fill(JFS_VBUF, 0x5A5A5A5A)
+    bd_write_block(jbase + 1, JFS_VBUF)                  // corrupt the first journal block
+    bd_flush()
+    jfs_assert(jfs_replay(jbase, jcap, nz) == 2, "replay discards a checksum-mismatched transaction")
+    jfs_assert(jfs_count_old(HB, 0xA0000500) == 3, "and a torn transaction leaves home untouched")
+
+    // ---- a region that was never a journal is ignored ------------------------
+    memset(JFS_HDR, 0, 4096)
+    bd_write_block(jbase, JFS_HDR)                       // magic 0
+    bd_flush()
+    jfs_assert(jfs_replay(jbase, jcap, nz) == 0, "replay ignores a region that was never a journal")
+
+    // ---- a FOREIGN nonce is rejected: a prior filesystem's committed record at
+    // this same tail offset must not validate against this volume ---------------
+    jfs_crash_after = 2
+    jfs_clear_header(jbase)
+    jfs_fill(JFS_VBUF, 0x8000)  bd_write_block(HB, JFS_VBUF)  bd_flush()   // old at HB
+    jfs_begin()
+    jfs_fill(JFS_VBUF, 0x8001)  jfs_stage(HB, JFS_VBUF)
+    jfs_commit(jbase, jcap, nz)                          // committed under nonce nz
+    jfs_assert(jfs_replay(jbase, jcap, 0x1111222233334444) == 2, "replay under a DIFFERENT nonce discards the record")
+    jfs_assert(jfs_check(HB, 0x8000) != 0, "and a foreign record is not applied (home untouched)")
+    // Prove the rejection was the nonce, not a torn write: re-make the identical
+    // record and replay it under the RIGHT nonce -- it applies.
+    jfs_clear_header(jbase)
+    jfs_fill(JFS_VBUF, 0x8000)  bd_write_block(HB, JFS_VBUF)  bd_flush()
+    jfs_begin()
+    jfs_fill(JFS_VBUF, 0x8001)  jfs_stage(HB, JFS_VBUF)
+    jfs_commit(jbase, jcap, nz)
+    jfs_assert(jfs_replay(jbase, jcap, nz) == 1 && jfs_check(HB, 0x8001) != 0, "the matching nonce applies it (so the nonce is what gated)")
+
+    // ---- commit REFUSES a slot that still holds an unreplayed record ----------
+    // Leave a committed-but-unapplied record (HB -> 0x9001 over 0x9000). A new
+    // commit for a different home must refuse rather than overwrite it, leave both
+    // homes untouched, and the pending record must survive to replay.
+    jfs_crash_after = 2
+    jfs_clear_header(jbase)
+    jfs_fill(JFS_VBUF, 0x9000)  bd_write_block(HB, JFS_VBUF)
+    jfs_fill(JFS_VBUF, 0x9010)  bd_write_block(HB + 1, JFS_VBUF)  bd_flush()
+    jfs_begin()
+    jfs_fill(JFS_VBUF, 0x9001)  jfs_stage(HB, JFS_VBUF)
+    jfs_commit(jbase, jcap, nz)                          // COMMITTED, HB still 0x9000
+    jfs_crash_after = 0
+    jfs_begin()
+    jfs_fill(JFS_VBUF, 0x9002)  jfs_stage(HB + 1, JFS_VBUF)
+    jfs_assert(jfs_commit(jbase, jcap, nz) == JFS_SLOT_BUSY, "commit refuses (SLOT_BUSY) while an unreplayed record occupies the slot")
+    jfs_assert(jfs_check(HB + 1, 0x9010) != 0, "and the refused transaction did not touch its home")
+    jfs_assert(jfs_check(HB, 0x9000) != 0, "and the pending record is still unapplied, not overwritten")
+    jfs_assert(jfs_replay(jbase, jcap, nz) == 1 && jfs_check(HB, 0x9001) != 0, "the preserved pending record then replays cleanly")
+
+    // ---- capacity and de-duplication -----------------------------------------
+    jfs_crash_after = 0
+    jfs_begin()
+    uint64 b = 0
+    uint64 allok = 1
+    while b < JFS_MAX_BLK { jfs_fill(JFS_VBUF, 0x1000 + b)  if jfs_stage(4000 + b, JFS_VBUF) == 0 { allok = 0 }  b = b + 1 }
+    jfs_assert(allok != 0 && jfs_staged() == JFS_MAX_BLK, "stage fills up to JFS_MAX_BLK blocks")
+    jfs_fill(JFS_VBUF, 0x9999)
+    jfs_assert(jfs_stage(9999, JFS_VBUF) == 0, "stage refuses a transaction past JFS_MAX_BLK")
+
+    jfs_stage_new(HB, 0x2000)                            // three blocks -> needs jcap >= 4
+    jfs_assert(jfs_commit(jbase, 3, nz) == 0, "commit refuses a region smaller than the transaction")
+
+    jfs_clear_header(jbase)
+    jfs_fill(JFS_VBUF, 0xB0000000)  bd_write_block(HB, JFS_VBUF)  bd_flush()   // old at HB
+    jfs_begin()
+    jfs_fill(JFS_VBUF, 0x30000001)  jfs_stage(HB, JFS_VBUF)
+    jfs_fill(JFS_VBUF, 0x30000002)  jfs_stage(HB, JFS_VBUF)                    // same target
+    jfs_assert(jfs_staged() == 1, "staging the same target twice keeps one slot")
+    jfs_assert(jfs_commit(jbase, jcap, nz) == 1, "the de-duplicated transaction commits")
+    jfs_assert(jfs_check(HB, 0x30000002) != 0, "the last image wins for a duplicated target")
+
+    jfs_crash_after = 0                                  // never leave crash injection armed
+    jfs_begin()
+    if jfs_ok != 0 { putsn("JFSTEST PASS")  return 1 }
+    putsn("JFSTEST: PROBLEMS FOUND")
+    return 0
+}
+
+// ============================================================================
+// jfsprep -- Stage-A plumbing check for the JOURNALLED path, on the mounted
+// device (a virtio --disk in the gate; destructive -- it reformats). It arms
+// jfs_want_journal for one mkfs, then proves: mkfs carves a tail journal, mount
+// validates and replays it clean, fsck does NOT flag the journal as leaked, and
+// a hand-planted committed record is replayed exactly on the next mount (the
+// recovery path the review reordered). No ArFS op is journalled yet -- that is
+// Stage B -- so this exercises only the format + mount + engine wiring.
+// ============================================================================
+fn jfsprep() -> uint64 {
+    uint64 N = bd_block_count()
+    if N < 4096 { putsn("JFSPREP SKIP: no device, or too small for a journalled volume"); return 0 }
+    // Runs ONLY on a scratch device (the ramdisk), so it never sets
+    // fs_mkfs_confirm -- reformatting real data stays behind the operator's mkfs
+    // confirmation, which this self-test deliberately does not bypass. On a
+    // persistent device it declines rather than demanding a reformat.
+    if bd_is_scratch() == 0 { putsn("JFSPREP SKIP: not a scratch device -- refusing to reformat it"); return 0 }
+    jfs_ok = 1
+
+    jfs_want_journal = 1
+    uint64 mk = fs_mkfs()
+    jfs_want_journal = 0                                   // never leave it armed
+    jfs_assert(mk != 0, "jfsprep: mkfs carves a journalled volume")
+    jfs_assert(sb_journal_blks == JFS_JOURNAL_BLKS, "jfsprep: the journal is JFS_JOURNAL_BLKS blocks")
+    jfs_assert(sb_journal_start == sb_total - JFS_JOURNAL_BLKS, "jfsprep: the journal sits at the tail")
+
+    jfs_assert(fs_mount() != 0, "jfsprep: the journalled volume mounts (replay clean)")
+    jfs_assert(sb_journal_blks == JFS_JOURNAL_BLKS, "jfsprep: mount re-read the journal fields")
+    jfs_assert(fs_verify() != 0, "jfsprep: fsck is clean (journal not flagged leaked)")
+
+    // Allocation must avoid the journal: a fresh file's data block is below jstart.
+    uint64 ino = fs_create(1, "/jp.txt")
+    jfs_assert(ino != 0, "jfsprep: create a file on the journalled volume")
+    jfs_assert(fs_verify() != 0, "jfsprep: still clean after a create")
+
+    // Plant a COMMITTED record for a free data block (home stays OLD because
+    // crash_after=2 stops before apply), then remount and prove replay applied it.
+    uint64 home = sb_data_start + 100
+    jfs_crash_after = 2
+    jfs_begin()
+    jfs_fill(JFS_VBUF, 0xD00D0001)  bd_write_block(home, JFS_VBUF)  bd_flush()
+    jfs_fill(JFS_VBUF, 0xD00D0002)  jfs_stage(home, JFS_VBUF)
+    jfs_commit(sb_journal_start, sb_journal_blks, sb_format_nonce)
+    jfs_crash_after = 0
+    jfs_assert(jfs_check(home, 0xD00D0001) != 0, "jfsprep: a committed record is NOT yet applied")
+    jfs_assert(fs_mount() != 0, "jfsprep: remount succeeds")
+    jfs_assert(jfs_check(home, 0xD00D0002) != 0, "jfsprep: mount REPLAYED the committed record")
+    jfs_assert(fs_verify() != 0, "jfsprep: fsck clean after replay")
+
+    // ---- Stage B: fs_create is ATOMIC across a crash --------------------------
+    // Crash BEFORE the commit header (jfs_crash_after=1): the create's metadata
+    // sits in the journal with no commit record, so a remount discards it -- the
+    // file must NOT exist. This is the atomicity half.
+    jfs_crash_after = 1
+    fs_create(1, "/nocreate")
+    jfs_crash_after = 0
+    jfs_assert(fs_mount() != 0, "jfsprep: remount after a pre-commit crash")
+    jfs_assert(fs_lookup(1, "nocreate") == 0, "jfsprep: a create that crashed BEFORE commit did not survive")
+    jfs_assert(fs_verify() != 0, "jfsprep: fsck clean after the discarded create")
+    // Crash AFTER the commit header, before apply (jfs_crash_after=2): the record
+    // is durable, so a remount REPLAYS it and the file must exist. Durability half.
+    jfs_crash_after = 2
+    fs_create(1, "/docreate")
+    jfs_crash_after = 0
+    jfs_assert(fs_lookup(1, "docreate") == 0, "jfsprep: committed create is not applied before the remount")
+    jfs_assert(fs_mount() != 0, "jfsprep: remount after a post-commit crash")
+    jfs_assert(fs_lookup(1, "docreate") != 0, "jfsprep: a create that crashed AFTER commit was replayed")
+    jfs_assert(fs_verify() != 0, "jfsprep: fsck clean after the replayed create")
+    // And a plain, uninjected create still works and is durable.
+    jfs_assert(fs_create(1, "/okcreate") != 0, "jfsprep: an ordinary journalled create succeeds")
+    jfs_assert(fs_mount() != 0 && fs_lookup(1, "okcreate") != 0, "jfsprep: and survives a remount")
+    jfs_assert(fs_verify() != 0, "jfsprep: fsck clean after the ordinary create")
+
+    // ---- Stage B: an apply failure on a RUNNING machine SELF-HEALS -------------
+    // jfs_fail_apply makes the commit's apply fail once, with the header already
+    // durable -- a device error, NOT a crash, so the machine keeps running. If the
+    // record were left pending, a later unwrapped op would write home and the next
+    // mount's replay would clobber it (the review's ship-blocker). fs_txn_commit
+    // must instead finish the record IN PLACE, so the create succeeds and the file
+    // is present with NO remount.
+    jfs_fail_apply = 1
+    uint64 healed = fs_create(1, "/healed")
+    jfs_fail_apply = 0
+    jfs_assert(healed != 0, "jfsprep: an apply failure self-heals in place (create still succeeds)")
+    jfs_assert(fs_lookup(1, "healed") != 0, "jfsprep: and the file is present WITHOUT a remount")
+    jfs_assert(fs_verify() != 0, "jfsprep: fsck clean after the self-heal")
+    jfs_assert(fs_mount() != 0 && fs_lookup(1, "healed") != 0, "jfsprep: and it survives a remount too")
+
+    if jfs_ok != 0 { putsn("JFSPREP PASS")  return 1 }
+    putsn("JFSPREP: PROBLEMS FOUND")
+    return 0
+}

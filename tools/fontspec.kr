@@ -1,0 +1,589 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/fontspec.kr -- the specimen sheets of the style sample (SPEC 6.6): six PNGs,
+//
+//     fontspec <outdir>      writes <outdir>/specimen_NN_{grid,text}.png, NN = 16 24 32
+//
+// It draws THROUGH font_draw ITSELF (std/font_aa.kr, over the generated data), so a sheet
+// shows exactly what an app will draw. Labels and captions use std/font.kr, the 8x16
+// bitmap font, never the font under judgement. Every sheet is at most 1024 px wide, so an
+// image viewer does not downsample it and single pixels can be judged.
+//
+//   _grid  every glyph plus the tofu, in codepoint order, 16 cells to a row, each with its
+//          U+ label and faint guides: red = the baseline row, blue = the x-height row (the
+//          top ink row of x), green = the cap-height row (the top ink row of H).
+//   _text  the calibration glyphs, Latin and Latin Extended-A pangrams, the Greek pangram,
+//          hello's strings, OSK labels and clock digits, each drawn dark-on-light and Nord
+//          light-on-dark; and, at 16 and 24 px only, a x4 nearest-neighbour enlargement of
+//          the first dark-on-light band starting at its space-free run "Hnopxaeg0<alpha-tonos><Omega>;", so single pixels can be judged.
+//
+// PNG WRITER (new code; nothing in the tree writes PNG): signature, IHDR (8-bit RGB,
+// colour type 2), IDAT (zlib header 78 01, STORED deflate blocks of at most 65535 bytes
+// with LEN/NLEN, then an Adler-32 seeded 1, mod 65521), IEND. Chunk CRCs are
+// crc32_compute (std/gzip.kr) after crc32_build_table. No compressor is needed.
+//
+// Refusals: `fontspec: E<code> <NAME>: <detail> (<path>:0)` on stderr (462 prints `-:0`),
+// exit 1, and 2 for usage. 462 is any argument count but one, or a --flag; 463 is a PNG
+// that cannot be created or is written short; 473 is an allocation that returned 0.
+// The three registrations cannot fail on the generator's output (rows H1.1, H1.5), so
+// they are not checked: an unregistered size would draw a blank sheet.
+
+import "../std/font_aa.kr"
+import "../std/font_data_16.kr"
+import "../std/font_data_24.kr"
+import "../std/font_data_32.kr"
+import "../std/fb.kr"
+import "../std/font.kr"
+import "../std/gzip.kr"
+
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+
+static uint64 E_FONTSPEC_USAGE = 462
+static uint64 E_FONTSPEC_PNG_WRITE = 463
+// shared by every SP1 desktop tool (docs/ERRORS.md, Host tools block)
+static uint64 E_TOOL_NO_MEMORY = 473
+
+static u8[600] fs_path
+static u8[64] fs_nbuf
+static uint64 fs_outdir = 0
+static uint64 fs_crc_tbl = 0
+
+// ---- refusals ------------------------------------------------------------------------
+
+fn fs_write_all(uint64 fd, uint64 buf, uint64 n) -> uint64 {
+    uint64 done = 0
+    while done < n {
+        uint64 w = file_write(fd, buf + done, n - done)
+        if w > 0xFFFFFFFFFFFFF000 { return done }
+        if w == 0 { return done }
+        done = done + w
+    }
+    return done
+}
+
+fn fs_say(uint64 s) {
+    uint64 n = 0
+    while load8(s + n) != 0 { n = n + 1 }
+    fs_write_all(2, s, n)
+}
+
+fn fs_say_dec(uint64 v) {
+    uint64 n = 0
+    uint64 t = v
+    if t == 0 {
+        store8(fs_nbuf, 48)
+        n = 1
+    }
+    while t != 0 {
+        store8(fs_nbuf + n, 48 + (t % 10))
+        t = t / 10
+        n = n + 1
+    }
+    uint64 i = 0
+    while i < n {
+        store8(fs_nbuf + 32, load8(fs_nbuf + (n - 1 - i)))
+        fs_write_all(2, fs_nbuf + 32, 1)
+        i = i + 1
+    }
+}
+
+fn fs_fail(uint64 code, uint64 name, uint64 detail, uint64 file, uint64 status) {
+    fs_say("fontspec: E")
+    fs_say_dec(code)
+    fs_say(" ")
+    fs_say(name)
+    fs_say(": ")
+    fs_say(detail)
+    fs_say(" (")
+    fs_say(file)
+    fs_say(":0)\n")
+    exit(status)
+}
+
+fn fs_usage_fail(uint64 detail) {
+    fs_say("fontspec: E")
+    fs_say_dec(E_FONTSPEC_USAGE)
+    fs_say(" E_FONTSPEC_USAGE: ")
+    fs_say(detail)
+    fs_say(" (-:0)\n")
+    fs_say("usage: fontspec <outdir>\n")
+    fs_say("  writes <outdir>/specimen_{16,24,32}_{grid,text}.png\n")
+    exit(2)
+}
+
+fn fs_alloc(uint64 n) -> uint64 {
+    uint64 p = alloc(n)
+    if p == 0 {
+        fs_fail(E_TOOL_NO_MEMORY, "E_TOOL_NO_MEMORY", "out of memory", "-", 1)
+    }
+    return p
+}
+
+// ---- PNG ----------------------------------------------------------------------------------
+
+fn fs_be32(uint64 p, uint64 v) {
+    store8(p, (v >> 24) & 255)
+    store8(p + 1, (v >> 16) & 255)
+    store8(p + 2, (v >> 8) & 255)
+    store8(p + 3, v & 255)
+}
+
+fn fs_tag(uint64 p, uint64 a, uint64 b, uint64 c, uint64 d) {
+    store8(p, a)
+    store8(p + 1, b)
+    store8(p + 2, c)
+    store8(p + 3, d)
+}
+
+// Adler-32 (RFC 1950): s1 seeded 1, s2 seeded 0, both mod 65521; the result is s2 << 16 | s1.
+fn fs_adler(uint64 p, uint64 n) -> uint64 {
+    uint64 a1 = 1
+    uint64 a2 = 0
+    uint64 i = 0
+    while i < n {
+        a1 = (a1 + load8(p + i)) % 65521
+        a2 = (a2 + a1) % 65521
+        i = i + 1
+    }
+    return (a2 << 16) | a1
+}
+
+// Write the canvas cv (w x h pixels of 0x00RRGGBB, 4 bytes each) to the path in fs_path.
+fn fs_png(uint64 cv, uint64 w, uint64 h) {
+    uint64 rawlen = h * (1 + 3 * w)
+    uint64 raw = fs_alloc(rawlen)
+    uint64 y = 0
+    while y < h {
+        uint64 o = y * (1 + 3 * w)
+        store8(raw + o, 0)
+        uint64 x = 0
+        while x < w {
+            uint64 c = load32(cv + (y * w + x) * 4)
+            store8(raw + o + 1 + x * 3, (c >> 16) & 255)
+            store8(raw + o + 2 + x * 3, (c >> 8) & 255)
+            store8(raw + o + 3 + x * 3, c & 255)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    uint64 nblocks = (rawlen + 65534) / 65535
+    uint64 dlen = 2 + nblocks * 5 + rawlen + 4
+    uint64 total = 8 + 25 + (12 + dlen) + 12
+    uint64 f = fs_alloc(total)
+    // signature
+    store8(f, 0x89)
+    store8(f + 1, 0x50)
+    store8(f + 2, 0x4E)
+    store8(f + 3, 0x47)
+    store8(f + 4, 0x0D)
+    store8(f + 5, 0x0A)
+    store8(f + 6, 0x1A)
+    store8(f + 7, 0x0A)
+    // IHDR: 13 bytes, 8-bit RGB (colour type 2), deflate, filter 0, no interlace
+    uint64 ih = f + 8
+    fs_be32(ih, 13)
+    fs_tag(ih + 4, 0x49, 0x48, 0x44, 0x52)
+    fs_be32(ih + 8, w)
+    fs_be32(ih + 12, h)
+    store8(ih + 16, 8)
+    store8(ih + 17, 2)
+    store8(ih + 18, 0)
+    store8(ih + 19, 0)
+    store8(ih + 20, 0)
+    fs_be32(ih + 21, crc32_compute(ih + 4, 17, fs_crc_tbl))
+    // IDAT: zlib header, stored blocks, Adler-32 of the raw rows
+    uint64 id = f + 8 + 25
+    fs_be32(id, dlen)
+    fs_tag(id + 4, 0x49, 0x44, 0x41, 0x54)
+    uint64 z = id + 8
+    store8(z, 0x78)
+    store8(z + 1, 0x01)
+    uint64 q = z + 2
+    uint64 done = 0
+    while done < rawlen {
+        uint64 n = rawlen - done
+        uint64 last = 1
+        if n > 65535 {
+            n = 65535
+            last = 0
+        }
+        store8(q, last)
+        store8(q + 1, n & 255)
+        store8(q + 2, (n >> 8) & 255)
+        store8(q + 3, (0xFFFF ^ n) & 255)
+        store8(q + 4, ((0xFFFF ^ n) >> 8) & 255)
+        uint64 k = 0
+        while k < n {
+            store8(q + 5 + k, load8(raw + done + k))
+            k = k + 1
+        }
+        q = q + 5 + n
+        done = done + n
+    }
+    fs_be32(q, fs_adler(raw, rawlen))
+    fs_be32(id + 8 + dlen, crc32_compute(id + 4, 4 + dlen, fs_crc_tbl))
+    // IEND
+    uint64 ie = id + 12 + dlen
+    fs_be32(ie, 0)
+    fs_tag(ie + 4, 0x49, 0x45, 0x4E, 0x44)
+    fs_be32(ie + 8, crc32_compute(ie + 4, 4, fs_crc_tbl))
+    uint64 fd = file_open(fs_path, 1)
+    if fd > 0xFFFFFFFFFFFFF000 {
+        fs_fail(E_FONTSPEC_PNG_WRITE, "E_FONTSPEC_PNG_WRITE", "cannot create the PNG", fs_path, 1)
+    }
+    uint64 got = fs_write_all(fd, f, total)
+    file_close(fd)
+    if got != total {
+        fs_fail(E_FONTSPEC_PNG_WRITE, "E_FONTSPEC_PNG_WRITE", "short write", fs_path, 1)
+    }
+    dealloc(raw)
+    dealloc(f)
+}
+
+// fs_path = <outdir>/specimen_<size>_<kind>.png
+fn fs_set_path(uint64 size, uint64 kind) {
+    uint64 n = 0
+    while load8(fs_outdir + n) != 0 { n = n + 1 }
+    if n > 500 {
+        fs_fail(E_FONTSPEC_PNG_WRITE, "E_FONTSPEC_PNG_WRITE", "the output directory path is too long", fs_outdir, 1)
+    }
+    uint64 i = 0
+    while i < n {
+        store8(fs_path + i, load8(fs_outdir + i))
+        i = i + 1
+    }
+    uint64 o = n
+    uint64 k = 0
+    while load8("/specimen_" + k) != 0 {
+        store8(fs_path + o, load8("/specimen_" + k))
+        o = o + 1
+        k = k + 1
+    }
+    store8(fs_path + o, 48 + size / 10)
+    store8(fs_path + o + 1, 48 + size % 10)
+    store8(fs_path + o + 2, 95)
+    o = o + 3
+    k = 0
+    uint64 kn = "grid"
+    if kind == 1 { kn = "text" }
+    while load8(kn + k) != 0 {
+        store8(fs_path + o, load8(kn + k))
+        o = o + 1
+        k = k + 1
+    }
+    k = 0
+    while load8(".png" + k) != 0 {
+        store8(fs_path + o, load8(".png" + k))
+        o = o + 1
+        k = k + 1
+    }
+    store8(fs_path + o, 0)
+}
+
+// ---- canvas ---------------------------------------------------------------------------------
+
+static uint64 fs_cv = 0
+static uint64 fs_cw = 0
+static uint64 fs_ch = 0
+static uint64 fs_fb = 0
+
+fn fs_canvas(uint64 w, uint64 h, uint64 colour) {
+    fs_cv = fs_alloc(w * h * 4)
+    fs_cw = w
+    fs_ch = h
+    fs_fb = fb_init(fs_cv, w, h, w * 4, 32)
+    uint64 k = 0
+    while k < w * h {
+        store32(fs_cv + k * 4, colour)
+        k = k + 1
+    }
+}
+
+fn fs_hline(uint64 x, uint64 y, uint64 w, uint64 colour) {
+    fb_rect(fs_fb, x, y, w, 1, colour)
+}
+
+fn fs_blob(uint64 size) -> uint64 {
+    if size == 16 { return fd16_blob() }
+    if size == 24 { return fd24_blob() }
+    return fd32_blob()
+}
+
+fn fs_blen(uint64 size) -> uint64 {
+    if size == 16 { return FD16_LEN }
+    if size == 24 { return FD24_LEN }
+    return FD32_LEN
+}
+
+fn fs_u16(uint64 p) -> uint64 { return load8(p) | (load8(p + 1) << 8) }
+fn fs_u32(uint64 p) -> uint64 { return fs_u16(p) | (fs_u16(p + 2) << 16) }
+
+// UTF-8 of cp into buf; returns the length
+fn fs_enc(uint64 cp, uint64 buf) -> uint64 {
+    if cp < 0x80 {
+        store8(buf, cp)
+        return 1
+    }
+    if cp < 0x800 {
+        store8(buf, 0xC0 | (cp >> 6))
+        store8(buf + 1, 0x80 | (cp & 0x3F))
+        return 2
+    }
+    if cp < 0x10000 {
+        store8(buf, 0xE0 | (cp >> 12))
+        store8(buf + 1, 0x80 | ((cp >> 6) & 0x3F))
+        store8(buf + 2, 0x80 | (cp & 0x3F))
+        return 3
+    }
+    store8(buf, 0xF0 | (cp >> 18))
+    store8(buf + 1, 0x80 | ((cp >> 12) & 0x3F))
+    store8(buf + 2, 0x80 | ((cp >> 6) & 0x3F))
+    store8(buf + 3, 0x80 | (cp & 0x3F))
+    return 4
+}
+
+fn fs_hex4(uint64 cp, uint64 buf) -> uint64 {
+    store8(buf, 85)
+    store8(buf + 1, 43)
+    uint64 digits = 4
+    if cp > 0xFFFF { digits = 5 }
+    if cp > 0xFFFFF { digits = 6 }
+    uint64 k = digits
+    uint64 o = 2
+    while k > 0 {
+        k = k - 1
+        uint64 d = (cp >> (k * 4)) & 15
+        if d < 10 { store8(buf + o, 48 + d) } else { store8(buf + o, 55 + d) }
+        o = o + 1
+    }
+    store8(buf + o, 0)
+    return o
+}
+
+// the top ink row of a glyph above the baseline row (its `top`), or 0xFFFF when absent
+fn fs_top_of(uint64 size, uint64 cp) -> uint64 {
+    uint64 b = fs_blob(size)
+    uint64 n = fs_u16(b + 12)
+    uint64 i = 0
+    while i + 1 < n {
+        uint64 r = b + 16 + 12 * i
+        if fs_u32(r) == cp {
+            uint64 t = load8(r + 7)
+            if t >= 128 { return 0xFFFF }
+            return t
+        }
+        i = i + 1
+    }
+    return 0xFFFF
+}
+
+// ---- the grid --------------------------------------------------------------------------------
+
+static u8[16] fs_lbl
+static u8[8] fs_ub
+
+fn fs_grid(uint64 size) {
+    uint64 b = fs_blob(size)
+    uint64 count = fs_u16(b + 12)
+    uint64 asc = font_ascent(size)
+    uint64 desc = font_descent(size)
+    uint64 cw = 64
+    uint64 chh = 20 + asc + desc + 6
+    uint64 cols = 16
+    uint64 rows = (count + cols - 1) / cols
+    fs_canvas(cols * cw, rows * chh, 0xF4F4F4)
+    uint64 xt = fs_top_of(size, 0x78)
+    uint64 ct = fs_top_of(size, 0x48)
+    uint64 i = 0
+    while i < count {
+        uint64 cx = (i % cols) * cw
+        uint64 cy = (i / cols) * chh
+        uint64 cp = fs_u32(b + 16 + 12 * i)
+        uint64 base = cy + 20 + asc
+        // the cell frame (right and bottom edge)
+        fb_rect(fs_fb, cx + cw - 1, cy, 1, chh, 0xD0D0D0)
+        fs_hline(cx, cy + chh - 1, cw, 0xD0D0D0)
+        // guides: baseline row, x-height row, cap-height row (faint)
+        fs_hline(cx, base, cw - 1, 0xF0B0B0)
+        if xt != 0xFFFF { fs_hline(cx, base - xt, cw - 1, 0xB0C4F0) }
+        if ct != 0xFFFF { fs_hline(cx, base - ct, cw - 1, 0xB0E0B0) }
+        // the label, in std/font.kr
+        if cp == 0xFFFFFFFF {
+            fb_text(fs_fb, cx + 4, cy + 2, "tofu", 0x606060)
+        } else {
+            fs_hex4(cp, fs_lbl)
+            fb_text(fs_fb, cx + 4, cy + 2, fs_lbl, 0x606060)
+        }
+        // the glyph, through font_draw; the tofu is drawn by asking for a code point
+        // the font does not have (U+FFFF is a non-character)
+        uint64 dcp = cp
+        if cp == 0xFFFFFFFF { dcp = 0xFFFF }
+        uint64 n = fs_enc(dcp, fs_ub)
+        font_draw(fs_fb, size, cx + 8, base, fs_ub, n, 0x101010, 0xF4F4F4, 0)
+        i = i + 1
+    }
+    fs_set_path(size, 0)
+    fs_png(fs_cv, fs_cw, fs_ch)
+}
+
+// ---- the text sheet ----------------------------------------------------------------------------
+
+// One string, wrapped by code point at the sheet width. draw = 0 only measures. Returns the
+// number of lines.
+fn fs_wrap(uint64 size, uint64 x0, uint64 ytop, uint64 str, uint64 fg, uint64 bg, uint64 draw) -> uint64 {
+    uint64 asc = font_ascent(size)
+    uint64 pitch = font_line_h(size) + 2
+    uint64 len = 0
+    while load8(str + len) != 0 { len = len + 1 }
+    uint64 pen = x0
+    uint64 line = 0
+    uint64 i = 0
+    while i < len {
+        uint64 r = fa_dec(str + i, len - i)
+        uint64 used = r >> 32
+        uint64 adv = font_text_width(size, str + i, used)
+        if pen + adv > fs_cw - 8 && pen > x0 {
+            line = line + 1
+            pen = x0
+        }
+        if draw != 0 {
+            font_draw(fs_fb, size, pen, ytop + line * pitch + asc, str + i, used, fg, bg, 0)
+        }
+        pen = pen + adv
+        i = i + used
+    }
+    return line + 1
+}
+
+// the text list: caption, string (UTF-8 as \xHH, D16 -- the readable text is in the comment)
+fn fs_item_caption(uint64 k) -> uint64 {
+    if k == 0 { return "calibration glyphs: H n o p x a e g 0 alpha-tonos Omega ;" }
+    if k == 1 { return "Latin pangram" }
+    if k == 2 { return "Latin Extended-A (Czech)" }
+    if k == 3 { return "Latin Extended-A (Polish)" }
+    if k == 4 { return "Greek pangram" }
+    if k == 5 { return "hello's strings" }
+    if k == 6 { return "OSK labels" }
+    return "clock"
+}
+
+fn fs_item(uint64 k) -> uint64 {
+    // H n o p x a e g 0 ά Ω ;   (each twice, the second run without spaces)
+    if k == 0 { return "H n o p x a e g 0 \xce\xac \xce\xa9 ;   Hnopxaeg0\xce\xac\xce\xa9;" }
+    if k == 1 { return "The quick brown fox jumps over the lazy dog 0123456789" }
+    // Příliš žluťoučký kůň úpěl ďábelské ódy
+    if k == 2 { return "P\xc5\x99\xc3\xadli\xc5\xa1 \xc5\xbelu\xc5\xa5ou\xc4\x8dk\xc3\xbd k\xc5\xaf\xc5\x88 \xc3\xbap\xc4\x9bl \xc4\x8f\xc3\xa1belsk\xc3\xa9 \xc3\xb3dy" }
+    // Zażółć gęślą jaźń — Ångström ß
+    if k == 3 { return "Za\xc5\xbc\xc3\xb3\xc5\x82\xc4\x87 g\xc4\x99\xc5\x9bl\xc4\x85 ja\xc5\xba\xc5\x84 \xe2\x80\x94 \xc3\x85ngstr\xc3\xb6m \xc3\x9f" }
+    // Ξεσκεπάζω την ψυχοφθόρα βδελυγμία
+    if k == 4 { return "\xce\x9e\xce\xb5\xcf\x83\xce\xba\xce\xb5\xcf\x80\xce\xac\xce\xb6\xcf\x89 \xcf\x84\xce\xb7\xce\xbd \xcf\x88\xcf\x85\xcf\x87\xce\xbf\xcf\x86\xce\xb8\xcf\x8c\xcf\x81\xce\xb1 \xce\xb2\xce\xb4\xce\xb5\xce\xbb\xcf\x85\xce\xb3\xce\xbc\xce\xaf\xce\xb1" }
+    // Hello, ApexRift — Γειά σου   |   Tap me (3)   |   Echo
+    if k == 5 { return "Hello, ApexRift \xe2\x80\x94 \xce\x93\xce\xb5\xce\xb9\xce\xac \xcf\x83\xce\xbf\xcf\x85   Tap me (3)   Echo" }
+    if k == 6 { return "q w e r t y u i o p   a s d f g h j k l   z x c v b n m   123   ABC" }
+    return "00:00 12:34 23:59"
+}
+
+static uint64 fs_nitems = 8
+
+// The sheet. draw = 0 measures the height; draw = 1 draws (on the canvas of that height).
+// Returns the height. The first dark band's top-left is remembered for the x4 block.
+static uint64 fs_blk_y = 0
+static uint64 fs_blk_h = 0
+
+fn fs_text_layout(uint64 size, uint64 draw) -> uint64 {
+    uint64 pitch = font_line_h(size) + 2
+    uint64 y = 8
+    uint64 k = 0
+    while k < fs_nitems {
+        if draw != 0 { fb_text(fs_fb, 8, y, fs_item_caption(k), 0x404040) }
+        y = y + 18
+        // dark on light
+        uint64 nl = fs_wrap(size, 8, y + 4, fs_item(k), 0x101010, 0xFFFFFF, 0)
+        uint64 bh = nl * pitch + 8
+        if draw != 0 {
+            fb_rect(fs_fb, 0, y, fs_cw, bh, 0xFFFFFF)
+            fs_wrap(size, 8, y + 4, fs_item(k), 0x101010, 0xFFFFFF, 1)
+        }
+        if k == 0 {
+            fs_blk_y = y
+            fs_blk_h = bh
+        }
+        y = y + bh
+        // Nord, light on dark (NORD_BG / NORD_FG of kernel.kr)
+        if draw != 0 {
+            fb_rect(fs_fb, 0, y, fs_cw, bh, 0x2E3440)
+            fs_wrap(size, 8, y + 4, fs_item(k), 0xD8DEE9, 0x2E3440, 1)
+        }
+        y = y + bh + 8
+        k = k + 1
+    }
+    return y
+}
+
+// x4 nearest-neighbour enlargement of the source rectangle (sx, sy, 240 x sh), at (8, dy)
+fn fs_enlarge(uint64 sx, uint64 sy, uint64 sw, uint64 sh, uint64 dy) {
+    uint64 y = 0
+    while y < sh {
+        uint64 x = 0
+        while x < sw {
+            uint64 c = load32(fs_cv + ((sy + y) * fs_cw + sx + x) * 4)
+            fb_rect(fs_fb, 8 + x * 4, dy + y * 4, 4, 4, c)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+fn fs_text(uint64 size) {
+    // measure first (the wrap needs only the sheet width), then draw on a canvas of that height
+    fs_cw = 1024
+    uint64 h = fs_text_layout(size, 0)
+    uint64 big = 0
+    if size != 32 { big = 18 + fs_blk_h * 4 + 12 }
+    fs_canvas(1024, h + big, 0xF4F4F4)
+    fs_text_layout(size, 1)
+    if size != 32 {
+        fb_text(fs_fb, 8, h, "x4 enlargement (nearest neighbour) of the first dark-on-light band: the run Hnopxaeg0, alpha-tonos, Omega, ;", 0x404040)
+        // the run starts after the spaced copy of the calibration glyphs (its spaces are
+        // tofu until F3, so the enlargement starts at the space-free run)
+        uint64 pre = "H n o p x a e g 0 \xce\xac \xce\xa9 ;   "
+        uint64 plen = 0
+        while load8(pre + plen) != 0 { plen = plen + 1 }
+        fs_enlarge(8 + font_text_width(size, pre, plen) - 3, fs_blk_y, 240, fs_blk_h, h + 18)
+    }
+    fs_set_path(size, 1)
+    fs_png(fs_cv, fs_cw, fs_ch)
+}
+
+fn fs_streq(uint64 a, uint64 b) -> uint64 {
+    uint64 i = 0
+    while load8(a + i) == load8(b + i) {
+        if load8(a + i) == 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn main() -> uint64 {
+    if cli_argc != 2 {
+        fs_usage_fail("expected exactly one argument, <outdir>")
+    }
+    uint64 a = load64(cli_argv + 8)
+    if load8(a) == 45 && load8(a + 1) == 45 {
+        fs_usage_fail("a --flag was given; fontspec takes only <outdir>")
+    }
+    fs_outdir = a
+    fs_crc_tbl = fs_alloc(1024)
+    crc32_build_table(fs_crc_tbl)
+    font_register(16, fd16_blob(), FD16_LEN)
+    font_register(24, fd24_blob(), FD24_LEN)
+    font_register(32, fd32_blob(), FD32_LEN)
+    uint64 s = 0
+    while s < 3 {
+        uint64 size = 16 + 8 * s
+        fs_grid(size)
+        fs_text(size)
+        s = s + 1
+    }
+    exit(0)
+}

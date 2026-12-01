@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// chain_check.kr -- verify a real certificate chain, link by link, on the host.
+//
+// WHAT IT ANSWERS THAT A VECTOR CANNOT. tools/p384_check.kr proves the curve
+// arithmetic against signatures a library made. This proves the whole path a
+// certificate actually takes: the DER walk, the AlgorithmIdentifier dispatch,
+// the curve OID in the SubjectPublicKeyInfo, the digest choice, and the point
+// and signature parsers -- against bytes a public CA really issued, which is
+// the one input nobody here can accidentally make agree with itself.
+//
+// INPUT IS THE `ARB1` BUNDLE FORMAT that tools/mkcabundle.py already writes:
+//
+//     "ARB1" | u32 count | (u32 len | DER)*
+//
+// in chain order, leaf first. Reusing it means no second parser to get wrong,
+// and the file can be fed straight to the kernel's trust store as well.
+//
+// IT VERIFIES EACH LINK AND THE ROOT'S SELF-SIGNATURE. A chain checker that
+// stopped at the last intermediate would never exercise the root's own key,
+// which is the one the trust store is shipping.
+
+import "hostsys.kr"
+import "../crypto/bignum.kr"
+import "../crypto/der.kr"
+import "../crypto/sha512.kr"
+import "../std/sha256.kr"
+import "../crypto/field25519.kr"
+import "../crypto/ed25519.kr"
+import "../crypto/rsa.kr"
+import "../crypto/p256.kr"
+import "../crypto/p384.kr"
+import "../crypto/chain.kr"
+
+static u8[262144] cbuf
+static u8[64] outln
+static u8[512] offs          // 32 certs: {offset, length}
+
+fn be32(uint64 p) -> uint64 {
+    return (load8(p) << 24) | (load8(p + 1) << 16) | (load8(p + 2) << 8) | load8(p + 3)
+}
+
+fn emit(uint64 s, uint64 n) { h_write_all(1, s, n) }
+
+fn say_num(uint64 tag, uint64 v) {
+    store8(outln, tag)
+    store8(outln + 1, 61)
+    uint64 d = v
+    uint64 nd = 0
+    u8[16] digs
+    if d == 0 { store8(digs, 48)  nd = 1 }
+    while d > 0 { store8(digs + nd, 48 + (d % 10))  d = d / 10  nd = nd + 1 }
+    uint64 w = 0
+    while w < nd { store8(outln + 2 + w, load8(digs + nd - 1 - w))  w = w + 1 }
+    store8(outln + 2 + nd, 10)
+    emit(outln, 3 + nd)
+}
+
+fn main() {
+    uint64 total = 0
+    while total < 262144 {
+        uint64 got = h_read(0, cbuf + total, 262144 - total)
+        if h_is_err(got) != 0 { h_exit(2) }
+        if got == 0 { break }
+        total = total + got
+    }
+    if total >= 262144 { h_exit(4) }
+    if total < 8 { h_exit(3) }
+    if load8(cbuf) != 65 { h_exit(3) }       // 'A'
+    if load8(cbuf + 1) != 82 { h_exit(3) }   // 'R'
+    if load8(cbuf + 2) != 66 { h_exit(3) }   // 'B'
+    if load8(cbuf + 3) != 49 { h_exit(3) }   // '1'
+    uint64 count = be32(cbuf + 4)
+    if count == 0 { h_exit(3) }
+    if count > 32 { h_exit(3) }
+
+    uint64 p = cbuf + 8
+    uint64 i = 0
+    while i < count {
+        if p + 4 > cbuf + total { h_exit(3) }
+        uint64 dl = be32(p)
+        p = p + 4
+        if p + dl > cbuf + total { h_exit(3) }
+        store64(offs + i * 16, p)
+        store64(offs + i * 16 + 8, dl)
+        p = p + dl
+        i = i + 1
+    }
+    say_num(99, count)                       // c=<count>
+
+    // Each certificate against the NEXT one's key, then the last against its
+    // own -- a root is self-signed and that signature is part of what makes it
+    // usable as an anchor.
+    uint64 bad = 0
+    uint64 k = 0
+    while k < count {
+        uint64 j = k + 1
+        if j >= count { j = k }
+        uint64 ok = x509_verify_by(load64(offs + k * 16), load64(offs + k * 16 + 8),
+                                   load64(offs + j * 16), load64(offs + j * 16 + 8))
+        store8(outln, 108)                   // 'l'
+        store8(outln + 1, 48 + k)
+        store8(outln + 2, 45)                // '-'
+        store8(outln + 3, 48 + j)
+        store8(outln + 4, 61)
+        store8(outln + 5, 48 + ok)
+        store8(outln + 6, 10)
+        emit(outln, 7)
+        if ok == 0 { bad = bad + 1 }
+        k = k + 1
+    }
+    if bad != 0 { h_exit(1) }
+    h_exit(0)
+}

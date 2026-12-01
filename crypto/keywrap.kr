@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// keywrap.kr — AES Key Wrap, RFC 3394, and the AES inverse cipher it needs.
+//
+// WHY THE INVERSE CIPHER LIVES HERE AND NOT IN aes.kr. crypto/aes.kr is
+// encryption-only and its header explains why: CCM is CTR plus CBC-MAC, and
+// neither ever calls the inverse. That reasoning is correct and unchanged --
+// what it missed is that WPA2 is not only CCMP.
+//
+// Message 3 of the four-way handshake carries the GTK wrapped under the KEK
+// with AES Key Wrap. UNWRAPPING is the inverse cipher, so without this a
+// supplicant derives a perfect PTK, decrypts unicast traffic, and receives no
+// broadcast or multicast at all -- ARP replies included, which means it cannot
+// resolve a gateway it can otherwise talk to. A connection that half works is a
+// worse failure than one that does not.
+//
+// Kept in its own file so aes.kr's claim stays true of aes.kr: the forward
+// cipher has no dead code, and the inverse arrives with the caller that needs
+// it, which is this one.
+//
+// THE DEFAULT IV IS AN INTEGRITY CHECK, NOT A NONCE. RFC 3394 fixes A to
+// 0xA6A6A6A6A6A6A6A6 and unwrapping verifies it. That single comparison is what
+// makes a wrong KEK, a corrupted ciphertext or a truncated GTK a REFUSAL rather
+// than 32 bytes of plausible garbage installed as a group key.
+
+import "aes.kr"
+
+// --- the inverse cipher ---------------------------------------------------------
+//
+// Built from aes.kr's forward tables: the inverse S-box is the forward one
+// inverted by construction rather than transcribed, for the same reason aes.kr
+// computes the forward box instead of pasting 256 hex bytes.
+static u8[256] AES_ISBOX
+static uint64 aes_inv_ready = 0
+
+fn aes_inv_init() -> uint64 {
+    if aes_inv_ready != 0 { return 1 }
+    if aes_init() == 0 { return 0 }
+    u64 i = 0
+    while i < 256 {
+        store8(AES_ISBOX + load8(AES_SBOX + i), i)
+        i = i + 1
+    }
+    // Anchored the same way the forward box is: the inverse of 0x63 must be 0,
+    // and the inverse of 0x7C must be 1.
+    if load8(AES_ISBOX + 0x63) != 0 { return 0 }
+    if load8(AES_ISBOX + 0x7C) != 1 { return 0 }
+    aes_inv_ready = 1
+    return 1
+}
+
+static u8[16] AES_IST
+
+// The equivalent-inverse-free straight inverse: AddRoundKey from the last round
+// backwards, InvShiftRows, InvSubBytes, InvMixColumns.
+fn aes128_decrypt_block(u64 ek, u64 src, u64 out) {
+    if aes_inv_init() == 0 { return }
+    u64 i = 0
+    while i < 16 {
+        store8(AES_IST + i, load8(src + i) ^ load8(ek + AES128_ROUNDS * 16 + i))
+        i = i + 1
+    }
+
+    u64 round = AES128_ROUNDS
+    while round > 0 {
+        // InvShiftRows: row r rotates RIGHT by r, the mirror of the forward
+        // shift. Writing the forward permutation here decrypts to plausible
+        // garbage that still round-trips against itself.
+        u64 t13 = load8(AES_IST + 13)
+        store8(AES_IST + 13, load8(AES_IST + 9))
+        store8(AES_IST + 9,  load8(AES_IST + 5))
+        store8(AES_IST + 5,  load8(AES_IST + 1))
+        store8(AES_IST + 1,  t13)
+        u64 t2 = load8(AES_IST + 2)
+        u64 t6 = load8(AES_IST + 6)
+        store8(AES_IST + 2,  load8(AES_IST + 10))
+        store8(AES_IST + 6,  load8(AES_IST + 14))
+        store8(AES_IST + 10, t2)
+        store8(AES_IST + 14, t6)
+        u64 t3 = load8(AES_IST + 3)
+        store8(AES_IST + 3,  load8(AES_IST + 7))
+        store8(AES_IST + 7,  load8(AES_IST + 11))
+        store8(AES_IST + 11, load8(AES_IST + 15))
+        store8(AES_IST + 15, t3)
+
+        // InvSubBytes
+        i = 0
+        while i < 16 { store8(AES_IST + i, load8(AES_ISBOX + load8(AES_IST + i)))  i = i + 1 }
+
+        // AddRoundKey for the round below
+        round = round - 1
+        i = 0
+        while i < 16 {
+            store8(AES_IST + i, load8(AES_IST + i) ^ load8(ek + round * 16 + i))
+            i = i + 1
+        }
+
+        // InvMixColumns -- NOT after the final AddRoundKey, mirroring the
+        // forward cipher skipping MixColumns in its last round.
+        if round != 0 {
+            u64 c = 0
+            while c < 4 {
+                u64 b = c * 4
+                u64 a0 = load8(AES_IST + b + 0)
+                u64 a1 = load8(AES_IST + b + 1)
+                u64 a2 = load8(AES_IST + b + 2)
+                u64 a3 = load8(AES_IST + b + 3)
+                store8(AES_IST + b + 0, aes_gmul(a0,14) ^ aes_gmul(a1,11) ^ aes_gmul(a2,13) ^ aes_gmul(a3,9))
+                store8(AES_IST + b + 1, aes_gmul(a0,9)  ^ aes_gmul(a1,14) ^ aes_gmul(a2,11) ^ aes_gmul(a3,13))
+                store8(AES_IST + b + 2, aes_gmul(a0,13) ^ aes_gmul(a1,9)  ^ aes_gmul(a2,14) ^ aes_gmul(a3,11))
+                store8(AES_IST + b + 3, aes_gmul(a0,11) ^ aes_gmul(a1,13) ^ aes_gmul(a2,9)  ^ aes_gmul(a3,14))
+                c = c + 1
+            }
+        }
+    }
+
+    i = 0
+    while i < 16 { store8(out + i, load8(AES_IST + i))  i = i + 1 }
+}
+
+// --- RFC 3394 ---------------------------------------------------------------------
+static u8[176] KW_EK
+static u8[16]  KW_B
+static u8[8]   KW_A
+static u8[512] KW_R
+
+// Wrap `n` 8-byte blocks. `out` takes (n + 1) * 8 bytes. Returns 1 on success.
+fn aes_key_wrap(u64 kek, u64 plain, u64 n, u64 out) -> uint64 {
+    if n < 2 { return 0 }
+    if n > 63 { return 0 }
+    if aes128_expand(kek, KW_EK) == 0 { return 0 }
+    u64 i = 0
+    while i < 8 { store8(KW_A + i, 0xA6)  i = i + 1 }
+    i = 0
+    while i < n * 8 { store8(KW_R + i, load8(plain + i))  i = i + 1 }
+
+    u64 j = 0
+    while j < 6 {
+        u64 k = 1
+        while k <= n {
+            i = 0
+            while i < 8 { store8(KW_B + i, load8(KW_A + i))  i = i + 1 }
+            i = 0
+            while i < 8 { store8(KW_B + 8 + i, load8(KW_R + (k - 1) * 8 + i))  i = i + 1 }
+            aes128_encrypt_block(KW_EK, KW_B, KW_B)
+            // t = n*j + k, XORed into A big-endian. Only the low byte can be
+            // non-zero for the sizes here, but the loop is written in full
+            // because a 64-block wrap would carry into the second byte.
+            u64 t = n * j + k
+            i = 0
+            while i < 8 {
+                store8(KW_A + i, load8(KW_B + i) ^ ((t >> ((7 - i) * 8)) & 0xFF))
+                i = i + 1
+            }
+            i = 0
+            while i < 8 { store8(KW_R + (k - 1) * 8 + i, load8(KW_B + 8 + i))  i = i + 1 }
+            k = k + 1
+        }
+        j = j + 1
+    }
+
+    i = 0
+    while i < 8 { store8(out + i, load8(KW_A + i))  i = i + 1 }
+    i = 0
+    while i < n * 8 { store8(out + 8 + i, load8(KW_R + i))  i = i + 1 }
+    return 1
+}
+
+// Unwrap (n + 1) * 8 bytes into n blocks. Returns 1 ONLY if the integrity check
+// passed; `out` is untouched otherwise, so a caller that ignores the result
+// still cannot install a forged group key.
+fn aes_key_unwrap(u64 kek, u64 wrapped, u64 n, u64 out) -> uint64 {
+    if n < 2 { return 0 }
+    if n > 63 { return 0 }
+    if aes128_expand(kek, KW_EK) == 0 { return 0 }
+    u64 i = 0
+    while i < 8 { store8(KW_A + i, load8(wrapped + i))  i = i + 1 }
+    i = 0
+    while i < n * 8 { store8(KW_R + i, load8(wrapped + 8 + i))  i = i + 1 }
+
+    // The loops run BACKWARDS, j from 5 and k from n. Running them forwards
+    // produces output that is stable and wrong.
+    u64 j = 6
+    while j > 0 {
+        j = j - 1
+        u64 k = n
+        while k > 0 {
+            u64 t = n * j + k
+            i = 0
+            while i < 8 {
+                store8(KW_B + i, load8(KW_A + i) ^ ((t >> ((7 - i) * 8)) & 0xFF))
+                i = i + 1
+            }
+            i = 0
+            while i < 8 { store8(KW_B + 8 + i, load8(KW_R + (k - 1) * 8 + i))  i = i + 1 }
+            aes128_decrypt_block(KW_EK, KW_B, KW_B)
+            i = 0
+            while i < 8 { store8(KW_A + i, load8(KW_B + i))  i = i + 1 }
+            i = 0
+            while i < 8 { store8(KW_R + (k - 1) * 8 + i, load8(KW_B + 8 + i))  i = i + 1 }
+            k = k - 1
+        }
+    }
+
+    // THE INTEGRITY CHECK, constant time. A byte-at-a-time early return leaks
+    // how much of A matched, and A is the only thing standing between a wrong
+    // KEK and an installed group key.
+    u64 diff = 0
+    i = 0
+    while i < 8 { diff = diff | (load8(KW_A + i) ^ 0xA6)  i = i + 1 }
+    if diff != 0 { return 0 }
+
+    i = 0
+    while i < n * 8 { store8(out + i, load8(KW_R + i))  i = i + 1 }
+    return 1
+}

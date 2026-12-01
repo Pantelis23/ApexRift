@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arp.kr — the first protocol, a cache, and the thing that makes RECEIVE provable.
+//
+// WHY ARP AND NOT SOMETHING SIMPLER. Transmit could be tested by capturing what
+// left, but a receive ring cannot be tested by anything the driver says about
+// itself: a ring that never fills and a ring that fills with nothing look
+// identical from inside. ARP fixes that, because QEMU's user-mode stack ANSWERS
+// one. So the test becomes "a reply arrived, from an address we did not choose,
+// with the fields we asked about" -- evidence produced by something other than
+// us.
+//
+// THE ADDRESS IS ASSUMED, NOT CONFIGURED. QEMU's user-mode network hands out
+// 10.0.2.15 by DHCP and answers as 10.0.2.2, and there is no DHCP client here,
+// so those are hardcoded in net.kr. That is honest for a bring-up test and
+// useless on any other network.
+
+static uint64 ARP_HTYPE_ETH  = 1
+static uint64 ARP_PTYPE_IP   = 0x0800
+static uint64 ARP_OP_REQUEST = 1
+static uint64 ARP_OP_REPLY   = 2
+static uint64 ARP_PKT_LEN    = 28
+
+static uint64 E_NET_ADDR_MALFORMED = 187
+static uint64 E_ARP_NO_REPLY       = 188
+static uint64 E_ARP_UNRESOLVED     = 189
+
+// --- the cache -------------------------------------------------------------------
+//
+// Eight entries, 24 bytes each: ip(4) mac(6) valid(1) pad(5) stamp(8).
+//
+// THE STAMP IS THE FULL TICK COUNTER. Age is `now - stamp`, which is only
+// correct when both are the same width -- stored in 32 bits it is right until
+// the counter passes 2^32, and then every entry reads as 497 days old and the
+// cache silently stops being one. This was found writing net/dns_cache.kr,
+// where the same layout turned a deliberate 100-second backdate into a 49-day
+// one on a machine that had been up for a second.
+//
+// AGEING IS NOT OPTIONAL, and it is not a performance feature. A cache entry is
+// a claim that an address belongs to a piece of hardware, and that claim stops
+// being true when a machine is replaced, an interface fails over, or an address
+// is reassigned. A cache that never expires answers confidently and wrongly for
+// as long as the machine is up, and nothing observable goes wrong until traffic
+// silently goes to the wrong place. Sixty seconds is short; the point is that it
+// is finite.
+static uint64 ARP_CACHE_N     = 8
+static uint64 ARP_CACHE_W     = 24
+static uint64 ARP_TTL_TICKS   = 6000        // 60 s at 100 Hz
+static u8[192] arp_cache                    // ARP_CACHE_N * ARP_CACHE_W
+
+fn arp_ent(uint64 i) -> uint64 { return arp_cache + i * ARP_CACHE_W }
+
+fn arp_cache_ip(uint64 i) -> uint64  { return net_get32(arp_ent(i)) }
+fn arp_cache_age(uint64 i) -> uint64 { return sys_ticks() - load64(arp_ent(i) + 16) }
+fn arp_cache_mac_byte(uint64 i, uint64 b) -> uint64 { return load8(arp_ent(i) + 4 + b) }
+fn arp_cache_size() -> uint64 { return ARP_CACHE_N }
+
+fn arp_cache_valid(uint64 i) -> uint64 {
+    if load8(arp_ent(i) + 10) == 0 { return 0 }
+    // Expiry is evaluated on READ, not swept on a timer. There is no timer to
+    // hang it on, and a stale entry that is never looked at harms nobody.
+    if arp_cache_age(i) >= ARP_TTL_TICKS {
+        store8(arp_ent(i) + 10, 0)
+        return 0
+    }
+    return 1
+}
+
+// Index of a live entry for `ip`, or ARP_CACHE_N for "not here".
+fn arp_cache_find(uint64 ip) -> uint64 {
+    uint64 i = 0
+    while i < ARP_CACHE_N {
+        if arp_cache_valid(i) != 0 {
+            if arp_cache_ip(i) == ip { return i }
+        }
+        i = i + 1
+    }
+    return ARP_CACHE_N
+}
+
+// Insert or refresh. Prefers, in order: the existing entry for this address, a
+// free slot, then the OLDEST live entry -- evicting the oldest rather than a
+// fixed slot keeps a busy address from being thrown out by a one-off lookup.
+fn arp_cache_put(uint64 ip, uint64 mac) {
+    uint64 slot = arp_cache_find(ip)
+    if slot >= ARP_CACHE_N {
+        uint64 i = 0
+        while i < ARP_CACHE_N {
+            if load8(arp_ent(i) + 10) == 0 {
+                slot = i
+                i = ARP_CACHE_N
+            }
+            i = i + 1
+        }
+    }
+    if slot >= ARP_CACHE_N {
+        uint64 oldest = 0
+        uint64 best = 0
+        uint64 i = 0
+        while i < ARP_CACHE_N {
+            uint64 age = arp_cache_age(i)
+            if age >= best {
+                best = age
+                oldest = i
+            }
+            i = i + 1
+        }
+        slot = oldest
+    }
+    uint64 e = arp_ent(slot)
+    net_put32(e, ip)
+    uint64 b = 0
+    while b < 6 { store8(e + 4 + b, load8(mac + b)); b = b + 1 }
+    store8(e + 10, 1)
+    store64(e + 16, sys_ticks())
+}
+
+fn arp_ttl() -> uint64 { return ARP_TTL_TICKS }
+fn arp_set_ttl(uint64 t) { ARP_TTL_TICKS = t }
+
+fn arp_cache_flush() {
+    uint64 i = 0
+    while i < ARP_CACHE_N {
+        store8(arp_ent(i) + 10, 0)
+        i = i + 1
+    }
+}
+
+// --- addresses as text -------------------------------------------------------------
+
+// Dotted quad -> the same big-endian word the wire uses.
+//
+// SUCCESS IS REPORTED SEPARATELY because 0.0.0.0 is a representable address and
+// returning 0 for failure would make it indistinguishable from a typo.
+static uint64 net_parse_good = 0
+fn net_parse_ok() -> uint64 { return net_parse_good }
+
+fn net_parse_ip(uint64 s) -> uint64 {
+    net_parse_good = 0
+    uint64 v = 0
+    uint64 part = 0
+    uint64 digits = 0
+    uint64 parts = 0
+    uint64 i = 0
+    while 1 == 1 {
+        uint64 c = load8(s + i)
+        if c >= 48 {
+            if c <= 57 {
+                part = part * 10 + (c - 48)
+                digits = digits + 1
+                // Bound the octet here, not at the end: without this 999 wraps
+                // into a plausible byte and the address silently becomes a
+                // different one.
+                if part > 255 { return ar_set_err(E_NET_ADDR_MALFORMED) }
+                if digits > 3 { return ar_set_err(E_NET_ADDR_MALFORMED) }
+                i = i + 1
+                continue
+            }
+        }
+        if c == 46 {
+            if digits == 0 { return ar_set_err(E_NET_ADDR_MALFORMED) }
+            v = (v << 8) | part
+            parts = parts + 1
+            part = 0
+            digits = 0
+            i = i + 1
+            continue
+        }
+        if c == 0 {
+            if digits == 0 { return ar_set_err(E_NET_ADDR_MALFORMED) }
+            if parts != 3 { return ar_set_err(E_NET_ADDR_MALFORMED) }
+            v = (v << 8) | part
+            net_parse_good = 1
+            return v
+        }
+        return ar_set_err(E_NET_ADDR_MALFORMED)
+    }
+    return ar_set_err(E_NET_ADDR_MALFORMED)
+}
+
+// --- asking ------------------------------------------------------------------------
+
+// The last reply, kept separately from the cache so the shell can report the
+// exchange it just performed rather than whatever the table happens to hold.
+static u8[6] arp_last_mac
+static uint64 arp_last_ip  = 0
+static uint64 arp_last_len = 0
+static uint64 arp_have     = 0
+
+fn arp_reply_ip() -> uint64 { return arp_last_ip }
+// The length the CARD reported, which is a fact about RCTL as much as about the
+// frame: with SECRC set the four FCS bytes are stripped and this is the frame
+// slirp emitted (64), without it the card counts the checksum too (68).
+fn arp_reply_len() -> uint64 { return arp_last_len }
+fn arp_have_reply() -> uint64 { return arp_have }
+fn arp_reply_mac_byte(uint64 i) -> uint64 { return load8(arp_last_mac + i) }
+
+// Build one ARP packet into `a` (the 28 bytes after the ethernet header).
+fn arp_body(uint64 a, uint64 op, uint64 tha, uint64 tpa) {
+    net_put16(a + 0, ARP_HTYPE_ETH)
+    net_put16(a + 2, ARP_PTYPE_IP)
+    store8(a + 4, 6)
+    store8(a + 5, 4)
+    net_put16(a + 6, op)
+    uint64 i = 0
+    while i < 6 { store8(a + 8 + i, link_mac_byte(i)); i = i + 1 }
+    net_put32(a + 14, NET_OUR_IP)
+    i = 0
+    // A request leaves the target hardware address zero: that is the question
+    // being asked. A reply fills it in with whoever asked.
+    while i < 6 {
+        if tha == 0 { store8(a + 18 + i, 0) } else { store8(a + 18 + i, load8(tha + i)) }
+        i = i + 1
+    }
+    net_put32(a + 24, tpa)
+}
+
+// Broadcast a request for `tpa`.
+fn arp_request(uint64 tpa) -> uint64 {
+    uint64 f = alloc(64)
+    if f == 0 { return 0 }
+    memset(f, 0, 64)
+    net_eth_hdr(f, 0, ETHERTYPE_ARP)
+    arp_body(f + ETH_HDR_LEN, ARP_OP_REQUEST, 0, tpa)
+    // 60 rather than 42: Ethernet's minimum payload is 46 bytes and the card
+    // pads, but padding here means the capture shows the length a real stack
+    // would emit.
+    uint64 r = link_send(f, 60)
+    dealloc(f)
+    return r
+}
+
+// Answer a request, unicast back to whoever asked.
+fn arp_reply_to(uint64 sha, uint64 spa) -> uint64 {
+    uint64 f = alloc(64)
+    if f == 0 { return 0 }
+    memset(f, 0, 64)
+    net_eth_hdr(f, sha, ETHERTYPE_ARP)
+    arp_body(f + ETH_HDR_LEN, ARP_OP_REPLY, sha, spa)
+    uint64 r = link_send(f, 60)
+    dealloc(f)
+    return r
+}
+
+// --- listening ---------------------------------------------------------------------
+
+static uint64 arp_replies_sent = 0
+fn arp_reply_count() -> uint64 { return arp_replies_sent }
+
+// Everything that arrives with ethertype 0x0806, whoever it is for.
+//
+// LEARNING IS SEPARATE FROM ANSWERING, and both are separate from resolving.
+// A sender's address is worth recording whether the packet was a request or a
+// reply and whether or not it concerned us -- that is how a host fills its cache
+// without asking anybody anything. Answering, by contrast, happens only for a
+// request that names OUR address: replying to anything else is claiming an
+// address that is not ours, which is the mechanism behind ARP spoofing and not
+// something to do by accident.
+fn arp_handle(uint64 f, uint64 len) -> uint64 {
+    if len < ETH_HDR_LEN + ARP_PKT_LEN { return 0 }
+    uint64 a = f + ETH_HDR_LEN
+    if net_get16(a + 0) != ARP_HTYPE_ETH { return 0 }
+    if net_get16(a + 2) != ARP_PTYPE_IP { return 0 }
+    if load8(a + 4) != 6 { return 0 }
+    if load8(a + 5) != 4 { return 0 }
+    uint64 op  = net_get16(a + 6)
+    uint64 sha = a + 8
+    uint64 spa = net_get32(a + 14)
+    uint64 tpa = net_get32(a + 24)
+
+    // Never learn from a sender claiming to be us. On a healthy link it cannot
+    // happen; when it does, it is either a misconfigured duplicate or somebody
+    // doing it on purpose, and caching it would overwrite our own identity.
+    if spa != NET_OUR_IP { arp_cache_put(spa, sha) }
+
+    if op == ARP_OP_REQUEST {
+        if tpa == NET_OUR_IP {
+            if arp_reply_to(sha, spa) != 0 { arp_replies_sent = arp_replies_sent + 1 }
+        }
+        return 1
+    }
+    if op == ARP_OP_REPLY {
+        // Record it for the shell, but only if it is addressed to us. A reply on
+        // the wire for somebody else is a frame we may legitimately see and must
+        // not report as our answer.
+        if tpa == NET_OUR_IP {
+            uint64 i = 0
+            while i < 6 { store8(arp_last_mac + i, load8(sha + i)); i = i + 1 }
+            arp_last_ip = spa
+            arp_last_len = len
+            arp_have = 1
+        }
+        return 1
+    }
+    return 1
+}
+
+// --- resolving ----------------------------------------------------------------------
+
+// Ask, retransmit, listen, give up. Returns 1 if an answer arrived.
+//
+// THE WAIT IS MEASURED IN TIME, NOT IN SPINS, and that is not a stylistic
+// preference -- it is the whole reason receive appeared broken for an afternoon.
+//
+// MEASURED, QEMU 8.2.2, hw/net/e1000.c: set_rx_control() arms flush_queue_timer
+// for 1000 ms of VIRTUAL time on EVERY write to RCTL, and e1000_can_receive()
+// returns false for as long as that timer is pending. So for one full second
+// after the driver enables the receiver, the model refuses every inbound frame
+// -- it is queued in the net layer, not dropped, and delivered only once the
+// timer fires. A driven session finishes in about ten milliseconds of guest
+// time, so a spin-bounded wait of any plausible size expires inside that window
+// and reports "no reply" while the reply sits in a queue. Nothing in the guest
+// can observe it: RDH stays 0, no status bit changes, and the card looks exactly
+// like one that was never sent anything. See docs/NETWORK.md.
+//
+// THIS ALWAYS PUTS A REQUEST ON THE WIRE, cache or no cache. `arp` is a
+// diagnostic -- the question it answers is "does this address respond NOW", and
+// a cached answer is a different question. The cache exists for arp_lookup,
+// which wants the opposite behaviour. Consulting it here would also make the
+// ring-wrap gate row stop exercising the ring, which is a fair warning about
+// what caching does to test coverage in general.
+static uint64 ARP_RETRY_TICKS = 50          // retransmit every 0.5 s
+static uint64 ARP_SPIN_CAP    = 200000000   // dead-clock backstop, not the policy
+
+// Everything already sitting in the ring, dispatched and discarded, before a
+// new question goes out.
+//
+// TWO REASONS, and the correctness one is not the one that was noticed first.
+//
+// A REPLY LEFT OVER FROM AN EARLIER REQUEST WOULD ANSWER THIS ONE. The wait
+// loop below accepts any reply whose sender is the address it asked about, and
+// nothing marks a reply as belonging to a particular request -- so a stale
+// frame in the ring satisfies the next resolve immediately. With every request
+// in a session going to the same address that is invisible, which is exactly
+// why it survived: the answer is right by coincidence. Point two resolves at
+// different addresses, or ask again after a peer changes its MAC, and the
+// second gets the first's answer.
+//
+// AND IT KEEPS THE FRAME COUNT HONEST. QEMU refuses inbound frames for a full
+// second after the driver enables the receiver (see the note above), so the
+// first resolve of a boot retransmits and its surplus replies arrive later,
+// leaving a standing backlog of one frame that every subsequent resolve
+// inherits and passes on. Draining here consumes the backlog at the point a
+// resolve can reason about it instead of letting it drift down the session.
+//
+// Dispatched rather than dropped: a queued ICMP reply or an ARP entry worth
+// caching should not vanish because an unrelated resolve started.
+fn arp_drain(uint64 buf, uint64 cap) -> uint64 {
+    uint64 n = 0
+    while net_poll(buf, cap) != NET_NOTHING { n = n + 1 }
+    return n
+}
+
+fn arp_resolve(uint64 tpa, uint64 timeout_ticks) -> uint64 {
+    if link_rx_ready() == 0 { return ar_set_err(E_NET_NO_RX) }
+    uint64 buf = alloc(2048)
+    if buf == 0 { return 0 }
+    // BEFORE the request goes out, and before arp_have is cleared: draining
+    // dispatches, and a drained reply would otherwise leave arp_have set and be
+    // mistaken for an answer to the request this call has not sent yet.
+    arp_drain(buf, 2048)
+    arp_have = 0
+    if arp_request(tpa) == 0 { dealloc(buf) return 0 }
+
+    uint64 t0 = sys_ticks()
+    uint64 last_tx = 0
+    uint64 spins = 0
+    while 1 == 1 {
+        net_poll(buf, 2048)
+        // arp_handle records ANY reply addressed to us; it is the one we asked
+        // for only if it came from the address we asked about.
+        if arp_have != 0 {
+            if arp_last_ip == tpa {
+                dealloc(buf)
+                return 1
+            }
+            arp_have = 0
+        }
+        spins = spins + 1
+        if spins > ARP_SPIN_CAP { break }
+        uint64 el = sys_ticks() - t0
+        if el >= timeout_ticks { break }
+        // Retransmit. The first request may have been lost, and on a link where
+        // it was not, a duplicate request costs one frame and answers sooner.
+        if (el - last_tx) >= ARP_RETRY_TICKS {
+            last_tx = el
+            arp_request(tpa)
+        }
+    }
+    dealloc(buf)
+    return ar_set_err(E_ARP_NO_REPLY)
+}
+
+// What a sender wants: a hardware address, from the cache if it is there and by
+// asking if it is not. Writes six bytes to `out`.
+fn arp_lookup(uint64 ip, uint64 out, uint64 timeout_ticks) -> uint64 {
+    uint64 slot = arp_cache_find(ip)
+    if slot >= ARP_CACHE_N {
+        if arp_resolve(ip, timeout_ticks) == 0 { return ar_set_err(E_ARP_UNRESOLVED) }
+        slot = arp_cache_find(ip)
+        if slot >= ARP_CACHE_N { return ar_set_err(E_ARP_UNRESOLVED) }
+    }
+    uint64 i = 0
+    while i < 6 { store8(out + i, arp_cache_mac_byte(slot, i)); i = i + 1 }
+    return 1
+}

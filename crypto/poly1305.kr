@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// poly1305.kr — the authenticator half of ChaCha20-Poly1305.
+//
+// WHAT IT IS. A one-time message authentication code over the prime field
+// 2^130 - 5. Given a 32-byte key that must NEVER be reused, it produces a
+// 16-byte tag that an attacker cannot forge without the key.
+//
+// ONE-TIME MEANS ONE TIME. Authenticating two different messages under the same
+// key lets an attacker solve for r and forge arbitrary tags afterwards. This is
+// not a weakening, it is a total break, and it is why the AEAD derives a fresh
+// key per nonce from the cipher rather than using a long-term key here.
+//
+// WHY 26-BIT LIMBS. The arithmetic is modulo 2^130 - 5, so a naive
+// implementation wants 130-bit integers. Instead the accumulator is five limbs
+// of 26 bits: every partial product is at most 52 bits and the five-term sums
+// reach about 55, which fits a 64-bit register with room to spare and needs no
+// 128-bit multiply. This is the layout poly1305-donna uses for 32-bit hosts,
+// carried over because it avoids the one operation KernRift cannot express.
+//
+// PARENTHESES ARE LOAD-BEARING. KernRift's bitwise operators bind TIGHTER than
+// `+`, `-`, `<<` and `>>` -- the opposite of C. `x >> 26 & M` parses here as
+// `x >> (26 & M)`, which is a different number and not an error. Every
+// expression below is fully parenthesised; do not "simplify" the parens away.
+//
+// CORRECTNESS IS CHECKED AGAINST STRANGERS, for the same reason as the cipher:
+// a wrong MAC still produces sixteen plausible bytes. The gate compares tags
+// against OpenSSL's POLY1305 and python-cryptography.
+
+static uint64 POLY_MASK = 0x3FFFFFF          // 26 bits
+
+// Context, 17 words: h0..h4, r0..r4, s1..s4 (== r1..r4 * 5), pad0..pad3.
+static u8[160] poly_ctx
+
+fn poly_w(uint64 i) -> uint64 { return load64(poly_ctx + i * 8) }
+fn poly_setw(uint64 i, uint64 v) { store64(poly_ctx + i * 8, v) }
+
+// Little-endian 32-bit read. Explicit, because the specification says
+// little-endian and load32 promises only a round trip.
+fn poly_le32(uint64 p) -> uint64 {
+    return (load8(p + 0)) | ((load8(p + 1)) << 8) | ((load8(p + 2)) << 16) | ((load8(p + 3)) << 24)
+}
+
+// Set up from a 32-byte one-time key.
+//
+// THE CLAMPING IS NOT OPTIONAL. r has 22 bits forcibly cleared -- the top four
+// bits of each 32-bit word and the bottom two of three of them. Without it the
+// products overflow the limb layout and the MAC is both wrong and weak: the
+// clamp is what bounds r so that h * r stays inside 2^130 across every block.
+fn poly_init(uint64 key) {
+    uint64 t0 = poly_le32(key + 0)
+    uint64 t1 = poly_le32(key + 4)
+    uint64 t2 = poly_le32(key + 8)
+    uint64 t3 = poly_le32(key + 12)
+
+    uint64 r0 = (t0) & 0x3FFFFFF
+    uint64 r1 = (((t0 >> 26) | (t1 << 6))) & 0x3FFFF03
+    uint64 r2 = (((t1 >> 20) | (t2 << 12))) & 0x3FFC0FF
+    uint64 r3 = (((t2 >> 14) | (t3 << 18))) & 0x3F03FFF
+    uint64 r4 = ((t3 >> 8)) & 0x00FFFFF
+
+    uint64 i = 0
+    while i < 5 { poly_setw(i, 0); i = i + 1 }      // h = 0
+    poly_setw(5, r0)
+    poly_setw(6, r1)
+    poly_setw(7, r2)
+    poly_setw(8, r3)
+    poly_setw(9, r4)
+    // s1..s4 = r1..r4 * 5, precomputed because the reduction multiplies the
+    // wrapped limbs by 5 on every block.
+    poly_setw(10, r1 * 5)
+    poly_setw(11, r2 * 5)
+    poly_setw(12, r3 * 5)
+    poly_setw(13, r4 * 5)
+    poly_setw(14, poly_le32(key + 16))
+    poly_setw(15, poly_le32(key + 20))
+    poly_setw(16, poly_le32(key + 24))
+    poly_setw(17, poly_le32(key + 28))
+}
+
+// One 16-byte block into the accumulator. `hibit` is 1 << 24 in the top limb for
+// a full block; the final partial block sets its own high bit instead.
+//
+// THE APPENDED 1 BIT IS WHAT MAKES THE MAC A MAC. Without it, a message and the
+// same message with trailing zeroes hash identically, and the length of a block
+// stops being authenticated at all.
+fn poly_block(uint64 m, uint64 hibit) {
+    uint64 h0 = poly_w(0)
+    uint64 h1 = poly_w(1)
+    uint64 h2 = poly_w(2)
+    uint64 h3 = poly_w(3)
+    uint64 h4 = poly_w(4)
+    uint64 r0 = poly_w(5)
+    uint64 r1 = poly_w(6)
+    uint64 r2 = poly_w(7)
+    uint64 r3 = poly_w(8)
+    uint64 r4 = poly_w(9)
+    uint64 s1 = poly_w(10)
+    uint64 s2 = poly_w(11)
+    uint64 s3 = poly_w(12)
+    uint64 s4 = poly_w(13)
+
+    uint64 t0 = poly_le32(m + 0)
+    uint64 t1 = poly_le32(m + 4)
+    uint64 t2 = poly_le32(m + 8)
+    uint64 t3 = poly_le32(m + 12)
+
+    h0 = h0 + ((t0) & 0x3FFFFFF)
+    h1 = h1 + ((((t0 >> 26) | (t1 << 6))) & 0x3FFFFFF)
+    h2 = h2 + ((((t1 >> 20) | (t2 << 12))) & 0x3FFFFFF)
+    h3 = h3 + ((((t2 >> 14) | (t3 << 18))) & 0x3FFFFFF)
+    h4 = h4 + ((t3 >> 8) | hibit)
+
+    // h = h * r mod (2^130 - 5). The s-terms are where the reduction happens:
+    // a limb that overflows position 4 wraps to position 0 multiplied by 5,
+    // because 2^130 == 5 (mod 2^130 - 5).
+    uint64 d0 = (h0 * r0) + (h1 * s4) + (h2 * s3) + (h3 * s2) + (h4 * s1)
+    uint64 d1 = (h0 * r1) + (h1 * r0) + (h2 * s4) + (h3 * s3) + (h4 * s2)
+    uint64 d2 = (h0 * r2) + (h1 * r1) + (h2 * r0) + (h3 * s4) + (h4 * s3)
+    uint64 d3 = (h0 * r3) + (h1 * r2) + (h2 * r1) + (h3 * r0) + (h4 * s4)
+    uint64 d4 = (h0 * r4) + (h1 * r3) + (h2 * r2) + (h3 * r1) + (h4 * r0)
+
+    uint64 c = (d0 >> 26)
+    h0 = (d0) & 0x3FFFFFF
+    d1 = d1 + c
+    c = (d1 >> 26)
+    h1 = (d1) & 0x3FFFFFF
+    d2 = d2 + c
+    c = (d2 >> 26)
+    h2 = (d2) & 0x3FFFFFF
+    d3 = d3 + c
+    c = (d3 >> 26)
+    h3 = (d3) & 0x3FFFFFF
+    d4 = d4 + c
+    c = (d4 >> 26)
+    h4 = (d4) & 0x3FFFFFF
+    h0 = h0 + (c * 5)
+    c = (h0 >> 26)
+    h0 = (h0) & 0x3FFFFFF
+    h1 = h1 + c
+
+    poly_setw(0, h0)
+    poly_setw(1, h1)
+    poly_setw(2, h2)
+    poly_setw(3, h3)
+    poly_setw(4, h4)
+}
+
+// Whole message in one call. `out16` receives the tag.
+fn poly1305_mac(uint64 key, uint64 msg, uint64 len, uint64 out16) {
+    poly_init(key)
+
+    uint64 off = 0
+    while (len - off) >= 16 {
+        poly_block(msg + off, 16777216)          // 1 << 24, the appended bit
+        off = off + 16
+    }
+
+    uint64 rem = len - off
+    if rem != 0 {
+        // The final short block is zero-padded and gets its 1 bit at the byte
+        // AFTER the data, not at bit 128. Putting it at 128 authenticates a
+        // length the message does not have.
+        uint64 blk = alloc(16)
+        if blk == 0 { return }
+        memset(blk, 0, 16)
+        memcpy(blk, msg + off, rem)
+        store8(blk + rem, 1)
+        poly_block(blk, 0)
+        dealloc(blk)
+    }
+
+    // Final reduction: carry once more, then conditionally subtract the prime.
+    uint64 h0 = poly_w(0)
+    uint64 h1 = poly_w(1)
+    uint64 h2 = poly_w(2)
+    uint64 h3 = poly_w(3)
+    uint64 h4 = poly_w(4)
+
+    uint64 c = (h1 >> 26)
+    h1 = (h1) & 0x3FFFFFF
+    h2 = h2 + c
+    c = (h2 >> 26)
+    h2 = (h2) & 0x3FFFFFF
+    h3 = h3 + c
+    c = (h3 >> 26)
+    h3 = (h3) & 0x3FFFFFF
+    h4 = h4 + c
+    c = (h4 >> 26)
+    h4 = (h4) & 0x3FFFFFF
+    h0 = h0 + (c * 5)
+    c = (h0 >> 26)
+    h0 = (h0) & 0x3FFFFFF
+    h1 = h1 + c
+
+    // g = h + 5, i.e. h - (2^130 - 5) without the borrow.
+    uint64 g0 = h0 + 5
+    c = (g0 >> 26)
+    g0 = (g0) & 0x3FFFFFF
+    uint64 g1 = h1 + c
+    c = (g1 >> 26)
+    g1 = (g1) & 0x3FFFFFF
+    uint64 g2 = h2 + c
+    c = (g2 >> 26)
+    g2 = (g2) & 0x3FFFFFF
+    uint64 g3 = h3 + c
+    c = (g3 >> 26)
+    g3 = (g3) & 0x3FFFFFF
+    uint64 g4 = ((h4 + c) - 67108864) & 0xFFFFFFFF     // 1 << 26
+
+    // CONSTANT-TIME SELECT, and the reason it is written this way rather than
+    // with an `if`: a branch on whether the accumulator exceeded the prime is a
+    // branch on secret data, and the timing of that branch is a bit of the tag.
+    // The mask is derived from the borrow instead -- g4's sign bit after a
+    // 32-bit subtraction -- so both paths execute identically.
+    //
+    // The whole conditional-subtract exists because the accumulator can be
+    // anywhere in [0, 2^130), and the answer must be the residue in
+    // [0, 2^130 - 5). Skipping it produces a tag that is right most of the time,
+    // which is worse than one that is always wrong.
+    uint64 mask = (((g4 >> 31)) & 1) - 1
+    g0 = (g0) & mask
+    g1 = (g1) & mask
+    g2 = (g2) & mask
+    g3 = (g3) & mask
+    g4 = (g4) & mask
+    uint64 nmask = ~mask
+    h0 = ((h0) & nmask) | g0
+    h1 = ((h1) & nmask) | g1
+    h2 = ((h2) & nmask) | g2
+    h3 = ((h3) & nmask) | g3
+    h4 = ((h4) & nmask) | g4
+
+    // Repack five 26-bit limbs into four 32-bit words.
+    uint64 w0 = (((h0)) | (h1 << 26)) & 0xFFFFFFFF
+    uint64 w1 = (((h1 >> 6)) | (h2 << 20)) & 0xFFFFFFFF
+    uint64 w2 = (((h2 >> 12)) | (h3 << 14)) & 0xFFFFFFFF
+    uint64 w3 = (((h3 >> 18)) | (h4 << 8)) & 0xFFFFFFFF
+
+    // tag = (h + s) mod 2^128, carried by hand.
+    uint64 f = w0 + poly_w(14)
+    w0 = (f) & 0xFFFFFFFF
+    f = (w1 + poly_w(15)) + (f >> 32)
+    w1 = (f) & 0xFFFFFFFF
+    f = (w2 + poly_w(16)) + (f >> 32)
+    w2 = (f) & 0xFFFFFFFF
+    f = (w3 + poly_w(17)) + (f >> 32)
+    w3 = (f) & 0xFFFFFFFF
+
+    uint64 i = 0
+    while i < 4 {
+        uint64 v = w0
+        if i == 1 { v = w1 }
+        if i == 2 { v = w2 }
+        if i == 3 { v = w3 }
+        store8(out16 + i * 4 + 0, (v) & 0xFF)
+        store8(out16 + i * 4 + 1, ((v >> 8)) & 0xFF)
+        store8(out16 + i * 4 + 2, ((v >> 16)) & 0xFF)
+        store8(out16 + i * 4 + 3, ((v >> 24)) & 0xFF)
+        i = i + 1
+    }
+}
+
+// Compare two tags without leaking where they differ.
+//
+// A BYTE-AT-A-TIME COMPARISON THAT RETURNS EARLY IS A FORGERY ORACLE: the time
+// it takes says how many leading bytes were right, so an attacker recovers a
+// valid tag one byte at a time with 16 * 256 tries instead of 2^128. This
+// accumulates every difference and decides once.
+fn poly1305_verify(uint64 a, uint64 b) -> uint64 {
+    uint64 diff = 0
+    uint64 i = 0
+    while i < 16 {
+        diff = diff | (load8(a + i) ^ load8(b + i))
+        i = i + 1
+    }
+    if diff == 0 { return 1 }
+    return 0
+}

@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arshcfg_check.kr -- the arsh config parser and renderer, on the build host.
+//
+// EVERYTHING HERE IS A BUFFER IN AND A BUFFER OUT. tools/arshcfg.kr keeps its
+// file handling strictly below the parser for exactly this reason: the part
+// most likely to be wrong is the text format, and the text format needs no
+// filesystem to exercise.
+//
+// THE REFUSALS ARE MOST OF THE SUITE, and they are the half that matters. A
+// parser that accepts everything still round-trips a good config perfectly --
+// so a suite built only on good input would be green on a parser that treats a
+// 63-digit key, a 256.x address or an unknown directive as fine. Each refusal
+// below breaks exactly one rule.
+
+import "arshcfg.kr"
+import "hostsys.kr"
+
+static u8[64] nbuf
+static u8[4096] rbuf
+static uint64 checks = 0
+static uint64 bad = 0
+
+fn say(uint64 s) {
+    uint64 n = 0
+    while load8(s + n) != 0 { n = n + 1 }
+    h_write_all(1, s, n)
+}
+
+fn saydec(uint64 v) {
+    uint64 p = nbuf
+    cstr_u64_dec(p, 64, v)
+    say(p)
+}
+
+fn want(uint64 got, uint64 expect, uint64 what) {
+    checks = checks + 1
+    if got == expect { return }
+    bad = bad + 1
+    say("  BAD ")  say(what)
+    say(" got=")   saydec(got)
+    say(" want=")  saydec(expect)
+    say("\n")
+}
+
+fn want_str(uint64 got, uint64 expect, uint64 what) {
+    checks = checks + 1
+    if cstr_eq(got, expect) != 0 { return }
+    bad = bad + 1
+    say("  BAD ")  say(what)
+    say(" got='")  say(got)
+    say("' want='") say(expect)
+    say("'\n")
+}
+
+// Parses a NUL-terminated literal, so the fixtures below read as the files
+// they stand for.
+fn parse_str(uint64 s) -> uint64 {
+    return acfg_parse(s, cstr_len(s))
+}
+
+// A refusal is only the right refusal if it carries the right code, so every
+// rejection check reads ar_errno() too. A parser that failed for some unrelated
+// reason would otherwise look like one enforcing the rule under test.
+fn want_reject(uint64 s, uint64 code, uint64 what) {
+    uint64 r = parse_str(s)
+    want(r, 0, what)
+    want(ar_errno(), code, what)
+}
+
+static uint64 PKA = 0
+static uint64 PKB = 0
+
+fn main() -> uint64 {
+    PKA = "3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8"
+    PKB = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+    // --- a good config ------------------------------------------------------
+    want(parse_str("# a comment\n\ndefault phone\nprofile phone 192.168.1.42 2222 3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8\nprofile qemu 127.0.0.1 2223 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n"),
+         1, "good-config-parses")
+    want(acfg_count(), 2, "good-config-count")
+    want_str(acfg_name(0), "phone", "profile0-name")
+    want_str(acfg_ip(0), "192.168.1.42", "profile0-ip")
+    want(acfg_port(0), 2222, "profile0-port")
+    want_str(acfg_pk(0), PKA, "profile0-pk")
+    want_str(acfg_name(1), "qemu", "profile1-name")
+    want(acfg_port(1), 2223, "profile1-port")
+    want(acfg_default(), 0, "default-is-phone")
+
+    // A DEFAULT NAMED BEFORE ITS PROFILE, which the fixture above already does
+    // -- and again with the order reversed, because resolving the name at the
+    // end is the only way both can work and a parser that resolved eagerly
+    // would pass one of these two and not the other.
+    want(parse_str("profile a 10.0.0.1 22 3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8\ndefault a\n"),
+         1, "default-after-profile")
+    want(acfg_default(), 0, "default-after-profile-index")
+
+    // --- the first profile becomes the default, with nothing saying so -------
+    acfg_reset()
+    want(acfg_set("one", "10.0.0.1", 2222, PKA), 1, "set-one")
+    want(acfg_default(), 0, "first-profile-is-default")
+    want(acfg_set("two", "10.0.0.2", 2222, PKB), 1, "set-two")
+    want(acfg_default(), 0, "second-does-not-steal-default")
+
+    // --- replace, not append ------------------------------------------------
+    want(acfg_set("one", "10.0.0.9", 2299, PKB), 1, "set-one-again")
+    want(acfg_count(), 2, "replace-does-not-append")
+    want_str(acfg_ip(0), "10.0.0.9", "replace-updates-ip")
+    want(acfg_port(0), 2299, "replace-updates-port")
+
+    // --- removal ------------------------------------------------------------
+    // Removing a profile BELOW the default shifts it down a slot, and the
+    // default must follow it. An implementation holding only an index gets
+    // this wrong and silently redirects `arsh` to another machine.
+    acfg_reset()
+    acfg_set("a", "10.0.0.1", 1, PKA)
+    acfg_set("b", "10.0.0.2", 2, PKA)
+    acfg_set("c", "10.0.0.3", 3, PKA)
+    acfg_set_default("c")
+    want(acfg_default(), 2, "default-c-before-removal")
+    want(acfg_remove("a"), 1, "remove-a")
+    want(acfg_count(), 2, "count-after-removal")
+    want_str(acfg_name(0), "b", "shifted-down")
+    want_str(acfg_name(acfg_default()), "c", "default-still-names-c")
+
+    // Removing the default leaves none, rather than promoting a neighbour.
+    want(acfg_remove("c"), 1, "remove-the-default")
+    want(acfg_default(), 0xFFFF, "no-default-after-removing-it")
+    want(acfg_remove("nosuch"), 0, "remove-unknown-refused")
+    want(ar_errno(), 383, "remove-unknown-code")
+    want(acfg_set_default("nosuch"), 0, "default-unknown-refused")
+    want(ar_errno(), 383, "default-unknown-code")
+
+    // --- a config with no `default` line has NO default ----------------------
+    //
+    // This was a real bug and it survived every test above. acfg_set promotes
+    // the first profile to default, which is right when a profile is being
+    // added and wrong when the file is being read back: acfg_remove leaves no
+    // default on purpose, and a parse that invented one made that decision last
+    // exactly until the next command. With two machines saved, forgetting the
+    // default silently pointed bare `arsh` at the other one -- immediately
+    // after printing that there was now no default.
+    want(parse_str("profile solo 10.0.0.1 22 3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8\n"),
+         1, "no-default-line-parses")
+    want(acfg_count(), 1, "no-default-line-count")
+    want(acfg_default(), 0xFFFF, "no-default-line-means-no-default")
+
+    // And the flag it uses to do that must survive a REFUSED parse, or the next
+    // `arsh save` quietly stops setting a default.
+    want(parse_str("garbage\n"), 0, "refused-parse")
+    acfg_reset()
+    want(acfg_set("after", "10.0.0.1", 22, PKA), 1, "set-after-a-refused-parse")
+    want(acfg_default(), 0, "auto-default-still-works-after-a-refusal")
+
+    // --- round trip ---------------------------------------------------------
+    // RENDER THEN PARSE MUST BE THE IDENTITY, or a config survives being
+    // written once and loses a machine the second time.
+    acfg_reset()
+    acfg_set("phone", "192.168.1.42", 2222, PKA)
+    acfg_set("qemu", "127.0.0.1", 2223, PKB)
+    acfg_set_default("qemu")
+    uint64 n = acfg_render(rbuf, 4096)
+    checks = checks + 1
+    if n == 0 { bad = bad + 1  say("  BAD render-produced-nothing\n") }
+    want(acfg_parse(rbuf, n), 1, "rendered-config-reparses")
+    want(acfg_count(), 2, "roundtrip-count")
+    want_str(acfg_name(0), "phone", "roundtrip-name0")
+    want_str(acfg_ip(1), "127.0.0.1", "roundtrip-ip1")
+    want(acfg_port(1), 2223, "roundtrip-port1")
+    want_str(acfg_pk(1), PKB, "roundtrip-pk1")
+    want_str(acfg_name(acfg_default()), "qemu", "roundtrip-default")
+
+    // A buffer too small must render NOTHING, not a prefix.
+    want(acfg_render(rbuf, 40), 0, "render-refuses-to-truncate")
+
+    // --- the refusals -------------------------------------------------------
+    want_reject("frobnicate phone 10.0.0.1 22 3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8\n",
+                380, "unknown-directive")
+    want_reject("profile phone 10.0.0.1 22\n", 380, "missing-field")
+    want_reject("default\n", 380, "default-with-no-name")
+    want_reject("default nosuch\nprofile a 10.0.0.1 22 3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8\n",
+                383, "default-names-nothing")
+    // 63 hex digits, which is what a truncated paste looks like.
+    want_reject("profile a 10.0.0.1 22 3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e\n",
+                380, "short-key")
+    want_reject("profile a 10.0.0.1 22 3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8a\n",
+                380, "long-key")
+    want_reject("profile a 10.0.0.1 22 zzzz1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8\n",
+                380, "non-hex-key")
+    want_reject("profile a 256.0.0.1 22 3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8\n",
+                380, "octet-over-255")
+    want_reject("profile a 10.0.0 22 3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8\n",
+                380, "three-octets")
+    want_reject("profile a 10.0.0.1.5 22 3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8\n",
+                380, "five-octets")
+    want_reject("profile a 10..0.1 22 3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8\n",
+                380, "empty-octet")
+    want_reject("profile a/b 10.0.0.1 22 3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8\n",
+                380, "name-with-slash")
+    want_reject("profile a 10.0.0.1 0 3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8\n",
+                380, "port-zero")
+    want_reject("profile a 10.0.0.1 65536 3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8\n",
+                380, "port-over-65535")
+    // A TOKEN TOO LONG IS AN ERROR, NOT A BLANK LINE. This is the case that
+    // made acfg_token need two distinct failures: with one, an over-long first
+    // word read as "nothing here" and the whole line vanished.
+    want_reject("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa x\n",
+                380, "over-long-token")
+
+    // --- the table fills up and says so -------------------------------------
+    acfg_reset()
+    uint64 i = 0
+    while i < 16 {
+        u8[8] nm
+        uint64 np = nm
+        store8(np, 110)
+        cstr_u64_dec(np + 1, 7, i)
+        want(acfg_set(np, "10.0.0.1", 22, PKA), 1, "fill-table")
+        i = i + 1
+    }
+    want(acfg_count(), 16, "table-holds-16")
+    want(acfg_set("overflow", "10.0.0.1", 22, PKA), 0, "seventeenth-refused")
+    want(ar_errno(), 381, "seventeenth-code")
+
+    // --- a config edited in Notepad (CRLF) parses (profiles spec C3, P-I4) --
+    // The store writes LF; a person repairing the file on Windows writes CRLF,
+    // and a CR left on the last token turns a valid key into 65 characters.
+    want(parse_str("default phone\r\nprofile phone 192.168.1.42 2222 3f9a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8\r\n"),
+         1, "crlf-config-parses")
+
+    say("arshcfg_check: ")
+    saydec(checks - bad)
+    say("/")
+    saydec(checks)
+    say(" ok, ")
+    saydec(bad)
+    say(" bad\n")
+    if bad != 0 { h_exit(1) }
+    h_exit(0)
+    return 0
+}

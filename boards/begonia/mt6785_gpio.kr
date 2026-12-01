@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// mt6785_gpio.kr — the MT6785 pin controller (PIO) at 0x10005000.
+//
+// Ported from phone-os-project's kernel/gpio.kr, which drove the touch reset and
+// SPI5 pin muxing on this handset. Register layout cross-checked against the
+// mtk_pin_*_range tables in the vendor kernel's pinctrl-mt6785.c.
+//
+// Four register banks, all 32-bit access:
+//   0x0000 + 0x10*(pin/32)   DIR    1 bit per pin: 1 = output, 0 = input
+//   0x0100 + 0x10*(pin/32)   DO     1 bit per pin: the output latch
+//   0x0200 + 0x10*(pin/32)   DI     1 bit per pin: the live level, read-only
+//   0x0300 + 0x10*(pin/8)    MODE   4 bits per pin: 0 = plain GPIO, N = alt func
+//
+// NOTE THE TWO DIFFERENT STRIDES. DIR/DO/DI pack 32 pins per register and step
+// 0x10 per group of 32; MODE packs 8 pins per register and steps 0x10 per group of
+// 8. Using one stride for both lands on a register that exists and belongs to
+// other pins, which is a silent misconfiguration of somebody else's hardware.
+//
+// THERE ARE NO ATOMIC SET/CLR COMPANION REGISTERS in this layout, so every change
+// is a read-modify-write. Nothing here is interrupt-safe, which is fine: this runs
+// once during bring-up with interrupts masked.
+//
+// Pull-up/pull-down and drive strength live in separate `iocfg` blocks
+// (0x11C20000..0x11F30000) and are NOT handled here -- the bootloader's defaults
+// are adequate for digital I/O, with one exception the touch IRQ needs, which is
+// done explicitly at its call site.
+
+static uint64 PIO_BASE = 0x10005000
+
+// MODE: 4 bits per pin, 8 pins per 32-bit register.
+fn gpio_set_mode(uint64 pin, uint64 mode) {
+    uint64 addr = PIO_BASE + 0x0300 + ((pin >> 3) * 0x10)
+    uint64 shift = (pin & 7) * 4
+    store32(addr, bit_insert(load32(addr), shift, 4, mode))
+}
+
+// DIR / DO / DI: 1 bit per pin, 32 pins per 32-bit register.
+fn gpio_dir_output(uint64 pin) {
+    uint64 addr = PIO_BASE + 0x0000 + ((pin >> 5) * 0x10)
+    store32(addr, bit_set(load32(addr), pin & 31))
+}
+
+fn gpio_dir_input(uint64 pin) {
+    uint64 addr = PIO_BASE + 0x0000 + ((pin >> 5) * 0x10)
+    store32(addr, bit_clear(load32(addr), pin & 31))
+}
+
+fn gpio_set_high(uint64 pin) {
+    uint64 addr = PIO_BASE + 0x0100 + ((pin >> 5) * 0x10)
+    store32(addr, bit_set(load32(addr), pin & 31))
+}
+
+fn gpio_set_low(uint64 pin) {
+    uint64 addr = PIO_BASE + 0x0100 + ((pin >> 5) * 0x10)
+    store32(addr, bit_clear(load32(addr), pin & 31))
+}
+
+// The live pin level, 0 or 1. Reads DI, not the DO latch -- for an open-drain line
+// like the touch IRQ those differ, and DO would report what we asked for rather
+// than what the wire is doing.
+fn gpio_read(uint64 pin) -> uint64 {
+    uint64 addr = PIO_BASE + 0x0200 + ((pin >> 5) * 0x10)
+    return bit_get(load32(addr), pin & 31)
+}
+
+// Drive a pin as a plain GPIO output at a level. Used for the touch controller's
+// active-low reset on GPIO 2: mode must be forced back to 0 because the bootloader
+// may have left the pin assigned to an alternate function.
+fn gpio_drive_high(uint64 pin) {
+    gpio_set_mode(pin, 0)
+    gpio_dir_output(pin)
+    gpio_set_high(pin)
+}
+
+fn gpio_drive_low(uint64 pin) {
+    gpio_set_mode(pin, 0)
+    gpio_dir_output(pin)
+    gpio_set_low(pin)
+}

@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// e1000.kr — the Intel 8254x NIC, brought far enough up to prove it is there.
+//
+// SCOPE, STATED SO NOBODY READS MORE INTO IT. This finds the card, takes its
+// registers, reads its hardware address and reports whether the link is up. It
+// does NOT send or receive a packet: there are no descriptor rings here, and
+// there is no IP, ARP or UDP above it. "ApexRift has a network stack" would be
+// a false claim today, and the shell command says `link` rather than anything
+// that sounds like connectivity.
+//
+// It is still the right first commit. Everything above needs a MAC address and
+// a mapped BAR, and both are things that either work or visibly do not --
+// unlike a ring, which can look plausible while dropping every frame.
+//
+// WHY THE e1000. dev_find_ethernet() already locates one on stock QEMU
+// (8086:100e, an 82540EM) with no extra flags, so the whole path is testable on
+// the machine the gate already runs. Its register set is also documented and
+// stable, which a virtio device's is not in the same way.
+
+// --- PCI identity -------------------------------------------------------------
+static uint64 E1K_VENDOR_INTEL = 0x8086
+static uint64 E1K_DEV_82540EM  = 0x100E
+
+// --- register offsets, from the 8254x developer manual -------------------------
+static uint64 E1K_STATUS = 0x0008
+static uint64 E1K_EERD   = 0x0014
+// Receive Address Low/High 0. After reset the card latches its EEPROM address
+// here, so this is the cheap path to the MAC -- when the card bothers to do it.
+static uint64 E1K_RAL0   = 0x5400
+static uint64 E1K_RAH0   = 0x5404
+
+// STATUS bit 1: Link Up.
+static uint64 E1K_STATUS_LU = 2
+
+// EERD: bit 0 starts a read on the 82540EM, the address goes at bit 8, bit 4
+// reads back DONE, and the 16-bit result is in the top half.
+static uint64 E1K_EERD_START = 1
+static uint64 E1K_EERD_DONE  = 16
+
+// RAH bit 31: Address Valid. Set when the card has latched a real address, and
+// the difference between "the MAC is 00:00:00:00:00:00" and "there is no MAC
+// here yet".
+static uint64 E1K_RAH_AV = 0x80000000
+
+// Codes, not bare returns. Every one of these used to be a 0 that the shell
+// rendered as its own sentence, which meant the same refusal read differently
+// depending on which command hit it and could not be gated on at all.
+static uint64 E_NET_NO_TX      = 184
+static uint64 E_NET_TX_TIMEOUT = 186
+
+static uint64 e1k_present = 0
+static uint64 e1k_bar     = 0
+static uint64 e1k_bdf     = 0
+// Six bytes, held as two words rather than an array so the whole thing fits the
+// single-u64 return the language gives us.
+static uint64 e1k_mac_lo  = 0        // bytes 0-3
+static uint64 e1k_mac_hi  = 0        // bytes 4-5
+static uint64 e1k_mac_ok  = 0
+static uint64 e1k_mac_src = 0        // 1 = RAL/RAH, 2 = EEPROM
+
+fn e1k_found() -> uint64 { return e1k_present }
+fn e1k_bar_of() -> uint64 { return e1k_bar }
+fn e1k_bdf_of() -> uint64 { return e1k_bdf }
+fn e1k_mac_valid() -> uint64 { return e1k_mac_ok }
+fn e1k_mac_source() -> uint64 { return e1k_mac_src }
+
+fn e1k_reg(uint64 off) -> uint64 {
+    return load32(e1k_bar + off)
+}
+fn e1k_reg_set(uint64 off, uint64 v) {
+    store32(e1k_bar + off, v)
+}
+
+// One byte of the MAC, 0-5, so callers do not have to know the split.
+fn e1k_mac_byte(uint64 i) -> uint64 {
+    if i < 4 { return (e1k_mac_lo >> (i * 8)) & 0xFF }
+    return (e1k_mac_hi >> ((i - 4) * 8)) & 0xFF
+}
+
+// --- EEPROM --------------------------------------------------------------------
+
+// One 16-bit EEPROM word. Returns 0xFFFFFFFF if the card never reports DONE,
+// which is a real outcome and not a hang: some 8254x parts have no EEPROM at
+// all and the register simply never completes.
+//
+// The spin is bounded for that reason. An unbounded poll on a register that is
+// never going to change is the classic way a driver turns a missing part into a
+// dead machine.
+fn e1k_eeprom_read(uint64 addr) -> uint64 {
+    e1k_reg_set(E1K_EERD, ((addr & 0xFF) << 8) | E1K_EERD_START)
+    uint64 spins = 0
+    while spins < 100000 {
+        uint64 v = e1k_reg(E1K_EERD)
+        if (v & E1K_EERD_DONE) != 0 { return (v >> 16) & 0xFFFF }
+        spins = spins + 1
+    }
+    return 0xFFFFFFFF
+}
+
+// The MAC, preferring the card's own latched copy.
+//
+// TWO SOURCES, TRIED IN THIS ORDER, and the order matters. RAL/RAH is what the
+// card latched for itself at reset and is what it will actually filter on, so
+// it is the truth about this interface. The EEPROM is where that value came
+// from -- useful when the latch did not happen, but a card whose RAH says
+// something else is filtering on the something else. Reading the EEPROM first
+// would report a MAC the hardware is not using.
+fn e1k_read_mac() -> uint64 {
+    e1k_mac_ok = 0
+    e1k_mac_src = 0
+    uint64 rah = e1k_reg(E1K_RAH0)
+    if (rah & E1K_RAH_AV) != 0 {
+        e1k_mac_lo = e1k_reg(E1K_RAL0)
+        e1k_mac_hi = rah & 0xFFFF
+        e1k_mac_ok = 1
+        e1k_mac_src = 1
+        return 1
+    }
+    // EEPROM words 0, 1 and 2 hold the address, two bytes each, little-endian.
+    uint64 w0 = e1k_eeprom_read(0)
+    uint64 w1 = e1k_eeprom_read(1)
+    uint64 w2 = e1k_eeprom_read(2)
+    if w0 == 0xFFFFFFFF { return 0 }
+    if w1 == 0xFFFFFFFF { return 0 }
+    if w2 == 0xFFFFFFFF { return 0 }
+    e1k_mac_lo = (w0 & 0xFFFF) | ((w1 & 0xFFFF) << 16)
+    e1k_mac_hi = w2 & 0xFFFF
+    e1k_mac_ok = 1
+    e1k_mac_src = 2
+    return 1
+}
+
+// --- bring-up -------------------------------------------------------------------
+
+fn e1k_link_up() -> uint64 {
+    if e1k_present == 0 { return 0 }
+    if (e1k_reg(E1K_STATUS) & E1K_STATUS_LU) != 0 { return 1 }
+    return 0
+}
+
+// Find it, take its registers, learn its address.
+//
+// BUS MASTER AND MEMORY DECODE ARE BOTH SET HERE, and MEASUREMENT says only one
+// of them is ours: PCI_COMMAND reads back 0x103 before this write under SeaBIOS
+// -- MEMORY already set, MASTER CLEAR.
+//
+// So the MEMORY bit is defensive against firmware that does not do it, and this
+// gate cannot prove it: deleting that half of the write changes nothing here,
+// which is recorded rather than mistaken for coverage. Without it on such a
+// firmware the BAR is decoded by nobody and every register read returns
+// 0xFFFFFFFF -- indistinguishable from a card that is present and broken, which
+// is what the all-ones guard below exists to catch.
+//
+// BUS_MASTER is genuinely ours. The card cannot DMA without it, which does not
+// matter yet and is the first thing the descriptor rings will need; setting it
+// now means that work is not also debugging this.
+fn e1k_init() -> uint64 {
+    e1k_present = 0
+    uint64 idx = dev_find_ethernet()
+    if idx >= DEV_MAX { return 0 }
+    if dev_vendor(idx) != E1K_VENDOR_INTEL { return 0 }
+    if dev_device(idx) != E1K_DEV_82540EM { return 0 }
+
+    uint64 bdf = dev_bdf(idx)
+    uint64 bus = pci_bdf_bus(bdf)
+    uint64 slot = pci_bdf_dev(bdf)
+    uint64 func = pci_bdf_fn(bdf)
+
+    // BAR0 is the register block. An I/O-space BAR0 would mean a card wired for
+    // port access, which this driver does not speak -- refuse rather than treat
+    // a port number as an address.
+    if pci_bar_is_io(bus, slot, func, 0) != 0 { return 0 }
+    uint64 bar = pci_bar(bus, slot, func, 0)
+    if bar == 0 { return 0 }
+    // The identity map stops at 4 GiB. A BAR above it is not reachable, and
+    // touching it would fault rather than fail.
+    if bar >= 0x100000000 { return 0 }
+
+    uint64 cmd = pci_config_read16(bus, slot, func, PCI_COMMAND)
+    pci_config_write16(bus, slot, func, PCI_COMMAND,
+                       cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)
+
+    e1k_bar = bar
+    e1k_bdf = bdf
+    e1k_present = 1
+
+    // A register block that reads back all-ones is the signature of a BAR
+    // nobody is decoding. Catching it here turns a silent wrong answer into a
+    // refusal at the only point that can tell the difference.
+    if e1k_reg(E1K_STATUS) == 0xFFFFFFFF {
+        e1k_present = 0
+        return 0
+    }
+
+    e1k_read_mac()
+    return 1
+}
+
+// --- transmit -------------------------------------------------------------------
+//
+// A legacy TX descriptor ring. Eight descriptors, one 2 KiB buffer each.
+//
+// DMA MEANS THE CARD READS THESE ADDRESSES ITSELF, so they must be PHYSICAL.
+// ApexRift identity-maps the low 4 GiB, so virtual equals physical here and the
+// distinction costs nothing today -- but it is the assumption that breaks first
+// if paging ever stops being an identity map, which is why it is written down
+// rather than left implicit. x86 DMA is cache-coherent, so no flush is needed.
+
+static uint64 E1K_TCTL   = 0x0400
+static uint64 E1K_TIPG   = 0x0410
+static uint64 E1K_TDBAL  = 0x3800
+static uint64 E1K_TDBAH  = 0x3804
+static uint64 E1K_TDLEN  = 0x3808
+static uint64 E1K_TDH    = 0x3810
+static uint64 E1K_TDT    = 0x3818
+
+// TCTL: EN | PSP | CT=0x0F | COLD=0x40 (full duplex).
+static uint64 E1K_TCTL_VAL = 0x000400FA
+// IPGT=10, IPGR1=8<<10, IPGR2=6<<20 -- the inter-packet gap the 8254x manual
+// gives for 802.3.
+//
+// UNPROVEN HERE, measured: zeroing this changes nothing under QEMU, whose model
+// does not enforce a gap. It is kept because real silicon does, and a driver
+// that only works on an emulator is the specific thing this project keeps
+// trying not to build. The gate cannot cover it and says so rather than
+// implying it can.
+static uint64 E1K_TIPG_VAL = 0x0060200A
+
+static uint64 E1K_TXDESCS  = 8
+static uint64 E1K_TXBUFSZ  = 2048
+
+// Descriptor CMD bits: EOP (last descriptor of the packet), IFCS (have the card
+// append the frame check sequence), RS (report status, i.e. set DD when done).
+static uint64 E1K_TXD_EOP  = 1
+static uint64 E1K_TXD_IFCS = 2
+static uint64 E1K_TXD_RS   = 8
+static uint64 E1K_TXD_DD   = 1
+
+static uint64 e1k_tx_ring = 0        // 8 x 16 bytes, 128-byte aligned
+static uint64 e1k_tx_bufs = 0        // 8 x 2048
+static uint64 e1k_tx_next = 0
+static uint64 e1k_tx_up   = 0
+static uint64 e1k_tx_sent = 0
+
+fn e1k_tx_ready() -> uint64 { return e1k_tx_up }
+fn e1k_tx_count() -> uint64 { return e1k_tx_sent }
+
+fn e1k_txd(uint64 i) -> uint64 { return e1k_tx_ring + i * 16 }
+
+// TDLEN must be a multiple of 128 and the ring base 16-byte aligned; over-
+// allocate and round so both hold whatever the allocator returns.
+fn e1k_tx_init() -> uint64 {
+    if e1k_present == 0 { return 0 }
+    uint64 raw = alloc(E1K_TXDESCS * 16 + 128)
+    if raw == 0 { return 0 }
+    e1k_tx_ring = (raw + 127) & 0xFFFFFFFFFFFFFF80
+    e1k_tx_bufs = alloc(E1K_TXDESCS * E1K_TXBUFSZ)
+    if e1k_tx_bufs == 0 { return 0 }
+    memset(e1k_tx_ring, 0, E1K_TXDESCS * 16)
+
+    uint64 i = 0
+    while i < E1K_TXDESCS {
+        store64(e1k_txd(i) + 0, e1k_tx_bufs + i * E1K_TXBUFSZ)
+        // DD set on every descriptor up front, so the first pass sees them free
+        // rather than waiting for a completion that already happened.
+        store8(e1k_txd(i) + 12, E1K_TXD_DD)
+        i = i + 1
+    }
+
+    e1k_reg_set(E1K_TDBAL, e1k_tx_ring & 0xFFFFFFFF)
+    e1k_reg_set(E1K_TDBAH, (e1k_tx_ring >> 32) & 0xFFFFFFFF)
+    e1k_reg_set(E1K_TDLEN, E1K_TXDESCS * 16)
+    e1k_reg_set(E1K_TDH, 0)
+    e1k_reg_set(E1K_TDT, 0)
+    e1k_reg_set(E1K_TIPG, E1K_TIPG_VAL)
+    e1k_reg_set(E1K_TCTL, E1K_TCTL_VAL)
+    e1k_tx_next = 0
+    e1k_tx_up = 1
+    return 1
+}
+
+// Put one frame on the wire. Returns 1 when the card reports it done.
+//
+// The FCS is NOT included: IFCS tells the card to append it. Passing a frame
+// with its own trailing CRC and IFCS set produces a frame with two, which a
+// capture shows as four junk bytes and a receiver drops silently.
+fn e1k_send(uint64 buf, uint64 len) -> uint64 {
+    if e1k_tx_up == 0 { return ar_set_err(E_NET_NO_TX) }
+    if len == 0 { return 0 }
+    if len > E1K_TXBUFSZ { return 0 }
+    uint64 d = e1k_txd(e1k_tx_next)
+    // The slot must be free. DD is how the card says so, and checking it is
+    // what stops a fast sender overwriting a descriptor still in flight.
+    if (load8(d + 12) & E1K_TXD_DD) == 0 { return 0 }
+
+    memcpy(e1k_tx_bufs + e1k_tx_next * E1K_TXBUFSZ, buf, len)
+    store64(d + 0, e1k_tx_bufs + e1k_tx_next * E1K_TXBUFSZ)
+    store16(d + 8, len)
+    store8(d + 10, 0)
+    store8(d + 11, E1K_TXD_EOP | E1K_TXD_IFCS | E1K_TXD_RS)
+    store8(d + 12, 0)                     // clear DD; the card sets it on completion
+    store8(d + 13, 0)
+    store16(d + 14, 0)
+
+    e1k_tx_next = (e1k_tx_next + 1) % E1K_TXDESCS
+    // Bumping the tail is what hands the descriptor over. Everything above must
+    // already be in memory when this happens.
+    e1k_reg_set(E1K_TDT, e1k_tx_next)
+
+    // BOUNDED. An unbounded wait on a completion bit turns a misprogrammed ring
+    // into a hung machine, which is the failure mode that costs the most time.
+    uint64 spins = 0
+    while spins < 1000000 {
+        if (load8(d + 12) & E1K_TXD_DD) != 0 {
+            e1k_tx_sent = e1k_tx_sent + 1
+            return 1
+        }
+        spins = spins + 1
+    }
+    return ar_set_err(E_NET_TX_TIMEOUT)
+}
+
+// A frame that means nothing to any protocol, on purpose.
+//
+// AND THE REASON THE GATE READS A PCAP RATHER THAN THIS FUNCTION'S RETURN:
+// measured, changing the ethertype here leaves DD set and leaves the shell
+// printing "frame accepted by the card" while the wire carries something else
+// entirely. The card completing a descriptor says nothing about what left it.
+//
+// EtherType 0x88B5 is IEEE 802's LOCAL EXPERIMENTAL range: nothing routes it,
+// nothing answers it, and it cannot be mistaken in a capture for traffic
+// something else generated. Sending an ARP request would be more useful and
+// would also be a claim about IP that nothing here has earned yet.
+fn e1k_send_probe() -> uint64 {
+    if e1k_tx_up == 0 { return ar_set_err(E_NET_NO_TX) }
+    uint64 f = alloc(64)
+    if f == 0 { return 0 }
+    memset(f, 0, 64)
+    uint64 i = 0
+    while i < 6 { store8(f + i, 0xFF); i = i + 1 }        // broadcast
+    i = 0
+    while i < 6 { store8(f + 6 + i, e1k_mac_byte(i)); i = i + 1 }
+    store8(f + 12, 0x88)
+    store8(f + 13, 0xB5)
+    uint64 MSG = "APEXRIFT-TX-PROBE"
+    i = 0
+    while i < 17 { store8(f + 14 + i, load8(MSG + i)); i = i + 1 }
+    uint64 r = e1k_send(f, 60)
+    dealloc(f)
+    return r
+}
+
+// --- receive ---------------------------------------------------------------------
+//
+// The mirror of the TX ring, with one asymmetry worth naming: the TAIL means the
+// opposite thing. On transmit, TDT is what the DRIVER has handed the card. On
+// receive, RDT is the last descriptor the driver has GIVEN BACK -- so it starts
+// at count-1 (every descriptor available) and follows the descriptor just
+// consumed. Setting it to the next one to be filled, the transmit intuition,
+// leaves the card exactly one descriptor and it stalls after a single frame.
+
+static uint64 E1K_RCTL   = 0x0100
+static uint64 E1K_RDBAL  = 0x2800
+static uint64 E1K_RDBAH  = 0x2804
+static uint64 E1K_RDLEN  = 0x2808
+static uint64 E1K_RDH    = 0x2810
+static uint64 E1K_RDT    = 0x2818
+
+// RCTL: EN | BAM (accept broadcast) | SECRC (strip the FCS, so `length` is the
+// frame we care about) with BSIZE 00 = 2048 to match the buffers below.
+static uint64 E1K_RCTL_VAL = 0x04008002
+
+// SIXTY-FOUR, NOT SIXTEEN, AND THE NUMBER IS LOAD-BEARING: tcp.kr advertises a
+// receive window on the promise that everything inside it can land without
+// loss, and the ring is what keeps that promise -- a full 65535-byte window is
+// at most 45 MSS-sized frames, and 64 descriptors hold them with 19 spare.
+// The old 16-descriptor ring could hold ~23 KB against a 64 KB advertisement,
+// and QEMU's slirp delivers the whole advertisement at memory speed: the
+// overrun was the cold-start truncation defect in docs/NETWORK.md. RDLEN must
+// stay a multiple of 128 bytes, so the count must be a multiple of 8.
+static uint64 E1K_RXDESCS = 64
+static uint64 E1K_RXBUFSZ = 2048
+static uint64 E1K_RXD_DD  = 1
+
+static uint64 e1k_rx_ring = 0
+static uint64 e1k_rx_bufs = 0
+static uint64 e1k_rx_next = 0
+static uint64 e1k_rx_up   = 0
+static uint64 e1k_rx_got  = 0
+
+fn e1k_rx_ready() -> uint64 { return e1k_rx_up }
+fn e1k_rx_count() -> uint64 { return e1k_rx_got }
+fn e1k_rxd(uint64 i) -> uint64 { return e1k_rx_ring + i * 16 }
+
+fn e1k_rx_init() -> uint64 {
+    if e1k_present == 0 { return 0 }
+    uint64 raw = alloc(E1K_RXDESCS * 16 + 128)
+    if raw == 0 { return 0 }
+    e1k_rx_ring = (raw + 127) & 0xFFFFFFFFFFFFFF80
+    e1k_rx_bufs = alloc(E1K_RXDESCS * E1K_RXBUFSZ)
+    if e1k_rx_bufs == 0 { return 0 }
+    memset(e1k_rx_ring, 0, E1K_RXDESCS * 16)
+
+    uint64 i = 0
+    while i < E1K_RXDESCS {
+        store64(e1k_rxd(i) + 0, e1k_rx_bufs + i * E1K_RXBUFSZ)
+        store8(e1k_rxd(i) + 12, 0)          // DD clear: the card owns it
+        i = i + 1
+    }
+
+    e1k_reg_set(E1K_RDBAL, e1k_rx_ring & 0xFFFFFFFF)
+    e1k_reg_set(E1K_RDBAH, (e1k_rx_ring >> 32) & 0xFFFFFFFF)
+    e1k_reg_set(E1K_RDLEN, E1K_RXDESCS * 16)
+    e1k_reg_set(E1K_RDH, 0)
+    e1k_reg_set(E1K_RDT, E1K_RXDESCS - 1)
+    e1k_reg_set(E1K_RCTL, E1K_RCTL_VAL)
+    e1k_rx_next = 0
+    e1k_rx_up = 1
+    return 1
+}
+
+// One frame, or 0 if the ring is empty. Non-blocking by design: the caller owns
+// the waiting policy, because a driver that spins internally cannot be used by
+// anything that also has to do something else.
+fn e1k_recv(uint64 out, uint64 cap) -> uint64 {
+    if e1k_rx_up == 0 { return ar_set_err(E_NET_NO_RX) }
+    uint64 d = e1k_rxd(e1k_rx_next)
+    if (load8(d + 12) & E1K_RXD_DD) == 0 { return 0 }
+    uint64 len = load16(d + 8)
+    if len > cap { len = cap }
+    if len > E1K_RXBUFSZ { len = E1K_RXBUFSZ }
+    memcpy(out, e1k_rx_bufs + e1k_rx_next * E1K_RXBUFSZ, len)
+    store8(d + 12, 0)                       // give the descriptor back
+    store8(d + 13, 0)
+    e1k_reg_set(E1K_RDT, e1k_rx_next)       // ... and tell the card it is free
+    e1k_rx_next = (e1k_rx_next + 1) % E1K_RXDESCS
+    e1k_rx_got = e1k_rx_got + 1
+    return len
+}
+

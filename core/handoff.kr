@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/handoff.kr -- what one ApexRift kernel tells the next one across a kexec.
+//
+// THE PROBLEM IT SOLVES, MEASURED. A UEFI-booted kernel draws on the GOP
+// framebuffer the firmware published. The multiboot kernel it kexecs to probes
+// for QEMU's ramfb, does not find one, and falls back to the text console --
+// so the window freezes on the last frame anybody painted while the new kernel
+// talks on serial, looking for all the world like a hang. It is not: the
+// desktop is simply drawing nowhere, because nothing told the new kernel where
+// the screen is.
+//
+// WHY NOT MULTIBOOT'S OWN FRAMEBUFFER FIELDS. The specification carries exactly
+// this in the info structure, and a real loader passes its address in EBX. This
+// kernel never captures EBX -- kernel.kr says so where it sizes RAM -- so
+// reading it means changing KernRift's --emit=image stub and moving the pin.
+// That is the right long-term answer and this is not a substitute for it; it is
+// the thing that works today between two kernels built from one source.
+//
+// A BLOCK AT A FIXED ADDRESS, and both halves of the conversation are this
+// tree. docs/BOOT_PROTOCOL.md is about generalising exactly this: the
+// framebuffer is the first field because it is the one whose absence is
+// visible, not because it is the only one that belongs here.
+//
+// 0x1600400 sits in the same region as the kexec trampoline, chosen for the
+// same reasons and already proven by it: above the page directories at
+// 0x1400000, below the heap at 32 MiB, and far past the image being
+// overwritten at 0x400000. The trampoline occupies 0x1600000..0x1600160.
+//
+// ONE SHOT: the reader CLEARS THE MAGIC. Without that, a block written before
+// one swap would still be sitting there on the next cold boot of a machine
+// whose firmware had since published a different framebuffer -- or none -- and
+// the kernel would paint into whatever now lives at that address. begonia's
+// kstage latch is the same discipline for the same reason: a stale word that
+// reads as valid is worse than no word at all.
+//
+// AND IT IS CHECKSUMMED, because "uninitialised memory happens to hold the
+// magic" is not hypothetical on a machine where DRAM survives a warm reset.
+// The checksum covers every field it protects, so a half-written block fails.
+
+static uint64 HANDOFF_AT      = 0x1600400
+static uint64 HANDOFF_MAGIC   = 0x41524846423031     // "ARHFB01"
+static uint64 HANDOFF_VERSION = 1
+
+// Offsets. Fixed, because the two ends may be different builds of this source.
+static uint64 HO_MAGIC  = 0
+static uint64 HO_VER    = 8
+static uint64 HO_BASE   = 16
+static uint64 HO_WIDTH  = 24
+static uint64 HO_HEIGHT = 32
+static uint64 HO_PITCH  = 40
+static uint64 HO_BPP    = 48
+static uint64 HO_SUM    = 56
+static uint64 HO_LEN    = 56          // bytes covered by the checksum
+
+fn ho_fnv1a(uint64 p, uint64 n) -> uint64 {
+    uint64 h = 0xCBF29CE484222325
+    uint64 i = 0
+    while i < n {
+        h = h ^ load8(p + i)
+        h = h * 0x100000001B3
+        i = i + 1
+    }
+    return h
+}
+
+// Written by the OUTGOING kernel, immediately before the point of no return.
+fn handoff_publish_fb(uint64 base, uint64 w, uint64 h, uint64 pitch, uint64 bpp) {
+    store64(HANDOFF_AT + HO_MAGIC,  HANDOFF_MAGIC)
+    store64(HANDOFF_AT + HO_VER,    HANDOFF_VERSION)
+    store64(HANDOFF_AT + HO_BASE,   base)
+    store64(HANDOFF_AT + HO_WIDTH,  w)
+    store64(HANDOFF_AT + HO_HEIGHT, h)
+    store64(HANDOFF_AT + HO_PITCH,  pitch)
+    store64(HANDOFF_AT + HO_BPP,    bpp)
+    store64(HANDOFF_AT + HO_SUM,    ho_fnv1a(HANDOFF_AT, HO_LEN))
+}
+
+fn handoff_fb_base()   -> uint64 { return load64(HANDOFF_AT + HO_BASE) }
+fn handoff_fb_width()  -> uint64 { return load64(HANDOFF_AT + HO_WIDTH) }
+fn handoff_fb_height() -> uint64 { return load64(HANDOFF_AT + HO_HEIGHT) }
+fn handoff_fb_pitch()  -> uint64 { return load64(HANDOFF_AT + HO_PITCH) }
+fn handoff_fb_bpp()    -> uint64 { return load64(HANDOFF_AT + HO_BPP) }
+
+// Read by the INCOMING kernel, once. Returns 1 and leaves the fields readable;
+// returns 0 having touched nothing a caller should read.
+//
+// EVERY REFUSAL BELOW IS A WAY THIS COULD PAINT INTO MEMORY THAT IS NOT A
+// SCREEN, which is a fault with no error message: the machine simply draws
+// nothing, or draws over something that mattered.
+fn handoff_take_fb() -> uint64 {
+    if load64(HANDOFF_AT + HO_MAGIC) != HANDOFF_MAGIC { return 0 }
+    if load64(HANDOFF_AT + HO_VER) != HANDOFF_VERSION { return 0 }
+    if load64(HANDOFF_AT + HO_SUM) != ho_fnv1a(HANDOFF_AT, HO_LEN) { return 0 }
+
+    // CONSUMED HERE, BEFORE THE CONTENT IS JUDGED. A block that fails the
+    // checks below is not one to leave lying for the next boot to find.
+    store64(HANDOFF_AT + HO_MAGIC, 0)
+
+    uint64 base  = load64(HANDOFF_AT + HO_BASE)
+    uint64 w     = load64(HANDOFF_AT + HO_WIDTH)
+    uint64 h     = load64(HANDOFF_AT + HO_HEIGHT)
+    uint64 pitch = load64(HANDOFF_AT + HO_PITCH)
+    if base == 0 { return 0 }
+    if w == 0 { return 0 }
+    if h == 0 { return 0 }
+    if pitch < w * 4 { return 0 }
+    if load64(HANDOFF_AT + HO_BPP) != 32 { return 0 }
+
+    // THE MULTIBOOT SIDE MAPS THE FIRST 4 GiB AND NOTHING ELSE. A framebuffer
+    // above that line is not reachable from the kernel receiving this, and
+    // writing to it would fault on a machine with no fault handler installed
+    // yet. Checked against the END of the scanout, not its base.
+    if base + h * pitch > 0x100000000 { return 0 }
+    return 1
+}
+
+// --- the boot record: everything a PE target would have asked firmware for ----
+//
+// THE FRAMEBUFFER BLOCK ABOVE IS FOR A MULTIBOOT TARGET, which comes up owning
+// nothing and only needs to be told where the screen is. A PE target is a
+// different problem: `--emit=uefi` enters at ApexRift's UEFI entry, which calls
+// GetMemoryMap, reads the ESP and then ExitBootServices -- and after a kexec
+// there is NO FIRMWARE LEFT TO ASK. Boot services were exited by the kernel
+// that is handing over. An incoming PE that tried would exit boot services a
+// second time with none to exit.
+//
+// SO THE OUTGOING KERNEL ANSWERS THOSE QUESTIONS ITSELF. Every field here is
+// one the firmware would have supplied, captured by a kernel that still had a
+// firmware to capture it from. The incoming kernel adopts them instead of
+// asking, and never touches a boot service.
+//
+// A SEPARATE RECORD WITH ITS OWN MAGIC, not extra fields on the one above.
+// That block's header says its offsets are fixed "because the two ends may be
+// different builds of this source" -- which is exactly the property that
+// growing it would destroy: an older reader would checksum 56 bytes of a
+// 120-byte record and reject every handoff. A new record is additive and an
+// old kernel simply does not look for it.
+//
+// 0x1600500, between the framebuffer block (0x1600400, 64 bytes) and the
+// handoff log (0x1600800), in the same region and for the same reasons.
+//
+// NOT 0x1600480, WHICH IS WHERE IT WAS FIRST PUT AND IS ALREADY TAKEN.
+// MC_CANARY_IN sits there -- the canary whose entire job is to notice something
+// writing over this region -- so the record would have been overwriting the
+// instrument that detects records overwriting things. `memclaim` caught it on
+// the first run with `*** OVERLAPS canary (inside) ***`, which is exactly what
+// that audit exists for and why a new fixed address must be declared in it.
+//
+// IT CARRIES THE /bin BUFFERS, WHICH IS WHY PROGRAMS SURVIVE THE SWAP. They are
+// firmware-allocated EfiLoaderData, so the memory map reported them as
+// non-conventional and `big_at`/`big_len` -- carried in the same record --
+// already excludes them. Handing over the region and the pointers together is
+// what keeps them valid; either one alone would not.
+static uint64 HOB_AT      = 0x1600500
+static uint64 HOB_MAGIC   = 0x41524846424F4F54      // "ARHFBOOT"
+static uint64 HOB_VERSION = 1
+
+static uint64 HOB_MAGICO  = 0
+static uint64 HOB_VER     = 8
+static uint64 HOB_ST      = 16
+static uint64 HOB_FB      = 24
+static uint64 HOB_FBW     = 32
+static uint64 HOB_FBH     = 40
+static uint64 HOB_FBP     = 48
+static uint64 HOB_BIGAT   = 56
+static uint64 HOB_BIGLEN  = 64
+static uint64 HOB_KRCB    = 72
+static uint64 HOB_KRCL    = 80
+static uint64 HOB_KRB     = 88
+static uint64 HOB_KRL     = 96
+static uint64 HOB_KIMGB   = 104
+static uint64 HOB_KIMGL   = 112
+static uint64 HOB_KEFIB   = 120
+static uint64 HOB_KEFIL   = 128
+static uint64 HOB_USABLE  = 136
+static uint64 HOB_SUM     = 144
+static uint64 HOB_LEN     = 144        // bytes covered by the checksum
+
+fn handoff_publish_boot(uint64 st, uint64 fb, uint64 w, uint64 h, uint64 pitch,
+                        uint64 big_at, uint64 big_len, uint64 usable) {
+    store64(HOB_AT + HOB_MAGICO, HOB_MAGIC)
+    store64(HOB_AT + HOB_VER,    HOB_VERSION)
+    store64(HOB_AT + HOB_ST,     st)
+    store64(HOB_AT + HOB_FB,     fb)
+    store64(HOB_AT + HOB_FBW,    w)
+    store64(HOB_AT + HOB_FBH,    h)
+    store64(HOB_AT + HOB_FBP,    pitch)
+    store64(HOB_AT + HOB_BIGAT,  big_at)
+    store64(HOB_AT + HOB_BIGLEN, big_len)
+    // TOTAL USABLE RAM, WHICH IS NOT THE SAME NUMBER AS THE BIGGEST REGION AND
+    // IS NOT DERIVABLE FROM IT. The region is where the heap goes; this is the
+    // sum of every conventional range the firmware reported, and it is what
+    // `[mem] ram=` prints. Leaving it out is not a cosmetic loss -- the first
+    // PE kexec came up reporting `ram=0MiB`, which is what a machine with no
+    // memory would say.
+    store64(HOB_AT + HOB_USABLE, usable)
+}
+
+// The /bin buffers are published separately because they are optional: a
+// machine whose ESP carried only the kernel has none, and that is not an error.
+fn handoff_publish_bin(uint64 krcb, uint64 krcl, uint64 krb, uint64 krl,
+                       uint64 kimgb, uint64 kimgl, uint64 kefib, uint64 kefil) {
+    store64(HOB_AT + HOB_KRCB,  krcb)
+    store64(HOB_AT + HOB_KRCL,  krcl)
+    store64(HOB_AT + HOB_KRB,   krb)
+    store64(HOB_AT + HOB_KRL,   krl)
+    store64(HOB_AT + HOB_KIMGB, kimgb)
+    store64(HOB_AT + HOB_KIMGL, kimgl)
+    store64(HOB_AT + HOB_KEFIB, kefib)
+    store64(HOB_AT + HOB_KEFIL, kefil)
+}
+
+// SEALED LAST, after every field is in place. A checksum written before the
+// payload would certify whatever happened to be there.
+fn handoff_seal_boot() {
+    store64(HOB_AT + HOB_SUM, ho_fnv1a(HOB_AT, HOB_LEN))
+}
+
+fn handoff_boot_st()     -> uint64 { return load64(HOB_AT + HOB_ST) }
+fn handoff_boot_fb()     -> uint64 { return load64(HOB_AT + HOB_FB) }
+fn handoff_boot_fbw()    -> uint64 { return load64(HOB_AT + HOB_FBW) }
+fn handoff_boot_fbh()    -> uint64 { return load64(HOB_AT + HOB_FBH) }
+fn handoff_boot_fbp()    -> uint64 { return load64(HOB_AT + HOB_FBP) }
+fn handoff_boot_bigat()  -> uint64 { return load64(HOB_AT + HOB_BIGAT) }
+fn handoff_boot_biglen() -> uint64 { return load64(HOB_AT + HOB_BIGLEN) }
+fn handoff_boot_krcb()   -> uint64 { return load64(HOB_AT + HOB_KRCB) }
+fn handoff_boot_krcl()   -> uint64 { return load64(HOB_AT + HOB_KRCL) }
+fn handoff_boot_krb()    -> uint64 { return load64(HOB_AT + HOB_KRB) }
+fn handoff_boot_krl()    -> uint64 { return load64(HOB_AT + HOB_KRL) }
+fn handoff_boot_kimgb()  -> uint64 { return load64(HOB_AT + HOB_KIMGB) }
+fn handoff_boot_kimgl()  -> uint64 { return load64(HOB_AT + HOB_KIMGL) }
+fn handoff_boot_kefib()  -> uint64 { return load64(HOB_AT + HOB_KEFIB) }
+fn handoff_boot_kefil()  -> uint64 { return load64(HOB_AT + HOB_KEFIL) }
+fn handoff_boot_usable() -> uint64 { return load64(HOB_AT + HOB_USABLE) }
+
+// Read by the INCOMING kernel, once, before anything else decides how it booted.
+//
+// ONE-SHOT FOR THE REASON THE FRAMEBUFFER BLOCK IS. This record says "firmware
+// is gone, do not call it". A stale copy surviving into a later COLD boot would
+// tell a kernel that DOES have firmware to skip using it -- and it would then
+// adopt a memory region and a framebuffer belonging to a machine state that no
+// longer exists. Consumed before the contents are judged, so a record that
+// fails the checks below is not left for the next boot to find.
+fn handoff_take_boot() -> uint64 {
+    if load64(HOB_AT + HOB_MAGICO) != HOB_MAGIC { return 0 }
+    if load64(HOB_AT + HOB_VER) != HOB_VERSION { return 0 }
+    if load64(HOB_AT + HOB_SUM) != ho_fnv1a(HOB_AT, HOB_LEN) { return 0 }
+    store64(HOB_AT + HOB_MAGICO, 0)
+
+    // A REGION IS THE ONE FIELD THAT CANNOT BE MISSING. The framebuffer is
+    // optional -- a serial-only boot is valid and says so by handing over zero
+    // -- but a kernel with no usable RAM has nothing to run in, and adopting a
+    // zero-length region would put the heap at address zero.
+    if load64(HOB_AT + HOB_BIGAT) == 0 { return 0 }
+    if load64(HOB_AT + HOB_BIGLEN) == 0 { return 0 }
+    return 1
+}
+
+// --- self-test ---------------------------------------------------------------
+//
+// EVERY ROW HERE IS A WAY TO PAINT INTO MEMORY THAT IS NOT A SCREEN, and none
+// of them would announce itself: the machine would draw nothing, or draw over
+// something that mattered. The end-to-end path is exercised by an actual swap
+// under OVMF; this pins the decisions that swap depends on.
+// --- the handoff log ----------------------------------------------------------
+//
+// WHAT IT REPORTS THAT NOTHING ELSE CAN: the interval between "control was
+// transferred" and "the console works". A kernel that dies in there prints
+// nothing anywhere, and the only evidence is what it managed to write to memory
+// before it stopped -- which the NEXT kernel can read out. begonia has had this
+// since the kexec work and x86_64 has not, so a swap that died early on this
+// side was a black box in a way it was not on the other.
+//
+// NOT ONE-SHOT, and deliberately unlike the framebuffer block above. That one
+// is cleared by its reader because a stale framebuffer address is acted upon.
+// This one is only ever READ BY A PERSON, and its whole value is that the
+// previous boot's trail is still there: a log that erased itself on the first
+// look would answer "how far did it get" exactly once, and never for the boot
+// you actually wanted.
+//
+// IT STOPS AT THE CAP RATHER THAN WRAPPING. A ring loses its oldest entries,
+// which here are the early ones -- and early is where a kernel that failed to
+// come up stopped. Losing the beginning to preserve the end is backwards for
+// this instrument.
+//
+// 0x1600800: the same region as the trampoline (0x1600000..0x1600160) and the
+// framebuffer block (0x1600400, 64 bytes), for the same reasons -- above the
+// page directories at 0x1400000, below the heap at 32 MiB, far past the image
+// at 0x400000. 2064 bytes, ending well inside the page.
+static uint64 HLOG_AT    = 0x1600800
+static uint64 HLOG_MAGIC = 0x484C4F47484F4646        // "HLOGHOFF"
+static uint64 HLOG_CAP   = 256
+static uint64 HLOG_COUNT = 8                         // offset of the entry count
+static uint64 HLOG_ENTS  = 16                        // offset of the first tag
+
+fn hlog_ready() -> uint64 {
+    if load64(HLOG_AT) != HLOG_MAGIC { return 0 }
+    // A count past the cap is not a log, it is whatever was in DRAM. Checked on
+    // every read rather than trusted, because the magic alone is eight bytes of
+    // luck away on a machine whose memory survives a warm reset.
+    if load64(HLOG_AT + HLOG_COUNT) > HLOG_CAP { return 0 }
+    return 1
+}
+fn hlog_count() -> uint64 {
+    if hlog_ready() == 0 { return 0 }
+    return load64(HLOG_AT + HLOG_COUNT)
+}
+fn hlog_tag(uint64 i) -> uint64 {
+    if i >= hlog_count() { return 0 }
+    return load64(HLOG_AT + HLOG_ENTS + i * 8)
+}
+fn hlog_reset() {
+    store64(HLOG_AT, HLOG_MAGIC)
+    store64(HLOG_AT + HLOG_COUNT, 0)
+}
+fn hlog_put(uint64 tag) {
+    // A log that is not there yet is started rather than skipped: the first
+    // caller in a boot is normally the earliest milestone there is, and losing
+    // it to a missing initialiser would remove the one entry that says the
+    // kernel got as far as running at all.
+    if hlog_ready() == 0 { hlog_reset() }
+    uint64 n = load64(HLOG_AT + HLOG_COUNT)
+    if n >= HLOG_CAP { return }
+    store64(HLOG_AT + HLOG_ENTS + n * 8, tag)
+    store64(HLOG_AT + HLOG_COUNT, n + 1)
+}
+// Pack up to eight characters, big-endian, so the log reads left to right
+// without a decoder. Short tags are padded with spaces rather than NULs for the
+// same reason.
+fn hlog_puts(uint64 s) {
+    uint64 t = 0
+    uint64 i = 0
+    // THE FLAG IS WHAT STOPS THE READ AT THE NUL. Testing `s[i] != 0` on its
+    // own does not: past the terminator the loop is reading whatever the string
+    // table put next, and for a four-character tag that is three bytes of the
+    // following literal packed into the log. A per-byte test cannot express
+    // "and everything after this is padding" -- only a latch can.
+    uint64 done = 0
+    while i < 8 {
+        uint64 c = 32
+        if done == 0 {
+            uint64 b = load8(s + i)
+            if b == 0 { done = 1 }
+            if b != 0 { c = b }
+        }
+        t = (t << 8) | c
+        i = i + 1
+    }
+    hlog_put(t)
+}
+
+// THE WHOLE BLOCK, not the count. The first version of this self-test saved
+// `HLOG_COUNT`, filled the log to its cap with X tags to check that the cap
+// stops it, reset, and then wrote the old count back -- leaving five entries
+// that read as a boot trail and said "X X X X X". The gate caught it on the
+// first run, because the rows that assert the ORDER of the milestones are the
+// ones that notice a plausible log full of the wrong thing.
+//
+// This is the failure core/handoff.kr's own header warns about in the sentence
+// about the framebuffer block -- "a stale word that reads as valid is worse
+// than no word at all" -- committed by the test written to guard against it.
+static u8[2064] HLOG_SAVE
+
+fn hlog_selftest() -> uint64 {
+    uint64 ok = 1
+    uint64 sv = 0
+    while sv < 2064 { store8(HLOG_SAVE + sv, load8(HLOG_AT + sv))  sv = sv + 1 }
+
+    hlog_reset()
+    if ho_assert(hlog_ready(), "hlog-reset-makes-it-ready") == 0 { ok = 0 }
+    if ho_assert(hlog_count() == 0, "hlog-starts-empty") == 0 { ok = 0 }
+    hlog_puts("BOOT")
+    if ho_assert(hlog_count() == 1, "hlog-counts-an-entry") == 0 { ok = 0 }
+    // Big-endian and space-padded: 'B' must be the TOP byte, or the log reads
+    // backwards and a short tag reads as a control character.
+    if ho_assert((hlog_tag(0) >> 56) == 66, "hlog-tag-is-big-endian") == 0 { ok = 0 }
+    if ho_assert((hlog_tag(0) & 255) == 32, "hlog-tag-is-space-padded") == 0 { ok = 0 }
+    // A ONE-CHARACTER TAG, WHOLE. Every byte after the first must be a space,
+    // which is the row that fails when the packer reads past the terminator --
+    // and it does read past it unless something latches: the string table puts
+    // the next literal immediately after, so a four-letter tag picks up three
+    // bytes of whatever was declared next.
+    hlog_reset()
+    hlog_puts("X")
+    uint64 pad = 1
+    uint64 b = 1
+    while b < 8 {
+        if ((hlog_tag(0) >> ((7 - b) * 8)) & 255) != 32 { pad = 0 }
+        b = b + 1
+    }
+    if ho_assert(pad, "hlog-short-tag-is-all-padding") == 0 { ok = 0 }
+    if ho_assert((hlog_tag(0) >> 56) == 88, "hlog-short-tag-keeps-its-letter") == 0 { ok = 0 }
+
+    hlog_reset()
+    hlog_puts("BOOT")
+    hlog_puts("SECOND")
+    if ho_assert(hlog_count() == 2, "hlog-appends") == 0 { ok = 0 }
+    if ho_assert((hlog_tag(0) >> 56) == 66, "hlog-does-not-overwrite") == 0 { ok = 0 }
+    if ho_assert(hlog_tag(2) == 0, "hlog-reads-past-the-end-as-zero") == 0 { ok = 0 }
+
+    // A COUNT PAST THE CAP IS REFUSED. This is the row that matters: the magic
+    // is eight bytes and DRAM survives a warm reset, so a block that merely
+    // looks like a log must not be walked.
+    store64(HLOG_AT + HLOG_COUNT, HLOG_CAP + 1)
+    if ho_assert(hlog_ready() == 0, "hlog-absurd-count-refused") == 0 { ok = 0 }
+    if ho_assert(hlog_count() == 0, "hlog-absurd-count-reads-empty") == 0 { ok = 0 }
+    store64(HLOG_AT + HLOG_COUNT, 2)
+    if ho_assert(hlog_ready(), "hlog-recovers-with-a-sane-count") == 0 { ok = 0 }
+
+    // A WRONG MAGIC IS NOT A LOG.
+    store64(HLOG_AT, HLOG_MAGIC ^ 1)
+    if ho_assert(hlog_ready() == 0, "hlog-wrong-magic-refused") == 0 { ok = 0 }
+    if ho_assert(hlog_tag(0) == 0, "hlog-wrong-magic-reads-nothing") == 0 { ok = 0 }
+
+    // THE CAP STOPS IT, rather than wrapping over the beginning.
+    hlog_reset()
+    uint64 i = 0
+    while i < HLOG_CAP + 8 { hlog_puts("X")  i = i + 1 }
+    if ho_assert(hlog_count() == HLOG_CAP, "hlog-stops-at-the-cap") == 0 { ok = 0 }
+
+    // Put back exactly what was there, so a boot's trail survives being tested.
+    sv = 0
+    while sv < 2064 { store8(HLOG_AT + sv, load8(HLOG_SAVE + sv))  sv = sv + 1 }
+    return ok
+}
+
+fn ho_assert(uint64 cond, uint64 what) -> uint64 {
+    if cond != 0 { return 1 }
+    puts("HANDOFFTEST FAIL: ")
+    putsn(what)
+    return 0
+}
+
+fn handoff_selftest() -> uint64 {
+    uint64 ok = 1
+
+    // A good block round-trips.
+    handoff_publish_fb(0x80000000, 1280, 800, 5120, 32)
+    if ho_assert(handoff_take_fb(), "good-block-accepted") == 0 { ok = 0 }
+    if ho_assert(handoff_fb_base() == 0x80000000, "base-round-trips") == 0 { ok = 0 }
+    if ho_assert(handoff_fb_width() == 1280, "width-round-trips") == 0 { ok = 0 }
+    if ho_assert(handoff_fb_height() == 800, "height-round-trips") == 0 { ok = 0 }
+    if ho_assert(handoff_fb_pitch() == 5120, "pitch-round-trips") == 0 { ok = 0 }
+
+    // ONE SHOT. The second read must refuse -- this is what stops a block
+    // written before one swap from being believed on the next boot.
+    if ho_assert(handoff_take_fb() == 0, "second-take-refused") == 0 { ok = 0 }
+
+    // A CORRUPTED BLOCK IS NOT A BLOCK -- AND THE CORRUPTION MUST LEAVE EVERY
+    // OTHER CHECK SATISFIED, or the row proves nothing about the checksum.
+    //
+    // This first read `store64(HO_WIDTH, 1281)`, which passes only because
+    // 1281 * 4 exceeds the pitch: with the checksum deleted the block was
+    // still refused, by the shape check, and the row stayed green. Mutation
+    // testing caught it. 700 is a height this scanout could genuinely have,
+    // so nothing but the checksum can reject what follows.
+    handoff_publish_fb(0x80000000, 1280, 800, 5120, 32)
+    store64(HANDOFF_AT + HO_HEIGHT, 700)
+    if ho_assert(handoff_take_fb() == 0, "corrupt-block-refused") == 0 { ok = 0 }
+
+    // Garbage that happens to carry the magic. The checksum is the only thing
+    // standing between uninitialised DRAM and a framebuffer address, so every
+    // OTHER field here is deliberately valid.
+    handoff_publish_fb(0x80000000, 1280, 800, 5120, 32)
+    store64(HANDOFF_AT + HO_SUM, 0)
+    if ho_assert(handoff_take_fb() == 0, "magic-without-checksum-refused") == 0 { ok = 0 }
+
+    // ABOVE 4 GiB IS UNREACHABLE from the kernel that receives this: the
+    // multiboot side maps the first 4 GiB and nothing else. Checked against the
+    // END of the scanout, so a base just under the line still fails.
+    handoff_publish_fb(0xFFFFF000, 1280, 800, 5120, 32)
+    if ho_assert(handoff_take_fb() == 0, "above-4gib-refused") == 0 { ok = 0 }
+
+    // Shapes that cannot describe a real scanout.
+    handoff_publish_fb(0x80000000, 1280, 800, 5120, 24)
+    if ho_assert(handoff_take_fb() == 0, "non-32bpp-refused") == 0 { ok = 0 }
+    handoff_publish_fb(0x80000000, 1280, 800, 4096, 32)
+    if ho_assert(handoff_take_fb() == 0, "pitch-narrower-than-width-refused") == 0 { ok = 0 }
+    handoff_publish_fb(0, 1280, 800, 5120, 32)
+    if ho_assert(handoff_take_fb() == 0, "null-base-refused") == 0 { ok = 0 }
+    handoff_publish_fb(0x80000000, 1280, 0, 5120, 32)
+    if ho_assert(handoff_take_fb() == 0, "zero-height-refused") == 0 { ok = 0 }
+
+    // EVERY REFUSAL ABOVE MUST ALSO HAVE CONSUMED ITS BLOCK. A block that is
+    // rejected but left in place is one the next boot finds and rejects again
+    // -- harmless here, but the same word would be believed by a build whose
+    // checks differ. Nothing is left behind.
+    if ho_assert(load64(HANDOFF_AT + HO_MAGIC) == 0, "refusal-still-consumes") == 0 { ok = 0 }
+
+    // The log lives in the same region and is checked under the same command,
+    // so one row in the gate covers both halves of what a kexec carries.
+    if hlog_selftest() == 0 { ok = 0 }
+
+    if ok != 0 { putsn("HANDOFFTEST OK") } else { putsn("HANDOFFTEST FAIL") }
+    return ok
+}
+

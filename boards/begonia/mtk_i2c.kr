@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/mtk_i2c.kr — the I2C controller, so the backlight can be dimmed.
+//
+// WHY THIS EXISTS AT ALL. The panel's backlight is a TI LM36274 at I2C address
+// 0x11 on i2c@11007000, and that is the ONLY way to change brightness on this
+// board. It was worth checking, because the cheap alternative would have been
+// MediaTek's display PWM at 0x1100e000 -- one MMIO register instead of a bus
+// driver. begonia's own device tree rules it out twice over: the DSI panel node
+// names the LM36274's backlight phandle, and disp_pwm is `status = "disabled"`.
+// That second fact also made probing it dangerous rather than merely useless --
+// a disabled block's clock is gated, and reading a gated block on MediaTek can
+// hang the bus, which would have cost the console and the ability to reflash
+// without touching the phone.
+//
+// PIO, NOT DMA, AND THE MAINLINE DRIVER DOES NOT SHOW HOW. i2c-mt65xx.c drives
+// every transfer through the APDMA engine; there is no PIO path in it to copy.
+// But the hardware keeps a TX FIFO and a DATA_PORT, and I2C_CONTROL_DMA_EN is a
+// bit that can simply be left clear -- which is what the preloader and LK do
+// for exactly this kind of two-byte register poke. A backlight write is two
+// bytes; standing up an APDMA channel for it would be more code and more to go
+// wrong.
+//
+// Register offsets are mt_i2c_regs_v2 from i2c-mt65xx.c (GPL-2.0), credited not
+// copied. MT6785 declares `mediatek,mt8183-i2c` as its fallback compatible, so
+// v2 is the right table by the board's own statement rather than by guess.
+import "../../std/cstr.kr"
+
+// --- which controller, and the name that was wrong ---------------------------
+//
+// 0x11007000 IS i2c0, NOT i2c4. The constant was called I2C4_BASE from the day
+// the backlight came up and the address was right, so nothing ever contradicted
+// it -- but begonia's own stock device tree, pulled out of the boot image, lays
+// the ten controllers out plainly and 0x11007000 is the first of them. The
+// LM36274 backlight is on i2c0. A wrong name costs nothing until somebody uses
+// it to reason about a second device, which is exactly what the MT6360 work
+// needs to do.
+//
+//   i2c0 0x11007000   i2c1 0x11008000   i2c2 0x11009000   i2c3 0x1100f000
+//   i2c4 0x11011000   i2c5 0x11016000   i2c6 0x11005000   i2c7 0x1101a000
+//   i2c8 0x1101b000   i2c9 0x11015000
+//
+// THE BASE IS A VARIABLE NOW, so a probe can walk the buses without a flash
+// cycle per bus. It defaults to i2c0, which is where everything that already
+// works lives, and every existing caller is unaffected.
+static uint64 I2C_BASE_I2C0 = 0x11007000
+static uint64 i2c_base = 0x11007000
+
+fn i2c_base_v() -> uint64 { return i2c_base }
+fn i2c_base_set(uint64 b) { i2c_base = b }
+
+// The ten controllers by index, so a caller says "bus 6" rather than carrying a
+// table of its own. 0 for an index this SoC does not have -- a refusal, because
+// probing a base that is not a controller is how a bus scan hangs a machine.
+fn i2c_base_for(uint64 n) -> uint64 {
+    if n == 0 { return 0x11007000 }
+    if n == 1 { return 0x11008000 }
+    if n == 2 { return 0x11009000 }
+    if n == 3 { return 0x1100f000 }
+    if n == 4 { return 0x11011000 }
+    if n == 5 { return 0x11016000 }
+    if n == 6 { return 0x11005000 }
+    if n == 7 { return 0x1101a000 }
+    if n == 8 { return 0x1101b000 }
+    if n == 9 { return 0x11015000 }
+    return 0
+}
+
+static uint64 I2C_DATA_PORT    = 0x00
+static uint64 I2C_SLAVE_ADDR   = 0x04
+static uint64 I2C_INTR_MASK    = 0x08
+static uint64 I2C_INTR_STAT    = 0x0C
+static uint64 I2C_CONTROL      = 0x10
+static uint64 I2C_TRANSFER_LEN = 0x14
+static uint64 I2C_TRANSAC_LEN  = 0x18
+static uint64 I2C_TIMING       = 0x20
+static uint64 I2C_START        = 0x24
+static uint64 I2C_LTIMING      = 0x2C
+static uint64 I2C_HS           = 0x30
+static uint64 I2C_IO_CONFIG    = 0x34
+static uint64 I2C_FIFO_ADDR_CLR = 0x38
+static uint64 I2C_TRANSFER_LEN_AUX = 0x44
+static uint64 I2C_CLOCK_DIV    = 0x48
+static uint64 I2C_SOFTRESET    = 0x50
+static uint64 I2C_DEBUGSTAT    = 0xE4
+static uint64 I2C_FIFO_STAT    = 0xF4
+
+// INTR_STAT bits: TRANSAC_COMP is success, ACKERR means nobody answered.
+static uint64 I2C_TRANSAC_COMP = 1
+static uint64 I2C_ACKERR       = 2
+
+// CONTROL bits, and the first version had ACKERR_DET_EN wrong -- 8, which is
+// CLK_EXT_EN's bit, so the two OR'd to the same thing and ACK-error detection
+// was never actually enabled. A device that failed to answer would then have
+// looked identical to a device that timed out, which is the same shape of
+// vacuous instrument this project has already been bitten by twice. Bit 5.
+//
+// DMA_EN (bit 2) is deliberately NOT set -- see the header.
+static uint64 I2C_CTRL_ACKERR_DET_EN = 32     // bit 5
+static uint64 I2C_CTRL_CLK_EXT_EN    = 8      // bit 3
+static uint64 I2C_CTRL_RS            = 2      // bit 1
+static uint64 I2C_CTRL_DIR_CHANGE    = 16     // bit 4
+
+static uint64 i2c_last_intr = 0
+static uint64 i2c_last_dbg  = 0
+fn i2c_last_intr_v() -> uint64 { return i2c_last_intr }
+fn i2c_last_dbg_v() -> uint64  { return i2c_last_dbg }
+
+fn i2c_rd(uint64 off) -> uint64 { return load32(i2c_base + off) }
+fn i2c_wr(uint64 off, uint64 v) { store32(i2c_base + off, v) }
+
+// READ-ONLY. Whether the block is clocked and what LK left configured -- the
+// TIMING registers above all, because if LK already set them for 400 kHz there
+// is no reason to recompute a clock divider and every reason not to.
+fn i2c_timing()   -> uint64 { return i2c_rd(I2C_TIMING) }
+fn i2c_ltiming()  -> uint64 { return i2c_rd(I2C_LTIMING) }
+fn i2c_control()  -> uint64 { return i2c_rd(I2C_CONTROL) }
+fn i2c_hs()       -> uint64 { return i2c_rd(I2C_HS) }
+fn i2c_clkdiv()   -> uint64 { return i2c_rd(I2C_CLOCK_DIV) }
+fn i2c_intrstat() -> uint64 { return i2c_rd(I2C_INTR_STAT) }
+fn i2c_fifostat() -> uint64 { return i2c_rd(I2C_FIFO_STAT) }
+fn i2c_debugstat()-> uint64 { return i2c_rd(I2C_DEBUGSTAT) }
+
+// One write transaction: `n` bytes from `buf` to 7-bit address `addr`.
+// Returns 1 on TRANSAC_COMP, 0 on ACKERR or timeout.
+//
+// TIMING IS LEFT ALONE ON PURPOSE. LK configured this bus to talk to this same
+// backlight before handing over, so its divider is known-good for the part on
+// the other end. Recomputing one from the device tree's clock-frequency would
+// be guessing at a PLL rate we have not measured.
+fn i2c_write(uint64 addr, uint64 buf, uint64 n) -> uint64 {
+    i2c_wr(I2C_SOFTRESET, 1)
+    i2c_wr(I2C_CONTROL, I2C_CTRL_ACKERR_DET_EN | I2C_CTRL_CLK_EXT_EN)
+    i2c_wr(I2C_IO_CONFIG, 0)                    // push-pull, as LK leaves it
+    i2c_wr(I2C_FIFO_ADDR_CLR, 1)
+    i2c_wr(I2C_INTR_MASK, 0)                    // polled; no interrupt wanted
+    i2c_wr(I2C_INTR_STAT, 0xFFFF)               // W1C: start from a clean slate
+    i2c_wr(I2C_SLAVE_ADDR, (addr << 1))         // bit 0 clear = write
+    i2c_wr(I2C_TRANSFER_LEN, n)
+    i2c_wr(I2C_TRANSAC_LEN, 1)
+
+    uint64 i = 0
+    while i < n {
+        i2c_wr(I2C_DATA_PORT, load8(buf + i))
+        i = i + 1
+    }
+
+    i2c_wr(I2C_START, 1)
+
+    uint64 spins = 0
+    while spins < 2000000 {
+        uint64 st = i2c_rd(I2C_INTR_STAT)
+        if (st & (I2C_TRANSAC_COMP | I2C_ACKERR)) != 0 {
+            i2c_last_intr = st
+            i2c_last_dbg = i2c_rd(I2C_DEBUGSTAT)
+            i2c_wr(I2C_INTR_STAT, 0xFFFF)
+            if (st & I2C_ACKERR) != 0 { return 0 }
+            return 1
+        }
+        spins = spins + 1
+    }
+    i2c_last_intr = 0
+    i2c_last_dbg = i2c_rd(I2C_DEBUGSTAT)
+    return 0
+}
+
+// Write one register address, then read `n` bytes back -- the ordinary
+// "read a register" shape, done as a single WRRD transaction so the bus is
+// never released between the two halves.
+//
+// WHY WRRD AND NOT TWO TRANSACTIONS. Releasing the bus after the address write
+// lets anything else on it move the device's internal pointer before the read.
+// Nothing else is on this bus today, which is exactly the kind of assumption
+// that stops being true quietly. RS (repeated start) plus DIR_CHANGE is what
+// the controller calls this, TRANSAC_LEN is 2 because it is two messages, and
+// the read length goes in TRANSFER_LEN_AUX rather than TRANSFER_LEN.
+fn i2c_read_reg(uint64 addr, uint64 reg, uint64 n) -> uint64 {
+    i2c_wr(I2C_SOFTRESET, 1)
+    i2c_wr(I2C_CONTROL, I2C_CTRL_ACKERR_DET_EN | I2C_CTRL_CLK_EXT_EN
+                        | I2C_CTRL_RS | I2C_CTRL_DIR_CHANGE)
+    i2c_wr(I2C_IO_CONFIG, 0)
+    i2c_wr(I2C_FIFO_ADDR_CLR, 1)
+    i2c_wr(I2C_INTR_MASK, 0)
+    i2c_wr(I2C_INTR_STAT, 0xFFFF)
+    i2c_wr(I2C_SLAVE_ADDR, (addr << 1))
+    i2c_wr(I2C_TRANSFER_LEN, 1)
+    i2c_wr(I2C_TRANSFER_LEN_AUX, n)
+    i2c_wr(I2C_TRANSAC_LEN, 2)
+    i2c_wr(I2C_DATA_PORT, reg & 0xFF)
+    i2c_wr(I2C_START, 1)
+
+    uint64 spins = 0
+    while spins < 2000000 {
+        uint64 st = i2c_rd(I2C_INTR_STAT)
+        if (st & (I2C_TRANSAC_COMP | I2C_ACKERR)) != 0 {
+            i2c_last_intr = st
+            i2c_wr(I2C_INTR_STAT, 0xFFFF)
+            if (st & I2C_ACKERR) != 0 { return 0xFFFFFFFF }
+            return i2c_rd(I2C_DATA_PORT) & 0xFF
+        }
+        spins = spins + 1
+    }
+    i2c_last_intr = 0
+    return 0xFFFFFFFF
+}
+
+// --- looking for the MT6360 --------------------------------------------------
+//
+// begonia's charger, fuel gauge, flash LED and several rails are an MT6360, and
+// this tree has never spoken to it. What that costs is specific and was measured
+// rather than assumed: a sweep of ALL 4096 MT6359 registers, taken while the USB
+// cable was pulled out for twenty-six seconds and put back, moved nothing --
+// charger presence is not on the main PMIC. Nor is the power key: TOPSTATUS was
+// sampled 600000 times across three deliberate three-second presses and never
+// changed. Both are over here.
+//
+// THE ADDRESS IS NOT AN IDENTIFICATION. MT6360's PMU answers at 0x34, and so
+// does the tfa98xx speaker amplifier the stock device tree puts on i2c6 -- same
+// address, different chip, one bus apart. A probe that concluded from an ACK
+// would name the wrong part.
+//
+// SO THE TEST IS MEDIATEK'S OWN. mt6360_pmu_i2c.c reads register 0x00 and
+// accepts the chip only if the top nibble is 5:
+//
+//     if ((ret & 0xf0) != 0x50) return -ENODEV;
+//     return (ret & 0x0f);              // chip revision
+//
+// 0x5X is a signature. A plausible-looking number read from the wrong device is
+// how this project has fooled itself before; a fixed nibble is not something a
+// speaker amplifier's status register produces by chance.
+static uint64 MT6360_PMU_ADDR     = 0x34
+static uint64 MT6360_PMU_DEV_INFO = 0x00
+
+// Read DEV_INFO on one bus. Returns the raw byte, or 0xFFFFFFFF if nothing
+// answered. The caller decides what it means -- this does not interpret, because
+// the interpretation is the interesting part and belongs where it can be printed.
+fn mt6360_dev_info_on(uint64 bus) -> uint64 {
+    uint64 b = i2c_base_for(bus)
+    if b == 0 { return 0xFFFFFFFF }
+    uint64 saved = i2c_base_v()
+    i2c_base_set(b)
+    uint64 v = i2c_read_reg(MT6360_PMU_ADDR, MT6360_PMU_DEV_INFO, 1)
+    i2c_base_set(saved)
+    return v
+}
+
+// --- the register this whole exercise was for --------------------------------
+//
+// CHRDET_STAT bit 4 is "power ready", which is MediaTek's name for a charger
+// being attached. Straight out of mt6360_pmu_chg.c:
+//
+//     ret = mt6360_pmu_reg_read(mpi, MT6360_PMU_CHRDET_STAT);
+//     *pwr_rdy = (ret & BIT(4)) ? true : false;
+//
+// This is the signal the charge state has been missing: with it, an unplugged
+// handset can switch itself off for real instead of idling dark until a battery
+// floor catches it.
+static uint64 MT6360_CHRDET_STAT  = 0xE7
+static uint64 MT6360_PWR_RDY_BIT  = 0x10        // BIT(4)
+static uint64 MT6360_CHG_STAT     = 0x4A
+static uint64 MT6360_DEVICE_TYPE  = 0x22
+static uint64 MT6360_USB_STATUS1  = 0x27
+
+// The bus the MT6360 answered on. 0xFF until something has looked, so a caller
+// cannot mistake "not searched" for "bus 0".
+static uint64 mt6360_bus = 0xFF
+
+fn mt6360_bus_v() -> uint64 { return mt6360_bus }
+fn mt6360_bus_set(uint64 b) { mt6360_bus = b }
+
+fn mt6360_reg(uint64 r) -> uint64 {
+    if mt6360_bus == 0xFF { return 0xFFFFFFFF }
+    uint64 b = i2c_base_for(mt6360_bus)
+    if b == 0 { return 0xFFFFFFFF }
+    uint64 saved = i2c_base_v()
+    i2c_base_set(b)
+    uint64 v = i2c_read_reg(MT6360_PMU_ADDR, r, 1)
+    i2c_base_set(saved)
+    return v
+}
+
+// 1 = a charger is attached, 0 = not, 0xFFFFFFFF = the chip did not answer.
+// THE THREE ARE KEPT APART because a caller that treats "did not answer" as
+// "unplugged" would switch the machine off on an I2C glitch.
+fn mt6360_charger_present() -> uint64 {
+    uint64 v = mt6360_reg(MT6360_CHRDET_STAT)
+    if v == 0xFFFFFFFF { return 0xFFFFFFFF }
+    if (v & MT6360_PWR_RDY_BIT) != 0 { return 1 }
+    return 0
+}
+
+// --- the MT6360's ADC: the real battery current and voltage --------------------
+//
+// PROVENANCE, AND WHY THIS ONE IS NOT A GUESS. Linux's mt6360-adc.c names these
+// as 0x356/0x35A, which are BANKED addresses -- the high byte selects which of
+// the chip's four I2C slaves, and bank 3 is the PMU at 0x34. So they are simply
+// registers 0x56 and 0x5A on the address this driver already talks to, which a
+// read-only sweep of the space had already shown to be populated.
+//
+// CONFIRMED AGAINST PHYSICS BEFORE ANY WRITE. The report register was found
+// holding channel 1 (VBUSDIV5) with a raw value of 720; at that channel's
+// 6250 uV LSB that is 4.5 V, which is USB VBUS with a cable in. A register map
+// that predicts a physical quantity correctly before being written to is a
+// different kind of claim from one that merely looks plausible -- and this
+// project has been fooled by the second kind twice today.
+//
+// THE WRITES ARE ADC-ONLY. pwrap.kr is reads-only because a PMIC governs the
+// charger and every rail; the rule inherited here is "never touch charge
+// current or a safety timer on a guess". A channel selector and a conversion
+// enable are neither, and both are read back.
+static uint64 MT6360_ADCCFG_H  = 0x56           // 16-bit big-endian, ADCEN = BIT(15)
+static uint64 MT6360_ADCCFG_L  = 0x57
+static uint64 MT6360_ADCRPT1   = 0x5A           // [7:4] prefer ch, [3:0] reported ch
+static uint64 MT6360_ADCRPT2   = 0x5B           // value, big-endian high byte
+static uint64 MT6360_ADCRPT3   = 0x5C           // value, low byte
+static uint64 MT6360_NO_PREFER = 0x0F
+
+// Channels, from the driver's enum.
+static uint64 MT6360_CH_VBUSDIV5 = 1
+static uint64 MT6360_CH_VSYS     = 3
+static uint64 MT6360_CH_VBAT     = 4
+static uint64 MT6360_CH_IBUS     = 5
+static uint64 MT6360_CH_IBAT     = 6
+
+static u8[8] MT6360_WBUF
+
+fn mt6360_write(uint64 reg, uint64 val) -> uint64 {
+    if mt6360_bus == 0xFF { return 0 }
+    uint64 b = i2c_base_for(mt6360_bus)
+    if b == 0 { return 0 }
+    uint64 saved = i2c_base_v()
+    i2c_base_set(b)
+    store8(MT6360_WBUF + 0, reg & 0xFF)
+    store8(MT6360_WBUF + 1, val & 0xFF)
+    uint64 ok = i2c_write(MT6360_PMU_ADDR, MT6360_WBUF, 2)
+    i2c_base_set(saved)
+    return ok
+}
+
+// One conversion on one channel. Returns the raw 16-bit value, or 0xFFFFFFFF if
+// the chip never reported the channel that was asked for.
+//
+// THE POLL IS THE POINT. The report register holds whatever was converted last,
+// by anyone -- it read the same three bytes across three separate samples taken
+// seconds apart, which is exactly the stale-ADC trap this tree already fell into
+// once on the MT6359 (a value that "worked" and never changed for a whole boot).
+// A reading is only this channel's if the chip says so in RPTCH.
+fn mt6360_adc_raw(uint64 ch) -> uint64 {
+    if mt6360_bus == 0xFF { return 0xFFFFFFFF }
+    // Ask for this channel preferentially, so the round robin serves it next.
+    uint64 rpt = mt6360_reg(MT6360_ADCRPT1)
+    if rpt == 0xFFFFFFFF { return 0xFFFFFFFF }
+    if mt6360_write(MT6360_ADCRPT1, (rpt & 0x0F) | ((ch & 0x0F) << 4)) == 0 { return 0xFFFFFFFF }
+    // ADCEN stays set and the channel bit selects what converts: the driver
+    // writes be16(BIT(15) | BIT(ch)), which is 0x80 in the high byte and the
+    // channel's bit in the 16-bit word.
+    uint64 word = 0x8000 | (1 << (ch & 0x0F))
+    if mt6360_write(MT6360_ADCCFG_H, (word >> 8) & 0xFF) == 0 { return 0xFFFFFFFF }
+    if mt6360_write(MT6360_ADCCFG_L, word & 0xFF) == 0 { return 0xFFFFFFFF }
+
+    // The driver waits 25-75 ms depending on idle state. 30 ms then poll.
+    a64_delay_us(30000)
+    uint64 tries = 0
+    while tries < 20 {
+        uint64 r0 = mt6360_reg(MT6360_ADCRPT1)
+        if r0 != 0xFFFFFFFF {
+            if (r0 & 0x0F) == (ch & 0x0F) {
+                uint64 hi = mt6360_reg(MT6360_ADCRPT2)
+                uint64 lo = mt6360_reg(MT6360_ADCRPT3)
+                if hi == 0xFFFFFFFF { return 0xFFFFFFFF }
+                if lo == 0xFFFFFFFF { return 0xFFFFFFFF }
+                // Put the selector back the way it was found.
+                mt6360_write(MT6360_ADCCFG_H, 0x80)
+                mt6360_write(MT6360_ADCCFG_L, 0x00)
+                mt6360_write(MT6360_ADCRPT1, (r0 & 0x0F) | (MT6360_NO_PREFER << 4))
+                return ((hi & 0xFF) << 8) | (lo & 0xFF)
+            }
+        }
+        a64_delay_us(5000)
+        tries = tries + 1
+    }
+    mt6360_write(MT6360_ADCCFG_H, 0x80)
+    mt6360_write(MT6360_ADCCFG_L, 0x00)
+    mt6360_write(MT6360_ADCRPT1, MT6360_NO_PREFER << 4)
+    return 0xFFFFFFFF
+}
+
+// Scales are the driver's, in microvolts or microamps per count.
+fn mt6360_adc_uv_per_count(uint64 ch) -> uint64 {
+    if ch == MT6360_CH_VBUSDIV5 { return 6250 }
+    if ch == MT6360_CH_IBUS     { return 2500 }
+    if ch == MT6360_CH_IBAT     { return 2500 }
+    return 1250
+}
+
+fn mt6360_is_present(uint64 v) -> uint64 {
+    if v == 0xFFFFFFFF { return 0 }
+    if (v & 0xF0) == 0x50 { return 1 }
+    return 0
+}
+
+// --- the LM36274 backlight ---------------------------------------------------
+//
+// Register numbers from Linux's lm36274.c / ti-lmu (GPL-2.0). Brightness is 11
+// bits split across two registers: the low three in BRT_LSB, the top eight in
+// BRT_MSB. begonia's device tree gives default-brightness 0x320 (800) and
+// max-brightness 0x757 (1879), which is what an 11-bit field looks like.
+static uint64 LM36274_ADDR    = 0x11
+static uint64 LM36274_BRT_LSB = 0x04
+static uint64 LM36274_BRT_MSB = 0x05
+static uint64 LM36274_BL_EN   = 0x08
+static uint64 LM36274_MAX_BRT = 1879
+
+static u8[8] LM_BUF
+
+fn lm36274_reg_write(uint64 reg, uint64 val) -> uint64 {
+    store8(LM_BUF + 0, reg)
+    store8(LM_BUF + 1, val & 0xFF)
+    return i2c_write(LM36274_ADDR, LM_BUF, 2)
+}
+
+// PERCENT IS THE INTERFACE; 0..1879 IS THE REGISTER. The first version took the
+// raw 11-bit value, so `bl 1500` meant something only to somebody who had read
+// the datasheet and `bl 200` looked like a fifth of full when it is nearer a
+// ninth. A brightness control that accepts 1879 is a register poke wearing a
+// command's name.
+//
+// Linear percent to linear register value, which is NOT linear perceived
+// brightness -- but the LM36274's device-tree node asks for
+// `ti,exponential-mode`, so the chip applies its own curve on the way to the
+// LEDs and a linear register ramp already lands near a perceptual one. A second
+// curve here would fight it.
+fn lm36274_pct_to_raw(uint64 pct) -> uint64 {
+    uint64 p = pct
+    if p > 100 { p = 100 }
+    return (p * LM36274_MAX_BRT) / 100
+}
+fn lm36274_raw_to_pct(uint64 raw) -> uint64 {
+    return (raw * 100) / LM36274_MAX_BRT
+}
+
+fn lm36274_get(uint64 reg) -> uint64 { return i2c_read_reg(LM36274_ADDR, reg, 1) }
+
+// What the chip currently holds, as a percentage -- READ BACK FROM THE PART
+// rather than remembered, so it stays right across anything else that writes
+// it, including LK before we ever ran.
+fn lm36274_get_pct() -> uint64 {
+    uint64 lsb = lm36274_get(LM36274_BRT_LSB)
+    uint64 msb = lm36274_get(LM36274_BRT_MSB)
+    if lsb == 0xFFFFFFFF { return 0xFFFFFFFF }
+    if msb == 0xFFFFFFFF { return 0xFFFFFFFF }
+    return lm36274_raw_to_pct((msb << 3) | (lsb & 0x7))
+}
+
+// Set brightness by RAW register value; callers wanting percent go through
+// lm36274_pct_to_raw. MSB LAST, because the part latches on the high write --
+// writing MSB first would briefly show the old low bits against the new high
+// ones, a visible flicker on every change.
+
+fn lm36274_set(uint64 level) -> uint64 {
+    uint64 v = level
+    if v > LM36274_MAX_BRT { v = LM36274_MAX_BRT }
+    if lm36274_reg_write(LM36274_BRT_LSB, v & 0x7) == 0 { return 0 }
+    if lm36274_reg_write(LM36274_BRT_MSB, (v >> 3) & 0xFF) == 0 { return 0 }
+    return 1
+}

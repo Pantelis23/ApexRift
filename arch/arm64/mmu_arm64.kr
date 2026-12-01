@@ -1,0 +1,789 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import "a64_el.kr"
+
+// mmu_arm64.kr — identity-mapped page tables.
+//
+// ============================================================================
+// MEASURED 2026-08-31: ON begonia THIS FILE IS INERT. IT CONFIGURES A
+// TRANSLATION REGIME THAT IS NOT THE ONE IN EFFECT, AND NOTHING IT WRITES
+// TAKES EFFECT ON THAT HANDSET.
+//
+// The header below argues that writing SCTLR_EL1/TCR_EL1/TTBR0_EL1/MAIR_EL1
+// from EL2 configures the regime we execute in, BECAUSE LK hands over with VHE
+// enabled (HCR_EL2.E2H = 1) and VHE redirects the EL1 encodings to their EL2
+// counterparts. That premise is false on this handset. Read with `cpu`:
+//
+//     CurrentEL              2
+//     HCR_EL2.E2H            0        <- no VHE, so NO redirection
+//     SCTLR_EL2 (in effect)  0x30c50830   M=0  I=0  C=0
+//     SCTLR_EL1 (configured) 0x30d01805   M=1        <- ours, and inert
+//     TCR_EL2   (in effect)  0x00000000
+//
+// Two independent measurements agree. If E2H were 1, `mrs sctlr_el1` would be
+// redirected and the two SCTLR reads would return the SAME value; they differ,
+// and the EL1 one is exactly what mmu_enable() writes. Separately, a deliberate
+// load from 2^39 -- outside the 39-bit VA space TCR_EL1.T0SZ configures, so
+// untranslatable by any table -- returned without faulting.
+//
+// SO WHAT IS ACTUALLY TRUE ON begonia: translation is OFF, the instruction
+// cache is OFF, and the data cache is OFF. Every access is a flat physical one.
+// That is why the framebuffer works, why the USB QMU descriptors are coherent
+// without the Device-nGnRE window at MMU_DMA_L2_INDEX, and why writes "reach
+// the hardware" -- not because this file mapped them, but because there is no
+// mapping and no cache between the store and the bus. The original title line
+// claimed the causation the other way round; it has been corrected.
+//
+// THIS FILE IS STILL LIVE AND STILL CORRECT UNDER QEMU virt, which enters at
+// EL1 (measured: CurrentEL = 1), where the EL1 registers ARE the regime in
+// effect. The arm64 gate exercises it there. Nothing below is deleted on the
+// strength of one board.
+//
+// WHAT IT COSTS, AND WHY IT IS THE NEXT THING TO FIX. A phone running with both
+// caches disabled is running several times slower than it can, on every
+// instruction fetch and every load -- which is a large part of "the OS boots
+// slowly for its size" that no amount of removing work from the boot path will
+// recover. Making it real means configuring the EL2 regime (SCTLR_EL2,
+// TCR_EL2, TTBR0_EL2, MAIR_EL2) rather than the EL1 one, and getting that wrong
+// aborts on the next instruction -- which, now that arch/arm64/a64_vectors.kr
+// exists and installs VBAR_EL2, would at last SAY SO instead of parking the
+// core in silence.
+// ============================================================================
+//
+// WHY THIS IS THE MISSING PIECE. ApexRift's code demonstrably runs on the Redmi
+// Note 8 Pro (begonia_probe.kr spun and PSCI-reset, and the handset cycled), the
+// framebuffer address is confirmed correct (rooted Android reports
+// atag,videolfb-fb_base_l = 0x7E605000, exactly this tree's constant), and the
+// panel is video mode so a landed write must appear. Yet nothing appeared, and a
+// 25 MB fill never reached the reset after it.
+//
+// The reason is the state the bootloader leaves us in. MediaTek's LK hands over
+// AT EL2 WITH VHE ENABLED (HCR_EL2.E2H = 1), under its own translation regime.
+// Two consequences, both of which bit us:
+//
+//   * The framebuffer is not usable as ordinary memory until WE map it. Writes to
+//     it either sit in a cache the display controller never reads, or abort.
+//   * `msr sctlr_el1, ...` from EL2 is not a mistake but is not the plain thing
+//     it looks like either: with E2H = 1 the EL1 sysreg encodings are REDIRECTED
+//     to their EL2 counterparts, so writing SCTLR_EL1/TCR_EL1/TTBR0_EL1/MAIR_EL1
+//     from EL2 configures the regime we are actually executing in. That is what
+//     makes this file work without dropping to EL1 at all.
+//
+// THIS IS A PORT, NOT A DERIVATION. The layout, the attribute indices, the
+// descriptor bits and the TCR fields are taken from phone-os-project's
+// kernel/mmu.kr, which is the configuration that actually rendered text on this
+// handset's panel. Re-deriving them costs flash cycles and a phone that has to be
+// recovered over fastboot when a guess is wrong. Every raw instruction word below
+// was re-verified against llvm-mc rather than trusted.
+//
+// Layout (VA == PA throughout):
+//   0x00000000-0x40000000  Device-nGnRnE   peripherals (TOPRGU, I2C, PWRAP, DISP)
+//   0x40000000-0x7E000000  Normal WB, IS   DRAM, our image, stack, heap
+//   0x7E000000-0x80000000  Device-nGnRE    the framebuffer
+//
+// MAIR_EL1 attribute indices:  0 = Device-nGnRnE (0x00)
+//                              1 = Normal WB IRWA+ORWA (0xFF)
+//                              2 = Device-nGnRE (0x04)
+//                              3 = Normal Non-cacheable (0x44)
+
+// --- where the tables live ----------------------------------------------------
+//
+// INSIDE THE IMAGE, NOT AT A HARDCODED ADDRESS. This is the difference between
+// this file working and the phone sitting on LK's splash, and it is the one thing
+// phone-os-project's handoff notes state outright:
+//
+//   "Page tables MUST live inside bootloader-mapped DRAM region. Hardcoded
+//    addresses like 0x42000000 produce silent failures (writes coalesce in cache
+//    or hit unmapped pages). Linker-decided BSS addresses inside the boot image
+//    (e.g. 0x40095040-ish) work reliably."
+//
+// The first version of this file used 0x40100000 -- above our image, below the
+// stack, comfortably clear of everything. It failed exactly as predicted, and the
+// failure is unobservable: if the table writes do not land, TTBR0 points at
+// whatever was already there and mmu_enable() turns on translation with garbage
+// descriptors. That aborts on the very next instruction, with no vectors
+// installed, which looks identical to a bootloader that never handed over.
+//
+// A static array is placed by the compiler inside the loaded image, so the
+// bootloader demonstrably has it mapped -- it just executed code from the same
+// region.
+//
+// ALIGNMENT IS THEN OURS TO ARRANGE. TTBR0 requires the table base aligned to the
+// table size, and a static array carries no such guarantee, so the storage is
+// over-allocated by one page and the base rounded up at run time. Upstream got
+// this from Rust's repr(align(4096)); this language has no such attribute, so it
+// is done in arithmetic and the result is checked before use.
+static u8[12288] mmu_table_storage
+
+fn mmu_l1_base() -> uint64 {
+    uint64 p = mmu_table_storage
+    return (p + 4095) & 0xFFFFFFFFFFFFF000
+}
+
+fn mmu_l2_base() -> uint64 {
+    return mmu_l1_base() + 4096
+}
+
+// Block descriptors: valid block, AF=1, AP=00, NS=0, with the attribute index in
+// bits [4:2] and shareability in [9:8].
+//   Device-nGnRnE : 0b01 | (0<<2) | (0<<8) | (1<<10) = 0x401
+//   Normal WB IS  : 0b01 | (1<<2) | (3<<8) | (1<<10) = 0x705
+//   Device-nGnRE  : 0b01 | (2<<2) | (0<<8) | (1<<10) = 0x409
+static uint64 MMU_BLK_DEV_NGNRNE = 0x401
+static uint64 MMU_BLK_NORMAL_IS  = 0x705
+static uint64 MMU_BLK_DEV_NGNRE  = 0x409
+//   Normal NC     : 0b01 | (3<<2) | (3<<8) | (1<<10) = 0x70D
+//
+// THIS ATTRIBUTE EXISTS TO HAVE DISPROVED SOMETHING, and it is kept because the
+// next person will have the same idea.
+//
+// The argument for it was clean. Device-nGnRE is uncached AND non-Gathering AND
+// non-Reordering; Normal NC is only the first. The WiFi RX buffers sit in the
+// Device-nGnRE block at MMU_DMA_L2_INDEX and their copy runs at 18 ns/byte, so
+// if non-Gathering were the cost -- every 8-byte load its own bus transaction,
+// 256 round trips per 2 KiB buffer instead of 32 line fills -- then moving them
+// to Normal NC would recover most of it for no change in coherency, since both
+// are uncached and neither needs maintenance.
+//
+// THE HANDSET SAYS NO. `dmabench` on 20260924-010553-d786da1 at 1701 MHz, the
+// same 256 KiB read through the same loop, only the attribute differing:
+//
+//     normal WB      3.39 ns/byte
+//     normal NC     23.44 ns/byte
+//     device nGnRE  21.84 ns/byte
+//
+// Normal NC is not faster than Device-nGnRE; it is marginally SLOWER. The cost
+// is being uncached, full stop -- 6.4x against cacheable memory -- and the
+// gathering and ordering restrictions are not what anyone is paying for. Both
+// passes carried a witness (the WB pass read back the pattern it wrote, the NC
+// pass returned the same total as the WB pass) so neither number is a loop the
+// compiler removed.
+//
+// So DO NOT retag the DMA block hoping for this. The only attribute that is
+// meaningfully faster is cacheable, which brings back every bit of the
+// maintenance problem the DMA block's own note rejects.
+//
+// Shareability is set inner-shareable to match Normal WB, though the
+// architecture treats Normal NC as Outer Shareable regardless of the field.
+static uint64 MMU_BLK_NORMAL_NC  = 0x70D
+static uint64 MMU_TABLE_DESC     = 0x3          // bits[1:0] = 0b11
+
+// AP[1] IS RES1 IN THE EL2 AND EL3 TRANSLATION REGIMES. Those regimes have no
+// EL0 below them, so the field that distinguishes "EL1 only" from "EL1 and EL0"
+// has nothing to distinguish and the architecture fixes it at 1. The constants
+// above encode AP = 0b00, which is the correct EL1&0 value and a RES0-violating
+// one at EL2.
+//
+// It is added rather than baked in because this file is live at BOTH levels:
+// under QEMU virt it runs at EL1, where AP[1] = 1 would mean "readable and
+// writable from EL0" -- a real permission change, not a no-op.
+static uint64 MMU_AP1_RES1 = 0x40           // bit 6
+
+fn mmu_ap_fix() -> uint64 {
+    if a64_current_el() == 2 { return MMU_AP1_RES1 }
+    if a64_current_el() == 3 { return MMU_AP1_RES1 }
+    return 0
+}
+
+// TCR IS A DIFFERENT REGISTER AT EL2, NOT THE SAME ONE AT A DIFFERENT ADDRESS.
+// Without VHE, TCR_EL2 describes a single VA range through TTBR0_EL2 and has no
+// T1SZ, no EPD1 and no IPS field -- the physical size lives in PS[18:16] instead
+// of IPS[34:32], and bits 23 and 31 are RES1.
+//
+//   TCR_EL1 = 0x100803519    T0SZ 25, IRGN0/ORGN0 1, SH0 3, EPD1, IPS 1
+//   TCR_EL2 = 0x080813519    T0SZ 25, IRGN0/ORGN0 1, SH0 3, TG0 0 (4 KiB),
+//                            PS 1 (36-bit), RES1 at 23 and 31
+//
+// Bit 23 is set in both and means different things in each: EPD1 at EL1
+// ("never walk TTBR1"), RES1 at EL2. A coincidence worth naming, because it is
+// exactly the kind that makes a wrong constant look right.
+fn mmu_tcr_value() -> uint64 {
+    if a64_current_el() == 2 {
+        return 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 16) | (1 << 23) | (1 << 31)
+    }
+    return 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (1 << 32)
+}
+
+// The framebuffer window starts here, so L2 entries from this index up are
+// Device-nGnRE.
+//
+// 492, NOT 496. Upstream uses 0x7E000000 (index 496), but the live handset
+// reports the framebuffer carveout as mblock-15-framebuffer = 0x7D9B0000 +
+// 0x2250000 -- it starts 6.6 MB BELOW that boundary. Index 496 therefore leaves
+// the bottom of the carveout mapped Normal cacheable, where a store can sit in a
+// dirty line the display controller never reads. Index 492 covers 0x7D800000
+// upward, which contains the real base.
+//
+// Our own calibrated scanout base (0x7E39B3B0) happens to sit above 0x7E000000,
+// so this was not the bug -- but it is a latent one for any address lower in the
+// carveout, which is exactly where Android's own framebuffer PA lives.
+static uint64 MMU_FB_L2_INDEX = 492
+
+// THE USB DMA BLOCK, mapped Device-nGnRE for the same reason the framebuffer is:
+// something other than this CPU reads and writes it, and cache maintenance is a
+// worse answer than not caching.
+//
+// The MTU3 controller moves bulk data with QMU, a hardware descriptor engine
+// that DMAs both the descriptors and the payload out of DRAM. DRAM here is
+// Normal write-back inner-shareable, so every GPD we build could sit in a dirty
+// line the engine never sees, and every byte the engine delivers could be
+// shadowed by a stale clean line the CPU reads instead. The alternative --
+// `dc cvac` before each hand-off and `dc ivac` after each completion -- is
+// correct in principle and unforgiving in practice, because a speculative fetch
+// between the invalidate and the read silently reintroduces the stale line.
+// One Device block costs 2 MiB of address space and removes the entire class.
+//
+// 0x42E00000, WHICH IS THE TOP OF OUR OWN HEAP, NOT NEW ADDRESS SPACE. Picking
+// an unused-looking address on this handset is how you find TEE-reserved DRAM,
+// and a store into that resets the SoC in a way indistinguishable from our own
+// crash. begonia_heap.kr's window has been written every boot since Stage A, so
+// it is memory this tree has *demonstrated* it owns; the heap gives up its top
+// 2 MiB (16 MiB -> 14 MiB) and that block becomes this. The two constants are
+// coupled: BEG_HEAP_BASE + BEG_HEAP_LEN must equal MMU_DMA_BASE.
+//
+// Index 23 = (0x42E00000 - 0x40000000) / 0x200000. Written as a literal, though the
+// arithmetic would fold: static initialisers DO const-fold, and this comment said
+// otherwise for a long time (docs/KERNRIFT_GAPS.md G7).
+static uint64 MMU_DMA_L2_INDEX = 23
+
+// THE MEASUREMENT WINDOW, and why it is not carved out of anything.
+//
+// Deciding whether the WiFi RX buffers should leave the Device-nGnRE block
+// needs a number for how fast Normal NC actually is on this silicon, and that
+// number cannot be got by reasoning. It needs a 2 MiB block that can be
+// retagged and read.
+//
+// 0x41C00000 IS DRAM THIS TREE ALREADY OWNS AND NOTHING USES. The image and its
+// blobs run to about 0x40D5A000; the boot core's stack grows DOWN from
+// 0x41000000; a64_smp.kr's eight secondary stacks occupy 0x41100000-0x41908000;
+// the heap starts at 0x42000000. That leaves 0x41A00000-0x42000000 free, and
+// this takes the middle block of it, one clear of the SMP stacks below and one
+// clear of the heap above. It is inside BEG_OURS (0x40000000-0x43000000), the
+// range this board already cleans caches over, so it is memory demonstrated
+// rather than assumed -- which is the trap the DMA block's own note describes:
+// an unused-LOOKING address on this handset is how you find TEE-reserved DRAM.
+//
+// IT COSTS THE HEAP NOTHING, deliberately. The obvious alternative was to take
+// another 2 MiB off the heap the way the DMA block did, and the handset said
+// no: `mem` reports 9.02 MiB of 14 in use, so 14 -> 12 would leave under 3 MiB
+// of headroom to buy a benchmark.
+//
+// Index 14 = (0x41C00000 - 0x40000000) / 0x200000. A literal, not a necessity --
+// static initialisers fold (G7); this comment claimed they do not.
+static uint64 MMU_BENCH_L2_INDEX = 14
+static uint64 MMU_BENCH_BASE     = 0x41C00000
+static uint64 MMU_BENCH_LEN      = 0x200000
+
+// Retag one 2 MiB block. Returns 0 and changes nothing if the index names a
+// block that must not move.
+//
+// THE CACHE MAINTENANCE IS THE POINT, not the descriptor store. Going from
+// Normal WB to anything else leaves lines behind unless they are cleaned and
+// invalidated first -- dirty ones lose writes, clean ones shadow memory the CPU
+// is about to start reading directly -- so the whole block is walked by line
+// BEFORE the entry changes. Coming back the other way needs no walk: nothing
+// was cached while the block was non-cacheable.
+//
+// REFUSED: the framebuffer blocks, the DMA block, and anything below the image
+// or outside L2's range. Retagging the DMA block is exactly the change this
+// function exists to gather evidence ABOUT, and doing it by accident would take
+// the USB console -- and with it the only way to ask the handset what happened.
+fn mmu_block_retag(uint64 index, uint64 attr) -> uint64 {
+    if index >= 512 { return 0 }
+    if index == MMU_DMA_L2_INDEX { return 0 }
+    if index >= MMU_FB_L2_INDEX { return 0 }
+    // Below the heap and above the image is the only region this opens up. The
+    // bench block is the one caller today; the bound is what keeps it the only
+    // POSSIBLE caller without another edit here.
+    if index < 8 { return 0 }
+    if index > 15 { return 0 }
+    uint64 l2 = mmu_l2_base()
+    uint64 a = l2 + index * 8
+    uint64 e = load64(a)
+    if (e & 3) != 1 { return 0 }
+    uint64 va = 0x40000000 + index * 0x200000
+    // Clean and invalidate by line while the block is still cacheable.
+    uint64 off = 0
+    while off < 0x200000 {
+        mmu_dc_civac(va + off)
+        off = off + 64
+    }
+    store64(a, va | attr | mmu_ap_fix())
+    mmu_tlbi_all()
+    return 1
+}
+
+
+// --- the register writes ------------------------------------------------------
+//
+// EACH OF THESE DEPENDS ON x0 STILL HOLDING THE ARGUMENT when the raw word runs.
+// That is not a hopeful assumption: krc's arm64 prologue is `sub sp, ...` followed
+// by `stp` of the callee-saved registers, and it does not spill or reuse x0 before
+// the first statement. Verified by disassembling the emitted image -- the
+// instruction immediately preceding the `msr` is `stp x29, x30, [sp, #248]`, and
+// x0 is first written only afterwards.
+//
+// IT IS ALSO THE MOST FRAGILE THING IN THIS FILE, because it depends on register
+// allocation rather than on anything guaranteed. tools/check_mmu_abi.py, run
+// from tools/build-begonia-boot.sh, disassembles the build and fails if any
+// instruction between function entry and the msr writes x0, so a codegen
+// change breaks the phone build instead of the phone.
+fn mmu_msr_mair1(uint64 _v)  { asm { "msr mair_el1, x0" } }    // D518A200 -- checked by tools/check_mmu_abi.py
+fn mmu_msr_tcr1(uint64 _v)   { asm { "msr tcr_el1, x0" } }     // D5182040 -- checked by tools/check_mmu_abi.py
+fn mmu_msr_ttbr01(uint64 _v) { asm { "msr ttbr0_el1, x0" } }   // D5182000 -- checked by tools/check_mmu_abi.py
+
+fn mmu_msr_mair2(uint64 _v)  { asm { "msr mair_el2, x0" } }
+fn mmu_msr_tcr2(uint64 _v)   { asm { "msr tcr_el2, x0" } }
+fn mmu_msr_ttbr02(uint64 _v) { asm { "msr ttbr0_el2, x0" } }
+
+// EVERY WRITE GOES TO THE REGIME ACTUALLY IN EFFECT. Which one that is was the
+// bug: this file wrote the EL1 registers unconditionally on a board that
+// executes at EL2 without VHE, so every write succeeded, read back correctly,
+// and did nothing. See the header.
+fn mmu_msr_mair(uint64 v) {
+    if a64_current_el() == 2 { mmu_msr_mair2(v)  return }
+    mmu_msr_mair1(v)
+}
+fn mmu_msr_tcr(uint64 v) {
+    if a64_current_el() == 2 { mmu_msr_tcr2(v)  return }
+    mmu_msr_tcr1(v)
+}
+fn mmu_msr_ttbr0(uint64 v) {
+    if a64_current_el() == 2 { mmu_msr_ttbr02(v)  return }
+    mmu_msr_ttbr01(v)
+}
+
+// Set M, C and I by read-modify-write. Assigning a whole value instead would clear
+// the RES1 bits the bootloader left set, which is architecturally undefined --
+// and SCTLR_EL2's RES1 set is not SCTLR_EL1's, so a constructed value would have
+// to be written twice over anyway.
+//
+// `orr` is the one raw word left in each: krc's arm64 assembler has add/sub
+// but no logical register forms (docs/KERNRIFT_GAPS.md G18).
+fn mmu_enable1() {
+    asm {
+        "mrs x0, sctlr_el1";
+        "movz x1, #0x1005";                  // M | C | I
+        "orr x0, x0, x1";
+        "msr sctlr_el1, x0";
+        "isb"
+    } clobbers(x0, x1)
+}
+fn mmu_enable2() {
+    asm {
+        "mrs x0, sctlr_el2";
+        "movz x1, #0x1005";                  // M | C | I
+        "orr x0, x0, x1";
+        "msr sctlr_el2, x0";
+        "isb"
+    } clobbers(x0, x1)
+}
+fn mmu_enable() {
+    if a64_current_el() == 2 { mmu_enable2()  return }
+    mmu_enable1()
+}
+
+// TLBI IS PER-REGIME AND THE NAMES ARE NOT INTERCHANGEABLE. `tlbi vmalle1`
+// invalidates the EL1&0 regime; at EL2 without VHE that is not the regime being
+// enabled, so the stale entries the bootloader left in the EL2 TLB would survive
+// and take precedence over the tables just built.
+// THE LEADING DSB IS NOT DECORATION, and it was missing.
+//
+// The sequence was tlbi / dsb / isb. That is correct only if no descriptor was
+// written beforehand, which was true while these tables were built once before
+// the MMU came on and never touched again. mmu_el0_window edits a live
+// descriptor, and the table walker reads memory through its own path: without a
+// DSB publishing that store FIRST, the TLBI can invalidate entries the walker
+// then refills from the OLD descriptor, and the window silently does not open.
+//
+// Harmless where it was already correct -- mmu_activate pays one barrier.
+fn mmu_tlbi_all1() {
+    asm {
+        "dsb sy";                            // publish any descriptor stores
+        "tlbi vmalle1";
+        "dsb sy";                            // wait for the invalidate
+        "isb"
+    }
+}
+fn mmu_tlbi_all2() {
+    asm {
+        "dsb sy";
+        "tlbi alle2";
+        "dsb sy";
+        "isb"
+    }
+}
+fn mmu_tlbi_all() {
+    if a64_current_el() == 2 { mmu_tlbi_all2()  return }
+    mmu_tlbi_all1()
+}
+
+// Clean one cache line to the point of coherency. Needed for any DRAM write that
+// must outlive a reset: a dirty line is DROPPED rather than flushed when the SoC
+// resets, so a value written and never cleaned simply is not there afterwards.
+fn mmu_dc_cvac(uint64 _addr) {
+    asm {
+        "dc cvac, x0";                       // dc cvac, x0; checked by tools/check_mmu_abi.py
+        "dsb sy"
+    }
+}
+
+// Clean AND invalidate one line. Cleaning alone is right before a reset, where
+// the only question is whether the value reached DRAM. It is NOT right before a
+// block stops being cacheable: a clean line left behind is still a line, and
+// after the retag the CPU reads memory directly while that line holds a copy
+// nothing will ever reconcile. Every retag away from Normal WB cleans and
+// invalidates; see mmu_block_retag.
+fn mmu_dc_civac(uint64 _addr) {
+    asm {
+        "dc civac, x0";                      // dc civac, x0; checked by tools/check_mmu_abi.py
+        "dsb sy"
+    }
+}
+
+// Mask every asynchronous exception: Debug, SError, IRQ, FIQ.
+//
+// phone-os-project's assembly `_start` does this before anything else, and krc's
+// image entry stub does not. It matters because we install no exception vectors:
+// VBAR still points wherever the bootloader left it, so an interrupt that arrives
+// mid-bring-up vectors into the bootloader's handlers with our page tables live --
+// and whatever happens next is not diagnosable from a panel.
+//
+//   msr DAIFSet, #15   D5034FDF   (verified with llvm-mc)
+//
+// Raw because the immediate form of msr is not in krc's assembler; the
+// register form `msr daif, x0` is (docs/KERNRIFT_GAPS.md G18).
+fn irq_mask_all() {
+    asm { "msr daifset, #15" }
+}
+
+// --- building the tables ------------------------------------------------------
+
+// L2: 512 entries of 2 MiB, covering 0x40000000 through 0x80000000. Everything is
+// Normal cacheable except the framebuffer window at the top, which must be Device
+// so that stores go to memory in order and are visible to the display controller
+// without any cache maintenance at all.
+fn mmu_build_l2(uint64 base) {
+    uint64 ap = mmu_ap_fix()
+    uint64 i = 0
+    while i < 512 {
+        uint64 va = 0x40000000 + i * 0x200000
+        uint64 entry = va | MMU_BLK_NORMAL_IS | ap
+        if i >= MMU_FB_L2_INDEX { entry = va | MMU_BLK_DEV_NGNRE | ap }
+        if i == MMU_DMA_L2_INDEX { entry = va | MMU_BLK_DEV_NGNRE | ap }
+        store64(base + i * 8, entry)
+        i = i + 1
+    }
+}
+
+// L1: entry 0 is a 1 GiB Device-nGnRnE block covering all the peripherals, entry 1
+// points at L2, and the rest are invalid. Zeroing the tail matters -- this memory
+// is whatever the bootloader left behind, and a stale non-zero descriptor is a
+// mapping we did not intend.
+fn mmu_build_l1(uint64 l1_base, uint64 l2_base) {
+    store64(l1_base, MMU_BLK_DEV_NGNRNE | mmu_ap_fix())
+    store64(l1_base + 8, l2_base | MMU_TABLE_DESC)
+    // ENTRY 2 EXISTS FOR THE CONNECTIVITY SUBSYSTEM AND NOTHING ELSE. begonia's
+    // bootloader programs the connectivity EMI base as 0x80000000, which is one
+    // gigabyte above anything the two entries before this reach -- so a firmware
+    // image cannot be staged where the hardware was already told to look without
+    // this block. Normal memory rather than Device: the CPU writes an image here
+    // and cleans it out by hand (conn_emi_flush), which is what `no-map` asks
+    // for, and Device would make every one of those writes a separate bus
+    // transaction for no benefit.
+    //
+    // MAPPING IS NOT BACKING. On a machine with less DRAM than this -- QEMU virt
+    // among them -- these addresses resolve to nothing, and that is harmless
+    // precisely because nothing reads them: the block costs one descriptor and a
+    // fault only if something touches memory that is not there, which is the
+    // same failure it would have had unmapped.
+    store64(l1_base + 16, 0x80000000 | MMU_BLK_NORMAL_IS | mmu_ap_fix())
+    uint64 i = 3
+    while i < 512 {
+        store64(l1_base + i * 8, 0)
+        i = i + 1
+    }
+}
+
+// --- letting EL0 reach one window, and nothing else ---------------------------
+//
+// THE DEFAULT IS ALREADY THE ISOLATION. mmu_ap_fix returns 0 at EL1, so every
+// block this file builds carries AP = 0b00 -- EL1 read/write, EL0 NO ACCESS AT
+// ALL, instruction fetch included. A program entered at EL0 against these tables
+// cannot read its own code, which is why nothing has run at EL0 on the handset:
+// what was missing was never the isolation, it was the hole.
+//
+// AP[1] = 1 gives EL0 the same access EL1 has over the blocks named here, and
+// only those. Everything else -- this kernel's text, its stack, its heap, the
+// filesystem's working set, every peripheral -- stays unreachable from EL0 by
+// the descriptor, not by a convention a program could ignore.
+//
+// 2 MiB GRANULARITY, WHICH IS ENOUGH FOR THIS AND NOT ENOUGH FOR W^X. The arena
+// is 0x50000000 and 256 MiB, both 2 MiB aligned, so the window is 128 whole L2
+// blocks and no table has to be split. What that cannot express is a boundary
+// INSIDE the arena, so a program's text and its data get the same permissions
+// and W^X within a program is still unenforced on this architecture -- recorded
+// here rather than implied by silence, and it needs 4 KiB splitting.
+//
+// UXN IS LEFT CLEAR ON THE WINDOW because EL0 has to fetch from it, and PXN is
+// left clear because EL1 still launches programs by calling into the arena.
+// Setting PXN is the SMEP analogue and belongs with the change that stops the
+// kernel executing program pages at all; setting it now would fault every
+// program on its first instruction.
+static uint64 MMU_AP_EL0 = 0x40             // AP[1]: EL0 gets what EL1 has
+
+// How many 2 MiB blocks have been granted to EL0. Zero means no program can run
+// unprivileged here -- either because nothing asked, or because the MMU is off
+// and there is nothing to grant. Read by the launcher; see arxsvc_a64.kr.
+static uint64 mmu_el0_blocks = 0
+fn mmu_el0_ready() -> uint64 { return mmu_el0_blocks }
+
+// 1 on success. 0 refuses, and every refusal below is a case where opening the
+// window would be worse than not having one.
+fn mmu_el0_window(uint64 base, uint64 len) -> uint64 {
+    // ABOVE EL1 THERE IS NO EL0 TO GRANT ANYTHING TO. AP[1] is RES1 in the EL2
+    // and EL3 regimes -- writing it there means nothing and reads as success.
+    if a64_current_el() != 1 { return 0 }
+    if len == 0 { return 0 }
+    // 2 MiB alignment, both ends: a partial block cannot be expressed here, and
+    // rounding outward would silently hand EL0 memory the caller did not name.
+    if (base & 0x1FFFFF) != 0 { return 0 }
+    if (len & 0x1FFFFF) != 0 { return 0 }
+    // Inside the range this L2 actually describes. Checked without computing
+    // base + len, which can wrap and compare small.
+    if base < 0x40000000 { return 0 }
+    if base >= 0x80000000 { return 0 }
+    if len > 0x80000000 - base { return 0 }
+    // NOT THE KERNEL'S OWN TEXT. A window covering this function would hand EL0
+    // the code that opens windows, which is the one grant that cannot be
+    // withdrawn. fn_addr is the only address in this file guaranteed to be in
+    // the image rather than in a table.
+    uint64 here = fn_addr("mmu_el0_window")
+    if here >= base {
+        if here - base < len { return 0 }
+    }
+    uint64 l2 = mmu_l2_base()
+    uint64 first = (base - 0x40000000) / 0x200000
+    uint64 count = len / 0x200000
+    // TWO PASSES, AND THE FIRST ONE COMMITS NOTHING. A range that is half
+    // Normal and half Device must be refused whole: retagging as we go would
+    // leave the caller refused and the first blocks already granted.
+    uint64 i = 0
+    while i < count {
+        uint64 e = load64(l2 + (first + i) * 8)
+        // Attribute index 1 is Normal WB. Anything else is a device window --
+        // the framebuffer at L2 index 492, the DMA block at 23 -- and handing
+        // one to EL0 gives a program the display controller.
+        if ((e >> 2) & 7) != 1 { return 0 }
+        // A block descriptor, valid. A table descriptor here would mean this
+        // range has been split and the loop below would corrupt a pointer.
+        if (e & 3) != 1 { return 0 }
+        i = i + 1
+    }
+    uint64 j = 0
+    while j < count {
+        uint64 a = l2 + (first + j) * 8
+        store64(a, load64(a) | MMU_AP_EL0)
+        j = j + 1
+    }
+    // The store above has to reach the table walker before anything is
+    // invalidated; mmu_tlbi_all1's leading DSB is what makes that true.
+    mmu_tlbi_all()
+    mmu_el0_blocks = mmu_el0_blocks + count
+    return 1
+}
+
+// --- 4 KiB granularity, and W^X inside a program ------------------------------
+//
+// THE WINDOW ABOVE IS 2 MiB BLOCKS, WHICH CANNOT EXPRESS A BOUNDARY INSIDE ONE.
+// A program's text and its data both live in the arena, so at block granularity
+// they necessarily share permissions and the arena is EL0 read/write/execute:
+// a program can rewrite its own code and execute its own stack. core/arx.kr has
+// carried per-segment R/W/X since Stage 1 and refuses any image whose segments
+// are not page-aligned precisely so this can be enforced -- it calls
+// ar_mm_protect per segment, and on this architecture that hook was a stub
+// returning 1. Everything above the hook was already right; only the hook was
+// missing.
+//
+// THE TABLES LIVE IN THE KERNEL HEAP, WHICH IS THE POINT. A page table inside
+// the EL0 window would let a program rewrite its own permissions, which is not a
+// smaller hole than the one this closes -- it is the same hole with more steps.
+// The kernel heap is AP=00 and unreachable from EL0.
+//
+// ONE TABLE PER 2 MiB OF ARENA, so exhaustion is unreachable by construction
+// rather than by hoping: ar_mm_protect is only ever called on arena addresses,
+// splitting is idempotent, and nothing ever un-splits -- so the number of
+// distinct blocks that can be split is the number of arena blocks, which is the
+// pool size. The same argument kernel.kr's pt_pool_init makes, for the same
+// reason, and it is why neither carries an error code for exhaustion.
+static uint64 mmu_l3_pool = 0
+static uint64 mmu_l3_n    = 0
+static uint64 mmu_l3_used = 0
+
+fn mmu_l3_pool_init() {
+    if mmu_l3_pool != 0 { return }
+    uint64 n = ar_arena_size() / 0x200000
+    if n == 0 { return }
+    // +4096 to align by hand: the heap hands back 16-byte-aligned blocks, and a
+    // page table whose base is not page-aligned makes the walker read the wrong
+    // memory as a table, with the low bits landing in the descriptor's flags.
+    uint64 raw = alloc(n * 4096 + 4096)
+    if raw == 0 { return }
+    mmu_l3_pool = (raw + 4095) & 0xFFFFFFFFFFFFF000
+    mmu_l3_n = n
+    mmu_l3_used = 0
+}
+
+fn mmu_l3_alloc() -> uint64 {
+    mmu_l3_pool_init()
+    if mmu_l3_pool == 0 { return 0 }
+    if mmu_l3_used >= mmu_l3_n { return 0 }
+    uint64 p = mmu_l3_pool + mmu_l3_used * 4096
+    mmu_l3_used = mmu_l3_used + 1
+    memset(p, 0, 4096)
+    return p
+}
+fn mmu_l3_tables_used() -> uint64 { return mmu_l3_used }
+
+// AP[2], bit 7: set means read-only at whatever levels AP[1] admits.
+static uint64 MMU_AP_RO = 0x80
+// Bit 54: EL0 may not execute. Bit 53: EL1 may not execute.
+static uint64 MMU_UXN = 0x0040000000000000
+static uint64 MMU_PXN = 0x0020000000000000
+
+// Turn the 2 MiB block containing `va` into 512 4 KiB pages describing exactly
+// the same memory with exactly the same attributes. Idempotent.
+//
+// CARRYING THE ATTRIBUTES DOWN IS THE WHOLE JOB and getting it wrong is silent:
+// a split that dropped AP[1] would make the arena unreachable from EL0 and every
+// program would fault on its first instruction; one that dropped the attribute
+// index would remap the arena as Device and it would still run, slowly and
+// incoherently. Lower attributes are bits 11:2 and upper are 54:53 -- our block
+// descriptors set nothing else up there, and the Contiguous hint at bit 52 is
+// deliberately NOT carried, because it asserts a property of a 2 MiB-aligned run
+// that these pages no longer have.
+//
+// THE TABLE DESCRIPTOR RESTRICTS NOTHING. Bits 63:59 of a table descriptor
+// (APTable, UXNTable, PXNTable) are a restriction applied on top of the leaf,
+// and leaving them 0 is what makes the leaves the whole answer -- the same
+// reason kernel.kr keeps present/write/user on the directory entry above a split.
+fn mmu_split_2m(uint64 va) -> uint64 {
+    if va < 0x40000000 { return 0 }
+    if va >= 0x80000000 { return 0 }
+    uint64 l2 = mmu_l2_base()
+    uint64 idx = (va - 0x40000000) / 0x200000
+    uint64 e = load64(l2 + idx * 8)
+    if (e & 3) == 3 { return 1 }        // already a table: nothing to do
+    if (e & 3) != 1 { return 0 }        // not a valid block: refuse rather than guess
+    uint64 l3 = mmu_l3_alloc()
+    if l3 == 0 { return 0 }
+    uint64 phys  = e & 0x0000FFFFFFE00000
+    uint64 lower = e & 0xFFC
+    uint64 upper = e & 0x0060000000000000
+    uint64 i = 0
+    while i < 512 {
+        // 0b11 at level 3 is a PAGE. 0b01 there is invalid, not a block -- the
+        // one place in this format where the block encoding does not mean block.
+        store64(l3 + i * 8, (phys + i * 4096) | lower | upper | 3)
+        i = i + 1
+    }
+    store64(l2 + idx * 8, l3 | MMU_TABLE_DESC)
+    mmu_tlbi_all()
+    return 1
+}
+
+// The leaf descriptor for `va`, at whichever level it lives. Anything reading a
+// permission back must come through here: reading the L2 entry of a split block
+// returns a TABLE descriptor, whose bits 11:2 are ignored by the walker and mean
+// nothing -- so a test doing that would report permissions the CPU never
+// consults, and report them as absent.
+fn mmu_leaf_entry(uint64 va) -> uint64 {
+    if va < 0x40000000 { return 0 }
+    if va >= 0x80000000 { return 0 }
+    uint64 l2 = mmu_l2_base()
+    uint64 idx = (va - 0x40000000) / 0x200000
+    uint64 e = load64(l2 + idx * 8)
+    if (e & 3) != 3 { return e }
+    uint64 l3 = e & 0x0000FFFFFFFFF000
+    return load64(l3 + (((va - 0x40000000) % 0x200000) / 4096) * 8)
+}
+
+// core/arx.kr's per-segment hook, at last implemented here. `w` and `x` are the
+// segment's own flags; the range is whole pages by the loader's own check.
+//
+// PXN IS SET UNCONDITIONALLY, and that is the SMEP analogue rather than an
+// oversight. Nothing in this kernel should ever fetch an instruction from a
+// program's pages: a program is entered by eret INTO EL0, so the fetch that
+// matters is governed by UXN, and an EL1 fetch from here would mean control had
+// already gone somewhere nobody designed. x86_64 gets the same property from
+// CR4.SMEP; this is the bit that expresses it.
+fn mmu_el0_protect(uint64 base, uint64 len, uint64 w, uint64 x) -> uint64 {
+    if len == 0 { return 1 }
+    uint64 a = base & 0xFFFFFFFFFFFFF000
+    uint64 end = base + len
+    while a < end {
+        if mmu_split_2m(a) == 0 { return 0 }
+        uint64 l2 = mmu_l2_base()
+        uint64 idx = (a - 0x40000000) / 0x200000
+        uint64 l3 = load64(l2 + idx * 8) & 0x0000FFFFFFFFF000
+        uint64 off = (((a - 0x40000000) % 0x200000) / 4096) * 8
+        uint64 e = load64(l3 + off)
+        if w != 0 { e = e & ~MMU_AP_RO } else { e = e | MMU_AP_RO }
+        if x != 0 { e = e & ~MMU_UXN }  else { e = e | MMU_UXN }
+        e = e | MMU_PXN
+        store64(l3 + off, e)
+        a = a + 4096
+    }
+    mmu_tlbi_all()
+    return 1
+}
+
+// Read one L2 block descriptor back, for tests that have to prove the window is
+// really in the table rather than that a function returned 1.
+fn mmu_l2_entry(uint64 va) -> uint64 {
+    if va < 0x40000000 { return 0 }
+    if va >= 0x80000000 { return 0 }
+    return load64(mmu_l2_base() + ((va - 0x40000000) / 0x200000) * 8)
+}
+
+// SPLIT IN TWO SO THE DANGEROUS HALF CAN BE DEFERRED. Building the tables and
+// programming MAIR/TCR/TTBR0 changes nothing observable -- translation is still
+// off, and a wrong table sits there harmlessly. The TLB invalidate and the
+// SCTLR write are the step where a mistake stops the machine on the very next
+// instruction fetch.
+//
+// begonia calls the two separately: the tables at boot, the activation from the
+// shell, because this board has never had translation on and the first attempt
+// should not be one that has to be recovered with a button-hold. Everything
+// else calls mmu_setup() and gets both, as before.
+fn mmu_program() {
+    uint64 l1 = mmu_l1_base()
+    uint64 l2 = mmu_l2_base()
+    mmu_build_l2(l2)
+    mmu_build_l1(l1, l2)
+
+    // MAIR_EL1 = 0x4404FF00: attr0 Device-nGnRnE, attr1 Normal WB,
+    // attr2 Device-nGnRE, attr3 Normal Non-cacheable.
+    mmu_msr_mair(0x00 | (0xFF << 8) | (0x04 << 16) | (0x44 << 24))
+
+    //   T0SZ = 25          39-bit VA, which is what a 3-level 4 KiB walk gives
+    //   IRGN0 = ORGN0 = 1  table walks Normal WB cacheable
+    //   SH0 = 3            inner-shareable walks
+    //   4 KiB granule, 36-bit physical -- enough for the 0x7E000000 framebuffer
+    //                      and this handset's DRAM
+    // The two regimes spell all of that differently; see mmu_tcr_value.
+    mmu_msr_tcr(mmu_tcr_value())
+
+    mmu_msr_ttbr0(l1)
+}
+
+fn mmu_activate() {
+    // Invalidate BEFORE enabling: the TLB may hold entries from the bootloader's
+    // regime, and those would take precedence over the tables just built.
+    mmu_tlbi_all()
+    mmu_enable()
+}
+
+fn mmu_setup() {
+    mmu_program()
+    mmu_activate()
+}

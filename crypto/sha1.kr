@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// sha1.kr — SHA-1, FIPS 180-4.
+//
+// WHY A BROKEN HASH IS IN THIS TREE, AND WHERE IT MAY AND MAY NOT GO. SHA-1 is
+// collision-broken: SHAttered produced two PDFs with the same digest in 2017,
+// and chosen-prefix collisions followed in 2020. Nothing here may use it to
+// decide whether a thing is authentic.
+//
+// It is here for exactly one reason: **WPA2 is defined over it**. IEEE 802.11's
+// PSK is `PBKDF2(HMAC-SHA1, passphrase, ssid, 4096, 256)` and the four-way
+// handshake's PRF is HMAC-SHA1. Those are not choices this tree gets to make --
+// substituting SHA-256 would produce a supplicant that agrees with itself and
+// with no access point on earth, which is the same trap crypto/sha512.kr's
+// header names for Ed25519.
+//
+// WHY COLLISIONS DO NOT BREAK THAT USE. PBKDF2 and HMAC depend on SHA-1's
+// resistance to *preimage* and its behaviour as a PRF, not on collision
+// resistance, and no practical preimage attack on SHA-1 exists. That is the
+// standing analysis behind WPA2 still being deployed, not an argument that
+// SHA-1 is fine -- and it is why this file must not grow a second caller.
+//
+//   ALLOWED:  PBKDF2-HMAC-SHA1 for the WPA2 PMK, the four-way handshake PRF.
+//   FORBIDDEN: signatures, certificate chains, image integrity, anything in
+//              crypto/chain.kr or crypto/der.kr, and any new caller that is
+//              deciding whether to TRUST something.
+//
+// Same shape as crypto/sha512.kr and std/sha256.kr: init / update (any number
+// of times, any chunk size) / final, with the context a caller-provided flat
+// byte buffer rather than a struct, because KernRift struct field writes
+// through a function parameter do not reliably persist.
+//
+// ---------------------------------------------------------------------------
+// Context layout (SHA1_CTX_SIZE = 96 bytes):
+//
+//   offset   size   field
+//   0        20     H[0..4]  -- five 32-bit state words, one per 4 bytes
+//   20       4      (pad, keeps `block` 8-aligned)
+//   24       64     block    -- partial-block scratch
+//   88       4      buflen   -- bytes buffered in `block` (0..63)
+//   92       4      (pad)
+//   ...      8      len      -- total message length in bytes, at offset 96-8
+// ---------------------------------------------------------------------------
+//
+// The length counter is BYTES here and is converted to bits only in the final
+// padding. SHA-1's length field is 64 bits of BIT count, and writing a byte
+// count into it is the classic way to get a digest that is stable, plausible,
+// and wrong for every message longer than zero.
+
+static uint64 SHA1_CTX_SIZE = 104
+
+const u64 SHA1_OFF_H      = 0
+const u64 SHA1_OFF_BLOCK  = 24
+const u64 SHA1_OFF_BUFLEN = 88
+const u64 SHA1_OFF_LEN    = 96
+
+fn sha1_init(u64 ctx) {
+    store32(ctx + SHA1_OFF_H + 0,  0x67452301)
+    store32(ctx + SHA1_OFF_H + 4,  0xEFCDAB89)
+    store32(ctx + SHA1_OFF_H + 8,  0x98BADCFE)
+    store32(ctx + SHA1_OFF_H + 12, 0x10325476)
+    store32(ctx + SHA1_OFF_H + 16, 0xC3D2E1F0)
+    store64(ctx + SHA1_OFF_BUFLEN, 0)
+    store64(ctx + SHA1_OFF_LEN, 0)
+}
+
+// A 32-bit left rotate. Masked to 32 bits on the way in AND on the way out:
+// these are 64-bit registers holding 32-bit values, and a stray high bit
+// surviving into the next round is a digest that is wrong only for some inputs.
+fn sha1_rol(u64 v, u64 n) -> u64 {
+    u64 x = v & 0xFFFFFFFF
+    return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+}
+
+// The message schedule, as a STATIC rather than a heap allocation.
+//
+// NO HEAP IN A CRYPTO PRIMITIVE, and the reason is cost and failure modes, not
+// the absence of a deallocator.
+//
+// (An earlier version of this comment said "there is no free() in this tree".
+// That was wrong, and reached from a single grep for `fn free(`. The name is
+// `dealloc`: kernel.kr:690 marks the block free and heap_core.kr coalesces, and
+// std/sha256.kr uses it. Only std/heap_bump.kr's --target=none provider makes it
+// a no-op. Correcting it here because a false reason in a comment outlives the
+// decision it justifies.)
+//
+// The real reasons:
+//
+//   * PBKDF2 calls HMAC 8192 times for one 32-byte PMK, and each HMAC hashes
+//     several blocks. Allocating per block would be tens of thousands of heap
+//     operations, plus coalescing, for buffers whose size is known at compile
+//     time.
+//   * The two allocator providers behave DIFFERENTLY on exhaustion, and a
+//     primitive that allocates inherits that difference. In the kernel, alloc
+//     never returns 0 -- ar_heap_oom() prints "PANIC: heap exhausted (E174)"
+//     and halts, so the `return 0` after it is unreachable. Under
+//     --target=none, std/heap_bump.kr hands back 0 instead. So the same code
+//     panics in one build and silently writes nothing in the other, and the
+//     silent one is the build these primitives are developed against.
+//
+//     (Stated carefully because an earlier version of this comment claimed
+//     alloc failure would leave a stale digest in the kernel. It would not; it
+//     would panic. The hazard is real only on the bump provider, and the cost
+//     argument above is the one that carries the decision.)
+//
+// The failure mode is not hypothetical in this tree: dealloc's comment in
+// kernel.kr records a 512 MB allocation being refused and the caller memsetting
+// from the returned 0 over the page tables. The allocator was right; the caller
+// was krc, and it was fixed there.
+//
+// Single-threaded, like everything else here; a second concurrent hash would
+// share this buffer, which is why sha1_block is not re-entrant and says so.
+static u8[640] SHA1_W
+
+// One 64-byte block. `p` points at the block.
+fn sha1_block(u64 ctx, u64 p) {
+    // The message schedule: 16 big-endian words expanded to 80.
+    //
+    // BIG-ENDIAN, WHICH IS NOT THIS MACHINE'S ORDER. SHA-1 reads the message as
+    // big-endian 32-bit words; loading them with load32 on a little-endian host
+    // gives a hash that is self-consistent and matches nothing.
+    u64 w = SHA1_W
+    u64 i = 0
+    while i < 16 {
+        u64 b = p + i * 4
+        store64(w + i * 8, (load8(b) << 24) | (load8(b + 1) << 16) | (load8(b + 2) << 8) | load8(b + 3))
+        i = i + 1
+    }
+    while i < 80 {
+        u64 x = load64(w + (i - 3) * 8) ^ load64(w + (i - 8) * 8) ^ load64(w + (i - 14) * 8) ^ load64(w + (i - 16) * 8)
+        store64(w + i * 8, sha1_rol(x, 1))
+        i = i + 1
+    }
+
+    u64 a = load32(ctx + SHA1_OFF_H + 0)
+    u64 b = load32(ctx + SHA1_OFF_H + 4)
+    u64 c = load32(ctx + SHA1_OFF_H + 8)
+    u64 d = load32(ctx + SHA1_OFF_H + 12)
+    u64 e = load32(ctx + SHA1_OFF_H + 16)
+
+    i = 0
+    while i < 80 {
+        u64 f = 0
+        u64 k = 0
+        if i < 20 {
+            f = (b & c) | ((b ^ 0xFFFFFFFF) & d)
+            k = 0x5A827999
+        } else if i < 40 {
+            f = b ^ c ^ d
+            k = 0x6ED9EBA1
+        } else if i < 60 {
+            f = (b & c) | (b & d) | (c & d)
+            k = 0x8F1BBCDC
+        } else {
+            f = b ^ c ^ d
+            k = 0xCA62C1D6
+        }
+        u64 t = (sha1_rol(a, 5) + (f & 0xFFFFFFFF) + e + k + load64(w + i * 8)) & 0xFFFFFFFF
+        e = d
+        d = c
+        c = sha1_rol(b, 30)
+        b = a
+        a = t
+        i = i + 1
+    }
+
+    store32(ctx + SHA1_OFF_H + 0,  (load32(ctx + SHA1_OFF_H + 0) + a) & 0xFFFFFFFF)
+    store32(ctx + SHA1_OFF_H + 4,  (load32(ctx + SHA1_OFF_H + 4) + b) & 0xFFFFFFFF)
+    store32(ctx + SHA1_OFF_H + 8,  (load32(ctx + SHA1_OFF_H + 8) + c) & 0xFFFFFFFF)
+    store32(ctx + SHA1_OFF_H + 12, (load32(ctx + SHA1_OFF_H + 12) + d) & 0xFFFFFFFF)
+    store32(ctx + SHA1_OFF_H + 16, (load32(ctx + SHA1_OFF_H + 16) + e) & 0xFFFFFFFF)
+}
+
+fn sha1_update(u64 ctx, u64 data, u64 n) {
+    store64(ctx + SHA1_OFF_LEN, load64(ctx + SHA1_OFF_LEN) + n)
+    u64 buflen = load64(ctx + SHA1_OFF_BUFLEN)
+    u64 off = 0
+    // Top up a partial block first, then run whole blocks straight out of the
+    // caller's buffer, then keep the tail. Any chunking must give the same
+    // digest as one call, which is what the multi-update rows check.
+    if buflen != 0 {
+        u64 need = 64 - buflen
+        if n < need { need = n }
+        u64 j = 0
+        while j < need {
+            store8(ctx + SHA1_OFF_BLOCK + buflen + j, load8(data + j))
+            j = j + 1
+        }
+        buflen = buflen + need
+        off = need
+        if buflen == 64 {
+            sha1_block(ctx, ctx + SHA1_OFF_BLOCK)
+            buflen = 0
+        }
+    }
+    while n - off >= 64 {
+        sha1_block(ctx, data + off)
+        off = off + 64
+    }
+    while off < n {
+        store8(ctx + SHA1_OFF_BLOCK + buflen, load8(data + off))
+        buflen = buflen + 1
+        off = off + 1
+    }
+    store64(ctx + SHA1_OFF_BUFLEN, buflen)
+}
+
+// 20 bytes of digest into `out`.
+fn sha1_final(u64 ctx, u64 out) {
+    u64 bits = load64(ctx + SHA1_OFF_LEN) * 8
+    u64 buflen = load64(ctx + SHA1_OFF_BUFLEN)
+    // 0x80, then zeros, then the 64-bit big-endian BIT length in the last 8
+    // bytes. If the 0x80 and the length do not both fit, the length goes in a
+    // second block.
+    store8(ctx + SHA1_OFF_BLOCK + buflen, 0x80)
+    buflen = buflen + 1
+    if buflen > 56 {
+        while buflen < 64 {
+            store8(ctx + SHA1_OFF_BLOCK + buflen, 0)
+            buflen = buflen + 1
+        }
+        sha1_block(ctx, ctx + SHA1_OFF_BLOCK)
+        buflen = 0
+    }
+    while buflen < 56 {
+        store8(ctx + SHA1_OFF_BLOCK + buflen, 0)
+        buflen = buflen + 1
+    }
+    u64 i = 0
+    while i < 8 {
+        store8(ctx + SHA1_OFF_BLOCK + 56 + i, (bits >> ((7 - i) * 8)) & 0xFF)
+        i = i + 1
+    }
+    sha1_block(ctx, ctx + SHA1_OFF_BLOCK)
+
+    i = 0
+    while i < 5 {
+        u64 h = load32(ctx + SHA1_OFF_H + i * 4)
+        store8(out + i * 4 + 0, (h >> 24) & 0xFF)
+        store8(out + i * 4 + 1, (h >> 16) & 0xFF)
+        store8(out + i * 4 + 2, (h >> 8) & 0xFF)
+        store8(out + i * 4 + 3, h & 0xFF)
+        i = i + 1
+    }
+}
+
+// One-shot, for callers that have the whole message. The context is a static
+// for the same reason as the schedule above: no per-call heap traffic in the
+// 4096-iteration path, and no allocation that can fail.
+static u8[104] SHA1_ONESHOT
+
+fn sha1(u64 data, u64 n, u64 out) {
+    u64 ctx = SHA1_ONESHOT
+    sha1_init(ctx)
+    sha1_update(ctx, data, n)
+    sha1_final(ctx, out)
+}

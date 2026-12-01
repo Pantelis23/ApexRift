@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// rt_check.kr -- run net/roughtime.kr's verifier against vectors a server made.
+//
+// HOSTED, NOT BOOTED, and not networked. The thing being checked is the
+// VERIFIER: four signature and hash checks over bytes. Sending a real datagram
+// would add a NIC, a UDP stack and somebody else's uptime to the failure
+// surface of a test about Ed25519 and SHA-512.
+//
+// VECTORS ON STDIN, one per line, four whitespace-separated hex fields:
+//
+//     longterm_pubkey nonce response want
+//
+// tools/roughtime_vectors.py signs them. `want` is 1 for a response that must
+// verify and 0 for one that must not -- and five of every six are refusals,
+// because a verifier that returns 1 unconditionally satisfies any accept-only
+// suite ever written.
+
+import "hostsys.kr"
+import "../crypto/field25519.kr"
+import "../crypto/sha512.kr"
+import "../crypto/ed25519.kr"
+import "../core/errno.kr"
+import "rt_shim.kr"
+import "../net/roughtime.kr"
+
+static u8[1048576] inbuf
+static u8[32] vpk
+static u8[64] vnonce
+static u8[4096] vresp
+static u8[64] outln
+
+fn nib(uint64 c) -> uint64 {
+    if c >= 48 { if c <= 57 { return c - 48 } }
+    if c >= 97 { if c <= 102 { return c - 87 } }
+    if c >= 65 { if c <= 70 { return c - 55 } }
+    return 255
+}
+
+fn is_space(uint64 c) -> uint64 {
+    if c == 32 { return 1 }
+    if c == 9 { return 1 }
+    if c == 10 { return 1 }
+    if c == 13 { return 1 }
+    return 0
+}
+
+// Read one hex field starting at `p`, write its bytes to `out`, return the
+// position just past it. The byte count goes to `lenout`.
+fn take_hex(uint64 p, uint64 end, uint64 out, uint64 lenout) -> uint64 {
+    while p < end { if is_space(load8(p)) == 0 { p = p + 1 - 1  break } else { p = p + 1 } }
+    uint64 start = p
+    while p < end { if is_space(load8(p)) != 0 { break } else { p = p + 1 } }
+    uint64 n = p - start
+    // An odd count is a malformed field rather than a short byte: hex arrives in
+    // pairs and half a byte has no meaning. Reported as zero length, which the
+    // caller treats as end of input.
+    if (n & 1) != 0 { store64(lenout, 0)  return p }
+    uint64 i = 0
+    while i < n {
+        uint64 hi = nib(load8(start + i))
+        uint64 lo = nib(load8(start + i + 1))
+        if hi == 255 { store64(lenout, 0)  return p }
+        if lo == 255 { store64(lenout, 0)  return p }
+        store8(out + (i / 2), (hi << 4) | lo)
+        i = i + 2
+    }
+    store64(lenout, n / 2)
+    return p
+}
+
+fn main() {
+    uint64 total = 0
+    while total < 1048576 {
+        uint64 got = h_read(0, inbuf + total, 1048576 - total)
+        if h_is_err(got) != 0 { h_exit(2) }
+        if got == 0 { break }
+        total = total + got
+    }
+    if total >= 1048576 { h_exit(4) }
+    uint64 p = inbuf
+    uint64 end = inbuf + total
+    uint64 bad = 0
+    uint64 seen = 0
+    u8[8] l1
+    u8[8] l2
+    u8[8] l3
+    u8[8] l4
+    u8[8] vw
+
+    while p < end {
+        p = take_hex(p, end, vpk, l1)
+        if load64(l1) == 0 { break }
+        p = take_hex(p, end, vnonce, l2)
+        p = take_hex(p, end, vresp, l3)
+        p = take_hex(p, end, vw, l4)
+        if load64(l4) == 0 { break }
+        uint64 want = load8(vw)
+        uint64 r = rt_verify(vresp, load64(l3), vnonce, vpk)
+        seen = seen + 1
+        if r == want {
+            store8(outln + 0, 111)
+            store8(outln + 1, 107)
+            store8(outln + 2, 10)
+            h_write_all(1, outln, 3)
+        } else {
+            bad = bad + 1
+            store8(outln + 0, 66)
+            store8(outln + 1, 65)
+            store8(outln + 2, 68)
+            store8(outln + 3, 32)
+            store8(outln + 4, 48 + want)
+            store8(outln + 5, 47)
+            store8(outln + 6, 48 + r)
+            store8(outln + 7, 32)
+            uint64 e = ar_errno()
+            uint64 ed = e
+            uint64 en = 0
+            u8[8] eb
+            if ed == 0 { store8(eb, 48)  en = 1 }
+            while ed > 0 { store8(eb + en, 48 + (ed % 10))  ed = ed / 10  en = en + 1 }
+            uint64 ew = 0
+            while ew < en { store8(outln + 8 + ew, load8(eb + en - 1 - ew))  ew = ew + 1 }
+            store8(outln + 8 + en, 10)
+            h_write_all(1, outln, 9 + en)
+        }
+    }
+    store8(outln + 0, 110)
+    store8(outln + 1, 61)
+    uint64 d = seen
+    uint64 nd = 0
+    u8[16] digs
+    if d == 0 { store8(digs, 48)  nd = 1 }
+    while d > 0 { store8(digs + nd, 48 + (d % 10))  d = d / 10  nd = nd + 1 }
+    uint64 w = 0
+    while w < nd { store8(outln + 2 + w, load8(digs + nd - 1 - w))  w = w + 1 }
+    store8(outln + 2 + nd, 10)
+    h_write_all(1, outln, 3 + nd)
+    if seen == 0 { h_exit(3) }
+    if bad != 0 { h_exit(1) }
+    h_exit(0)
+}

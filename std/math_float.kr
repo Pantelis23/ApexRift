@@ -1,0 +1,435 @@
+// KernRift Standard Library — Floating-Point Math
+//
+// Software polynomial approximations for trig/exp/log.
+// Hardware-accelerated: sqrt (via compiler builtin).
+// All functions operate on f64 unless suffixed with _f32.
+//
+// NOTE: KernRift V1 has a codegen limitation where f64 local variables
+// cannot be reassigned after declaration. All code here uses fresh
+// variable names and recursive helpers instead.
+
+import "fmt.kr"
+import "string.kr"
+
+// ── Constants ────────────────────────────────────────────────────────
+// KernRift V1 float literals only keep the integer part, so we build
+// fractional constants from integer ratios.
+
+fn f64_pi() -> f64 {
+    f64 num = int_to_f64(3141592653589793)
+    f64 den = int_to_f64(1000000000000000)
+    return num / den
+}
+
+fn f64_two_pi() -> f64 { return f64_pi() + f64_pi() }
+fn f64_half_pi() -> f64 { return f64_pi() / int_to_f64(2) }
+
+fn f64_ln2() -> f64 {
+    f64 num = int_to_f64(6931471805599453)
+    f64 den = int_to_f64(10000000000000000)
+    return num / den
+}
+
+fn f64_e() -> f64 {
+    f64 num = int_to_f64(2718281828459045)
+    f64 den = int_to_f64(1000000000000000)
+    return num / den
+}
+
+// ── abs / neg ────────────────────────────────────────────────────────
+
+fn abs_f64(f64 x) -> f64 {
+    if x < int_to_f64(0) { return int_to_f64(0) - x }
+    return x
+}
+fn abs_f(f64 x) -> f64 { return abs_f64(x) }
+
+fn neg_f64(f64 x) -> f64 { return int_to_f64(0) - x }
+fn neg_f(f64 x) -> f64 { return neg_f64(x) }
+
+// ── floor / ceil ─────────────────────────────────────────────────────
+
+fn floor_f64(f64 x) -> f64 {
+    u64 i = f64_to_int(x)
+    f64 fi = int_to_f64(i)
+    if x < int_to_f64(0) {
+        if fi > x { return fi - int_to_f64(1) }
+    }
+    return fi
+}
+fn floor(f64 x) -> f64 { return floor_f64(x) }
+
+fn ceil_f64(f64 x) -> f64 {
+    f64 fl = floor_f64(x)
+    if x > fl { return fl + int_to_f64(1) }
+    return fl
+}
+fn ceil(f64 x) -> f64 { return ceil_f64(x) }
+
+// ── fmod ─────────────────────────────────────────────────────────────
+
+fn fmod_f64(f64 x, f64 y) -> f64 {
+    f64 n = floor_f64(x / y)
+    return x - n * y
+}
+
+// ── sin ──────────────────────────────────────────────────────────────
+// Taylor series with range reduction to [-PI, PI].
+// 7 terms: x - x^3/3! + x^5/5! - x^7/7! + x^9/9! - x^11/11! + x^13/13!
+// Successive divisors: 2*3=6, 4*5=20, 6*7=42, 8*9=72, 10*11=110, 12*13=156.
+// All intermediate values use fresh variable names (no f64 reassignment).
+
+fn sin_f64(f64 x) -> f64 {
+    f64 pi = f64_pi()
+    f64 two_pi = f64_two_pi()
+    f64 xr = fmod_f64(x + pi, two_pi) - pi
+
+    f64 x2 = xr * xr
+    // term0 = x, result0 = x
+    f64 t0 = xr
+    f64 r0 = xr
+    // x^3 / 3!
+    f64 t1 = t0 * x2 / int_to_f64(6)
+    f64 r1 = r0 - t1
+    // x^5 / 5!
+    f64 t2 = t1 * x2 / int_to_f64(20)
+    f64 r2 = r1 + t2
+    // x^7 / 7!
+    f64 t3 = t2 * x2 / int_to_f64(42)
+    f64 r3 = r2 - t3
+    // x^9 / 9!
+    f64 t4 = t3 * x2 / int_to_f64(72)
+    f64 r4 = r3 + t4
+    // x^11 / 11!
+    f64 t5 = t4 * x2 / int_to_f64(110)
+    f64 r5 = r4 - t5
+    // x^13 / 13!
+    f64 t6 = t5 * x2 / int_to_f64(156)
+    f64 r6 = r5 + t6
+    return r6
+}
+fn sin(f64 x) -> f64 { return sin_f64(x) }
+
+// ── cos ──────────────────────────────────────────────────────────────
+
+fn cos_f64(f64 x) -> f64 {
+    return sin_f64(x + f64_half_pi())
+}
+fn cos(f64 x) -> f64 { return cos_f64(x) }
+
+// ── tan ──────────────────────────────────────────────────────────────
+
+fn tan_f64(f64 x) -> f64 {
+    return sin_f64(x) / cos_f64(x)
+}
+fn tan(f64 x) -> f64 { return tan_f64(x) }
+
+// ── Recursive helpers ────────────────────────────────────────────────
+
+// Multiply x by 2, n times: double_n(x, n) = x * 2^n
+fn f64_double_n(f64 x, u64 n) -> f64 {
+    if n == 0 { return x }
+    return f64_double_n(x + x, n - 1)
+}
+
+// Multiply x by 10, n times: scale10(x, n) = x * 10^n
+fn f64_scale10(f64 x, u64 n) -> f64 {
+    if n == 0 { return x }
+    return f64_scale10(x * int_to_f64(10), n - 1)
+}
+
+// ── exp ──────────────────────────────────────────────────────────────
+// Taylor series with range reduction: exp(x) = 2^k * exp(r),
+// where r = x - k*ln(2), |r| < ln(2)/2.
+// 10-term Taylor + repeated doubling via recursion.
+
+fn exp_f64(f64 x) -> f64 {
+    f64 ln2 = f64_ln2()
+    f64 k_f = floor_f64(x / ln2)
+    u64 k = f64_to_int(k_f)
+    f64 r = x - k_f * ln2
+
+    // Taylor: 1 + r + r^2/2! + ... + r^10/10!
+    f64 e0 = int_to_f64(1)
+    f64 et0 = int_to_f64(1)
+    f64 et1 = et0 * r / int_to_f64(1)
+    f64 e1 = e0 + et1
+    f64 et2 = et1 * r / int_to_f64(2)
+    f64 e2 = e1 + et2
+    f64 et3 = et2 * r / int_to_f64(3)
+    f64 e3 = e2 + et3
+    f64 et4 = et3 * r / int_to_f64(4)
+    f64 e4 = e3 + et4
+    f64 et5 = et4 * r / int_to_f64(5)
+    f64 e5 = e4 + et5
+    f64 et6 = et5 * r / int_to_f64(6)
+    f64 e6 = e5 + et6
+    f64 et7 = et6 * r / int_to_f64(7)
+    f64 e7 = e6 + et7
+    f64 et8 = et7 * r / int_to_f64(8)
+    f64 e8 = e7 + et8
+    f64 et9 = et8 * r / int_to_f64(9)
+    f64 e9 = e8 + et9
+    f64 et10 = et9 * r / int_to_f64(10)
+    f64 e10 = e9 + et10
+
+    // Scale by 2^k. k_f > 0 → double k times; k_f < 0 → divide by 2^|k|
+    // (previously the negative branch was missing, so exp(x) for x < 0
+    // returned exp(r) unscaled — e.g. exp(-1) gave 1.47 instead of 0.368).
+    if k_f > int_to_f64(0) {
+        return f64_double_n(e10, k)
+    }
+    if k_f < int_to_f64(0) {
+        u64 nk = f64_to_int(int_to_f64(0) - k_f)
+        f64 scale = f64_double_n(int_to_f64(1), nk)
+        return e10 / scale
+    }
+    return e10
+}
+fn exp(f64 x) -> f64 { return exp_f64(x) }
+
+// ── log ──────────────────────────────────────────────────────────────
+// Newton's method: y_{n+1} = y_n + 2*(x - exp(y_n)) / (x + exp(y_n))
+// Unrolled: 10 iterations with fresh variables, using recursive helper.
+
+fn log_step(f64 x, f64 y) -> f64 {
+    f64 ey = exp_f64(y)
+    return y + int_to_f64(2) * (x - ey) / (x + ey)
+}
+
+fn log_iter(f64 x, f64 y, u64 n) -> f64 {
+    if n == 0 { return y }
+    f64 y_next = log_step(x, y)
+    return log_iter(x, y_next, n - 1)
+}
+
+fn log_guess(u64 xi) -> f64 {
+    if xi >= 149 { return int_to_f64(5) }
+    if xi >= 55 { return int_to_f64(4) }
+    if xi >= 21 { return int_to_f64(3) }
+    if xi >= 8 { return int_to_f64(2) }
+    if xi >= 3 { return int_to_f64(1) }
+    return int_to_f64(0)
+}
+
+fn log_f64(f64 x) -> f64 {
+    u64 xi = f64_to_int(x)
+    f64 y0 = log_guess(xi)
+    return log_iter(x, y0, 10)
+}
+fn log(f64 x) -> f64 { return log_f64(x) }
+
+// ── pow ──────────────────────────────────────────────────────────────
+
+fn pow_f64(f64 x, f64 y) -> f64 {
+    return exp_f64(y * log_f64(x))
+}
+fn pow_f(f64 x, f64 y) -> f64 { return pow_f64(x, y) }
+
+// ── fmt_f64 / fmt_f32 ───────────────────────────────────────────────
+// Format a float as a decimal string with the given number of decimal places.
+// Returns a heap-allocated null-terminated string.
+
+// Allocate a heap copy of a short ASCII literal (NaN/inf/-inf).
+// Returns a null-terminated buffer compatible with the rest of fmt_*.
+fn fmt_float_literal(u64 b0, u64 b1, u64 b2, u64 b3) -> u64 {
+    // Determine length: trailing 0 bytes are treated as terminators
+    // (none of our literals contain embedded NULs).
+    u64 len = 0
+    if b0 != 0 { len = 1 }
+    if b1 != 0 { len = 2 }
+    if b2 != 0 { len = 3 }
+    if b3 != 0 { len = 4 }
+    u64 r = alloc(len + 1)
+    if len > 0 { store8(r, b0) }
+    if len > 1 { u64 p1 = r + 1; store8(p1, b1) }
+    if len > 2 { u64 p2 = r + 2; store8(p2, b2) }
+    if len > 3 { u64 p3 = r + 3; store8(p3, b3) }
+    u64 pn = r + len
+    store8(pn, 0)
+    return r
+}
+
+// IEEE-754 classification helpers. KernRift's float `!=` does NOT
+// return true for NaN (the canonical `x != x` idiom is broken),
+// so we MUST inspect bit patterns. Returns 0/1/2/3 = {finite, NaN,
+// +Inf, -Inf}.
+
+static u64 fmt_classify_scratch_f32 = 0
+static u64 fmt_classify_scratch_f64 = 0
+
+fn fmt_classify_f32(f32 v) -> u64 {
+    if fmt_classify_scratch_f32 == 0 { fmt_classify_scratch_f32 = alloc(4) }
+    u64 slot = fmt_classify_scratch_f32
+    unsafe { *(slot as f32) = v }
+    u32 bits = 0
+    unsafe { *(slot as u32) -> bits }
+    u64 b = bits
+    u64 exp = (b >> 23) & 0xFF
+    if exp != 0xFF { return 0 }
+    u64 mant = b & 0x7FFFFF
+    if mant != 0 { return 1 }
+    if (b >> 31) == 0 { return 2 }
+    return 3
+}
+
+fn fmt_classify_f64(f64 v) -> u64 {
+    if fmt_classify_scratch_f64 == 0 { fmt_classify_scratch_f64 = alloc(8) }
+    u64 slot = fmt_classify_scratch_f64
+    unsafe { *(slot as f64) = v }
+    u32 lo = 0
+    u32 hi = 0
+    u64 sl = slot
+    u64 sh = slot + 4
+    unsafe { *(sl as u32) -> lo }
+    unsafe { *(sh as u32) -> hi }
+    u64 hi64 = hi
+    u64 lo64 = lo
+    u64 exp = (hi64 >> 20) & 0x7FF
+    if exp != 0x7FF { return 0 }
+    u64 mant_hi = hi64 & 0xFFFFF
+    if mant_hi != 0 { return 1 }
+    if lo64 != 0 { return 1 }
+    if (hi64 >> 31) == 0 { return 2 }
+    return 3
+}
+
+fn fmt_f64_pos(f64 aval, u64 decimals, u64 negative) -> u64 {
+    u64 int_part = f64_to_int(aval)
+    f64 frac = aval - int_to_f64(int_part)
+
+    // f64_to_int saturates for |aval| >= 2^63 (see project_f64_arch_divergence).
+    // When it does, int_part no longer reconstructs aval's true integer part,
+    // so `frac` can land outside [0,1) — e.g. wildly negative. Left alone,
+    // frac*scale then produces a frac_int with far more digits than
+    // `decimals`, and the copy loop below writes past the `total`
+    // allocation (heap corruption / SIGSEGV). Clamp to a safe in-range
+    // value: this makes such extreme-magnitude inputs print a
+    // wrong-but-harmless fractional part instead of corrupting memory.
+    // (The integer part itself is unaffected — it's copied byte-for-byte
+    // from fmt_dec(int_part) using its own real length, so it's already
+    // safe, just numerically wrong for saturated magnitudes.)
+    if frac < int_to_f64(0) { frac = int_to_f64(0) }
+    if frac >= int_to_f64(1) { frac = int_to_f64(0) }
+
+    // Format integer part
+    u64 int_str = fmt_dec(int_part)
+    u64 int_len = str_len(int_str)
+
+    // decimals == 0: emit no decimal point and no fractional section at
+    // all (matches printf "%.0f": fmt_f64(7.0, 0) == "7"). Continuing
+    // into the general path below would compute
+    //   leading_zeros = decimals - frac_len
+    // with decimals=0 and frac_len>=1 (fmt_dec(0) == "0"), underflowing
+    // the unsigned subtraction to ~2^64 and looping the zero-pad write
+    // far past the allocated buffer — this was the reported SIGSEGV.
+    if decimals == 0 {
+        u64 total0 = int_len + 1
+        if negative != 0 { total0 = total0 + 1 }
+        u64 result0 = alloc(total0)
+        u64 pos0 = 0
+        if negative != 0 {
+            store8(result0 + pos0, 45)  // '-'
+            pos0 = pos0 + 1
+        }
+        u64 j0 = 0
+        while j0 < int_len {
+            u64 b0 = load8(int_str + j0)
+            store8(result0 + pos0, b0)
+            pos0 = pos0 + 1
+            j0 = j0 + 1
+        }
+        store8(result0 + pos0, 0)
+        return result0
+    }
+
+    // Multiply frac by 10^decimals using recursive helper
+    f64 scale = f64_scale10(int_to_f64(1), decimals)
+    u64 frac_int = f64_to_int(frac * scale)
+
+    u64 frac_str = fmt_dec(frac_int)
+    u64 frac_len = str_len(frac_str)
+    // frac is clamped to [0,1) above, so frac*scale < 10^decimals and
+    // frac_len should never exceed `decimals` — but clamp defensively in
+    // case of a rounding edge (frac*scale rounding up to exactly `scale`),
+    // so leading_zeros below can never underflow and the copy loop can
+    // never run past `total`.
+    if frac_len > decimals { frac_len = decimals }
+
+    // Total: sign(0-1) + int_len + '.' + decimals + '\0'
+    u64 total = int_len + 1 + decimals + 1
+    if negative != 0 { total = total + 1 }
+    u64 result = alloc(total)
+    u64 pos = 0
+
+    if negative != 0 {
+        store8(result + pos, 45)  // '-'
+        pos = pos + 1
+    }
+
+    // Copy integer part
+    u64 j = 0
+    while j < int_len {
+        u64 b = load8(int_str + j)
+        store8(result + pos, b)
+        pos = pos + 1
+        j = j + 1
+    }
+
+    // Decimal point
+    store8(result + pos, 46)  // '.'
+    pos = pos + 1
+
+    // Leading zeros for fractional part
+    u64 leading_zeros = decimals - frac_len
+    u64 lz = 0
+    while lz < leading_zeros {
+        store8(result + pos, 48)  // '0'
+        pos = pos + 1
+        lz = lz + 1
+    }
+
+    // Copy fractional digits (bounded by frac_len <= decimals, so this
+    // can never run past the `total` allocation above)
+    j = 0
+    while j < frac_len {
+        u64 b = load8(frac_str + j)
+        store8(result + pos, b)
+        pos = pos + 1
+        j = j + 1
+    }
+
+    store8(result + pos, 0)  // null terminator
+    return result
+}
+
+fn fmt_f64(f64 val, u64 decimals) -> u64 {
+    // NaN/Inf guard: fmt_f64_pos computes
+    //   leading_zeros = decimals - frac_len
+    // as unsigned u64. For NaN, f64_to_int(val) returns garbage and
+    // frac_len can exceed `decimals`, underflowing the subtraction to
+    // ~2^63 → runaway write loop → SIGSEGV. Return canonical literals
+    // "NaN" / "inf" / "-inf" instead. NOTE: KernRift's float `!=`
+    // does not return true for NaN, so we classify via bit
+    // inspection.
+    u64 cls = fmt_classify_f64(val)
+    if cls == 1 { return fmt_float_literal(78, 97, 78, 0) }   // 'N','a','N'
+    if cls == 2 { return fmt_float_literal(105, 110, 102, 0) } // 'i','n','f'
+    if cls == 3 { return fmt_float_literal(45, 105, 110, 102) } // '-','i','n','f'
+    if decimals > 15 { decimals = 15 }
+    if val < int_to_f64(0) {
+        return fmt_f64_pos(abs_f64(val), decimals, 1)
+    }
+    return fmt_f64_pos(val, decimals, 0)
+}
+
+fn fmt_f32(f32 val, u64 decimals) -> u64 {
+    // NaN/Inf early-out (mirror of fmt_f64). Bit-level classify
+    // because KernRift's float `!=` doesn't flag NaN.
+    u64 cls = fmt_classify_f32(val)
+    if cls == 1 { return fmt_float_literal(78, 97, 78, 0) }
+    if cls == 2 { return fmt_float_literal(105, 110, 102, 0) }
+    if cls == 3 { return fmt_float_literal(45, 105, 110, 102) }
+    if decimals > 7 { decimals = 7 }
+    return fmt_f64(f32_to_f64(val), decimals)
+}

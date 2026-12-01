@@ -1,0 +1,1704 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tcp.kr — one connection, either end of it. Enough to fetch a web page, and
+// enough to answer one.
+//
+// SCOPE, stated plainly so nobody reads more into it than is here. ONE control
+// block, so one connection at a time. Both an active and a passive open --
+// `tcp_connect` dials, `tcp_listen`/`tcp_accept` wait -- but the single control
+// block means a listener is CONSUMED by the first peer that connects, not a
+// server that keeps accepting.
+//
+// OUT-OF-ORDER DATA IS REASSEMBLED. This header said "in-order data only ...
+// is not reassembly" long after that stopped being true: `tcp_ooo_tab` holds up
+// to 16 ranges past `rcv_nxt`, merged on insert and absorbed when `rcv_nxt`
+// reaches them (see `tcp_ooo_add` / `tcp_ooo_absorb`, and the receive path
+// around the `tcp_ooo_absorb()` call). Without it every hole cost a whole
+// retransmit timeout.
+//
+// A segment that starts BEHIND us is a different case and is also handled --
+// the already-received prefix is trimmed and the remainder taken, which RFC 793
+// requires of every receiver and which this did not do until 2026-09-09: a peer
+// whose ACK was lost retransmits from its own snd_una and Linux COALESCES on
+// retransmit, so dropping the whole segment made a connection that never
+// progressed while both ends behaved correctly.
+//
+// WHAT IS GENUINELY ABSENT: no congestion control beyond a fixed window, no
+// timestamps, no simultaneous open. TIME_WAIT is a state this stack ENTERS but
+// does not DWELL in -- the block is released immediately, which is the part of
+// TIME_WAIT that does the work, so the protection it exists to give is not
+// there. Window scaling and SACK are both negotiated, and SACK
+// only as the RECEIVER: our acknowledgements report what arrived past a hole,
+// and SACK blocks the peer sends us are ignored, which RFC 2018 permits.
+//
+// What that leaves is the part that has to be exactly right to talk to anything
+// at all: the three-way handshake, sequence accounting, the pseudo-header
+// checksum, retransmission, and an orderly close.
+
+static uint64 TCP_PROTO = 6
+
+// Flags, in the order they appear in the byte.
+static uint64 TCP_FIN = 0x01
+static uint64 TCP_SYN = 0x02
+static uint64 TCP_RST = 0x04
+static uint64 TCP_PSH = 0x08
+static uint64 TCP_ACK = 0x10
+
+static uint64 TCP_CLOSED      = 0
+static uint64 TCP_SYN_SENT    = 1
+static uint64 TCP_ESTABLISHED = 2
+static uint64 TCP_FIN_WAIT_1  = 3
+static uint64 TCP_FIN_WAIT_2  = 4
+static uint64 TCP_CLOSE_WAIT  = 5
+static uint64 TCP_LAST_ACK    = 6
+static uint64 TCP_TIME_WAIT   = 7
+// PASSIVE OPEN. The two states a listener needs and a client never enters.
+//
+// WHY A LISTENER AT ALL. This tree could already open a connection and fetch a
+// document, and the proof of that over the handset's USB ethernet is blocked on
+// something outside it: the desktop drops inbound TCP by default, so a SYN from
+// the phone never arrives. A listener inverts the direction -- the desktop
+// connects out, which its own policy permits -- and turns a proof that needs a
+// firewall change on someone else's machine into one that needs nothing.
+static uint64 TCP_LISTEN     = 8
+static uint64 TCP_SYN_RCVD   = 9
+
+static uint64 E_TCP_BUSY        = 193
+static uint64 E_TCP_REFUSED     = 194
+static uint64 E_TCP_NO_SYNACK   = 195
+static uint64 E_TCP_RESET       = 196
+static uint64 E_TCP_NOT_OPEN    = 197
+// Error code 272. See docs/ERRORS.md.
+static uint64 E_TCP_NO_CLIENT   = 272
+static uint64 E_TCP_SEND_TIMEOUT = 198
+
+// 1500 (link MTU) - 20 (IP) - 20 (TCP). Advertised on the SYN and respected on
+// the way out; a peer that advertises less is honoured.
+static uint64 TCP_MSS      = 1460
+// 2 MiB, RAISED FROM 256 KiB TO HOLD A KERNEL IMAGE. The handset fetches its
+// own kernel over WiFi and swaps to it (`netload` then `kexec`), and the image
+// is about 1.18 MB -- four times what the old cap held, so the download simply
+// could not complete. It is one heap allocation out of begonia's 16 MiB heap.
+//
+// Raising a buffer to fit one caller is worth a second look, and this one
+// survives it: the cap exists to bound what a peer can make us hold, and 2 MiB
+// is still a bound. A streaming interface that never buffers the whole body
+// would be better and is a larger change to http_get's contract.
+static uint64 TCP_RXCAP    = 2097152       // 2 MiB: enough for a kernel image
+static uint64 TCP_RTO      = 60            // 600 ms at 100 Hz
+static uint64 TCP_SPIN_CAP = 400000000
+
+// THE WINDOW IS A PROMISE ABOUT LOSSLESS DELIVERY, AND THE RING IS THE THING
+// THAT KEEPS IT. The receive buffer (TCP_RXCAP) is not the binding constraint
+// on what we can accept -- the e1000 rx ring is. An ACK leaves this stack only
+// AFTER the frame it acknowledges has been copied off the ring and its
+// descriptor handed back, so the peer's unacknowledged flight -- at most the
+// window we advertise -- is also a bound on ring occupancy. The invariant is
+//
+//     TCP_WIN_CAP <= (E1K_RXDESCS - spare) * TCP_MSS
+//
+// and with 64 descriptors it holds with room: a full 65535-byte window is at
+// most 45 MSS-sized frames against 64 descriptors, 19 slots spare for ARP and
+// ICMP arriving mid-stream. 65535 is then the 16-bit field's own ceiling, so
+// the cap binds at the wire format, not the ring.
+//
+// (The parenthetical here used to read "no const-folding in static initialisers,
+// so the bound is stated rather than computed". That is not true -- statics fold,
+// measured on the pinned compiler. The bound stays STATED because 65535 is the
+// 16-bit field's own ceiling and that is the thing doing the binding; a computed
+// `(E1K_RXDESCS - 19) * TCP_MSS` would be a larger number that never applies, and
+// would read as though the ring were the constraint.)
+//
+// Advertising a window the ring could NOT honour was measured to be the
+// cold-start truncation defect (docs/NETWORK.md): 65535 against the old
+// 16-descriptor ring. QEMU's slirp delivers the whole advertised window at
+// memory speed, the guest drains the ring at about half that rate, the ring
+// overran from stream offset ~46 KB onward and every other frame was dropped.
+// Recovery was then serialized on the PEER's retransmit timer -- this stack
+// keeps no out-of-order data -- and the first connection after boot lands a
+// 2-tick RTT sample in slirp (its handshake straddles slirp's 500 ms slow-timer
+// tick), so its retransmit ladder ran 3 s then 6 s, and 6 s is longer than
+// tcp_drain's 5 s no-progress limit: the fetch died at the same byte every
+// boot. The ring was grown to keep the promise rather than the window shrunk
+// to match the old ring, because the window is also the bandwidth-delay
+// product a real-internet fetch gets -- both variants were measured lossless
+// against the 100 KB repro, and only this one costs nothing on a 60 ms RTT.
+//
+// The frame-count bound assumes MSS-sized segments, which is what a bulk
+// sender emits; a peer pathologically sending the window as hundreds of tiny
+// segments could still outpace the drain -- 19 spare slots is margin, not
+// proof, against that.
+static uint64 TCP_WIN_CAP  = 65535
+
+// WINDOW SCALING (RFC 7323). The 16-bit field caps an unscaled window at 65535,
+// and that is TCP_WIN_CAP above -- right for the e1000, whose ring is what the
+// cap was derived from, and wrong for a carrier that can take more. So the cap is
+// now the CARRIER's (link_rx_window), and when it is past 65535 the SYN offers a
+// shift that reaches it. Scaling is in force only if both SYNs carried the
+// option; otherwise the window stays inside the field, as it always was.
+//
+// `net win` can still lower the cap, to measure; 0 removes the override.
+static uint64 tcp_win_override = 0
+// A test's stand-in for the carrier, so a scaled window can be exercised on a
+// machine whose only card is the e1000. 0 means ask the link.
+static uint64 tcp_test_link_win = 0
+fn tcp_test_link_window(uint64 v) { tcp_test_link_win = v }
+fn tcp_link_window() -> uint64 {
+    if tcp_test_link_win != 0 { return tcp_test_link_win }
+    return link_rx_window()
+}
+fn tcp_win_cap_of() -> uint64 {
+    uint64 c = tcp_link_window()
+    if c > TCP_RXCAP { c = TCP_RXCAP }
+    if tcp_win_override != 0 {
+        if tcp_win_override < c { c = tcp_win_override }
+    }
+    return c
+}
+fn tcp_win_cap_set(uint64 v) { tcp_win_override = v }
+
+// The shift that brings `w` inside the field. RFC 7323 caps it at 14.
+fn tcp_ws_shift_for(uint64 w) -> uint64 {
+    uint64 s = 0
+    while (w >> s) > 65535 {
+        if s >= 14 { return 14 }
+        s = s + 1
+    }
+    return s
+}
+static uint64 tcp_ws_on = 0         // both SYNs carried the option
+static uint64 tcp_ws_rcv = 0        // the shift applied to what WE advertise
+// THE PEER'S SHIFT, AND THE PEER'S WINDOW. Neither was tracked at all before
+// 2026-09-26, and that was consistent: `tcp_send` emits ONE segment and waits
+// for its acknowledgement, so at most one MSS is ever in flight and no peer's
+// window could ever be the binding constraint. A sender that keeps several
+// segments outstanding has to honour it, and a receiver whose window it
+// overruns drops the excess -- which looks exactly like a lossy link.
+static uint64 tcp_ws_snd = 0        // the shift the PEER applies to ITS window
+static uint64 tcp_peer_wnd = 0      // its last advertisement, already unscaled
+fn tcp_ws_snd_of() -> uint64 { return tcp_ws_snd }
+fn tcp_peer_wnd_of() -> uint64 { return tcp_peer_wnd }
+fn tcp_ws_on_of() -> uint64 { return tcp_ws_on }
+fn tcp_ws_rcv_of() -> uint64 { return tcp_ws_rcv }
+// What tcp_connect does before its SYN, for tests that fabricate SYN_SENT.
+fn tcp_ws_rcv_set_for_test() { tcp_ws_on = 0  tcp_ws_rcv = tcp_ws_shift_for(tcp_win_cap_of()) }
+
+// SELECTIVE ACKNOWLEDGEMENT (RFC 2018), receiver side.
+//
+// WHY. Over the handset's radio a 1 MiB fetch lost no segment with a 64 KB
+// window and ran at 3.8 MB/s; with a megabyte it lost one to three per fetch --
+// the access point's queue for the slower 2.4 GHz leg overflowing while the
+// server's window opened -- and ran at 0.6 to 2.4 MB/s. A lost segment costs a
+// peer that cannot see past the hole everything behind it: our cumulative ACK
+// says only where the hole starts, so it retransmits one segment per round trip
+// or waits out its timer. With SACK blocks describing the ranges we already
+// hold, the peer resends exactly the holes. Linux sends them to us only if our
+// SYN offered SACK-permitted; that is all a receiver needs.
+//
+// The ranges are tcp_ooo_tab's -- reassembly already knows them -- turned into
+// sequence numbers against rcv_nxt. The block holding the segment that arrived
+// most recently goes first, as RFC 2018 section 4 requires, so a peer reading
+// only the first block still learns about the newest data.
+static uint64 tcp_sack_on = 0          // both SYNs carried SACK-permitted
+static uint64 tcp_syn_sackok = 0       // the SYN tcp_syn_options last read did
+static uint64 tcp_sack_recent = 0      // buffer offset inside the newest range
+static uint64 TCP_SACK_MAX = 4         // 2 NOP + 2 + 4 x 8 = 36 of the 40 option bytes
+fn tcp_sack_on_of() -> uint64 { return tcp_sack_on }
+// For tests that fabricate an established connection with tcp_test_arm.
+fn tcp_sack_on_set_for_test(uint64 v) { tcp_sack_on = v }
+// THE OPTION BYTES OF THE LAST EMITTED SEGMENT, copied out of the segment
+// itself after it was composed, so tcptest reads what went on the wire rather
+// than what the composer meant to put there.
+static u8[40] tcp_last_opts
+static uint64 tcp_last_optlen = 0
+fn tcp_last_optlen_of() -> uint64 { return tcp_last_optlen }
+fn tcp_last_opt_byte(uint64 i) -> uint64 { return load8(tcp_last_opts + (i % 40)) }
+// What the last emitted segment said, for tcptest: the 16-bit window field, and
+// the shift its window-scale option carried (0xFF when it carried none).
+static uint64 tcp_last_win = 0
+static uint64 tcp_last_wsopt = 255
+fn tcp_last_win_of() -> uint64 { return tcp_last_win }
+fn tcp_last_wsopt_of() -> uint64 { return tcp_last_wsopt }
+
+// Read a SYN's options: the MSS into tcp_peer_mss, and whether it offered window
+// scaling. Returns 1 if it did. The peer's own shift is not kept: nothing here
+// sends enough to be limited by the peer's window.
+fn tcp_syn_options(uint64 seg, uint64 doff) -> uint64 {
+    uint64 ws = 0
+    tcp_syn_sackok = 0
+    uint64 o = seg + 20
+    while o < (seg + doff) {
+        uint64 kind = load8(o)
+        if kind == 0 { o = seg + doff }
+        if kind == 1 { o = o + 1 }
+        if kind > 1 {
+            // An option must END inside the header. That one bound covers both
+            // ways out: a length byte that is itself past the header reads one
+            // byte of the segment (still inside the frame) and then fails it.
+            uint64 olen = load8(o + 1)
+            if olen < 2 { o = seg + doff }
+            if olen >= 2 {
+                if (o + olen) > (seg + doff) { o = seg + doff }
+                else {
+                    if kind == 2 {
+                        if olen == 4 { tcp_peer_mss = net_get16(o + 2) }
+                    }
+                    if kind == 3 {
+                        if olen == 3 {
+                            ws = 1
+                            // THE SHIFT ITSELF, which this threw away. `ws = 1`
+                            // recorded only THAT the peer scales, which is all a
+                            // stop-and-wait sender ever needed -- it never looks
+                            // at the peer's window at all. A sender that fills a
+                            // window has to decode it, and decoding it with the
+                            // wrong shift is worse than not scaling: 14 is the
+                            // RFC 7323 maximum and a larger value MUST be
+                            // clamped, or a hostile or broken peer shifts our
+                            // arithmetic into nonsense.
+                            tcp_ws_snd = load8(o + 2)
+                            if tcp_ws_snd > 14 { tcp_ws_snd = 14 }
+                        }
+                    }
+                    if kind == 4 {
+                        if olen == 2 { tcp_syn_sackok = 1 }
+                    }
+                    o = o + olen
+                }
+            }
+        }
+    }
+    return ws
+}
+
+static uint64 tcp_state    = 0
+static uint64 tcp_peer_ip  = 0
+static uint64 tcp_peer_port = 0
+static uint64 tcp_local_port = 0
+static uint64 tcp_peer_mss = 536           // the default when none is offered
+
+// Send sequence space.
+static uint64 tcp_snd_una  = 0             // oldest unacknowledged
+static uint64 tcp_snd_nxt  = 0             // next to be sent
+
+// HOW MUCH MAY GO ON THE WIRE RIGHT NOW. Pure arithmetic, separated from the
+// send loop so it can be tested without a link: every way of getting this wrong
+// is either a stall or an overrun of the peer's buffer, and neither shows up in
+// a transfer small enough to fit in one segment -- which is every transfer this
+// stack makes today.
+//
+// THE ONE-BYTE FLOOR IS NOT A ROUNDING CHOICE. A peer that advertises zero and
+// then loses the window update that would reopen it deadlocks the connection
+// for ever: it is waiting to be asked, and a sender that respects the zero
+// never asks. RFC 1122 4.2.2.17 requires the probe, and allowing one byte when
+// nothing at all is outstanding is that probe.
+// THE UNACKNOWLEDGED DATA, WITHOUT COPYING IT. tcp_remember held ONE segment
+// and tcp_send blocked for its acknowledgement before emitting the next, so at
+// most one MSS was ever outstanding -- which is why the peer's window could be
+// ignored entirely and why a congestion window would have had nothing to bound.
+//
+// THE FIRST VERSION OF THIS COPIED INTO A 256 KiB RING, and it was measurably
+// WORSE: 1 MiB through QEMU's slirp took 2.00 s against the old sender's 1.37,
+// because slirp has no round-trip time for a window to hide and the copy is
+// pure added work -- a megabyte in, plus a quarter-megabyte moved down on each
+// compaction. Retransmission is the only reason to keep the bytes at all, and
+// tcp_send is SYNCHRONOUS: the caller's buffer is alive for the whole call, so
+// pointing at it is enough. The reference is cleared on every exit from
+// tcp_send, so nothing can resend from a buffer that has gone.
+static uint64 tcp_txsrc = 0        // the caller's buffer, borrowed not owned
+static uint64 tcp_test_txscratch = 0
+static uint64 tcp_txtotal = 0      // how many bytes it holds
+static uint64 tcp_txacked = 0      // how many the peer has acknowledged
+static uint64 tcp_txsent = 0       // how many have been put on the wire
+fn tcp_txlen_of() -> uint64 { return tcp_txtotal - tcp_txacked }
+fn tcp_txsent_of() -> uint64 { return tcp_txsent - tcp_txacked }
+
+fn tcp_tx_reset() {
+    tcp_txsrc = 0
+    tcp_txtotal = 0
+    tcp_txacked = 0
+    tcp_txsent = 0
+}
+
+// The peer has acknowledged `n` more bytes.
+//
+// tcp_txsent IS PULLED FORWARD, not decremented: after a retransmission the
+// same bytes can be acknowledged twice, and an in-flight count that went
+// negative would wrap to an enormous number and stop the sender for ever.
+fn tcp_tx_ack(uint64 n) {
+    if n == 0 { return }
+    if tcp_txsrc == 0 { return }
+    tcp_txacked = tcp_txacked + n
+    if tcp_txacked > tcp_txtotal { tcp_txacked = tcp_txtotal }
+    if tcp_txsent < tcp_txacked { tcp_txsent = tcp_txacked }
+}
+
+// CONGESTION CONTROL, which had nothing to bound until the sender could keep
+// more than one segment in flight. RFC 5681: the window opens by a segment per
+// acknowledgement while below the threshold, and by roughly a segment per round
+// trip above it; a timeout halves the threshold and starts over.
+//
+// THIS IS NOT OPTIONAL POLISH. A sender that fills the peer's window with no
+// congestion window is MORE aggressive than the stop-and-wait it replaced --
+// 64 KiB on the wire at once against 1460 bytes -- so the two belong in the
+// same change. Slow start is what makes the new sender safe to point at a real
+// network.
+static uint64 tcp_cwnd = 2920           // 2 * 1460, the RFC 5681 initial window
+static uint64 tcp_ssthresh = 65535
+fn tcp_cwnd_of() -> uint64 { return tcp_cwnd }
+fn tcp_ssthresh_of() -> uint64 { return tcp_ssthresh }
+
+fn tcp_cc_reset(uint64 mss) {
+    tcp_cwnd = mss * 2
+    tcp_ssthresh = 65535
+}
+
+// One acknowledgement of `acked` new bytes.
+fn tcp_cc_on_ack(uint64 acked, uint64 mss) {
+    if acked == 0 { return }
+    if tcp_cwnd < tcp_ssthresh {
+        // Slow start: at most one segment per acknowledgement, so that an ACK
+        // covering a whole flight does not open the window by that flight.
+        uint64 grow = acked
+        if grow > mss { grow = mss }
+        tcp_cwnd = tcp_cwnd + grow
+        return
+    }
+    // Congestion avoidance: about one segment per round trip. Integer
+    // arithmetic, so a cwnd larger than mss*mss would add nothing at all --
+    // hence the floor of one byte, which is what keeps it growing.
+    uint64 inc = (mss * mss) / tcp_cwnd
+    if inc == 0 { inc = 1 }
+    tcp_cwnd = tcp_cwnd + inc
+}
+
+// A retransmission timeout: the threshold halves and the window collapses.
+fn tcp_cc_on_timeout(uint64 in_flight, uint64 mss) {
+    uint64 half = in_flight / 2
+    if half < mss * 2 { half = mss * 2 }
+    tcp_ssthresh = half
+    tcp_cwnd = mss
+}
+
+fn tcp_usable_window(uint64 peer_wnd, uint64 cwnd, uint64 in_flight) -> uint64 {
+    uint64 w = peer_wnd
+    if cwnd < w { w = cwnd }
+    if in_flight >= w {
+        if in_flight == 0 { return 1 }
+        return 0
+    }
+    return w - in_flight
+}
+// Receive sequence space.
+static uint64 tcp_rcv_nxt  = 0             // next expected
+
+static uint64 tcp_rx_buf   = 0
+static uint64 tcp_rx_len   = 0
+static uint64 tcp_rx_taken = 0
+static uint64 tcp_peer_fin = 0
+static uint64 tcp_got_rst  = 0
+
+// The one segment we may need to send again. A real stack keeps a queue; a
+// client that sends one request needs exactly one slot, and pretending
+// otherwise would be a queue that is never more than one deep.
+static uint64 tcp_rtx_buf  = 0
+static uint64 tcp_rtx_len  = 0
+static uint64 tcp_rtx_seq  = 0
+static uint64 tcp_rtx_flags = 0
+static uint64 tcp_rtx_at   = 0
+static uint64 tcp_rtx_count = 0
+// Per connection: data segments that arrived, and those dropped because they
+// started past rcv_nxt -- a hole, which only the PEER's retransmit can close.
+// On a link that loses frames the second number is the throughput: each hole
+// costs a whole retransmit timeout, and nothing else in this stack sees it.
+static uint64 tcp_seg_count = 0
+static uint64 tcp_hole_count = 0
+// HOW LONG A HOLE STAYS OPEN, in ticks, which tells a lost frame from a
+// reordered one. A reorder is filled by a frame of the same burst -- within a
+// tick or two. A loss is filled by the peer's retransmission, at least one
+// round trip later. The two need different fixes, and both look like a hole.
+static uint64 tcp_hole_open_at = 0
+
+// Out-of-order ranges: [start, end) as offsets into tcp_rx_buf, all beyond
+// tcp_rx_len. Unsorted; merged on insert, absorbed when rcv_nxt reaches them.
+static uint64 TCP_OOO_MAX = 16
+static u8[256] tcp_ooo_tab
+static uint64 tcp_ooo_n = 0
+static uint64 tcp_ooo_kept = 0
+static uint64 tcp_ooo_fin = 0
+static uint64 tcp_ooo_fin_seq = 0
+fn tcp_ooo_count() -> uint64 { return tcp_ooo_n }
+
+// The window as advertised right now, from rcv_nxt. One function for both the
+// ACK that offers it and the receive path that enforces it, so the two cannot
+// disagree about what the peer was allowed to send.
+fn tcp_win_now() -> uint64 {
+    uint64 cap = tcp_win_cap_of()
+    if tcp_ws_on == 0 {
+        if cap > TCP_WIN_CAP { cap = TCP_WIN_CAP }
+    }
+    uint64 w = TCP_RXCAP - tcp_rx_len
+    if w > cap { w = cap }
+    return w
+}
+
+// WHAT THE PEER ACTUALLY SEES, once window scaling has rounded our window DOWN to
+// a multiple of 2^tcp_ws_rcv. tcp_emit advertises win >> tcp_ws_rcv, so the peer
+// reconstructs floor(win / 2^s) * 2^s. The window-update crossing must be judged
+// on THIS, not the raw byte count: with a 32-byte granularity the raw window can
+// be >= one MSS while the advertised one is still below it, and telling the peer
+// a sub-MSS window reopened just leaves it in persist (RFC 1122 SWS).
+fn tcp_adv_window() -> uint64 {
+    uint64 w = tcp_win_now()
+    if tcp_ws_on != 0 { w = (w >> tcp_ws_rcv) << tcp_ws_rcv }
+    return w
+}
+fn tcp_ooo_kept_of() -> uint64 { return tcp_ooo_kept }
+
+fn tcp_ooo_clear() {
+    tcp_ooo_n = 0
+    tcp_ooo_kept = 0
+    tcp_ooo_fin = 0
+    tcp_ooo_fin_seq = 0
+}
+
+fn tcp_ooo_remove(uint64 i) {
+    tcp_ooo_n = tcp_ooo_n - 1
+    store64(tcp_ooo_tab + i * 16, load64(tcp_ooo_tab + tcp_ooo_n * 16))
+    store64(tcp_ooo_tab + i * 16 + 8, load64(tcp_ooo_tab + tcp_ooo_n * 16 + 8))
+}
+
+// Remember [a, b). Overlapping or touching ranges are merged into one, so the
+// table counts holes rather than segments. Returns 0 if a new entry was needed
+// and there was no room -- the caller then keeps nothing.
+fn tcp_ooo_add(uint64 a, uint64 b) -> uint64 {
+    uint64 i = 0
+    while i < tcp_ooo_n {
+        uint64 ra = load64(tcp_ooo_tab + i * 16)
+        uint64 rb = load64(tcp_ooo_tab + i * 16 + 8)
+        if a <= rb {
+            if ra <= b {
+                // Overlaps or touches: grow the new range, drop the old one,
+                // and look again from the start -- the grown range may now
+                // reach another.
+                if ra < a { a = ra }
+                if rb > b { b = rb }
+                tcp_ooo_remove(i)
+                i = 0 - 1
+            }
+        }
+        i = i + 1
+    }
+    if tcp_ooo_n >= TCP_OOO_MAX { return 0 }
+    store64(tcp_ooo_tab + tcp_ooo_n * 16, a)
+    store64(tcp_ooo_tab + tcp_ooo_n * 16 + 8, b)
+    tcp_ooo_n = tcp_ooo_n + 1
+    return 1
+}
+
+// The contiguous prefix just grew. Take every remembered range it now reaches.
+fn tcp_ooo_absorb() {
+    uint64 i = 0
+    while i < tcp_ooo_n {
+        uint64 ra = load64(tcp_ooo_tab + i * 16)
+        uint64 rb = load64(tcp_ooo_tab + i * 16 + 8)
+        if ra <= tcp_rx_len {
+            if rb > tcp_rx_len {
+                tcp_rcv_nxt = seq32(tcp_rcv_nxt + (rb - tcp_rx_len))
+                tcp_rx_len = rb
+            }
+            tcp_ooo_remove(i)
+            i = 0 - 1
+        }
+        i = i + 1
+    }
+}
+static uint64 tcp_fill_fast = 0
+static uint64 tcp_fill_slow = 0
+fn tcp_fill_fast_of() -> uint64 { return tcp_fill_fast }
+fn tcp_fill_slow_of() -> uint64 { return tcp_fill_slow }
+
+// WHAT WE LAST PUT ON THE WIRE. The receive path's whole job is to produce the
+// right acknowledgements, and a counter of "segments handled" cannot tell a
+// correct ACK from a wrong one -- so the self-test reads these instead of
+// reassembling a pcap.
+static uint64 tcp_emits     = 0
+static uint64 tcp_last_ack  = 0
+static uint64 tcp_last_seq  = 0
+static uint64 tcp_last_flags = 0
+fn tcp_emit_count() -> uint64 { return tcp_emits }
+fn tcp_last_ack_of() -> uint64 { return tcp_last_ack }
+fn tcp_last_seq_of() -> uint64 { return tcp_last_seq }
+fn tcp_last_flags_of() -> uint64 { return tcp_last_flags }
+fn tcp_snd_nxt_of() -> uint64 { return tcp_snd_nxt }
+fn tcp_snd_una_of() -> uint64 { return tcp_snd_una }
+fn tcp_rcv_nxt_of() -> uint64 { return tcp_rcv_nxt }
+
+fn tcp_state_of() -> uint64  { return tcp_state }
+fn tcp_available() -> uint64 { return tcp_rx_len - tcp_rx_taken }
+
+// DROP THE FIRST `n` BYTES OF THE RECEIVE BUFFER: a reader that has consumed them
+// gives the room back. The buffer is linear -- bytes accumulate from offset 0
+// and nothing ever rewound it -- so no transfer could be longer than TCP_RXCAP,
+// which is two megabytes, and at 12 MB/s over 5 GHz that is a sixth of a second:
+// all slow start, no measurement. Returns the bytes dropped.
+//
+// Out-of-order data held beyond the contiguous prefix moves down with it, and
+// so do the ranges describing it (they are buffer offsets) and the SACK marker,
+// so reassembly and SACK carry on exactly as if nothing had been discarded.
+// The advertised window reopens by the same amount, because tcp_win_now counts
+// from tcp_rx_len.
+static uint64 tcp_rx_discarded = 0
+static uint64 tcp_last_in_seq = 0
+static uint64 tcp_last_in_len = 0
+static uint64 tcp_last_in_tick = 0
+static uint64 tcp_past_window = 0
+// Window updates sent because a discard reopened a shut window. A transfer that
+// never fills the buffer never needs one; a multi-megabyte one does, once per
+// close/open swing, and this counts them so a test can see the path was taken.
+static uint64 tcp_win_updates = 0
+fn tcp_last_in_seq_of() -> uint64 { return tcp_last_in_seq }
+fn tcp_last_in_len_of() -> uint64 { return tcp_last_in_len }
+fn tcp_last_in_tick_of() -> uint64 { return tcp_last_in_tick }
+fn tcp_past_window_of() -> uint64 { return tcp_past_window }
+fn tcp_rx_discarded_of() -> uint64 { return tcp_rx_discarded }
+fn tcp_win_updates_of() -> uint64 { return tcp_win_updates }
+fn tcp_rx_discard(uint64 n) -> uint64 {
+    if n > tcp_rx_len { n = tcp_rx_len }
+    if n == 0 { return 0 }
+    // THE WINDOW THE PEER SEES BEFORE THIS DISCARD FREES ANYTHING -- scaled and
+    // rounded down, because that is the value it is deciding to send on. If it is
+    // below one MSS the peer can put nothing on the wire and has stopped, waiting
+    // on its own zero-window probe; the emit at the end reopens it. Captured now,
+    // because it is derived from tcp_rx_len which this function is about to shrink.
+    uint64 win_before = tcp_adv_window()
+    uint64 hi = tcp_rx_len
+    uint64 i = 0
+    while i < tcp_ooo_n {
+        uint64 rb = load64(tcp_ooo_tab + i * 16 + 8)
+        if rb > hi { hi = rb }
+        i = i + 1
+    }
+    // Forward, a word at a time, then bytes for the tail. Safe for ANY gap of
+    // one or more: each word is read whole before it is written, and the read at
+    // n+k+8 that follows starts past everything the store at k touched. This
+    // runs once per poll over the whole held range, and a byte loop over a
+    // megabyte of out-of-order data is the transfer's cost.
+    uint64 k = 0
+    while (n + k + 8) <= hi {
+        store64(tcp_rx_buf + k, load64(tcp_rx_buf + n + k))
+        k = k + 8
+    }
+    while (n + k) < hi {
+        store8(tcp_rx_buf + k, load8(tcp_rx_buf + n + k))
+        k = k + 1
+    }
+    i = 0
+    while i < tcp_ooo_n {
+        store64(tcp_ooo_tab + i * 16, load64(tcp_ooo_tab + i * 16) - n)
+        store64(tcp_ooo_tab + i * 16 + 8, load64(tcp_ooo_tab + i * 16 + 8) - n)
+        i = i + 1
+    }
+    if tcp_sack_recent >= n { tcp_sack_recent = tcp_sack_recent - n } else { tcp_sack_recent = 0 }
+    tcp_rx_len = tcp_rx_len - n
+    if tcp_rx_taken > n { tcp_rx_taken = tcp_rx_taken - n } else { tcp_rx_taken = 0 }
+    tcp_rx_discarded = tcp_rx_discarded + n
+    // WINDOW UPDATE ON REOPEN. A peer that stopped on our shut window learns it
+    // has reopened only from its next zero-window probe, whose timer backs off
+    // 200/400/800 ms..., so a transfer that filled the 2 MiB buffer stalls in
+    // growing steps -- measured on the handset as a 13.5 MB push crawling at
+    // ~112 KB/s. When this discard lifts the window from below one MSS (the peer
+    // was blocked) to at least one MSS (it can send a full segment again), send
+    // a pure ACK now: it carries the fresh window and unstalls the sender for
+    // the cost of one segment. Only with a peer to tell -- an ACK to nobody is
+    // meaningless -- and only on the shut->open crossing, so it fires once per
+    // swing, not once per discard.
+    if tcp_state == TCP_ESTABLISHED {
+        if win_before < tcp_peer_mss {
+            if tcp_adv_window() >= tcp_peer_mss {
+                // COUNT ONLY A SEGMENT THAT ACTUALLY WENT OUT. tcp_emit returns 0
+                // on an alloc or send failure; counting the attempt would both
+                // misreport and hide that the edge was spent with nothing sent
+                // -- the peer's own probe still recovers that one swing.
+                if tcp_emit(TCP_ACK, tcp_snd_nxt, 0, 0) != 0 {
+                    tcp_win_updates = tcp_win_updates + 1
+                }
+            }
+        }
+    }
+    return n
+}
+fn tcp_total_rx() -> uint64  { return tcp_rx_len }
+fn tcp_rtx_total() -> uint64 { return tcp_rtx_count }
+fn tcp_segs_in() -> uint64   { return tcp_seg_count }
+fn tcp_holes_in() -> uint64  { return tcp_hole_count }
+fn tcp_saw_fin() -> uint64   { return tcp_peer_fin }
+fn tcp_mss_of() -> uint64    { return tcp_peer_mss }
+
+// --- sequence arithmetic ----------------------------------------------------------
+//
+// SEQUENCE NUMBERS WRAP AT 2^32, so `a < b` is not the question -- "is a before
+// b" is, and the two disagree exactly when a connection crosses the wrap point.
+// The standard answer is to compare the SIGNED difference: a is before b when
+// (a - b) is negative in 32-bit two's complement. Using a plain comparison works
+// perfectly for four billion bytes and then silently treats every new sequence
+// number as ancient history.
+fn seq32(uint64 v) -> uint64 { return v & 0xFFFFFFFF }
+
+fn seq_lt(uint64 a, uint64 b) -> uint64 {
+    if (seq32(a - b) & 0x80000000) != 0 { return 1 }
+    return 0
+}
+fn seq_leq(uint64 a, uint64 b) -> uint64 {
+    if a == b { return 1 }
+    return seq_lt(a, b)
+}
+
+// --- the checksum -----------------------------------------------------------------
+
+// TCP's checksum covers a twelve-byte PSEUDO-HEADER that is never transmitted:
+// source address, destination address, a zero byte, the protocol number, and
+// the TCP length. Omitting it produces a checksum that is perfectly
+// self-consistent and that every peer on earth rejects -- and the rejection is
+// silent, so it presents as a peer that never answers a SYN.
+//
+// The pseudo-header is written into the twelve bytes immediately BEFORE the
+// segment, which on receive is the tail of the IP header. That is deliberate:
+// it makes the sum contiguous without copying the segment anywhere.
+//
+// AND THOSE TWELVE BYTES ARE PUT BACK. The earlier version did not, on the
+// argument that the IP header had "already been read" -- true of the IP layer,
+// and not a property anything enforces on the code that runs next. What it
+// leaves behind is worse than scribble: the pseudo-header's own layout puts the
+// SOURCE address at IP offset 8 and the DESTINATION at offset 12, so the IP
+// header's source-address field ends up holding the destination. Any later read
+// of it -- an ICMP error quoting the datagram, a log line, a future connection
+// lookup -- gets a well-formed wrong answer rather than obvious garbage.
+//
+// Twelve bytes of save and restore is not a copy of the segment, so the reason
+// the pseudo-header lives here at all still holds.
+fn tcp_pseudo(uint64 seg, uint64 src, uint64 dst, uint64 seglen) -> uint64 {
+    uint64 p = seg - 12
+    net_put32(p + 0, src)
+    net_put32(p + 4, dst)
+    store8(p + 8, 0)
+    store8(p + 9, TCP_PROTO)
+    net_put16(p + 10, seglen)
+    return p
+}
+
+fn tcp_checksum(uint64 seg, uint64 src, uint64 dst, uint64 seglen) -> uint64 {
+    uint64 p = seg - 12
+    uint64 save_lo = load64(p + 0)
+    uint64 save_hi = load32(p + 8)
+    tcp_pseudo(seg, src, dst, seglen)
+    uint64 sum = ip_checksum(p, 12 + seglen)
+    store64(p + 0, save_lo)
+    store32(p + 8, save_hi)
+    return sum
+}
+
+// --- sending ------------------------------------------------------------------------
+
+// One segment. `payload` may be 0 for a pure control or ACK segment.
+//
+// The buffer is over-allocated by 12 bytes at the front so the pseudo-header has
+// somewhere to live while the sum is taken; ip_send is handed the segment
+// itself, which starts after it.
+fn tcp_emit(uint64 flags, uint64 seq, uint64 payload, uint64 plen) -> uint64 {
+    uint64 hdrlen = 20
+    uint64 optlen = 0
+    // A SYN offers MSS and, when this end has a shift to offer, window scaling:
+    // MSS (4) + NOP (1) + WS (3). A SYN+ACK carries WS only if the client's SYN
+    // did -- RFC 7323 forbids answering an option that was not offered.
+    uint64 wsopt = 0
+    // SACK-permitted the same way: always in our SYN, in a SYN+ACK only when
+    // the client's SYN offered it. NOP NOP kind 4 length 2.
+    uint64 sackok = 0
+    // SACK blocks on anything after the handshake, while ranges are held.
+    uint64 nsack = 0
+    if (flags & TCP_SYN) != 0 {
+        optlen = 4
+        if (flags & TCP_ACK) == 0 { wsopt = 1 }
+        if tcp_ws_on != 0 { wsopt = 1 }
+        if wsopt != 0 { optlen = 8 }
+        if (flags & TCP_ACK) == 0 { sackok = 1 }
+        if tcp_sack_on != 0 { sackok = 1 }
+        if sackok != 0 { optlen = optlen + 4 }
+    } else {
+        if tcp_sack_on != 0 {
+            nsack = tcp_ooo_n
+            if nsack > TCP_SACK_MAX { nsack = TCP_SACK_MAX }
+            // AND ONLY AS MANY AS FIT. MSS counts data, not options (RFC 6691),
+            // so a full-sized data segment has no room left in a 1480-byte TCP
+            // segment. SACK is advisory: fewer blocks, or none, is correct.
+            uint64 room = 0
+            if (20 + plen + 12) <= 1480 { room = (1480 - 20 - plen - 4) / 8 }
+            if nsack > room { nsack = room }
+            if nsack != 0 { optlen = 4 + 8 * nsack }
+        }
+    }
+    uint64 seglen = hdrlen + optlen + plen
+
+    uint64 raw = alloc(12 + seglen)
+    if raw == 0 { return 0 }
+    memset(raw, 0, 12 + seglen)
+    uint64 seg = raw + 12
+
+    net_put16(seg + 0, tcp_local_port)
+    net_put16(seg + 2, tcp_peer_port)
+    net_put32(seg + 4, seq32(seq))
+    net_put32(seg + 8, seq32(tcp_rcv_nxt))
+    // Data offset counts 32-bit words, in the HIGH nibble.
+    store8(seg + 12, ((hdrlen + optlen) / 4) << 4)
+    store8(seg + 13, flags)
+    // The window we are willing to accept. Shrinking it as the buffer fills is
+    // the only flow control here; advertising a fixed number while the buffer
+    // fills invites the peer to overrun it. Capped at TCP_WIN_CAP -- the rx
+    // RING's capacity, not the rx buffer's; see the derivation at its
+    // definition -- which also keeps the value inside the 16-bit field.
+    uint64 win = tcp_win_now()
+    // A SYN's own window is never scaled; every later one is, once agreed.
+    if (flags & TCP_SYN) == 0 {
+        if tcp_ws_on != 0 { win = win >> tcp_ws_rcv }
+    }
+    if win > TCP_WIN_CAP { win = TCP_WIN_CAP }
+    net_put16(seg + 14, win)
+    tcp_last_win = win
+    net_put16(seg + 16, 0)                          // checksum, filled below
+    net_put16(seg + 18, 0)                          // urgent pointer
+
+    if (flags & TCP_SYN) != 0 {
+        store8(seg + 20, 2)                         // kind 2: maximum segment size
+        store8(seg + 21, 4)                         // length 4
+        net_put16(seg + 22, TCP_MSS)
+    }
+    tcp_last_wsopt = 255
+    if wsopt != 0 {
+        store8(seg + 24, 1)                         // NOP, to a 32-bit boundary
+        store8(seg + 25, 3)                         // kind 3: window scale
+        store8(seg + 26, 3)                         // length 3
+        store8(seg + 27, tcp_ws_rcv)
+        tcp_last_wsopt = tcp_ws_rcv
+    }
+    if sackok != 0 {
+        uint64 so = seg + 16 + optlen               // the last four option bytes
+        store8(so + 0, 1)
+        store8(so + 1, 1)
+        store8(so + 2, 4)                           // kind 4: SACK permitted
+        store8(so + 3, 2)
+    }
+    if nsack != 0 {
+        store8(seg + 20, 1)
+        store8(seg + 21, 1)
+        store8(seg + 22, 5)                         // kind 5: SACK
+        store8(seg + 23, 2 + 8 * nsack)
+        // The newest range first, then the rest in table order.
+        uint64 first = 0
+        uint64 fi = 0
+        while fi < tcp_ooo_n {
+            uint64 fa = load64(tcp_ooo_tab + fi * 16)
+            uint64 fb = load64(tcp_ooo_tab + fi * 16 + 8)
+            if fa <= tcp_sack_recent && tcp_sack_recent < fb { first = fi }
+            fi = fi + 1
+        }
+        uint64 bk = 0
+        uint64 ti = 0
+        while bk < nsack {
+            uint64 ri = first
+            if bk != 0 {
+                if ti == first { ti = ti + 1 }
+                ri = ti
+                ti = ti + 1
+            }
+            uint64 ra = load64(tcp_ooo_tab + ri * 16)
+            uint64 rb = load64(tcp_ooo_tab + ri * 16 + 8)
+            uint64 left = seq32(tcp_rcv_nxt + (ra - tcp_rx_len))
+            uint64 right = seq32(tcp_rcv_nxt + (rb - tcp_rx_len))
+            net_put32(seg + 24 + bk * 8, left)
+            net_put32(seg + 28 + bk * 8, right)
+            bk = bk + 1
+        }
+    }
+    tcp_last_optlen = optlen
+    uint64 oc = 0
+    while oc < optlen { store8(tcp_last_opts + oc, load8(seg + 20 + oc))  oc = oc + 1 }
+    if plen != 0 { memcpy(seg + hdrlen + optlen, payload, plen) }
+
+    net_put16(seg + 16, tcp_checksum(seg, net_ip(), tcp_peer_ip, seglen))
+    tcp_emits = tcp_emits + 1
+    tcp_ack_pending = 0                             // every segment carries the ACK
+    tcp_last_ack = seq32(tcp_rcv_nxt)
+    tcp_last_seq = seq32(seq)
+    tcp_last_flags = flags
+    uint64 r = ip_send(tcp_peer_ip, TCP_PROTO, seg, seglen)
+    dealloc(raw)
+    return r
+}
+
+// Remember a segment that occupies sequence space, so it can be sent again.
+// SYN and FIN each consume one sequence number even though they carry no data;
+// forgetting that is the off-by-one where the peer acknowledges a byte that was
+// never sent and the connection stalls with both sides waiting.
+fn tcp_remember(uint64 flags, uint64 seq, uint64 payload, uint64 plen) {
+    if tcp_rtx_buf != 0 { dealloc(tcp_rtx_buf) }
+    tcp_rtx_buf = 0
+    tcp_rtx_len = plen
+    tcp_rtx_seq = seq
+    tcp_rtx_flags = flags
+    tcp_rtx_at = sys_ticks()
+    if plen != 0 {
+        tcp_rtx_buf = alloc(plen)
+        if tcp_rtx_buf != 0 { memcpy(tcp_rtx_buf, payload, plen) }
+    }
+}
+
+// WHAT was retransmitted, not only how often: the flags and payload length of
+// the last segment the timer resent. A lost SYN, a lost request and a lost FIN
+// cost the same 600 ms and point at different causes.
+static uint64 tcp_rtx_last_flags = 0
+static uint64 tcp_rtx_last_len = 0
+fn tcp_rtx_last_flags_of() -> uint64 { return tcp_rtx_last_flags }
+fn tcp_rtx_last_len_of() -> uint64 { return tcp_rtx_last_len }
+
+fn tcp_retransmit() {
+    if tcp_rtx_flags == 0 { return }
+    tcp_rtx_count = tcp_rtx_count + 1
+    tcp_rtx_last_flags = tcp_rtx_flags
+    tcp_rtx_last_len = tcp_rtx_len
+    tcp_rtx_at = sys_ticks()
+    tcp_emit(tcp_rtx_flags, tcp_rtx_seq, tcp_rtx_buf, tcp_rtx_len)
+}
+
+// Anything the peer has acknowledged is no longer ours to resend.
+fn tcp_rtx_clear() {
+    if tcp_rtx_buf != 0 { dealloc(tcp_rtx_buf) }
+    tcp_rtx_buf = 0
+    tcp_rtx_len = 0
+    tcp_rtx_flags = 0
+}
+
+// DELAYED ACKNOWLEDGEMENT (RFC 1122 4.2.3.2, RFC 5681 4.2). One ACK for every
+// second full in-order segment, or after a tick for a lone one.
+//
+// MEASURED ON THE RADIO: a 1 MiB fetch sent 723 ACKs, and on the Vodafone router
+// the command ring the radio sends through backed up under them -- 731 us per
+// frame sent on one fetch, 533 ms of a 1.84 s transfer spent handing ACKs to
+// the chip. Halving them halves that, and it is what every TCP does.
+//
+// NOT DELAYED, because the peer is waiting on the answer: a segment out of
+// order, a duplicate, one that closed a hole, one past what we could take, one
+// carrying PSH or FIN. Those are the acknowledgements that drive fast
+// retransmit and end transfers, and holding them costs a round trip.
+static uint64 tcp_ack_pending = 0
+static uint64 tcp_ack_since = 0
+static uint64 tcp_acks_delayed = 0
+fn tcp_ack_pending_of() -> uint64 { return tcp_ack_pending }
+fn tcp_acks_delayed_of() -> uint64 { return tcp_acks_delayed }
+
+// Called from every wait loop. Separate from the loops themselves so the policy
+// lives in one place rather than being reimplemented three times.
+fn tcp_tick() {
+    if tcp_ack_pending != 0 {
+        if sys_ticks() != tcp_ack_since { tcp_emit(TCP_ACK, tcp_snd_nxt, 0, 0) }
+    }
+    // UNACKNOWLEDGED DATA IS RESENT GO-BACK-N: the whole outstanding window is
+    // marked unsent, and the send loop puts it back on the wire in order.
+    // Resending only the first segment would be kinder to the network and needs
+    // a per-segment timer this stack does not have; going back N is correct,
+    // and correct without new state is the right trade until there is a reason
+    // to pay for the other.
+    if tcp_txsrc != 0 {
+        if (sys_ticks() - tcp_rtx_at) >= TCP_RTO {
+            tcp_rtx_count = tcp_rtx_count + 1
+            tcp_rtx_last_flags = TCP_PSH | TCP_ACK
+            tcp_rtx_last_len = tcp_txsent - tcp_txacked
+            tcp_cc_on_timeout(tcp_txsent - tcp_txacked, tcp_send_mss())
+            // GO-BACK-N: everything unacknowledged is marked unsent and the
+            // send loop puts it back on the wire in order. Resending only the
+            // first segment would be kinder and needs a per-segment timer this
+            // stack does not have.
+            tcp_txsent = tcp_txacked
+            tcp_rtx_at = sys_ticks()
+        }
+        return
+    }
+    if tcp_rtx_flags == 0 { return }
+    if (sys_ticks() - tcp_rtx_at) >= TCP_RTO { tcp_retransmit() }
+}
+
+// --- receiving --------------------------------------------------------------------
+
+// Everything that arrives as IP protocol 6.
+//
+// `src` and the segment come from ip_handle, which has already established that
+// the datagram is for us and that its header is sound.
+fn tcp_handle(uint64 src, uint64 seg, uint64 len) -> uint64 {
+    if tcp_state == TCP_CLOSED { return 0 }
+    if len < 20 { return 0 }
+
+    // The pseudo-header goes where the IP header's tail was. Both address fields
+    // have already been read by ip_handle and passed in, so overwriting them
+    // costs nothing -- but it does mean nothing may read the IP header after
+    // this point.
+    if tcp_checksum(seg, src, net_ip(), len) != 0 { return 0 }
+
+    // THE DEMUX BELOW CANNOT RUN IN LISTEN, because a listener has no peer to
+    // compare against -- matching on a peer address of zero would reject every
+    // real client. So the passive open is handled first and on its own terms:
+    // the only thing known in advance is the local port.
+    if tcp_state == TCP_LISTEN {
+        if net_get16(seg + 2) != tcp_local_port { return 0 }
+        uint64 lf = load8(seg + 13)
+        // A bare SYN. A segment carrying ACK is answering a connection this end
+        // never opened, and taking it would adopt a peer mid-conversation.
+        if (lf & TCP_SYN) == 0 { return 0 }
+        if (lf & TCP_ACK) != 0 { return 0 }
+        uint64 ldoff = (load8(seg + 12) >> 4) * 4
+        if ldoff < 20 { return 0 }
+        if ldoff > len { return 0 }
+        tcp_peer_ip = src
+        tcp_peer_port = net_get16(seg + 0)
+        tcp_rcv_nxt = seq32(net_get32(seg + 4) + 1)     // the SYN occupies one
+        tcp_peer_mss = 536
+        // Scaling only if the client offered it; our shift is the carrier's.
+        tcp_ws_on = 0
+        tcp_ws_snd = 0
+        tcp_peer_wnd = 0
+        tcp_ws_rcv = 0
+        if tcp_syn_options(seg, ldoff) != 0 {
+            tcp_ws_rcv = tcp_ws_shift_for(tcp_win_cap_of())
+            tcp_ws_on = 1
+        }
+        // The client's own offer, UNSCALED -- a SYN's window never is, whatever
+        // shift the same segment just established. This branch returns before
+        // the general header read below, so it captures it itself.
+        tcp_peer_wnd = net_get16(seg + 14)
+        tcp_sack_on = tcp_syn_sackok
+        uint64 lisn = tcp_isn()
+        tcp_snd_una = lisn
+        tcp_snd_nxt = seq32(lisn + 1)                   // our SYN occupies one
+        tcp_state = TCP_SYN_RCVD
+        if tcp_emit(TCP_SYN | TCP_ACK, lisn, 0, 0) == 0 {
+            tcp_state = TCP_LISTEN
+            return 0
+        }
+        tcp_remember(TCP_SYN | TCP_ACK, lisn, 0, 0)
+        return 1
+    }
+
+    if net_get16(seg + 0) != tcp_peer_port { return 0 }
+    if net_get16(seg + 2) != tcp_local_port { return 0 }
+    if src != tcp_peer_ip { return 0 }
+
+    uint64 seq   = net_get32(seg + 4)
+    uint64 ack   = net_get32(seg + 8)
+    uint64 doff  = (load8(seg + 12) >> 4) * 4
+    uint64 flags = load8(seg + 13)
+    // THE SCALE APPLIES TO EVERY SEGMENT EXCEPT THE SYN. RFC 7323 is explicit:
+    // the window in a SYN is never scaled, because the option that establishes
+    // the shift is being carried by that same segment. Scaling it anyway reads
+    // a 64 KiB offer as a gigabyte.
+    uint64 rawwin = net_get16(seg + 14)
+    if (flags & TCP_SYN) != 0 { tcp_peer_wnd = rawwin }
+    else {
+        if tcp_ws_on != 0 { tcp_peer_wnd = rawwin << tcp_ws_snd }
+        else { tcp_peer_wnd = rawwin }
+    }
+    if doff < 20 { return 0 }
+    if doff > len { return 0 }
+    uint64 dlen = len - doff
+    // The last segment for this connection, whatever became of it: when a
+    // transfer stalls, whether the peer was still sending, and what.
+    tcp_last_in_seq = seq32(seq)
+    tcp_last_in_len = dlen
+    tcp_last_in_tick = sys_ticks()
+
+    if (flags & TCP_RST) != 0 {
+        tcp_got_rst = 1
+        tcp_state = TCP_CLOSED
+        return 1
+    }
+
+    if tcp_state == TCP_SYN_SENT {
+        if (flags & TCP_SYN) == 0 { return 0 }
+        if (flags & TCP_ACK) == 0 { return 0 }
+        // The acknowledgement must name the byte after our SYN. Anything else is
+        // an answer to a connection that is not this one.
+        if ack != seq32(tcp_snd_nxt) { return 0 }
+        tcp_snd_una = ack
+        tcp_rcv_nxt = seq32(seq + 1)            // the SYN itself occupies one
+        tcp_rtx_clear()
+        // The peer's MSS, and whether it answered our window-scale offer. If it
+        // did not, nothing was agreed and our windows stay inside the field.
+        if tcp_syn_options(seg, doff) != 0 { tcp_ws_on = 1 } else { tcp_ws_rcv = 0 }
+        // And SACK, likewise only if it came back.
+        tcp_sack_on = tcp_syn_sackok
+        tcp_state = TCP_ESTABLISHED
+        tcp_cc_reset(tcp_send_mss())
+        tcp_emit(TCP_ACK, tcp_snd_nxt, 0, 0)
+        return 1
+    }
+
+    // The third leg of the handshake. NOT a return: an ACK completing the open
+    // may carry the client's first bytes in the same segment, and returning here
+    // would drop them and leave the peer waiting for an acknowledgement of data
+    // this end has already discarded.
+    if tcp_state == TCP_SYN_RCVD {
+        if (flags & TCP_ACK) == 0 { return 0 }
+        if ack != seq32(tcp_snd_nxt) { return 0 }
+        tcp_state = TCP_ESTABLISHED
+        tcp_cc_reset(tcp_send_mss())
+        tcp_rtx_clear()
+    }
+
+    if (flags & TCP_ACK) != 0 {
+        if seq_lt(tcp_snd_una, ack) {
+            if seq_leq(ack, tcp_snd_nxt) {
+                // The buffer is told BEFORE snd_una moves, because how much was
+                // acknowledged is the difference between the two.
+                uint64 acked = seq32(ack - tcp_snd_una)
+                tcp_tx_ack(acked)
+                tcp_cc_on_ack(acked, tcp_send_mss())
+                tcp_snd_una = ack
+                tcp_rtx_clear()
+            }
+        }
+    }
+
+    // A SEGMENT THAT STARTS PAST WHAT WE EXPECT IS KEPT, not dropped.
+    //
+    // This dropped it, and said plainly that that was slow. MEASURED on the
+    // handset: a 1 MiB fetch over WiFi either lost nothing and ran at ~480 KB/s
+    // or lost ~17 segments and ran at ~190, because every loss threw away the
+    // rest of the flight behind it -- 61 segments discarded for 17 lost -- and
+    // made the peer send all of them again while its congestion window
+    // collapsed. The losses were upstream of this host (the RX ring never held
+    // more than one frame); what made each one expensive was here.
+    //
+    // The receive buffer is linear and cumulative, so an out-of-order segment
+    // is written straight to where its bytes belong -- tcp_rx_len plus its
+    // distance past rcv_nxt -- and the range is remembered. When the hole is
+    // filled, rcv_nxt walks forward over every remembered range it now
+    // touches. Nothing is copied twice and nothing is delivered early:
+    // tcp_available() still counts only the contiguous prefix.
+    //
+    // Bounded twice. Only what the advertised window allowed the peer to send
+    // is kept, so a peer cannot use this to write past what we offered. And the
+    // range table has TCP_OOO_MAX entries: a segment that would need one more
+    // is dropped exactly as before, which costs a retransmission and nothing
+    // else.
+    //
+    // A SEGMENT THAT STARTS BEHIND US is still trimmed, as before. When our ACK
+    // is lost the peer retransmits from ITS snd_una, and Linux COALESCES on
+    // retransmit, so one segment carries bytes we have followed by bytes we
+    // need. Dropping it whole stalled a connection between two correct ends.
+    if dlen != 0 {
+        tcp_seg_count = tcp_seg_count + 1
+        if seq_lt(tcp_rcv_nxt, seq) != 0 {
+            tcp_hole_count = tcp_hole_count + 1
+            if tcp_hole_open_at == 0 { tcp_hole_open_at = sys_ticks() + 1 }
+        }
+        uint64 skip = 0
+        if seq_lt(seq, tcp_rcv_nxt) != 0 { skip = seq32(tcp_rcv_nxt - seq) }
+        // May this segment's acknowledgement wait? Only if it lands exactly at
+        // rcv_nxt, whole, with no hole behind it or in front of it, and says
+        // nothing that needs an answer now. Decided before anything moves.
+        uint64 ack_can_wait = 0
+        if seq32(seq) == seq32(tcp_rcv_nxt) {
+            if tcp_ooo_n == 0 {
+                if (flags & (TCP_PSH | TCP_FIN)) == 0 { ack_can_wait = 1 }
+            }
+        }
+        if skip < dlen {
+            uint64 s0 = seq32(seq + skip)
+            uint64 ahead = seq32(s0 - tcp_rcv_nxt)
+            uint64 dst = tcp_rx_len + ahead
+            uint64 take = dlen - skip
+            // The window the peer was offered, measured from rcv_nxt. Anything
+            // past it was never ours to accept.
+            uint64 win = tcp_win_now()
+            // AT OR PAST the window: nothing. Past it, `win - ahead` below
+            // would wrap to a length the buffer clamp then turns into a copy to
+            // the end of the receive buffer.
+            if ahead >= win {
+                take = 0
+                tcp_past_window = tcp_past_window + 1
+            }
+            if take != 0 {
+                if (ahead + take) > win { take = win - ahead }
+                if (dst + take) > TCP_RXCAP { take = TCP_RXCAP - dst }
+            }
+            if take != dlen { ack_can_wait = 0 }
+            if take != 0 {
+                if ahead == 0 {
+                    memcpy(tcp_rx_buf + dst, seg + doff + skip, take)
+                    tcp_rx_len = tcp_rx_len + take
+                    tcp_rcv_nxt = seq32(tcp_rcv_nxt + take)
+                    if tcp_hole_open_at != 0 {
+                        if (sys_ticks() + 1 - tcp_hole_open_at) <= 2 { tcp_fill_fast = tcp_fill_fast + 1 }
+                        else { tcp_fill_slow = tcp_fill_slow + 1 }
+                        tcp_hole_open_at = 0
+                    }
+                    tcp_ooo_absorb()
+                } else {
+                    if tcp_ooo_add(dst, dst + take) != 0 {
+                        memcpy(tcp_rx_buf + dst, seg + doff + skip, take)
+                        tcp_ooo_kept = tcp_ooo_kept + 1
+                        tcp_sack_recent = dst
+                        // A FIN on a segment we keep ahead of a hole is honoured
+                        // when rcv_nxt reaches it, rather than waiting a whole
+                        // retransmission for the peer to send it again. Its
+                        // position is the segment's END whether or not the
+                        // window trimmed what was kept, so a trimmed segment's
+                        // FIN simply waits for the trimmed bytes too.
+                        if (flags & TCP_FIN) != 0 {
+                            tcp_ooo_fin = 1
+                            tcp_ooo_fin_seq = seq32(seq + dlen)
+                        }
+                    }
+                }
+            }
+        }
+        // ALWAYS ACKNOWLEDGE, whatever was or was not taken -- now, or on the
+        // next segment or tick when the delay rule above allows. Re-acknowledging
+        // what we do have is what tells the peer where the hole starts; three
+        // of these in a row is its signal to retransmit the missing segment
+        // without waiting for a timer.
+        if ack_can_wait != 0 {
+            if tcp_ack_pending == 0 {
+                tcp_ack_pending = 1
+                tcp_ack_since = sys_ticks()
+                tcp_acks_delayed = tcp_acks_delayed + 1
+            } else {
+                tcp_emit(TCP_ACK, tcp_snd_nxt, 0, 0)
+            }
+        } else {
+            tcp_emit(TCP_ACK, tcp_snd_nxt, 0, 0)
+        }
+    }
+
+    // A FIN is only in order if everything before it has arrived -- either on
+    // this segment, or on a kept one whose hole has now closed.
+    uint64 fin_now = 0
+    if (flags & TCP_FIN) != 0 {
+        if seq32(seq + dlen) == seq32(tcp_rcv_nxt) { fin_now = 1 }
+    }
+    if tcp_ooo_fin != 0 {
+        if tcp_ooo_fin_seq == seq32(tcp_rcv_nxt) { fin_now = 1 }
+    }
+    if fin_now != 0 {
+        if tcp_peer_fin == 0 {
+            tcp_ooo_fin = 0
+            tcp_rcv_nxt = seq32(tcp_rcv_nxt + 1)      // the FIN occupies one
+            tcp_peer_fin = 1
+            tcp_emit(TCP_ACK, tcp_snd_nxt, 0, 0)
+            if tcp_state == TCP_ESTABLISHED { tcp_state = TCP_CLOSE_WAIT }
+            if tcp_state == TCP_FIN_WAIT_1  { tcp_state = TCP_LAST_ACK }
+            if tcp_state == TCP_FIN_WAIT_2  { tcp_state = TCP_TIME_WAIT }
+        }
+    }
+
+    if tcp_state == TCP_FIN_WAIT_1 {
+        if tcp_snd_una == tcp_snd_nxt { tcp_state = TCP_FIN_WAIT_2 }
+    }
+    if tcp_state == TCP_LAST_ACK {
+        if tcp_snd_una == tcp_snd_nxt { tcp_state = TCP_CLOSED }
+    }
+    return 1
+}
+
+// --- the interface ------------------------------------------------------------------
+
+// An initial sequence number.
+//
+// RFC 6528 wants an ISN an off-path attacker cannot guess, because guessing it
+// lets them inject data into somebody else's connection. This now comes from
+// rng.kr rather than from the tick counter.
+//
+// HOW GOOD IT IS DEPENDS ENTIRELY ON THE MACHINE, and rng_quality() is the only
+// honest answer. With RDSEED it is a real 32 bits; seeded from timing jitter
+// alone -- which is what happens under an emulator that does not advertise the
+// instruction -- it is far less, and rng.kr says so rather than rounding up.
+fn tcp_isn() -> uint64 {
+    return seq32(rng_u64())
+}
+
+// TEST-ONLY: fabricate an established control block.
+//
+// The receive path cannot otherwise be reached with anything other than a
+// correct segment, because a real peer only sends correct segments -- the same
+// blind spot nettest exists to cover for IP and ICMP. This is the same trade as
+// arp_set_ttl: a small door into the state, so the rules can be settled without
+// arranging a hostile peer.
+fn tcp_test_arm(uint64 peer, uint64 pport, uint64 lport, uint64 snd, uint64 rcv) {
+    tcp_peer_ip = peer
+    tcp_peer_port = pport
+    tcp_local_port = lport
+    tcp_snd_una = seq32(snd)
+    tcp_snd_nxt = seq32(snd)
+    tcp_rcv_nxt = seq32(rcv)
+    tcp_state = TCP_ESTABLISHED
+    tcp_peer_fin = 0
+    tcp_got_rst = 0
+    tcp_rx_len = 0
+    tcp_rx_taken = 0
+    tcp_emits = 0
+    tcp_ooo_clear()
+    tcp_ws_on = 0
+    tcp_ws_rcv = 0
+    tcp_sack_on = 0
+    tcp_ack_pending = 0
+    tcp_acks_delayed = 0
+    tcp_last_in_seq = 0
+    tcp_last_in_len = 0
+    tcp_last_in_tick = 0
+    tcp_past_window = 0
+    if tcp_rx_buf == 0 { tcp_rx_buf = alloc(TCP_RXCAP) }
+}
+fn tcp_test_state(uint64 st) { tcp_state = st }
+// Advance snd_nxt without sending anything, so the wrap can be reached without
+// transmitting four gigabytes to get there.
+fn tcp_test_bump_nxt(uint64 by) { tcp_snd_nxt = seq32(tcp_snd_nxt + by) }
+// Turn on the window-scale WE apply to what we ADVERTISE (tcp_ws_rcv -- distinct
+// from tcp_test_ws_on below, which sets the PEER's send shift tcp_ws_snd), and
+// pin the peer MSS, so the window-update crossing can be exercised on the scaled
+// path a synthesised segment otherwise never reaches (tcp_test_arm leaves it off).
+fn tcp_test_ws_rcv(uint64 shift, uint64 mss) { tcp_ws_on = 1  tcp_ws_rcv = shift  tcp_peer_mss = mss }
+// TEST HOOKS for the peer-window cases. Setting tcp_ws_on and tcp_ws_snd by
+// hand is how a synthesised segment reaches the scaled path without replaying a
+// whole handshake; tcp_test_ws_reset puts both back so the clamp case starts
+// from a peer that has offered nothing.
+// TEST HOOKS for the send accounting. It is normally set up by tcp_send, which
+// blocks on the link; these let the bookkeeping be checked without one, which
+// is the only way to reach the cases a healthy transfer never takes.
+fn tcp_test_tx_setup(uint64 held, uint64 sent) {
+    if tcp_test_txscratch == 0 { tcp_test_txscratch = alloc(65536) }
+    tcp_txsrc = tcp_test_txscratch
+    tcp_txtotal = held
+    tcp_txacked = 0
+    tcp_txsent = sent
+}
+
+fn tcp_test_tx_fill(uint64 n, uint64 seed) {
+    if tcp_test_txscratch == 0 { tcp_test_txscratch = alloc(65536) }
+    uint64 i = 0
+    while i < n {
+        store8(tcp_test_txscratch + i, (seed + i) & 0xFF)
+        i = i + 1
+    }
+}
+
+fn tcp_test_tx_byte(uint64 i) -> uint64 { return load8(tcp_txsrc + tcp_txacked + i) }
+fn tcp_test_tx_acked() -> uint64 { return tcp_txacked }
+
+fn tcp_test_cc_set(uint64 cwnd, uint64 ssthresh) {
+    tcp_cwnd = cwnd
+    tcp_ssthresh = ssthresh
+}
+
+fn tcp_test_ws_on(uint64 shift) {
+    tcp_ws_on = 1
+    tcp_ws_snd = shift
+}
+
+fn tcp_test_ws_reset() {
+    tcp_ws_on = 0
+    tcp_ws_snd = 0
+    tcp_peer_wnd = 0
+}
+
+fn tcp_test_disarm() {
+    tcp_state = TCP_CLOSED
+    tcp_rtx_clear()
+}
+
+fn tcp_reset_cb() {
+    tcp_state = TCP_CLOSED
+    tcp_peer_fin = 0
+    tcp_got_rst = 0
+    tcp_rx_len = 0
+    tcp_rx_taken = 0
+    tcp_rtx_count = 0
+    tcp_ack_pending = 0
+    tcp_acks_delayed = 0
+    tcp_ooo_clear()
+    tcp_seg_count = 0
+    tcp_hole_count = 0
+    tcp_hole_open_at = 0
+    tcp_fill_fast = 0
+    tcp_fill_slow = 0
+    tcp_last_in_seq = 0
+    tcp_last_in_len = 0
+    tcp_last_in_tick = 0
+    tcp_past_window = 0
+    tcp_rtx_clear()
+}
+
+fn tcp_connect(uint64 ip, uint64 port, uint64 timeout_ticks) -> uint64 {
+    if tcp_state != TCP_CLOSED { return ar_set_err(E_TCP_BUSY) }
+    tcp_reset_cb()
+    if tcp_rx_buf == 0 {
+        tcp_rx_buf = alloc(TCP_RXCAP)
+        if tcp_rx_buf == 0 { return 0 }
+    }
+    tcp_peer_ip = ip
+    tcp_peer_port = port
+    // An ephemeral port. Random rather than clock-derived for the same reason as
+    // the sequence number: the port is half of what an off-path attacker must
+    // guess to inject a segment, and a counter makes it free. It also matters
+    // mundanely -- a peer holding state for the previous connection rejects a new
+    // one on the same four-tuple.
+    tcp_local_port = 49152 + rng_below(16000)
+    tcp_peer_mss = 536
+
+    uint64 isn = tcp_isn()
+    tcp_snd_una = isn
+    tcp_snd_nxt = seq32(isn + 1)        // the SYN occupies one
+    tcp_rcv_nxt = 0
+    // The shift this end offers, from the carrier. Not in force until the
+    // SYN+ACK carries the option back.
+    tcp_ws_on = 0
+    tcp_ws_rcv = tcp_ws_shift_for(tcp_win_cap_of())
+    tcp_state = TCP_SYN_SENT
+
+    if tcp_emit(TCP_SYN, isn, 0, 0) == 0 {
+        tcp_state = TCP_CLOSED
+        return 0
+    }
+    tcp_remember(TCP_SYN, isn, 0, 0)
+
+    uint64 buf = alloc(2048)
+    if buf == 0 { return 0 }
+    uint64 t0 = sys_ticks()
+    uint64 spins = 0
+    while 1 == 1 {
+        net_poll(buf, 2048)
+        if tcp_state == TCP_ESTABLISHED {
+            dealloc(buf)
+            return 1
+        }
+        if tcp_got_rst != 0 {
+            dealloc(buf)
+            tcp_reset_cb()
+            return ar_set_err(E_TCP_REFUSED)
+        }
+        spins = spins + 1
+        if spins > TCP_SPIN_CAP { break }
+        if (sys_ticks() - t0) >= timeout_ticks { break }
+        tcp_tick()
+    }
+    dealloc(buf)
+    tcp_reset_cb()
+    return ar_set_err(E_TCP_NO_SYNACK)
+}
+
+// Wait for someone to connect, rather than connecting.
+fn tcp_listen(uint64 port) -> uint64 {
+    if tcp_state != TCP_CLOSED { return ar_set_err(E_TCP_BUSY) }
+    tcp_reset_cb()
+    if tcp_rx_buf == 0 {
+        tcp_rx_buf = alloc(TCP_RXCAP)
+        if tcp_rx_buf == 0 { return 0 }
+    }
+    tcp_local_port = port
+    // No peer yet, and the zeroes matter: tcp_handle's demux is skipped in
+    // LISTEN precisely because these cannot be matched against.
+    tcp_peer_ip = 0
+    tcp_peer_port = 0
+    tcp_peer_mss = 536
+    tcp_state = TCP_LISTEN
+    return 1
+}
+
+// ACCEPT WITHOUT GIVING UP ON THE LISTENER.
+//
+// WHY tcp_accept CANNOT BE POLLED. It blocks until a peer arrives or its
+// timeout expires, and on expiry it calls tcp_reset_cb() -- which is right for
+// a caller that asked to wait and is done waiting, and fatal for one that means
+// to look again in a moment. Polling it with a short timeout does not poll a
+// listener; it repeatedly builds and destroys one, and a peer that arrives
+// between two calls finds nothing listening.
+//
+// So this is the non-destructive form: service the network once and say what
+// state the connection is in. THREE ANSWERS, not two, for the same reason
+// arsh_tcp_try_recv has three: "not yet" and "it failed" are different, and a
+// caller that cannot tell them apart either gives up on a working listener or
+// waits for ever on a dead one.
+//
+//   1  a peer is connected; the caller owns the connection now
+//   0  still listening, ask again
+//   2  the listener is gone -- ar_errno() says why, and the CB has been reset
+//
+// THE BUFFER IS THE CALLER'S. net_poll needs somewhere to put a frame, and an
+// allocation per poll on a path that runs every pass of the main loop is a
+// churn this board does not need. tcp_accept allocates because it is called
+// once and waits.
+fn tcp_accept_poll(uint64 buf, uint64 cap) -> uint64 {
+    if tcp_state == TCP_ESTABLISHED { return 1 }
+    // SYN_RCVD IS STILL "NOT YET", NOT AN ERROR, and the first version of this
+    // got it wrong in the most expensive way available. A SYN moves the control
+    // block to TCP_SYN_RCVD while the three-way handshake finishes; treating
+    // anything that is not LISTEN as terminal made this return 2, the caller
+    // re-listened, and tcp_reset_cb() destroyed the half-open connection on the
+    // spot. The peer had already had its SYN|ACK, so from the far side the
+    // connect SUCCEEDED and then nothing ever answered -- and this end showed a
+    // healthy listener with no peers and no refusals, because from its point of
+    // view nothing had happened. Measured on the handset 2026-09-25: the client
+    // reported `no server reply` while the server's own counters were all zero.
+    //
+    // tcp_accept (the blocking form) never had this problem: it loops until
+    // ESTABLISHED or RST and is indifferent to what lies between. A polling
+    // caller has to name the intermediate state, because it gets to see it.
+    //
+    // SPELLED OUT RATHER THAN `ar_set_err(...) + 2`. ar_set_err returns 0 by
+    // design, so the arithmetic works and reads as a trick -- and it would stop
+    // working silently the day that return value changed for some other
+    // caller's convenience. Two statements cost nothing and say what they mean.
+    if tcp_state != TCP_LISTEN && tcp_state != TCP_SYN_RCVD {
+        ar_set_err(E_TCP_NOT_OPEN)
+        return 2
+    }
+    net_poll(buf, cap)
+    if tcp_state == TCP_ESTABLISHED { return 1 }
+    if tcp_got_rst != 0 {
+        tcp_reset_cb()
+        ar_set_err(E_TCP_REFUSED)
+        return 2
+    }
+    // THE RETRANSMIT TIMER STILL HAS TO RUN. A lost SYN|ACK otherwise leaves
+    // both ends waiting -- the client for an answer, this end for a third leg
+    // that will never come -- and a poll loop that never ticks would wait for
+    // ever without the deadline tcp_accept has.
+    tcp_tick()
+    return 0
+}
+
+fn tcp_accept(uint64 timeout_ticks) -> uint64 {
+    if tcp_state != TCP_LISTEN { return ar_set_err(E_TCP_NOT_OPEN) }
+    uint64 buf = alloc(2048)
+    if buf == 0 { return 0 }
+    uint64 t0 = sys_ticks()
+    uint64 spins = 0
+    while 1 == 1 {
+        net_poll(buf, 2048)
+        if tcp_state == TCP_ESTABLISHED {
+            dealloc(buf)
+            return 1
+        }
+        if tcp_got_rst != 0 {
+            dealloc(buf)
+            tcp_reset_cb()
+            return ar_set_err(E_TCP_REFUSED)
+        }
+        spins = spins + 1
+        if spins > TCP_SPIN_CAP { break }
+        if (sys_ticks() - t0) >= timeout_ticks { break }
+        // The retransmit timer covers the SYN|ACK too: a lost one otherwise
+        // leaves both ends waiting, the client for an answer and this end for a
+        // third leg that will never come.
+        tcp_tick()
+    }
+    dealloc(buf)
+    tcp_reset_cb()
+    return ar_set_err(E_TCP_NO_CLIENT)
+}
+
+// Send, and wait for it to be acknowledged. Segmented at the peer's MSS.
+// The most data one segment of ours may carry: the peer's MSS, but never more
+// than a 1500-byte datagram holds after the IP and TCP headers. A peer on a
+// jumbo-frame network may advertise 8960; the link here still carries 1500.
+fn tcp_send_mss() -> uint64 {
+    uint64 mss = tcp_peer_mss
+    if mss == 0 { mss = 536 }
+    if mss > TCP_MSS { mss = TCP_MSS }
+    return mss
+}
+
+// KEEP THE WINDOW FULL, rather than one segment and a wait.
+//
+// This emitted a segment and blocked for its acknowledgement before emitting
+// the next, which capped every transfer at one MSS per round trip. Nothing
+// noticed because nothing sends much: http.kr sends a request and
+// arsh_tcp_send sends keystrokes, both inside one segment. A SEND OF ONE
+// SEGMENT BEHAVES EXACTLY AS IT DID -- one emit, one wait -- because a window
+// of at least one MSS makes the loop below degenerate to the old one. What
+// changes is only the case that used to be slow.
+fn tcp_send(uint64 buf, uint64 len, uint64 timeout_ticks) -> uint64 {
+    if tcp_state != TCP_ESTABLISHED { return ar_set_err(E_TCP_NOT_OPEN) }
+    if len == 0 { return 1 }
+    uint64 mss = tcp_send_mss()
+    uint64 pb = alloc(2048)
+    if pb == 0 { return 0 }
+    // BORROWED FOR THE DURATION OF THIS CALL and released on every exit below,
+    // so a retransmission can never read a buffer the caller has freed.
+    tcp_txsrc = buf
+    tcp_txtotal = len
+    tcp_txacked = 0
+    tcp_txsent = 0
+    uint64 t0 = sys_ticks()
+    uint64 spins = 0
+    uint64 last_acked = 0
+    while 1 == 1 {
+        // Put on the wire whatever the window still allows.
+        uint64 usable = tcp_usable_window(tcp_peer_wnd, tcp_cwnd, tcp_txsent - tcp_txacked)
+        while tcp_txsent < tcp_txtotal {
+            if usable == 0 { break }
+            uint64 chunk = tcp_txtotal - tcp_txsent
+            if chunk > mss { chunk = mss }
+            if chunk > usable { chunk = usable }
+            uint64 seq = seq32(tcp_snd_una + (tcp_txsent - tcp_txacked))
+            if tcp_emit(TCP_PSH | TCP_ACK, seq, tcp_txsrc + tcp_txsent, chunk) == 0 {
+                tcp_tx_reset()
+                dealloc(pb)
+                return 0
+            }
+            tcp_txsent = tcp_txsent + chunk
+            uint64 nxt = seq32(tcp_snd_una + (tcp_txsent - tcp_txacked))
+            if seq_lt(tcp_snd_nxt, nxt) { tcp_snd_nxt = nxt }
+            usable = usable - chunk
+            // The retransmission clock runs from the last thing sent.
+            tcp_rtx_at = sys_ticks()
+        }
+        if tcp_txacked >= tcp_txtotal { break }
+        net_poll(pb, 2048)
+        if tcp_got_rst != 0 { tcp_tx_reset()  dealloc(pb)  return ar_set_err(E_TCP_RESET) }
+        // THE DEADLINE RUNS FROM THE LAST PROGRESS, not from the first byte: a
+        // long transfer arriving steadily must not be cut off by a clock set
+        // before anyone knew how long it would take.
+        if tcp_txacked != last_acked {
+            last_acked = tcp_txacked
+            t0 = sys_ticks()
+            spins = 0
+        }
+        spins = spins + 1
+        if spins > TCP_SPIN_CAP { tcp_tx_reset()  dealloc(pb)  return ar_set_err(E_TCP_SEND_TIMEOUT) }
+        if (sys_ticks() - t0) >= timeout_ticks {
+            tcp_tx_reset()
+            dealloc(pb)
+            return ar_set_err(E_TCP_SEND_TIMEOUT)
+        }
+        tcp_tick()
+    }
+    tcp_tx_reset()
+    dealloc(pb)
+    return 1
+}
+
+// Pump until the peer closes, the buffer fills, or time runs out. Returns bytes
+// received. This is a "read it all" for a request/response exchange, not a
+// stream read -- which is the shape an HTTP client wants and nothing else.
+fn tcp_drain(uint64 timeout_ticks) -> uint64 {
+    if tcp_state == TCP_CLOSED { return 0 }
+    uint64 buf = alloc(2048)
+    if buf == 0 { return 0 }
+    uint64 t0 = sys_ticks()
+    uint64 last = tcp_rx_len
+    uint64 spins = 0
+    while 1 == 1 {
+        net_poll(buf, 2048)
+        if tcp_peer_fin != 0 { break }
+        if tcp_got_rst != 0 { break }
+        if tcp_rx_len >= TCP_RXCAP { break }
+        // The timeout is measured from the last PROGRESS, not from the start:
+        // a large body arriving steadily should not be cut off by a deadline
+        // that was set before anyone knew how big it was.
+        if tcp_rx_len != last {
+            last = tcp_rx_len
+            t0 = sys_ticks()
+        }
+        spins = spins + 1
+        if spins > TCP_SPIN_CAP { break }
+        if (sys_ticks() - t0) >= timeout_ticks { break }
+        tcp_tick()
+    }
+    dealloc(buf)
+    return tcp_rx_len
+}
+
+// Wait until the receive buffer holds at least `want` bytes IN TOTAL, or the peer hangs
+// up, or nothing arrives for `timeout_ticks`. Returns tcp_rx_len.
+//
+// Distinct from tcp_drain, which reads until the peer closes. That is right for an HTTP
+// response with Connection: close and WRONG for anything interactive: a TLS handshake reads
+// a five-byte header, then a body, then answers -- and a peer that is waiting for our answer
+// will never send the FIN that tcp_drain waits for. Using tcp_drain here would deadlock
+// until the timeout and then report the flight as unanswered.
+fn tcp_wait(uint64 want, uint64 timeout_ticks) -> uint64 {
+    if tcp_rx_len >= want { return tcp_rx_len }
+    if tcp_state == TCP_CLOSED { return tcp_rx_len }
+    uint64 buf = alloc(2048)
+    if buf == 0 { return tcp_rx_len }
+    uint64 t0 = sys_ticks()
+    uint64 last = tcp_rx_len
+    uint64 spins = 0
+    while 1 == 1 {
+        net_poll(buf, 2048)
+        if tcp_rx_len >= want { break }
+        // A peer that hung up will send no more, so waiting out the timeout would only
+        // delay the same answer.
+        if tcp_peer_fin != 0 { break }
+        if tcp_got_rst != 0 { break }
+        if tcp_rx_len >= TCP_RXCAP { break }
+        // Measured from the last PROGRESS, as in tcp_drain: a large certificate chain
+        // arriving steadily must not be cut off by a deadline set before its size was known.
+        if tcp_rx_len != last {
+            last = tcp_rx_len
+            t0 = sys_ticks()
+        }
+        spins = spins + 1
+        if spins > TCP_SPIN_CAP { break }
+        if (sys_ticks() - t0) >= timeout_ticks { break }
+        tcp_tick()
+    }
+    dealloc(buf)
+    return tcp_rx_len
+}
+
+fn tcp_rx_at(uint64 i) -> uint64 { return load8(tcp_rx_buf + i) }
+fn tcp_rx_base() -> uint64 { return tcp_rx_buf }
+
+// THE CLOSE, MEASURED. A fetch whose transfer took 0.4 s reported 1 s because
+// our FIN was retransmitted after the 600 ms timer: the time a close waits, the
+// frames that arrived while it waited, and the state it ended in, so a FIN that
+// was never answered and an answer that was not recognised can be told apart.
+static uint64 tcp_close_ticks = 0
+static uint64 tcp_close_frames = 0
+static uint64 tcp_close_state = 0
+fn tcp_close_ticks_of() -> uint64 { return tcp_close_ticks }
+fn tcp_close_frames_of() -> uint64 { return tcp_close_frames }
+fn tcp_close_state_of() -> uint64 { return tcp_close_state }
+
+fn tcp_close(uint64 timeout_ticks) -> uint64 {
+    if tcp_state == TCP_CLOSED { return 1 }
+    uint64 seq = tcp_snd_nxt
+    tcp_emit(TCP_FIN | TCP_ACK, seq, 0, 0)
+    tcp_snd_nxt = seq32(tcp_snd_nxt + 1)        // the FIN occupies one
+    tcp_remember(TCP_FIN | TCP_ACK, seq, 0, 0)
+    if tcp_state == TCP_ESTABLISHED { tcp_state = TCP_FIN_WAIT_1 }
+    if tcp_state == TCP_CLOSE_WAIT  { tcp_state = TCP_LAST_ACK }
+
+    uint64 buf = alloc(2048)
+    if buf == 0 { tcp_state = TCP_CLOSED; return 0 }
+    uint64 t0 = sys_ticks()
+    uint64 spins = 0
+    tcp_close_frames = 0
+    while 1 == 1 {
+        if net_poll(buf, 2048) != NET_NOTHING { tcp_close_frames = tcp_close_frames + 1 }
+        if tcp_state == TCP_CLOSED { break }
+        if tcp_state == TCP_TIME_WAIT { break }
+        if tcp_got_rst != 0 { break }
+        spins = spins + 1
+        if spins > TCP_SPIN_CAP { break }
+        if (sys_ticks() - t0) >= timeout_ticks { break }
+        tcp_tick()
+    }
+    dealloc(buf)
+    tcp_close_ticks = sys_ticks() - t0
+    tcp_close_state = tcp_state
+    // No TIME_WAIT dwell: the block is released immediately. On a busy client
+    // that risks a new connection colliding with a late segment from this one,
+    // which is exactly what TIME_WAIT exists to prevent -- the ephemeral port
+    // moves every connection, which narrows it without closing it.
+    tcp_state = TCP_CLOSED
+    tcp_rtx_clear()
+    return 1
+}

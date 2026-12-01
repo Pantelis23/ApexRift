@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// udp.kr — datagrams. One bound port at a time, which is all a resolver needs.
+//
+// SCOPE: no listener table, no multiplexing, no fragmentation. A caller binds a
+// local port, sends, and polls for a reply; anything arriving for a port nobody
+// bound is counted and dropped -- with one exception, the named service port below.
+
+static uint64 UDP_HDR_LEN = 8
+static uint64 E_UDP_NOT_BOUND = 202
+static uint64 E_UDP_NO_REPLY  = 203
+
+static uint64 udp_local_port = 0
+static uint64 udp_rx_buf   = 0
+static uint64 udp_rx_len   = 0
+static uint64 udp_rx_from  = 0
+static uint64 udp_rx_port  = 0
+static uint64 udp_have     = 0
+static uint64 udp_dropped  = 0
+static uint64 UDP_RXCAP    = 2048
+
+// THE DISCOVERY SERVICE PORT -- one named receiver, not a listener table.
+// A datagram for this port is handed to udp_service_rx (net/arsh_disc_rx.kr)
+// and never touches udp_rx_buf / udp_local_port, so DHCP, DNS and Roughtime,
+// which udp_bind transiently, are unaffected. A NAMED CALL, not call_ptr:
+// call_ptr is SysV under --emit=image and Microsoft x64 under --emit=uefi on
+// x86_64, and this kernel ships as both. The layering concession is owned
+// here, the way ip.kr naming tcp_handle owns its own. 0 = no service port.
+static uint64 udp_service_port = 0
+fn udp_set_service_port(uint64 p) { udp_service_port = p }
+fn udp_service_port_v() -> uint64 { return udp_service_port }
+
+fn udp_have_datagram() -> uint64 { return udp_have }
+fn udp_reply_len() -> uint64     { return udp_rx_len }
+fn udp_reply_from() -> uint64    { return udp_rx_from }
+fn udp_dropped_count() -> uint64 { return udp_dropped }
+fn udp_rx_base() -> uint64       { return udp_rx_buf }
+
+fn udp_bind(uint64 port) {
+    udp_local_port = port
+    udp_have = 0
+    if udp_rx_buf == 0 { udp_rx_buf = alloc(UDP_RXCAP) }
+}
+fn udp_unbind() { udp_local_port = 0 }
+fn udp_forget() { udp_have = 0 }
+
+// UDP's checksum covers the same twelve-byte pseudo-header TCP's does, with
+// UDP's protocol number and UDP's length. Built in the twelve bytes before the
+// datagram for the same reason: it keeps the sum contiguous without a copy.
+fn udp_checksum(uint64 d, uint64 src, uint64 dst, uint64 dlen) -> uint64 {
+    uint64 p = d - 12
+    net_put32(p + 0, src)
+    net_put32(p + 4, dst)
+    store8(p + 8, 0)
+    store8(p + 9, 17)
+    net_put16(p + 10, dlen)
+    return ip_checksum(p, 12 + dlen)
+}
+
+// A COMPUTED ZERO IS TRANSMITTED AS ALL ONES. In IPv4 a zero in this field means
+// "no checksum was computed", so a checksum that genuinely folds to zero would
+// tell the receiver not to check anything -- the one datagram in 65536 whose sum
+// comes out zero would travel unprotected, and silently. One's complement has
+// two representations of zero and this is what the second one is for.
+//
+// Its own function so the rule can be settled without transmitting: the case is
+// reachable, and tools/disc_check.kr constructs it (a discovery reply whose
+// checksum folds to zero).
+fn udp_ck_wire(uint64 ck) -> uint64 {
+    if ck == 0 { return 0xFFFF }
+    return ck
+}
+
+// One datagram FROM `sport`. The discovery reply leaves from 2222 whatever a
+// resolver has bound, which is why the port is a parameter here.
+fn udp_send_from(uint64 sport, uint64 dst, uint64 dport, uint64 payload, uint64 plen) -> uint64 {
+    uint64 dlen = UDP_HDR_LEN + plen
+    uint64 raw = alloc(12 + dlen)
+    if raw == 0 { return 0 }
+    memset(raw, 0, 12 + dlen)
+    uint64 d = raw + 12
+    net_put16(d + 0, sport)
+    net_put16(d + 2, dport)
+    net_put16(d + 4, dlen)
+    net_put16(d + 6, 0)
+    if plen != 0 { memcpy(d + UDP_HDR_LEN, payload, plen) }
+    net_put16(d + 6, udp_ck_wire(udp_checksum(d, net_ip(), dst, dlen)))
+    uint64 r = ip_send(dst, 17, d, dlen)
+    dealloc(raw)
+    return r
+}
+
+fn udp_send(uint64 dst, uint64 dport, uint64 payload, uint64 plen) -> uint64 {
+    if udp_local_port == 0 { return ar_set_err(E_UDP_NOT_BOUND) }
+    return udp_send_from(udp_local_port, dst, dport, payload, plen)
+}
+
+// Everything that arrives as IP protocol 17. `dst` is the datagram's OWN
+// destination address, which is not always ours: a broadcast is addressed to
+// 255.255.255.255 and a DHCP reply to an address being offered. The pseudo-header
+// the checksum covers contains that address and not net_ip(), and using net_ip()
+// here made every broadcast datagram fail verification and be counted as corrupt.
+fn udp_handle(uint64 src, uint64 dst, uint64 d, uint64 len) -> uint64 {
+    if len < UDP_HDR_LEN { udp_dropped = udp_dropped + 1; return 0 }
+    uint64 dlen = net_get16(d + 4)
+    if dlen < UDP_HDR_LEN { udp_dropped = udp_dropped + 1; return 0 }
+    if dlen > len { udp_dropped = udp_dropped + 1; return 0 }
+
+    // A zero checksum means the sender did not compute one, which IPv4 permits.
+    // Anything else must verify -- and verification is the same trick as
+    // everywhere else here: a correct datagram sums to zero over the whole
+    // thing including its own field.
+    if net_get16(d + 6) != 0 {
+        if udp_checksum(d, src, dst, dlen) != 0 {
+            udp_dropped = udp_dropped + 1
+            return 0
+        }
+    }
+
+    // THE SERVICE PORT, AFTER VALIDATION AND BEFORE THE BOUND-PORT CHECK. After,
+    // so a corrupt datagram is dropped here like any other; before, so a probe
+    // is never counted as "nobody bound this". Unicast and broadcast alike: it
+    // matches on the destination port only.
+    if udp_service_port != 0 {
+        if net_get16(d + 2) == udp_service_port {
+            udp_service_rx(src, net_get16(d + 0), d + UDP_HDR_LEN, dlen - UDP_HDR_LEN)
+            return 1
+        }
+    }
+
+    if net_get16(d + 2) != udp_local_port { udp_dropped = udp_dropped + 1; return 0 }
+    if udp_local_port == 0 { udp_dropped = udp_dropped + 1; return 0 }
+
+    uint64 plen = dlen - UDP_HDR_LEN
+    if plen > UDP_RXCAP { plen = UDP_RXCAP }
+    memcpy(udp_rx_buf, d + UDP_HDR_LEN, plen)
+    udp_rx_len = plen
+    udp_rx_from = src
+    udp_rx_port = net_get16(d + 0)
+    udp_have = 1
+    return 1
+}
+
+// Send, then wait for one reply. Retransmits, because UDP will not.
+fn udp_exchange(uint64 dst, uint64 dport, uint64 payload, uint64 plen,
+                uint64 timeout_ticks, uint64 retry_ticks) -> uint64 {
+    udp_have = 0
+    if udp_send(dst, dport, payload, plen) == 0 { return 0 }
+    uint64 buf = alloc(2048)
+    if buf == 0 { return 0 }
+    uint64 t0 = sys_ticks()
+    uint64 last = 0
+    uint64 spins = 0
+    while 1 == 1 {
+        net_poll(buf, 2048)
+        if udp_have != 0 {
+            dealloc(buf)
+            return 1
+        }
+        spins = spins + 1
+        if spins > ARP_SPIN_CAP { break }
+        uint64 el = sys_ticks() - t0
+        if el >= timeout_ticks { break }
+        if (el - last) >= retry_ticks {
+            last = el
+            udp_send(dst, dport, payload, plen)
+        }
+    }
+    dealloc(buf)
+    return ar_set_err(E_UDP_NO_REPLY)
+}

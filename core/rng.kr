@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// rng.kr — randomness, and an honest account of where it comes from.
+//
+// THIS IS THE FILE WHOSE FAILURE HAS NO SYMPTOM. Every other bug in this tree
+// announces itself: a wrong checksum is dropped, a wrong sequence number stalls,
+// a wrong parse refuses. A weak random generator produces bytes that look
+// perfectly random, pass every statistical test that fits in a gate, and break
+// TLS and SSH silently for anyone who can reproduce the state. Nothing observable
+// goes wrong. That is why this file says exactly what it has and does not round
+// up.
+//
+// THREE SOURCES, in descending order of how much they can be trusted:
+//
+//   1. RDSEED -- the CPU's conditioned entropy source, non-deterministic by
+//      design and intended for seeding. Detected via CPUID, and it is allowed to
+//      FAIL: RDSEED returns CF=0 when its pool is exhausted, and a driver that
+//      ignores the carry flag silently uses whatever was in the register.
+//   2. RDRAND -- the CPU's DRBG, seeded from the same source. Also allowed to
+//      fail, with the same trap.
+//   3. TSC JITTER -- differences in cycle counts across a fixed workload. This is
+//      a REAL but WEAK source: the variation is genuine on out-of-order hardware
+//      and can be close to nothing under an emulator, which is exactly where this
+//      code usually runs. It exists so a machine with no instruction support is
+//      not left with a constant, NOT because it is good.
+//
+// WHAT IT IS NOT. No entropy estimation, no health tests on the raw source, no
+// FIPS anything. rng_quality() reports which source seeded the pool so a caller
+// that cares can refuse -- see the note on that function about who should.
+static uint64 RNG_SRC_JITTER = 1
+static uint64 RNG_SRC_RDRAND = 2
+static uint64 RNG_SRC_RDSEED = 3
+
+static uint64 E_RNG_NO_ENTROPY = 209
+
+static uint64 rng_src   = 0
+static uint64 rng_ready = 0
+static u8[32] rng_key
+static u8[12] rng_nonce
+static uint64 rng_ctr   = 0
+static uint64 rng_calls = 0
+
+fn rng_quality() -> uint64 { return rng_src }
+
+// For a caller that must not proceed on weak randomness.
+//
+// NOTHING USES THIS YET, and it exists ahead of need on purpose: a key agreement
+// or a signature nonce generated from timing jitter under an emulator is broken
+// in a way no test will show, so whatever eventually does that work should be
+// able to REFUSE rather than quietly succeed. The judgement of when to call it
+// belongs to that code, not to this file.
+fn rng_require_hardware() -> uint64 {
+    if rng_ready == 0 { rng_seed() }
+    if rng_src >= RNG_SRC_RDRAND { return 1 }
+    return ar_set_err(E_RNG_NO_ENTROPY)
+}
+fn rng_is_ready() -> uint64 { return rng_ready }
+fn rng_call_count() -> uint64 { return rng_calls }
+
+// --- the hardware source, which is per-architecture ----------------------------
+//
+// SPLIT OUT FOR THE REASON net/link.kr AND core/blockdev.kr ARE. Everything else
+// in this file -- the jitter fallback, the mixing, the ChaCha stream, the
+// quality reporting -- is arithmetic and works anywhere. Only the instruction
+// that asks the silicon for a random word is architectural, and it used to be
+// written inline here as `cpuid`, `rdseed` and `rdrand`. That made a file the
+// network stack depends on unbuildable on arm64, which is how this was found:
+// begonia imported net/ip.kr and the link failed at rng_u64.
+//
+// THE CONTRACT IS TWO FUNCTIONS, and a backend provides both:
+//
+//   rng_hw_word()  -> one word from the machine's own generator, or 0 if it has
+//                     none or would not produce one. Must NOT return a stale or
+//                     zero value as though it were entropy -- see the carry-flag
+//                     note in core/rng_hw_x86.kr for how that goes wrong.
+//   rng_hw_class() -> RNG_SRC_RDSEED or RNG_SRC_RDRAND for what the last
+//                     rng_hw_word() actually came from, and 0 if it came from
+//                     nothing. rng_seed reads it to decide what to claim about
+//                     the pool's quality, so a backend that overstates it makes
+//                     rng_require_hardware lie.
+//
+//     x86_64  ->  core/rng_hw_x86.kr        (cpuid, rdseed, rdrand)
+//     arm64   ->  arch/arm64/rng_hw_a64.kr  (ID_AA64ISAR0_EL1.RNDR, RNDR)
+//
+// A MACHINE WITH NO SOURCE IS NOT AN ERROR HERE. rng_hw_class() returning 0
+// leaves rng_src at RNG_SRC_JITTER, which is exactly what it meant before, and
+// rng_require_hardware still refuses. What changes is that the refusal is now
+// reachable on both architectures instead of one of them failing to compile.
+
+// --- the fallback ------------------------------------------------------------------
+
+// Timing jitter. Measures how long a fixed loop takes, repeatedly, and keeps the
+// low bits of the differences.
+//
+// HONEST ACCOUNTING: on real out-of-order hardware the variation between
+// identical loops is genuine and comes from cache state, interrupts, frequency
+// and contention. Under an emulator it can be nearly deterministic, and this is
+// where ApexRift usually runs. rng_jitter_spread() reports how much movement was
+// actually seen so a caller is not obliged to believe in it.
+static uint64 rng_jit_spread = 0
+fn rng_jitter_spread() -> uint64 { return rng_jit_spread }
+
+fn rng_jitter() -> uint64 {
+    uint64 acc = 0
+    uint64 seen_lo = 0xFFFFFFFFFFFFFFFF
+    uint64 seen_hi = 0
+    uint64 rounds = 0
+    while rounds < 64 {
+        uint64 t0 = rdtsc()
+        // A workload the compiler cannot fold away, because a constant-time loop
+        // measured twice is a constant.
+        uint64 spin = 0
+        uint64 junk = rounds
+        while spin < 64 {
+            junk = (junk * 1103515245 + 12345) & 0xFFFFFFFF
+            spin = spin + 1
+        }
+        uint64 dt = rdtsc() - t0
+        // Fold the whole difference in, then keep the low bits: the high bits are
+        // predictable and the low ones are where any real variation lives.
+        acc = ((acc << 7) | (acc >> 57)) ^ (dt & 0xFFFF) ^ junk
+        if dt < seen_lo { seen_lo = dt }
+        if dt > seen_hi { seen_hi = dt }
+        rounds = rounds + 1
+    }
+    rng_jit_spread = seen_hi - seen_lo
+    return acc
+}
+
+// --- seeding -----------------------------------------------------------------------
+
+// Fill the 32-byte key from the best source available, and record which it was.
+//
+// EVERY SOURCE IS MIXED IN, not just the best one. If RDSEED works, jitter and
+// the tick counter still contribute -- adding a weak source to a strong one
+// cannot make the result worse, and it means a backdoored or broken instruction
+// is not the only thing standing between us and a predictable key.
+fn rng_seed() -> uint64 {
+    uint64 best = RNG_SRC_JITTER
+    uint64 i = 0
+    while i < 4 {
+        uint64 v = rng_hw_word()
+        // THE BEST CLASS ACROSS THE FOUR DRAWS, not the last one. RDSEED is a
+        // conditioned source and failing on one iteration while succeeding on
+        // another is its normal behaviour under load -- the pool still has
+        // RDSEED entropy in it, and claiming otherwise would understate what
+        // rng_require_hardware is allowed to permit. The constants are ordered
+        // JITTER < RDRAND < RDSEED precisely so this is a comparison.
+        uint64 cls = rng_hw_class()
+        if cls > best { best = cls }
+        // Mix, never assign: the jitter and the clock go in regardless.
+        v = v ^ rng_jitter() ^ (rdtsc() * 2654435761) ^ (sys_ticks() << 32)
+        uint64 k = 0
+        while k < 8 {
+            store8(rng_key + i * 8 + k, load8(rng_key + i * 8 + k) ^ ((v >> (k * 8)) & 0xFF))
+            k = k + 1
+        }
+        i = i + 1
+    }
+    // The nonce need not be secret, only unique for this key.
+    uint64 nv = rdtsc() ^ (sys_ticks() * 6364136223846793005)
+    i = 0
+    while i < 12 {
+        store8(rng_nonce + i, (nv >> ((i % 8) * 8)) & 0xFF)
+        i = i + 1
+    }
+    rng_ctr = 0
+    rng_src = best
+    rng_ready = 1
+    return best
+}
+
+// --- output -------------------------------------------------------------------------
+
+// Fill `len` bytes. Seeds on first use.
+//
+// The expansion is ChaCha20, which is a fine DRBG: distinct counters give
+// unrelated blocks, and recovering the key from output means breaking the cipher.
+// The counter only ever advances, so no two calls share keystream -- a generator
+// that restarts its counter hands out the same bytes twice, which is the failure
+// that broke more than one shipped product.
+fn rng_bytes(uint64 out, uint64 len) -> uint64 {
+    if rng_ready == 0 { rng_seed() }
+    rng_calls = rng_calls + 1
+    cc_stream(out, len, rng_key, rng_ctr, rng_nonce)
+    // Advance past what was consumed, rounded up to whole blocks.
+    rng_ctr = (rng_ctr + ((len + 63) / 64)) & 0xFFFFFFFF
+    // REKEY BEFORE THE COUNTER CAN WRAP. At 2^32 blocks the keystream would
+    // repeat, which is catastrophic rather than untidy.
+    if rng_ctr > 0xFFF00000 { rng_seed() }
+    return 1
+}
+
+fn rng_u64() -> uint64 {
+    uint64 b = alloc(8)
+    if b == 0 { return 0 }
+    rng_bytes(b, 8)
+    uint64 v = load64(b)
+    dealloc(b)
+    return v
+}
+
+fn rng_u32() -> uint64 { return rng_u64() & 0xFFFFFFFF }
+
+// A value in [0, n), rejecting the tail so the distribution stays flat.
+//
+// `v % n` is biased whenever n does not divide 2^64, and for the small n this is
+// used with the bias is tiny -- but rejection costs one extra draw in the rare
+// case and removes the question entirely.
+fn rng_below(uint64 n) -> uint64 {
+    if n == 0 { return 0 }
+    uint64 limit = 0xFFFFFFFFFFFFFFFF - (0xFFFFFFFFFFFFFFFF % n)
+    uint64 tries = 0
+    while tries < 64 {
+        uint64 v = rng_u64()
+        if v < limit { return v % n }
+        tries = tries + 1
+    }
+    return rng_u64() % n
+}
+
+// --- what the generator will admit to --------------------------------------------
+//
+// NOT A TEST OF RANDOMNESS. Nothing that fits in a boot can distinguish a good
+// generator from a broken one -- a counter encrypted under a fixed key passes
+// every check here. What these DO establish is that the plumbing works: the
+// output moves, distinct calls differ, the counter advances, and the source is
+// reported honestly rather than claimed.
+fn cmd_rngtest() {
+    uint64 pass = 0
+    uint64 fail = 0
+
+    rng_probe()
+    puts("  rdrand: ")
+    print(rng_has_rdrand_of())
+    puts("  rdseed: ")
+    print(rng_has_rdseed_of())
+    nl()
+
+    uint64 src = rng_seed()
+    puts("  seeded from: ")
+    if src == RNG_SRC_RDSEED { puts("rdseed") }
+    if src == RNG_SRC_RDRAND { puts("rdrand") }
+    if src == RNG_SRC_JITTER { puts("jitter only") }
+    puts("  jitter spread: ")
+    print(rng_jitter_spread())
+    puts(" cycles")
+    nl()
+    // SAY SO WHEN THE ONLY SOURCE IS THE WEAK ONE. A machine seeded from timing
+    // jitter alone under an emulator has far less entropy than the 256-bit key
+    // suggests, and the one thing this file must never do is imply otherwise.
+    if src == RNG_SRC_JITTER {
+        putsn("  NOTE: no hardware source; the key is only as good as the jitter above")
+    }
+
+    uint64 a = alloc(64)
+    uint64 b = alloc(64)
+    if a == 0 { return }
+    if b == 0 { return }
+    memset(a, 0, 64)
+    memset(b, 0, 64)
+
+    rng_bytes(a, 64)
+    // Not all zero: the commonest way a generator is broken is by not running.
+    uint64 nz = 0
+    uint64 i = 0
+    while i < 64 {
+        if load8(a + i) != 0 { nz = nz + 1 }
+        i = i + 1
+    }
+    if nz > 32 { pass = pass + 1 } else { fail = fail + 1; putsn("  rngtest FAIL: output is mostly zero") }
+
+    rng_bytes(b, 64)
+    // Two consecutive draws must differ. A generator that does not advance its
+    // counter returns the same block forever, and every key it produces is the
+    // same key.
+    uint64 same = 0
+    i = 0
+    while i < 64 {
+        if load8(a + i) == load8(b + i) { same = same + 1 }
+        i = i + 1
+    }
+    if same < 16 { pass = pass + 1 } else { fail = fail + 1; putsn("  rngtest FAIL: two draws are the same") }
+
+    // Every byte value should not be identical -- catches a generator stuck on
+    // one byte, which a zero-check misses entirely.
+    uint64 first = load8(a)
+    uint64 varies = 0
+    i = 1
+    while i < 64 {
+        if load8(a + i) != first { varies = 1 }
+        i = i + 1
+    }
+    if varies != 0 { pass = pass + 1 } else { fail = fail + 1; putsn("  rngtest FAIL: every byte is identical") }
+
+    // rng_below must stay in range. Bias is not measurable here; the bound is.
+    uint64 outside = 0
+    i = 0
+    while i < 256 {
+        if rng_below(10) > 9 { outside = 1 }
+        i = i + 1
+    }
+    if outside == 0 { pass = pass + 1 } else { fail = fail + 1; putsn("  rngtest FAIL: rng_below exceeded its bound") }
+
+    // ... and it must actually use the range rather than returning one value.
+    uint64 seen0 = 0
+    uint64 seen9 = 0
+    i = 0
+    while i < 2000 {
+        uint64 v = rng_below(10)
+        if v == 0 { seen0 = 1 }
+        if v == 9 { seen9 = 1 }
+        i = i + 1
+    }
+    if seen0 != 0 {
+        if seen9 != 0 { pass = pass + 1 } else { fail = fail + 1; putsn("  rngtest FAIL: rng_below never reached its top value") }
+    } else {
+        fail = fail + 1
+        putsn("  rngtest FAIL: rng_below never returned zero")
+    }
+
+    dealloc(b)
+    dealloc(a)
+    puts("  rngtest: ")
+    print(pass)
+    puts(" passed, ")
+    print(fail)
+    nl()
+    if fail == 0 { putsn("RNGTEST OK") } else { putsn("RNGTEST FAILED") }
+}

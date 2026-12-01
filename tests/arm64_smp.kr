@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arm64_smp.kr -- prove PSCI CPU_ON starts other cores, and that they take work,
+// under QEMU.
+//
+// Developed here rather than on begonia because a wrong CPU_ON on the handset
+// hangs it, and recovering that costs a flash cycle. QEMU's `virt` machine
+// implements PSCI, so the sequence -- clean the block, call, poll, read what
+// the other core wrote -- is exactly the one the phone will run.
+//
+// TWO SECONDARIES (-smp 3), EACH IN ITS OWN SLOT, because the property worth
+// testing is that they do not share anything by accident: a stub that ignored
+// its context id and used slot 1's block would still pass a one-core test.
+//
+// EVERY JOB REPORTS WHERE IT RAN AND HOW MANY TIMES, so a wrong answer is a
+// number and not a hang: the core's own MPIDR, a run counter that must be
+// exactly 1 per post, and a hash the primary computes too.
+//
+// THE WAKE-UP IS AN SGI, AND QEMU HOLDS IT TO ACCOUNT. A secondary waits in
+// `wfi`, which QEMU really halts on, so a post that raised no interrupt leaves
+// the job untaken and the row red. (The event version passed here, because
+// QEMU's `wfe` only yields -- and lost a wake-up on the handset.) This needs
+// the GICv3 the gate asks for with gic-version=3.
+import "../arch/arm64/arm64_heap.kr"
+import "../std/uart_pl011.kr"
+import "../std/cstr.kr"
+import "../arch/arm64/a64_smp.kr"
+
+static u8[64] smp_scratch
+
+fn puts(uint64 p) { write(1, p, str_len(p)) }
+fn putc(uint64 c) { pl011_putc(c) }
+fn nl() { pl011_putc(10) }
+fn putsn(uint64 p) { puts(p); nl() }
+fn put_hex(uint64 v) { hex16(v) }
+
+fn hex16(uint64 v) {
+    uint64 i = 60
+    puts("0x")
+    loop {
+        uint64 d = (v >> i) & 15
+        if d < 10 { putc(48 + d) } else { putc(87 + d) }
+        if i == 0 { break }
+        i = i - 4
+    }
+}
+
+// A JOB. j+0 = rounds, j+8 = seed, j+16 = the MPIDR of the core that ran it,
+// j+24 = how many times it ran. FNV-1a over the round counter, so the primary
+// can compute the same value and a job that ran on stale inputs differs.
+fn smpt_hash(uint64 rounds, uint64 seed) -> uint64 {
+    uint64 h = 0xcbf29ce484222325 ^ seed
+    uint64 i = 0
+    while i < rounds {
+        h = (h ^ (i & 255)) * 0x100000001b3
+        i = i + 1
+    }
+    return h
+}
+fn smpt_job(uint64 j) -> uint64 {
+    a64_st_mpidr(j + 16)
+    store64(j + 24, load64(j + 24) + 1)
+    return smpt_hash(load64(j), load64(j + 8))
+}
+
+// A JOB THAT NEEDS FP: the argument goes into d0 and comes back out. With
+// CPACR_EL1 left at reset on the secondary, the first word traps (EC 0x07).
+// Raw words, checked against the A64 encoding tables: fmov d0, x0 = 0x9E670000,
+// fmov x0, d0 = 0x9E660000.
+@naked
+fn smpt_fp_job() {
+    asm { "0x9E670000" }
+    asm { "0x9E660000" }
+    asm { "ret" }
+}
+// A JOB THAT FAULTS: an undefined instruction (udf #0, all-zero word).
+@naked
+fn smpt_udf_job() {
+    asm { "0x00000000" }
+    asm { "ret" }
+}
+
+static u8[32] JOB1
+static u8[32] JOB2
+
+fn wait_arrival(uint64 slot) -> uint64 {
+    uint64 spins = 0
+    loop {
+        if a64_smp_seen(slot) != 0 { return 1 }
+        if spins > 20000000 { return 0 }
+        spins = spins + 1
+    }
+}
+fn wait_idle(uint64 slot) -> uint64 {
+    uint64 spins = 0
+    loop {
+        if a64_smp_busy(slot) == 0 { return 1 }
+        if spins > 200000000 { return 0 }
+        spins = spins + 1
+    }
+}
+
+// Post one job to each core, wait for both, check everything a job reports.
+fn round(uint64 which, uint64 rounds) -> uint64 {
+    store64(JOB1, rounds)
+    store64(JOB1 + 8, 0x1111 * which)
+    store64(JOB1 + 16, 0xDEAD)
+    store64(JOB1 + 24, 0)
+    store64(JOB2, rounds + 7)
+    store64(JOB2 + 8, 0x2222 * which)
+    store64(JOB2 + 16, 0xDEAD)
+    store64(JOB2 + 24, 0)
+    uint64 d1 = a64_smp_jobs_done(1)
+    uint64 d2 = a64_smp_jobs_done(2)
+    if a64_smp_post(1, fn_addr("smpt_job"), JOB1) != 0 { putsn("SMP FAIL: slot 1 busy before post")  return 1 }
+    if a64_smp_post(2, fn_addr("smpt_job"), JOB2) != 0 { putsn("SMP FAIL: slot 2 busy before post")  return 1 }
+    if wait_idle(1) == 0 { putsn("SMP FAIL: the job on core 1 never finished")  return 1 }
+    if wait_idle(2) == 0 { putsn("SMP FAIL: the job on core 2 never finished")  return 1 }
+
+    puts("job ")
+    hex16(which)
+    puts(" core1 ran on ")
+    hex16(a64_mpidr_masked(load64(JOB1 + 16)))
+    puts(" runs ")
+    hex16(load64(JOB1 + 24))
+    nl()
+    puts("job ")
+    hex16(which)
+    puts(" core2 ran on ")
+    hex16(a64_mpidr_masked(load64(JOB2 + 16)))
+    puts(" runs ")
+    hex16(load64(JOB2 + 24))
+    nl()
+    if a64_mpidr_masked(load64(JOB1 + 16)) != 1 { putsn("SMP FAIL: slot 1's job ran on the wrong core")  return 1 }
+    if a64_mpidr_masked(load64(JOB2 + 16)) != 2 { putsn("SMP FAIL: slot 2's job ran on the wrong core")  return 1 }
+    if load64(JOB1 + 24) != 1 { putsn("SMP FAIL: slot 1 ran its job other than once")  return 1 }
+    if load64(JOB2 + 24) != 1 { putsn("SMP FAIL: slot 2 ran its job other than once")  return 1 }
+    if a64_smp_result(1) != smpt_hash(rounds, 0x1111 * which) { putsn("SMP FAIL: slot 1 returned the wrong hash")  return 1 }
+    if a64_smp_result(2) != smpt_hash(rounds + 7, 0x2222 * which) { putsn("SMP FAIL: slot 2 returned the wrong hash")  return 1 }
+    if a64_smp_jobs_done(1) != d1 + 1 { putsn("SMP FAIL: slot 1's finished count is off")  return 1 }
+    if a64_smp_jobs_done(2) != d2 + 1 { putsn("SMP FAIL: slot 2's finished count is off")  return 1 }
+    return 0
+}
+
+fn main() -> uint64 {
+    pl011_init()
+    a64_sysreg_init(smp_scratch)
+    // QEMU's virt machine publishes PSCI over HVC for a guest at EL1 with no
+    // EL3. begonia's firmware answers SMC. Same sequence either way.
+    a64_psci_use_hvc(1)
+    // RAM is 0x40000000-0x60000000 at -m 512, and this image's heap is
+    // 0x41000000-0x42000000, so the slot region goes well clear of both.
+    a64_smp_set_region(0x48000000)
+    // virt's GICv3: distributor at 0x08000000, redistributor array at
+    // 0x080a0000. The boot core's own interface has to be up to SEND an SGI.
+    if a64_gic_init_probe(0x08000000, 0x080A0000) == 0 { putsn("SMP FAIL: no GICv3 (run with gic-version=3)")  return 1 }
+    if a64_smp_start(1, 1) != 0xFFFFFFFC { putsn("SMP FAIL: a start with no redistributor array was accepted")  return 1 }
+    a64_smp_set_gic(0x080A0000)
+    if a64_smp_start(3, 0x10) != 0xFFFFFFFB { putsn("SMP FAIL: an Aff0 no SGI can name was accepted")  return 1 }
+    putsn("=== PSCI CPU_ON ===")
+
+    puts("primary  mpidr "); hex16(a64_smp_self_mpidr())
+    puts("  midr "); hex16(a64_midr()); putc(10)
+
+    // QEMU virt numbers its cores 0,1,2... in Aff0 with no cluster. begonia's
+    // big cores are in a second cluster and are not.
+    uint64 rc = a64_smp_start(1, 1)
+    puts("cpu_on(1) status "); hex16(rc); putc(10)
+    uint64 rc2 = a64_smp_start(2, 2)
+    puts("cpu_on(2) status "); hex16(rc2); putc(10)
+    if a64_smp_start(8, 3) != 0xFFFFFFFF { putsn("SMP FAIL: a slot past the region was accepted")  return 1 }
+
+    // A CORE THAT ACCEPTED THE CALL STILL HAS TO ARRIVE. Bounded, because a
+    // secondary that faults before our first store never sets the flag and an
+    // unbounded poll would hang the test rather than fail it.
+    if wait_arrival(1) == 0 { putsn("SMP FAIL: core 1 never reported in")  return 1 }
+    if wait_arrival(2) == 0 { putsn("SMP FAIL: core 2 never reported in")  return 1 }
+    puts("secondary mpidr "); hex16(a64_smp_their_mpidr(1))
+    puts("  midr "); hex16(a64_smp_their_midr(1)); putc(10)
+    puts("secondary mpidr "); hex16(a64_smp_their_mpidr(2)); putc(10)
+    if a64_smp_their_mpidr(1) != 1 {
+        putsn("SMP FAIL: a different core answered than the one asked for")
+        return 1
+    }
+    if a64_smp_their_mpidr(2) != 2 {
+        putsn("SMP FAIL: slot 2 reports a different core than the one asked for")
+        return 1
+    }
+    if a64_smp_gic_is_up(1) != 1 { putsn("SMP FAIL: core 1's GIC interface did not come up")  return 1 }
+    if a64_smp_gic_is_up(2) != 1 { putsn("SMP FAIL: core 2's GIC interface did not come up")  return 1 }
+    putsn("SMP GIC UP OK")
+    // TWO ROUNDS, so the loop is shown to come back for more.
+    if round(1, 100000) != 0 { return 1 }
+    if round(2, 300000) != 0 { return 1 }
+    // ONE JOB PER CORE AT A TIME. A post over a running job is refused, not
+    // queued and not overwritten. The job is long enough (tens of millions of
+    // rounds) that the second post, one statement later, always finds it running.
+    store64(JOB1, 30000000)
+    store64(JOB1 + 8, 0x3333)
+    store64(JOB1 + 24, 0)
+    if a64_smp_post(1, fn_addr("smpt_job"), JOB1) != 0 { putsn("SMP FAIL: slot 1 busy before the long job")  return 1 }
+    if a64_smp_post(1, fn_addr("smpt_job"), JOB2) != 1 { putsn("SMP FAIL: a post over a running job was accepted")  return 1 }
+    if wait_idle(1) == 0 { putsn("SMP FAIL: the long job never finished")  return 1 }
+    if load64(JOB1 + 24) != 1 { putsn("SMP FAIL: the long job ran other than once")  return 1 }
+    if a64_smp_result(1) != smpt_hash(30000000, 0x3333) { putsn("SMP FAIL: the refused post changed the running job's result")  return 1 }
+    putsn("SMP BUSY REFUSED OK")
+    // STARTING A RUNNING SLOT AGAIN IS REFUSED BEFORE THE BLOCK IS TOUCHED, and
+    // the core keeps working afterwards -- a restart that zeroed its block would
+    // make it call a null function.
+    if a64_smp_start(1, 1) != 0xFFFFFFFE { putsn("SMP FAIL: a slot with a running core was started again")  return 1 }
+    if round(3, 1000) != 0 { return 1 }
+    putsn("SMP RESTART REFUSED OK")
+
+    // FP ON A SECONDARY. A value that survives d0 is FP enabled on that core.
+    if a64_smp_post(1, fn_addr("smpt_fp_job"), 0x1234567890ABCDEF) != 0 { putsn("SMP FAIL: slot 1 busy before the FP job")  return 1 }
+    if wait_idle(1) == 0 {
+        puts("SMP FAIL: the FP job never finished, fault vector ")
+        hex16(a64_smp_fault_vector(1))
+        puts(" esr ")
+        hex16(a64_smp_fault_esr(1))
+        nl()
+        return 1
+    }
+    if a64_smp_result(1) != 0x1234567890ABCDEF { putsn("SMP FAIL: the FP job returned something else")  return 1 }
+    putsn("SMP FP OK")
+
+    // A FAULT ON A SECONDARY IS RECORDED, and names the instruction. Last,
+    // because the faulting core parks for good.
+    if a64_smp_post(2, fn_addr("smpt_udf_job"), 0) != 0 { putsn("SMP FAIL: slot 2 busy before the fault job")  return 1 }
+    uint64 fw = 0
+    loop {
+        if a64_smp_fault_vector(2) != 0 { break }
+        if fw > 50000000 { break }
+        fw = fw + 1
+    }
+    puts("fault vector ")
+    hex16(a64_smp_fault_vector(2))
+    puts(" ec ")
+    hex16((a64_smp_fault_esr(2) >> 26) & 0x3F)
+    nl()
+    if a64_smp_fault_vector(2) != 5 { putsn("SMP FAIL: the fault was not recorded as a synchronous exception from EL1")  return 1 }
+    if ((a64_smp_fault_esr(2) >> 26) & 0x3F) != 0 { putsn("SMP FAIL: the fault's class is not an undefined instruction")  return 1 }
+    if a64_smp_fault_elr(2) != fn_addr("smpt_udf_job") { putsn("SMP FAIL: the fault names the wrong instruction")  return 1 }
+    if a64_smp_busy(2) == 0 { putsn("SMP FAIL: a faulted job reads as finished")  return 1 }
+    // And the other core is unaffected.
+    if a64_smp_post(1, fn_addr("smpt_fp_job"), 77) != 0 { putsn("SMP FAIL: slot 1 busy after the fault")  return 1 }
+    if wait_idle(1) == 0 { putsn("SMP FAIL: core 1 stopped when core 2 faulted")  return 1 }
+    if a64_smp_result(1) != 77 { putsn("SMP FAIL: core 1 is wrong after core 2 faulted")  return 1 }
+    putsn("SMP FAULT RECORDED OK")
+
+    // A CORE NOTHING CAN WAKE IS REFUSED WORK. Core 3 is started against a
+    // "redistributor array" in plain RAM, so it finds no frame of its own and
+    // its interface never comes up. A post to it has to be refused rather than
+    // accepted into a wait no interrupt can end.
+    a64_smp_set_gic(0x49000000)
+    if a64_smp_start(3, 3) != 0 { putsn("SMP FAIL: core 3 was not started")  return 1 }
+    if wait_arrival(3) == 0 { putsn("SMP FAIL: core 3 never reported in")  return 1 }
+    if a64_smp_gic_is_up(3) != 0 { putsn("SMP FAIL: core 3 claims a GIC interface it cannot have")  return 1 }
+    if a64_smp_post(3, fn_addr("smpt_fp_job"), 5) != 2 { putsn("SMP FAIL: a post to a core nothing can wake was accepted")  return 1 }
+    putsn("SMP UNWAKEABLE REFUSED OK")
+    putsn("SMP WORK OK")
+    putsn("SMP OK")
+    return 0
+}

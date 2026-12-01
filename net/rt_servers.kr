@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// rt_servers.kr -- the Roughtime servers this image trusts, and their keys.
+//
+// THE SAME CURATION AS roots/, FOR THE SAME REASON. A Roughtime long-term
+// public key is a trust anchor exactly as a CA root is: whoever holds the
+// matching private key can tell this machine what time it is. So each one here
+// is present because somebody named a reason, and the list is short enough to
+// read.
+//
+// COMPILED IN, not read from the filesystem, and the argument is the one in
+// crypto/ca_roots.kr: a key on disk is chosen by whoever can write the disk. A
+// key in the image is chosen by whoever can reflash.
+//
+// ONE SERVER IS NOT ENOUGH AND THE LIST SAYS SO. Roughtime's actual guarantee
+// is not that a server tells the truth -- it is that a server which LIES can be
+// PROVED to have lied, by showing its signed response beside another's. That
+// proof needs at least two. With one server this is "a signed clock from
+// someone we picked", which is still far better than an unauthenticated one and
+// is NOT the whole of what Roughtime offers. Adding a second is the next step
+// and needs nothing but its published key.
+//
+// WHY ONLY ONE TODAY, measured rather than assumed: roughtime.cloudflare.com
+// did not answer the classic request format when this was written, and a key
+// for a server that does not respond is a row that can only ever be red. What
+// is here answered, and its key verified a real response -- which is itself
+// evidence the key is right, since a wrong one verifies nothing.
+
+static uint64 RT_SERVER_COUNT = 1
+
+// roughtime.int08h.com:2002, key published by int08h alongside the server.
+// Verified end to end on 2026-09-25: this key checked the delegation on a live
+// response, whose delegated key then checked the response signature, whose
+// Merkle root contained our nonce.
+fn rt_server_name(uint64 i) -> uint64 {
+    if i == 0 { return "roughtime.int08h.com" }
+    return 0
+}
+
+fn rt_server_port(uint64 i) -> uint64 {
+    if i == 0 { return 2002 }
+    return 0
+}
+
+fn rt_server_key(uint64 i) -> uint64 {
+    if i == 0 { return "\x01\x6e\x6e\x02\x84\xd2\x4c\x37\xc6\xe4\xd7\xd8\xd5\xb4\xe1\xd3\xc1\x94\x9c\xea\xa5\x45\xbf\x87\x56\x16\xc9\xdc\xe0\xc9\xbe\xc1" }
+    return 0
+}
+
+fn rt_server_count() -> uint64 { return RT_SERVER_COUNT }

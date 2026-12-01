@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+// rt_shim.kr -- the handful of kernel services net/roughtime.kr's TRANSPORT
+// half calls, stubbed so its VERIFIER half can be checked on the host.
+//
+// WHY A SHIM AND NOT A SPLIT FILE. rt_query is four lines of UDP and belongs
+// beside the protocol it speaks; carving it into its own file to make testing
+// tidier would put the request builder and the thing that sends the request in
+// different places. The verifier is what has the cryptography in it, it touches
+// none of this, and this is what lets it be tested without a NIC.
+//
+// EVERY STUB REFUSES. None of them is reachable from rt_verify, and a stub that
+// pretended to succeed would turn "the test called the network by mistake" into
+// a silent pass on invented data.
+
+fn udp_bind(uint64 port) { }
+fn udp_unbind() { }
+fn udp_forget() { }
+fn udp_reply_len() -> uint64 { return 0 }
+fn udp_rx_base() -> uint64 { return 0 }
+fn udp_exchange(uint64 dst, uint64 dport, uint64 payload, uint64 plen,
+                uint64 timeout_ticks, uint64 retry_ticks) -> uint64 { return 0 }
+fn rng_bytes(uint64 out, uint64 len) -> uint64 { return 0 }
+fn rng_below(uint64 n) -> uint64 { return 0 }

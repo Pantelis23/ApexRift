@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_mmu_l3_witness.kr — does address translation actually translate?
+//
+// WHY THIS EXISTS, AND WHAT IT CAUGHT. tools/a64emu.kr gained a real stage-1
+// table walk, and all four existing comparisons against QEMU passed
+// immediately -- including a64_mmu_el1_witness. That agreement was worth much
+// less than it looked, and a mutation proved it: changing the walk's table
+// index from NINE bits to EIGHT did not fail a single row.
+//
+// The reason is that every mapping in this tree is an IDENTITY map built from
+// 2 MiB blocks at level 2. So:
+//
+//   * translation is observationally a no-op -- VA equals PA, and an emulator
+//     with no MMU at all produces the same transcript;
+//   * the walk stops at level 2, so the LEVEL 3 page-descriptor path is never
+//     taken by any fixture;
+//   * and the level 1 and level 2 indices those images use are 1 and 0..4,
+//     all below 256, so masking the index to eight bits changes nothing.
+//
+// A witness whose addresses cannot exercise the thing under test cannot fail
+// when it breaks. That is the whole defect.
+//
+// WHAT THIS DOES INSTEAD. It builds a level 3 table by hand over one spare
+// 2 MiB region, then SWAPS the output addresses of two page entries whose
+// indices differ in bit 8 -- 255 and 511 -- and shows that writes follow the
+// swap. That requires the walker to reach level 3, to decode a page
+// descriptor, and to compute a nine-bit index correctly. Get any of those
+// wrong and the crossing does not happen.
+//
+// IT BUILDS ITS OWN L3 RATHER THAN CALLING mmu_split_2m, which allocates from
+// the ApexRift heap through ar_arena_size(). This fixture is --target=none with
+// no heap routed, so the table is a page-aligned static.
+//
+// THE MEASUREMENT IS A CROSSING, NOT A ROUND TRIP. A round trip -- write here,
+// read here -- passes with translation switched off entirely, which is exactly
+// the hole a64_mmu_el1_witness has. Writing through one address and reading the
+// value back through a DIFFERENT one can only work if the mapping really moved.
+
+import "../../std/uart_pl011.kr"
+import "../../std/cstr.kr"
+import "../../arch/arm64/a64_vectors.kr"
+import "../../arch/arm64/mmu_arm64.kr"
+
+static u8[32] NB
+static u8[32] HB
+static u8[8] ONEC
+fn putc(uint64 c) { store8(ONEC, c)  write(1, ONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+fn dec(uint64 v) { uint64 n = fmt_uint(NB, v)  write(1, NB, n) }
+fn put_hex(uint64 v) { cstr_u64_hex0x(HB, 32, v, 8)  puts(HB) }
+@builtin_override
+fn print(uint64 v) -> uint64 { dec(v)  return 0 }
+
+fn a64_fault_after_report() {
+    putsn("MMUL3 DONE")
+    while 1 { }
+}
+
+static uint64 fails = 0
+fn row(uint64 name, uint64 ok) {
+    if ok != 0 { puts("PASS ") } else { puts("FAIL ")  fails = fails + 1 }
+    putsn(name)
+}
+
+// 8 KiB so a 4 KiB page-aligned table fits wherever the linker puts it. A table
+// whose base is not page-aligned makes the walker read the low bits as flags,
+// which is the failure mmu_l3_pool_init aligns by hand to avoid.
+static u8[8192] L3_STORE
+
+// The spare region this remaps: 10 MiB into RAM, which is above the image
+// (under a megabyte at 0x40080000) and above the stack top (0x40800000, 8 MiB).
+// Inside both QEMU virt's 512 MiB and a64emu's 256 MiB.
+static uint64 REGION = 0x40A00000
+
+// A level 3 PAGE descriptor. 0b11 at level 3 is a page; 0b01 there is invalid
+// rather than a block, which is the one place in this format where the block
+// encoding does not mean block. Attributes are MMU_BLK_NORMAL_IS's bits 11:2
+// (0x704) so this page matches the memory type the rest of the map uses.
+fn l3_page(uint64 pa) -> uint64 { return pa | 1799 }
+
+fn main() -> uint64 {
+    pl011_init()
+    putsn("=== arm64 MMU level-3 translation ===")
+    row("vectors-installed", a64_vectors_init() != 0)
+    row("running at EL1", a64_current_el() == 1)
+
+    mmu_program()
+    mmu_activate()
+    putsn("  identity translation is on")
+    row("mmu-on (SCTLR.M)", (a64_sctlr() & 1) != 0)
+
+    // Replace the 2 MiB block covering REGION with a level 3 table of 512
+    // identity pages. Nothing observable changes yet -- that is the point of
+    // doing it in two steps, because a mistake here faults immediately and is
+    // told apart from a mistake in the swap below.
+    uint64 l3 = (L3_STORE + 4095) & 0xFFFFFFFFFFFFF000
+    uint64 i = 0
+    while i < 512 {
+        store64(l3 + i * 8, l3_page(REGION + i * 4096))
+        i = i + 1
+    }
+    uint64 l2 = mmu_l2_base()
+    uint64 idx = (REGION - 0x40000000) / 0x200000
+    store64(l2 + idx * 8, l3 | 3)
+    mmu_tlbi_all()
+    putsn("  the 2 MiB block is now a level 3 table")
+    puts("  l3 at ")  put_hex(l3)  nl()
+
+    // Still identity, so this must round-trip. If it does not, the L3 table is
+    // wrong and every row after it would be noise.
+    uint64 va_a = REGION + 255 * 4096
+    uint64 va_b = REGION + 511 * 4096
+    store64(va_a, 0x1111111111111111)
+    store64(va_b, 0x2222222222222222)
+    row("l3-identity-a", load64(va_a) == 0x1111111111111111)
+    row("l3-identity-b", load64(va_b) == 0x2222222222222222)
+
+    // THE DISCRIMINATING PART. Swap the output addresses of entries 255 and
+    // 511, keeping their attributes. 255 and 511 differ in bit 8, so a walker
+    // computing an eight-bit index reads entry 255 for both and the swap
+    // becomes invisible.
+    uint64 ea = l3 + 255 * 8
+    uint64 eb = l3 + 511 * 8
+    uint64 da = load64(ea)
+    uint64 db = load64(eb)
+    uint64 pa_a = da & 0x0000FFFFFFFFF000
+    uint64 pa_b = db & 0x0000FFFFFFFFF000
+    row("the two entries name different pages", pa_a != pa_b)
+    store64(ea, (da - pa_a) | pa_b)
+    store64(eb, (db - pa_b) | pa_a)
+    mmu_tlbi_all()
+    putsn("  entries 255 and 511 now point at each other's pages")
+
+    // Write through the swapped mapping. These land in the OTHER page.
+    //
+    // AND AT A NON-ZERO OFFSET WITHIN THE PAGE, which is not decoration. The
+    // first version of this fixture touched only page-aligned addresses, so
+    // `va & 0xFFF` was zero everywhere -- and a walker that dropped the page
+    // offset entirely from its result passed every row. A mutation proved it:
+    // deleting `| (va & 0xFFF)` from the emulator's page descriptor case did
+    // not fail this test until these two lines existed.
+    store64(va_a, 0xAAAAAAAAAAAAAAAA)
+    store64(va_b, 0xBBBBBBBBBBBBBBBB)
+    store64(va_a + 0x888, 0xCCCCCCCCCCCCCCCC)
+    store64(va_b + 0x888, 0xDDDDDDDDDDDDDDDD)
+
+    // Restore identity and read again. What was written through va_a must now
+    // be visible through va_b, and the reverse -- the values have crossed.
+    store64(ea, da)
+    store64(eb, db)
+    mmu_tlbi_all()
+    putsn("  identity restored")
+
+    row("write-through-a-lands-in-b", load64(va_b) == 0xAAAAAAAAAAAAAAAA)
+    row("write-through-b-lands-in-a", load64(va_a) == 0xBBBBBBBBBBBBBBBB)
+    row("offset-within-page-crossed-a", load64(va_b + 0x888) == 0xCCCCCCCCCCCCCCCC)
+    row("offset-within-page-crossed-b", load64(va_a + 0x888) == 0xDDDDDDDDDDDDDDDD)
+    puts("  via va_a ")  put_hex(load64(va_a))  nl()
+    puts("  via va_b ")  put_hex(load64(va_b))  nl()
+
+    // The console still answers, so the peripheral window survived all of it.
+    putsn("  the console still works")
+
+    puts("fails: ")  dec(fails)  nl()
+    if fails == 0 { putsn("MMUL3 OK") }
+
+    // A DELIBERATE TRANSLATION FAULT, LAST, because the reporter parks. Every
+    // row above has printed by now, so this cannot hide a result.
+    //
+    // WHAT IT PINS. a64_vectors.kr's reporter prints the ESR, the decoded DFSC,
+    // the FAR and the SPSR, so QEMU is the oracle for all of it -- and the DFSC
+    // is the part an emulator gets wrong quietly. tools/a64emu.kr reported
+    // "external abort" (0x10) for every fault it raised, which was correct while
+    // it performed no translation and became wrong the moment it did: an
+    // unmapped page must report 0b0001LL, "translation fault, level 3". Both
+    // strings are in a64_dfsc_name, so the wrong one is a transcript
+    // difference rather than a silent divergence.
+    putsn("  now an unmapped page, on purpose:")
+    store64(l3 + 300 * 8, 0)
+    mmu_tlbi_all()
+    uint64 dead = load64(REGION + 300 * 4096)
+    // Not reached: the load above faults. Printed only so a walker that
+    // wrongly SUCCEEDS is loud rather than looking like a pass.
+    puts("  NO FAULT -- the unmapped page returned ")  put_hex(dead)  nl()
+    putsn("MMUL3 DONE")
+    while 1 { }
+    return 0
+}

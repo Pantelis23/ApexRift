@@ -1,0 +1,788 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/ufs.kr -- UFS host controller, read side.
+//
+// THIS IS THE HANDSET'S ACTUAL STORAGE. boards/begonia/msdc.kr chased an eMMC
+// that is not fitted; see the note at the top of that file and docs/PHONE.md.
+// The stock kernel probes `ufshcd 11270000.ufshci`, the disk is /dev/block/sdc,
+// and the part is an SK Hynix H9HQ16AECMMDAR.
+//
+// WHY THIS SHOULD GO BETTER THAN THE LAST ONE. UFSHCI is a JEDEC standard with a
+// published register map, where MSDC is a MediaTek block whose layout had to be
+// reconstructed from a vendor kernel. Everything below at offsets under 0xA0 is
+// specified by UFSHCI, not inferred from a related SoC -- the MediaTek-specific
+// parts are the clocks, the M-PHY at 0x11fa0000 and a handful of vendor
+// registers above 0x100, and none of those are needed to ask the controller
+// what it is.
+//
+// From the stock device tree:
+//     ufshci@11270000     reg len 0x2300, IRQ 104, one lane,
+//                         auto-hibern8 10 ms
+//                         clocks: infracfg_ao 0x4f ufs0-clock, 0x3e unipro,
+//                                 0x40 mp-clk, 0x50 aes-clk
+//                         vcc-supply = MT6359 ldo_vemc @ 3.0 V
+//     ufs_mphy@11fa0000   reg len 0xc000
+//
+// The kernel additionally reports vdd-hba, vccq and vccq2 absent from the tree
+// and "assuming enabled", so those rails are always-on and need no management.
+// vcc is VEMC, which the eMMC investigation already read as on, stable and at
+// 3.0 V -- it was powering this chip the whole time.
+//
+// STAGE 1 IS READ-ONLY AND ASKS FOUR QUESTIONS: is a controller there, what
+// version is it, did LK leave it enabled, and does it say a device is attached.
+// Nothing here writes.
+
+static uint64 UFS_BASE = 0x11270000
+
+// UFSHCI register offsets. Host Capabilities and status, all specified.
+static uint64 UFS_CAP        = 0x00      // controller capabilities
+static uint64 UFS_VER        = 0x08      // UFSHCI version
+static uint64 UFS_HCPID      = 0x10      // product id
+static uint64 UFS_HCMID      = 0x14      // manufacturer id
+static uint64 UFS_AHIT       = 0x18      // auto-hibernate idle timer
+static uint64 UFS_IS         = 0x20      // interrupt status
+static uint64 UFS_IE         = 0x24      // interrupt enable
+static uint64 UFS_HCS        = 0x30      // host controller status
+static uint64 UFS_HCE        = 0x34      // host controller enable
+static uint64 UFS_UECPA      = 0x38      // UIC error, PHY adapter layer
+static uint64 UFS_UECDL      = 0x3C      // ... data link
+static uint64 UFS_UECN       = 0x40      // ... network
+static uint64 UFS_UECT       = 0x44      // ... transport
+static uint64 UFS_UECDME     = 0x48      // ... DME
+static uint64 UFS_UTRLBA     = 0x50      // transfer request list base
+static uint64 UFS_UTRLBAU    = 0x54
+static uint64 UFS_UTRLDBR    = 0x58      // doorbell
+static uint64 UFS_UTRLRSR    = 0x60      // run/stop
+static uint64 UFS_UTMRLBA    = 0x70      // task management list base
+static uint64 UFS_UTMRLRSR   = 0x80
+static uint64 UFS_UICCMD     = 0x90
+static uint64 UFS_UICCMDARG1 = 0x94
+static uint64 UFS_UICCMDARG2 = 0x98
+static uint64 UFS_UICCMDARG3 = 0x9C
+static uint64 UFS_UTRIACR    = 0x4C      // interrupt aggregation control
+
+// MediaTek's vendor register block starts at 0x2100. This one carries the
+// vendor's own reason code behind an OCS error and costs nothing to print.
+static uint64 UFS_MTK_OCS_ERR_STATUS = 0x2244
+
+fn ufs_rd(uint64 off) -> uint64 { return load32(UFS_BASE + off) }
+
+// HCS, the one register that says whether there is anything to talk to.
+//   [0] DP        device present
+//   [1] UTRLRDY   transfer request list ready
+//   [2] UTMRLRDY  task management list ready
+//   [3] UCRDY     UIC command ready
+//   [11:8] UPMCRS power mode change request status
+fn ufs_dp() -> uint64      { return ufs_rd(UFS_HCS) & 1 }
+fn ufs_utrlrdy() -> uint64 { return (ufs_rd(UFS_HCS) >> 1) & 1 }
+fn ufs_utmrlrdy() -> uint64 { return (ufs_rd(UFS_HCS) >> 2) & 1 }
+fn ufs_ucrdy() -> uint64   { return (ufs_rd(UFS_HCS) >> 3) & 1 }
+fn ufs_upmcrs() -> uint64  { return (ufs_rd(UFS_HCS) >> 8) & 7 }
+fn ufs_enabled() -> uint64 { return ufs_rd(UFS_HCE) & 1 }
+
+fn ufs_upmcrs_name(uint64 v) -> uint64 {
+    if v == 0 { return "PWR_OK" }
+    if v == 1 { return "PWR_LOCAL" }
+    if v == 2 { return "PWR_REMOTE" }
+    if v == 3 { return "PWR_BUSY" }
+    if v == 4 { return "PWR_ERROR_CAP" }
+    if v == 5 { return "PWR_FATAL_ERROR" }
+    return "reserved"
+}
+
+// CAP: how many command slots the controller has, and whether it can address
+// 64-bit memory -- which decides what a descriptor list may look like.
+//   [4:0]   NUTRS   number of transfer request slots, minus one
+//   [23:16] NUTMRS  number of task management slots, minus one
+//   [24]    AUTOH8  auto-hibernate supported
+//   [26]    64AS    64-bit addressing supported
+fn ufs_nutrs() -> uint64  { return (ufs_rd(UFS_CAP) & 0x1F) + 1 }
+fn ufs_nutmrs() -> uint64 { return ((ufs_rd(UFS_CAP) >> 16) & 0xFF) + 1 }
+fn ufs_autoh8() -> uint64 { return (ufs_rd(UFS_CAP) >> 24) & 1 }
+fn ufs_64bit() -> uint64  { return (ufs_rd(UFS_CAP) >> 26) & 1 }
+
+// VER: [23:16] major, [15:8] minor, [7:0] suffix. 0x0210 is UFSHCI 2.1.
+fn ufs_ver_major() -> uint64 { return (ufs_rd(UFS_VER) >> 8) & 0xFF }
+fn ufs_ver_minor() -> uint64 { return (ufs_rd(UFS_VER) >> 4) & 0xF }
+
+// AN UNBACKED READ ON THIS SoC RETURNS ALL-ONES RATHER THAN ABORTING, measured
+// while bringing up the exception vectors. So "is a controller here at all" is
+// answered by the value, and both 0xFFFFFFFF and a flat 0 across the identity
+// registers mean nothing is.
+fn ufs_present() -> uint64 {
+    uint64 cap = ufs_rd(UFS_CAP)
+    if cap == 0xFFFFFFFF { return 0 }
+    if cap == 0 { return 0 }
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// STAGE 2: ISSUE A COMMAND.
+//
+// NOP OUT FIRST, BECAUSE IT TOUCHES NO LOGICAL UNIT. It is the smallest legal
+// UPIU: the device answers NOP IN and nothing on the media is read, written or
+// even addressed. If it works, the whole transport works -- descriptor list,
+// doorbell, DMA, response parsing -- and the only thing left before reading a
+// sector is the SCSI command inside the UPIU.
+//
+// WHERE THE STRUCTURES LIVE. The DMA window at 0x42E00000 is mapped
+// Device-nGnRE by arch/arm64/mmu_arm64.kr, which is exactly right for
+// descriptors the controller fetches by DMA: uncached, so nothing this code
+// writes can sit in a dirty line the controller never sees, and no cache
+// maintenance is needed anywhere below. That window existed for the USB QMU
+// descriptors and was inert until translation was enabled; here it earns its
+// place a second time.
+//
+//   0x42E40000   UTRL, 32 slots x 32 bytes   (UTRLBA needs 1 KiB alignment)
+//   0x42E41000   command descriptor for slot 0 (needs 128-byte alignment)
+//                  +0x000  command UPIU
+//                  +0x200  response UPIU
+//                  +0x400  PRDT
+//
+// The 512-byte spacing is what Linux uses (ALIGNED_UPIU_SIZE), and the offsets
+// are handed to the controller in the descriptor rather than assumed by it, so
+// they only have to be self-consistent.
+// NOT 0x42E01000 AND 0x42E02000, WHICH IS WHERE THESE FIRST LIVED -- those are
+// the USB console's QMU TX and RX buffers (mtu3.kr), in the same window, and
+// the console is live the whole time the storage is. Every line the shell
+// printed was written over the transfer request descriptor, and the console's
+// RX buffer, armed for whatever the host types next, WAS the command UPIU: a
+// keystroke landing between building a WRITE(10) and the controller fetching
+// it rewrites the CDB -- the LBA included -- after blockdev_ufs.kr has already
+// checked that LBA against `userdata`. The range check was sound and the bytes
+// it checked were not the bytes the controller read. EEM's TX buffer was the
+// data buffer too. Found by listing every address in this window, 2026-09-14.
+//
+// The window is 0x42E00000-0x43000000, and it is divided so no two drivers
+// share a page:
+//   0x42E00000-0x42E0FFFF   USB: QMU and EEM descriptors and buffers
+//   0x42E10000-0x42E1FFFF   WiFi WPDMA rings, RX buffers, command and TX pools
+//   0x42E40000-0x42E52FFF   UFS, below
+//   0x42E60000-0x42E807FF   WiFi data ring: frame pool and TX ring 0 (wpdma.kr)
+static uint64 UFS_UTRL_BASE = 0x42E40000
+static uint64 UFS_CMDD_BASE = 0x42E41000
+static uint64 UFS_RSP_OFF   = 0x200
+static uint64 UFS_PRDT_OFF  = 0x400
+
+// UTRD DW0 fields. Command type is [31:28], data direction [26:25], and bit 24
+// requests an interrupt on completion.
+//
+// COMMAND TYPE 1 FOR EVERYTHING ON THIS CONTROLLER, INCLUDING NOP. The obvious
+// reading of the spec is that 0x2 means "device management function", which is
+// what a NOP OUT is -- and that is the UFSHCI 1.x encoding. On UFSHCI 2.0 this
+// host takes 0x1, UTP_CMD_TYPE_UFS, for every command it is given: the vendor
+// kernel forces it in both ufshcd_prepare_req_desc_hdr and
+// ufshcd_comp_devman_upiu, guarded on `ufs_version == UFSHCI_VERSION_20`. The
+// VER register here reads exactly 0x0200.
+//
+// Sending 0x2 is what produced OCS 0x7 -- a host-side fatal error on a
+// descriptor the controller had fetched, DMA-read and written its verdict into.
+// The controller was not failing to reach the command; it was refusing it.
+static uint64 UTP_CT_UFS        = 0x10000000
+static uint64 UTP_REQ_INT_CMD   = 0x01000000
+static uint64 UTP_CT_SCSI       = 0x00000000
+static uint64 UTP_DD_NONE       = 0x00000000
+static uint64 UTP_DD_H2D        = 0x02000000
+static uint64 UTP_DD_D2H        = 0x04000000
+
+// OCS lives in DW2[7:0] and the controller writes it. 0xF is the "not yet
+// filled in" value the spec reserves, so seeding it makes a completion
+// distinguishable from a descriptor the controller never touched -- without
+// that, a doorbell that clears for the wrong reason reads as success.
+static uint64 UFS_OCS_INVALID = 0xF
+
+static uint64 ufs_last_ocs  = 0xFF
+static uint64 ufs_last_resp = 0
+static uint64 ufs_last_is   = 0
+static uint64 ufs_last_dbr  = 0
+fn ufs_last_ocs_v() -> uint64  { return ufs_last_ocs }
+fn ufs_last_resp_v() -> uint64 { return ufs_last_resp }
+fn ufs_last_is_v() -> uint64   { return ufs_last_is }
+fn ufs_last_dbr_v() -> uint64  { return ufs_last_dbr }
+
+fn ufs_ocs_name(uint64 o) -> uint64 {
+    if o == 0x0 { return "SUCCESS" }
+    if o == 0x1 { return "INVALID COMMAND TABLE ATTRIBUTES" }
+    if o == 0x2 { return "INVALID PRDT ATTRIBUTES" }
+    if o == 0x3 { return "MISMATCH DATA BUFFER SIZE" }
+    if o == 0x4 { return "MISMATCH RESPONSE UPIU SIZE" }
+    if o == 0x5 { return "COMMUNICATION FAILURE WITHIN UIC LAYERS" }
+    if o == 0x6 { return "ABORTED" }
+    if o == 0x7 { return "HOST FATAL ERROR" }
+    if o == 0x8 { return "DEVICE FATAL ERROR" }
+    if o == 0x9 { return "INVALID CRYPTO CONFIGURATION" }
+    if o == 0xA { return "GENERAL CRYPTO ERROR" }
+    if o == 0xF { return "still 0xF -- the controller never wrote it" }
+    return "unknown"
+}
+
+fn ufs_zero(uint64 base, uint64 len) {
+    uint64 i = 0
+    while i < len { store32(base + i, 0)  i = i + 4 }
+}
+
+// Point the controller at our list instead of the one LK left. The spec wants
+// the list stopped while its base changes; leaving it running across the swap is
+// the kind of thing that works until it does not.
+// AUTO-HIBERNATE MUST BE DISARMED BEFORE ANY DOORBELL ON THIS HOST.
+//
+// The stock kernel prints `hci quirks: 0x400` at probe, and bit 10 in this
+// tree's ufshcd.h is UFSHCD_QUIRK_UFS_HCI_DISABLE_AH8_BEFORE_RDB -- "host needs
+// manually disable ah8 before ringing any doorbell slots". The driver honours it
+// immediately before every doorbell write, and the entire action is writing zero
+// to AHIT; the controller then brings the link out of hibernate itself. Ringing
+// while the timer is still armed is what the quirk exists to prevent.
+//
+// AHIT read 0 on this handset at boot, so it may not be armed here -- but the
+// cost of writing zero is one store and the cost of being wrong about it is a
+// fatal error indistinguishable from the one just fixed.
+fn ufs_ah8_disable() { store32(UFS_BASE + UFS_AHIT, 0) }
+
+fn ufs_install_utrl() {
+    store32(UFS_BASE + UFS_UTRLRSR, 0)
+    // Interrupt aggregation off: this driver polls, and the non-aggregating
+    // path is what the reference driver uses when it does the same.
+    store32(UFS_BASE + UFS_UTRIACR, 0)
+    ufs_zero(UFS_UTRL_BASE, 1024)
+    store32(UFS_BASE + UFS_UTRLBA, UFS_UTRL_BASE)
+    store32(UFS_BASE + UFS_UTRLBAU, 0)
+    store32(UFS_BASE + UFS_UTRLRSR, 1)
+}
+
+// Fill slot 0's descriptor. `dw0` carries the command type and data direction.
+fn ufs_build_utrd(uint64 dw0) {
+    uint64 d = UFS_UTRL_BASE
+    ufs_zero(d, 32)
+    store32(d + 0, dw0)
+    store32(d + 8, UFS_OCS_INVALID)
+    store32(d + 16, UFS_CMDD_BASE)          // command descriptor, low 32
+    store32(d + 20, 0)                      // high 32 -- everything is under 4 GiB
+    // DW6: response length in the low half, response offset in the high half,
+    // both in DWORDS. DW7 is the same shape for the PRDT, whose length is 0
+    // because a NOP moves no data.
+    store32(d + 24, ((UFS_RSP_OFF >> 2) << 16) | (UFS_RSP_OFF >> 2))
+    store32(d + 28, (UFS_PRDT_OFF >> 2) << 16)
+}
+
+// Ring slot 0 and wait for the controller to take it back. Bounded in time,
+// against CNTVCT, for the reason every other timeout in this tree is.
+fn ufs_doorbell_wait(uint64 ms) -> uint64 {
+    ufs_ah8_disable()
+    store32(UFS_BASE + UFS_IS, load32(UFS_BASE + UFS_IS))
+    store32(UFS_BASE + UFS_UTRLDBR, 1)
+    uint64 hz = a64_cntfrq()
+    uint64 limit = (ms * hz) / 1000
+    uint64 t0 = a64_cntvct()
+    while 1 {
+        uint64 dbr = load32(UFS_BASE + UFS_UTRLDBR)
+        if (dbr & 1) == 0 {
+            ufs_last_dbr = dbr
+            ufs_last_is = load32(UFS_BASE + UFS_IS)
+            ufs_last_ocs = load32(UFS_UTRL_BASE + 8) & 0xFF
+            return 1
+        }
+        if hz == 0 { return 0 }
+        if a64_cntvct() - t0 > limit {
+            ufs_last_dbr = dbr
+            ufs_last_is = load32(UFS_BASE + UFS_IS)
+            ufs_last_ocs = load32(UFS_UTRL_BASE + 8) & 0xFF
+            return 0
+        }
+    }
+    return 0
+}
+
+// A NOP OUT UPIU is twelve bytes of header and twenty of padding. Only the
+// transaction type and the task tag are non-zero: 0x00 is NOP OUT, and the
+// device must answer 0x20, NOP IN, with the same tag.
+//
+// THE HEADER IS BIG-ENDIAN. UPIU is a network-order protocol sitting in a
+// little-endian machine's memory, which is the single easiest thing to get
+// wrong here -- so the bytes are written individually rather than as words.
+static uint64 UFS_TAG = 0x0B
+
+fn ufs_nop() -> uint64 {
+    ufs_install_utrl()
+    ufs_zero(UFS_CMDD_BASE, 1024)
+
+    store8(UFS_CMDD_BASE + 0, 0x00)         // transaction type: NOP OUT
+    store8(UFS_CMDD_BASE + 1, 0x00)         // flags
+    store8(UFS_CMDD_BASE + 2, 0x00)         // LUN -- none, this is not addressed
+    store8(UFS_CMDD_BASE + 3, UFS_TAG)      // task tag
+    // bytes 4..31 stay zero: no EHS, no data segment.
+
+    ufs_build_utrd(UTP_CT_UFS | UTP_DD_NONE | UTP_REQ_INT_CMD)
+
+    if ufs_doorbell_wait(100) == 0 { return 0 }
+    ufs_last_resp = load8(UFS_CMDD_BASE + UFS_RSP_OFF)
+    if ufs_last_ocs != 0 { return 0 }
+    if ufs_last_resp != 0x20 { return 0 }
+    return 1
+}
+
+fn ufs_rsp_tag() -> uint64 { return load8(UFS_CMDD_BASE + UFS_RSP_OFF + 3) }
+fn ufs_mtk_ocs_err() -> uint64 { return ufs_rd(UFS_MTK_OCS_ERR_STATUS) }
+
+// ---------------------------------------------------------------------------
+// WHY THE FIRST NOP CAME BACK OCS 7.
+//
+// The doorbell rang and cleared, IS read 0x1 (transfer request completion), and
+// OCS was 0x7 -- HOST FATAL ERROR. That is progress of a kind: OCS was seeded
+// with 0xF and the controller overwrote it, so it fetched the descriptor. It
+// then decided something about the host side was wrong.
+//
+// Two things have to be ruled out before the descriptor's contents are worth
+// arguing about, and both are cheap:
+//
+//   1. Does the DMA window hold what is written to it? Everything here assumes
+//      0x42E00000 is real DRAM that the controller can also reach. It is mapped
+//      Device-nGnRE for the CPU, so a store should be visible immediately with
+//      no cache maintenance -- but "should" is what the last five commits were
+//      made of. Write a pattern, read it back.
+//   2. What do the UIC error registers say? UECPA already held 0x80000010
+//      before any of this started, and bit 31 is the valid flag, so that is a
+//      real latched code. Reading all five after a failure separates a host-side
+//      DMA problem from a link-layer one.
+// SCRATCH THAT IS NOT THE DESCRIPTOR LIST. The first version of this used the
+// start of the UTRL and zeroed it afterwards -- so running it as a diagnostic
+// after a failure overwrote dw0..dw3 of the very descriptor being investigated,
+// and printed my own zeros as though the controller had written them. The list
+// is 32 slots of 32 bytes, 0x400 in all; 0x800 in is clear of it.
+static uint64 UFS_SCRATCH = 0x42E40800
+
+fn ufs_dma_selftest() -> uint64 {
+    uint64 p = UFS_SCRATCH
+    store32(p + 0, 0xA5A5F00D)
+    store32(p + 4, 0x12345678)
+    store8(p + 8, 0x5A)
+    if load32(p + 0) != 0xA5A5F00D { return 0 }
+    if load32(p + 4) != 0x12345678 { return 0 }
+    if load8(p + 8) != 0x5A { return 0 }
+    // And that a byte store lands where a word read can see it, which is the
+    // property the big-endian UPIU header depends on.
+    store32(p + 12, 0)
+    store8(p + 12, 0x20)
+    if load32(p + 12) != 0x20 { return 0 }
+    ufs_zero(p, 16)
+    return 1
+}
+
+fn ufs_utrd_word(uint64 i) -> uint64 { return load32(UFS_UTRL_BASE + i * 4) }
+fn ufs_cmdd_word(uint64 i) -> uint64 { return load32(UFS_CMDD_BASE + i * 4) }
+
+// ---------------------------------------------------------------------------
+// STAGE 3: SCSI COMMANDS.
+//
+// UFS carries SCSI inside UPIU. A command UPIU is the same twelve-byte header
+// the NOP used, plus a big-endian expected-transfer-length and a sixteen-byte
+// CDB; the data itself moves through a PRDT the controller walks.
+//
+//   byte 0      transaction type 0x01, COMMAND
+//   byte 1      flags: 0x40 read from device, 0x20 write to device
+//   byte 2      LUN
+//   byte 3      task tag
+//   byte 4      command set type, 0 for SCSI
+//   bytes 10-11 data segment length, big-endian, zero for a normal command
+//   bytes 12-15 expected data transfer length, BIG-ENDIAN
+//   bytes 16-31 the CDB
+//
+// THE ORDER OF THESE THREE COMMANDS IS THE POINT. INQUIRY names the part, and
+// the name is already known independently -- the rooted MIUI boot reported
+// H9HQ16AECMMDAR. READ CAPACITY gives the block size, which cannot be assumed:
+// UFS is usually 4096 where every other disk this tree has touched is 512.
+// Only then is a READ meaningful, and what it reads is sector 1: the GPT, whose
+// contents can be checked against the partition table in the stock scatter that
+// nothing here wrote and this code cannot invent.
+// 32 KiB: the largest single transfer is the GPT entry array, which
+// ufs_gpt_read_entries bounds at 32768 bytes.
+static uint64 UFS_DATA_BUF = 0x42E42000
+
+static uint64 UPIU_CMD          = 0x01
+static uint64 UPIU_FLAG_READ    = 0x40
+static uint64 UPIU_FLAG_WRITE   = 0x20
+
+static uint64 ufs_scsi_status = 0xFF
+static uint64 ufs_scsi_rsp    = 0
+fn ufs_scsi_status_v() -> uint64 { return ufs_scsi_status }
+fn ufs_scsi_rsp_v() -> uint64    { return ufs_scsi_rsp }
+
+fn ufs_be32(uint64 dst, uint64 v) {
+    store8(dst + 0, (v >> 24) & 0xFF)
+    store8(dst + 1, (v >> 16) & 0xFF)
+    store8(dst + 2, (v >> 8) & 0xFF)
+    store8(dst + 3, v & 0xFF)
+}
+
+// One PRDT entry: where the data goes and how much of it. The byte count field
+// is a COUNT MINUS ONE, which is the kind of detail that silently transfers one
+// byte too few forever.
+fn ufs_build_prdt(uint64 buf, uint64 len) {
+    uint64 p = UFS_CMDD_BASE + UFS_PRDT_OFF
+    store32(p + 0, buf)
+    store32(p + 4, 0)
+    store32(p + 8, 0)
+    store32(p + 12, len - 1)
+}
+
+// Issue one SCSI command. `dir` is 0 for no data or UPIU_FLAG_READ; the CDB is
+// copied from `cdb` for `cdblen` bytes and zero-padded to sixteen.
+fn ufs_scsi(uint64 lun, uint64 cdb, uint64 cdblen, uint64 dir,
+            uint64 buf, uint64 len) -> uint64 {
+    ufs_install_utrl()
+    ufs_zero(UFS_CMDD_BASE, 1024)
+    ufs_scsi_status = 0xFF
+    ufs_scsi_rsp = 0
+
+    store8(UFS_CMDD_BASE + 0, UPIU_CMD)
+    store8(UFS_CMDD_BASE + 1, dir)
+    store8(UFS_CMDD_BASE + 2, lun)
+    store8(UFS_CMDD_BASE + 3, UFS_TAG)
+    store8(UFS_CMDD_BASE + 4, 0)                     // SCSI command set
+    ufs_be32(UFS_CMDD_BASE + 12, len)                // expected transfer length
+    uint64 i = 0
+    while i < cdblen {
+        store8(UFS_CMDD_BASE + 16 + i, load8(cdb + i))
+        i = i + 1
+    }
+
+    uint64 dw0 = UTP_CT_UFS | UTP_REQ_INT_CMD
+    uint64 dw7 = (UFS_PRDT_OFF >> 2) << 16
+    if len != 0 {
+        if dir == UPIU_FLAG_READ {
+            dw0 = dw0 | UTP_DD_D2H
+            // ZEROED ONLY ON A READ, and the asymmetry is load-bearing. On a
+            // read this guarantees the caller cannot mistake stale DMA-window
+            // contents for data the device returned. On a WRITE the buffer
+            // holds the bytes being sent, and zeroing it here would transmit
+            // 4096 zeros instead -- silently, successfully, and destructively.
+            ufs_zero(buf, len)
+        } else { dw0 = dw0 | UTP_DD_H2D }
+        ufs_build_prdt(buf, len)
+        dw7 = dw7 | 1                                // one PRDT entry
+    }
+    ufs_build_utrd(dw0)
+    store32(UFS_UTRL_BASE + 28, dw7)
+
+    if ufs_doorbell_wait(500) == 0 { return 0 }
+    ufs_last_resp = load8(UFS_CMDD_BASE + UFS_RSP_OFF)
+    // Response UPIU header: byte 6 is the response field, byte 7 the SCSI
+    // status. 0x21 is a RESPONSE transaction and status 0 is GOOD.
+    ufs_scsi_rsp = load8(UFS_CMDD_BASE + UFS_RSP_OFF + 6)
+    ufs_scsi_status = load8(UFS_CMDD_BASE + UFS_RSP_OFF + 7)
+    if ufs_last_ocs != 0 { return 0 }
+    if ufs_last_resp != 0x21 { return 0 }
+    if ufs_scsi_status != 0 { return 0 }
+    return 1
+}
+
+static u8[16] UFS_CDB
+
+fn ufs_inquiry(uint64 lun) -> uint64 {
+    uint64 i = 0
+    while i < 16 { store8(UFS_CDB + i, 0)  i = i + 1 }
+    store8(UFS_CDB + 0, 0x12)                        // INQUIRY
+    store8(UFS_CDB + 4, 36)                          // allocation length
+    return ufs_scsi(lun, UFS_CDB, 6, UPIU_FLAG_READ, UFS_DATA_BUF, 36)
+}
+
+// READ CAPACITY(10) returns the last LBA and the block size, both big-endian.
+// Neither may be assumed: this tree's other block device is 512-byte and UFS
+// is commonly 4096.
+static uint64 ufs_last_lba = 0
+static uint64 ufs_blk_size = 0
+fn ufs_last_lba_v() -> uint64 { return ufs_last_lba }
+fn ufs_blk_size_v() -> uint64 { return ufs_blk_size }
+
+fn ufs_rd_be32(uint64 src) -> uint64 {
+    return (load8(src) << 24) | (load8(src + 1) << 16) | (load8(src + 2) << 8) | load8(src + 3)
+}
+
+fn ufs_read_capacity(uint64 lun) -> uint64 {
+    uint64 i = 0
+    while i < 16 { store8(UFS_CDB + i, 0)  i = i + 1 }
+    store8(UFS_CDB + 0, 0x25)                        // READ CAPACITY(10)
+    if ufs_scsi(lun, UFS_CDB, 10, UPIU_FLAG_READ, UFS_DATA_BUF, 8) == 0 { return 0 }
+    ufs_last_lba = ufs_rd_be32(UFS_DATA_BUF)
+    ufs_blk_size = ufs_rd_be32(UFS_DATA_BUF + 4)
+    return 1
+}
+
+// READ(10): opcode, then a big-endian LBA at bytes 2-5 and a block count at
+// bytes 7-8.
+fn ufs_read10(uint64 lun, uint64 lba, uint64 blocks, uint64 blksz) -> uint64 {
+    uint64 i = 0
+    while i < 16 { store8(UFS_CDB + i, 0)  i = i + 1 }
+    store8(UFS_CDB + 0, 0x28)
+    ufs_be32(UFS_CDB + 2, lba)
+    store8(UFS_CDB + 7, (blocks >> 8) & 0xFF)
+    store8(UFS_CDB + 8, blocks & 0xFF)
+    return ufs_scsi(lun, UFS_CDB, 10, UPIU_FLAG_READ, UFS_DATA_BUF, blocks * blksz)
+}
+
+
+// ---------------------------------------------------------------------------
+// STAGE 5: WRITING. The first code in this tree that can destroy the owner's
+// phone, so it is built to refuse by default and to refuse twice.
+//
+// THE WRITE WINDOW IS A SECOND, INDEPENDENT CONFINEMENT.
+// boards/begonia/blockdev_ufs.kr already confines every access to `userdata` by
+// construction: its API carries a partition-relative index and cannot express
+// an absolute LBA. That is the right place for the policy and it is not the
+// only place it should live, because it protects against a caller passing a bad
+// index -- and NOT against this file computing a bad LBA from a good index, or
+// against some future caller reaching ufs_write10 directly.
+//
+// So the driver holds its own range and checks against it on every write. The
+// window starts EMPTY, which refuses everything: a build that forgets to set it
+// cannot write at all, rather than writing anywhere.
+//
+// Error code 256. See docs/ERRORS.md.
+static uint64 E_UFS_WRITE_WINDOW = 256
+static uint64 ufs_win_first = 0
+static uint64 ufs_win_count = 0
+fn ufs_win_first_v() -> uint64 { return ufs_win_first }
+fn ufs_win_count_v() -> uint64 { return ufs_win_count }
+
+fn ufs_write_window_set(uint64 first, uint64 count) {
+    ufs_win_first = first
+    ufs_win_count = count
+}
+fn ufs_write_window_clear() {
+    ufs_win_first = 0
+    ufs_win_count = 0
+}
+
+// Is [lba, lba+blocks) entirely inside the window?
+//
+// The addition is checked against the count rather than computing an end and
+// comparing, because `lba + blocks` can wrap and a wrapped end compares as
+// small -- which would admit exactly the enormous out-of-range write the check
+// exists to stop.
+fn ufs_write_allowed(uint64 lba, uint64 blocks) -> uint64 {
+    // THE FIRST AND THIRD CHECKS ARE REDUNDANT, DELIBERATELY, and
+    // tools/mutate_ufs_window.sh records the proof: deleting either one changes
+    // no answer, because `off >= ufs_win_count` already catches both (with
+    // count 0 it is `off >= 0`, and for an lba below the window the subtraction
+    // underflows to near 2^64). They stay because they state the intent where a
+    // reader looks for it, instead of resting on noticing that an unsigned
+    // subtraction is doing the work.
+    if ufs_win_count == 0 { return 0 }
+    if blocks == 0 { return 0 }
+    if lba < ufs_win_first { return 0 }
+    uint64 off = lba - ufs_win_first
+    if off >= ufs_win_count { return 0 }
+    if blocks > ufs_win_count - off { return 0 }
+    return 1
+}
+
+static uint64 ufs_write_refused = 0
+fn ufs_write_refused_v() -> uint64 { return ufs_write_refused }
+
+// A PURE-LOGIC SELF-CHECK OF THE WINDOW, issuing no I/O whatsoever.
+//
+// The window is the last thing standing between a bug in the layer above and an
+// arbitrary write to the owner's phone, so "it has never refused anything" is
+// not evidence that it works -- in normal operation every write is in range and
+// a guard that always returned 1 would look identical.
+//
+// Testing it by ATTEMPTING an out-of-range write would be the obvious way and
+// is the wrong one: if the guard is broken, the test writes to an arbitrary LBA
+// on a real phone. ufs_write_allowed is pure, so it can be interrogated
+// directly instead, and a broken guard costs a failed row rather than a
+// partition.
+//
+// Returns the number of cases that behaved correctly, out of 10.
+fn ufs_window_selftest() -> uint64 {
+    uint64 sv_first = ufs_win_first
+    uint64 sv_count = ufs_win_count
+    uint64 ok = 0
+
+    // An empty window refuses everything, including block 0.
+    ufs_write_window_set(0, 0)
+    if ufs_write_allowed(0, 1) == 0 { ok = ok + 1 }
+    if ufs_write_allowed(1000, 1) == 0 { ok = ok + 1 }
+
+    ufs_write_window_set(1000, 10)          // blocks 1000..1009
+    if ufs_write_allowed(1000, 1) != 0 { ok = ok + 1 }      // first block
+    if ufs_write_allowed(1009, 1) != 0 { ok = ok + 1 }      // last block
+    if ufs_write_allowed(1000, 10) != 0 { ok = ok + 1 }     // exactly the window
+    if ufs_write_allowed(999, 1) == 0 { ok = ok + 1 }       // one before
+    if ufs_write_allowed(1010, 1) == 0 { ok = ok + 1 }      // one past
+    if ufs_write_allowed(1009, 2) == 0 { ok = ok + 1 }      // straddles the end
+    if ufs_write_allowed(1000, 0) == 0 { ok = ok + 1 }      // zero blocks
+    // THE WRAP CASE, which is why the bound is written as a subtraction. An
+    // end computed as lba + blocks wraps to a small number here and compares
+    // as in-range, admitting a write of nearly the whole address space.
+    if ufs_write_allowed(1005, 0xFFFFFFFFFFFFFFFF) == 0 { ok = ok + 1 }
+
+    ufs_write_window_set(sv_first, sv_count)
+    return ok
+}
+
+// WRITE(10). Same CDB shape as READ(10) with opcode 0x2A and the data moving
+// the other way.
+fn ufs_write10(uint64 lun, uint64 lba, uint64 blocks, uint64 blksz) -> uint64 {
+    if ufs_write_allowed(lba, blocks) == 0 {
+        ufs_write_refused = ufs_write_refused + 1
+        ar_set_err(E_UFS_WRITE_WINDOW)
+        return 0
+    }
+    uint64 i = 0
+    while i < 16 { store8(UFS_CDB + i, 0)  i = i + 1 }
+    store8(UFS_CDB + 0, 0x2A)
+    ufs_be32(UFS_CDB + 2, lba)
+    store8(UFS_CDB + 7, (blocks >> 8) & 0xFF)
+    store8(UFS_CDB + 8, blocks & 0xFF)
+    return ufs_scsi(lun, UFS_CDB, 10, UPIU_FLAG_WRITE, UFS_DATA_BUF, blocks * blksz)
+}
+
+// SYNCHRONIZE CACHE(10). Everything written is on the media, not in the
+// device's cache. Called from bdufs_flush, which blockdev.kr's callers order
+// their metadata against -- so this is the difference between "the file
+// survives a reboot" and "the file survives a clean shutdown".
+fn ufs_sync_cache(uint64 lun) -> uint64 {
+    uint64 i = 0
+    while i < 16 { store8(UFS_CDB + i, 0)  i = i + 1 }
+    store8(UFS_CDB + 0, 0x35)
+    // LBA 0, block count 0: SBC defines that as "the whole logical unit", which
+    // is what a flush means here. It is not a write and the window does not
+    // gate it.
+    return ufs_scsi(lun, UFS_CDB, 10, UPIU_FLAG_READ, 0, 0)
+}
+
+fn ufs_buf() -> uint64 { return UFS_DATA_BUF }
+
+// Sector 1 of a GPT disk begins "EFI PART". Nothing in this tree wrote it and
+// this code cannot invent it, which is what makes it a proof rather than a
+// display.
+fn ufs_is_gpt(uint64 src) -> uint64 {
+    if load8(src + 0) != 69 { return 0 }      // E
+    if load8(src + 1) != 70 { return 0 }      // F
+    if load8(src + 2) != 73 { return 0 }      // I
+    if load8(src + 3) != 32 { return 0 }      // space
+    if load8(src + 4) != 80 { return 0 }      // P
+    if load8(src + 5) != 65 { return 0 }      // A
+    if load8(src + 6) != 82 { return 0 }      // R
+    if load8(src + 7) != 84 { return 0 }      // T
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// STAGE 4: THE PARTITION TABLE.
+//
+// Sector 1 is the GPT header; it names where the entry array lives and how big
+// it is. Each entry is 128 bytes: type GUID, unique GUID, starting LBA at +32,
+// ending LBA at +40, and a UTF-16LE name at +56.
+//
+// THIS IS THE ORACLE. The stock ROM's scatter file lists 100 partitions with
+// their byte offsets, and it was extracted before any of this driver existed.
+// A GPT walk that reproduces those names at those offsets is not plausibly a
+// coincidence, and it is the check that decides whether a write may ever be
+// aimed at one of them.
+// Copies OUT of the data buffer, each in its own space. The entry array was at
+// 0x42E08000, five pages past a data buffer that a 32 KiB read overruns by
+// three: copying forward over the bytes still to be read would have corrupted
+// any entry array past 20 KiB. begonia's is 16 KiB, which is why it never did.
+static uint64 UFS_GPT_HDR  = 0x42E4A000      // sector 1 is copied here
+static uint64 UFS_GPT_ENTS = 0x42E4B000      // the entry array, up to 32 KiB
+
+static uint64 ufs_gpt_entry_lba = 0
+static uint64 ufs_gpt_n_ents    = 0
+static uint64 ufs_gpt_ent_size  = 0
+fn ufs_gpt_entry_lba_v() -> uint64 { return ufs_gpt_entry_lba }
+fn ufs_gpt_n_ents_v() -> uint64    { return ufs_gpt_n_ents }
+fn ufs_gpt_ent_size_v() -> uint64  { return ufs_gpt_ent_size }
+
+// GPT is little-endian, unlike UPIU. Both appear in this file, a hundred lines
+// apart, which is exactly the sort of thing that produces a byte-swapped field
+// nobody notices until it is load-bearing.
+fn ufs_le32(uint64 src) -> uint64 { return load32(src) }
+fn ufs_le64(uint64 src) -> uint64 { return load64(src) }
+
+fn ufs_gpt_read_header(uint64 lun) -> uint64 {
+    if ufs_read10(lun, 1, 1, ufs_blk_size) == 0 { return 0 }
+    uint64 i = 0
+    while i < 512 { store8(UFS_GPT_HDR + i, load8(UFS_DATA_BUF + i))  i = i + 1 }
+    if ufs_is_gpt(UFS_GPT_HDR) == 0 { return 0 }
+    ufs_gpt_entry_lba = ufs_le64(UFS_GPT_HDR + 72)
+    ufs_gpt_n_ents    = ufs_le32(UFS_GPT_HDR + 80)
+    ufs_gpt_ent_size  = ufs_le32(UFS_GPT_HDR + 84)
+    if ufs_gpt_ent_size == 0 { return 0 }
+    if ufs_gpt_n_ents > 256 { return 0 }
+    return 1
+}
+
+// The entry array, however many blocks it takes. Bounded so a corrupt header
+// cannot ask for a read that runs off the end of the DMA window.
+fn ufs_gpt_read_entries(uint64 lun) -> uint64 {
+    uint64 bytes = ufs_gpt_n_ents * ufs_gpt_ent_size
+    if bytes > 32768 { return 0 }
+    uint64 blocks = (bytes + ufs_blk_size - 1) / ufs_blk_size
+    if ufs_read10(lun, ufs_gpt_entry_lba, blocks, ufs_blk_size) == 0 { return 0 }
+    uint64 i = 0
+    while i < bytes { store8(UFS_GPT_ENTS + i, load8(UFS_DATA_BUF + i))  i = i + 1 }
+    return 1
+}
+
+fn ufs_ent(uint64 n) -> uint64 { return UFS_GPT_ENTS + n * ufs_gpt_ent_size }
+
+// An entry with an all-zero type GUID is unused.
+fn ufs_ent_used(uint64 n) -> uint64 {
+    uint64 e = ufs_ent(n)
+    if load64(e) != 0 { return 1 }
+    if load64(e + 8) != 0 { return 1 }
+    return 0
+}
+
+fn ufs_ent_first_lba(uint64 n) -> uint64 { return ufs_le64(ufs_ent(n) + 32) }
+fn ufs_ent_last_lba(uint64 n) -> uint64  { return ufs_le64(ufs_ent(n) + 40) }
+
+// The name is UTF-16LE. Every partition name on this disk is ASCII, so taking
+// the low byte of each code unit is correct here and would not be in general --
+// said out loud because a silent lossy conversion is how a name comparison
+// starts matching things it should not.
+fn ufs_ent_name(uint64 n, uint64 out, uint64 cap) {
+    uint64 e = ufs_ent(n) + 56
+    uint64 i = 0
+    while i < cap - 1 {
+        uint64 lo = load8(e + i * 2)
+        uint64 hi = load8(e + i * 2 + 1)
+        if lo == 0 {
+            if hi == 0 { store8(out + i, 0)  return }
+        }
+        if hi != 0 { store8(out + i, 63) }
+        else { store8(out + i, lo) }
+        i = i + 1
+    }
+    store8(out + cap - 1, 0)
+}
+
+// Find a partition by name. Returns the entry index, or all-ones for absent --
+// a sentinel and not 0, because entry 0 is a real partition on this disk.
+// Bring the controller to the point where a command will be accepted, and
+// prove it by getting one answered. Callers above this file should use this
+// rather than reaching for ah8_disable themselves -- the ordering constraint
+// (AHIT must be zero BEFORE any doorbell, MediaTek quirk 0x400) is exactly the
+// sort of thing that works by luck when it is a caller's responsibility.
+//
+// A NOP is the proof, not a register read: HCE and HCS can all read healthy on
+// a controller that will never complete a transfer, which is what they did for
+// the entire time OCS 0x7 was being chased.
+fn ufs_bring_up() -> uint64 {
+    if ufs_present() == 0 { return 0 }
+    ufs_ah8_disable()
+    if ufs_dp() == 0 { return 0 }
+    return ufs_nop()
+}
+
+fn ufs_gpt_find(uint64 want) -> uint64 {
+    u8[48] nm
+    uint64 n = 0
+    while n < ufs_gpt_n_ents {
+        if ufs_ent_used(n) != 0 {
+            ufs_ent_name(n, nm, 48)
+            if cstr_eq(nm, want) != 0 { return n }
+        }
+        n = n + 1
+    }
+    return 0xFFFFFFFFFFFFFFFF
+}

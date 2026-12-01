@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/link_begonia.kr — net/link.kr's arm64 backend, with two carriers.
+//
+// net/link_e1000.kr is four forwarding lines because x86_64 has one card. This
+// handset has two ways to carry a frame -- a USB cable and a radio -- and both
+// are real: the cable is how it is debugged, the radio is how it is used.
+//
+// net/link.kr says the backends are chosen at import time and NOTHING IS
+// DISPATCHED AT RUNTIME, and gives its reason: "a function pointer would let a
+// kernel that forgot to select a backend link and then fail on the first frame;
+// a missing definition is a link error, which is the failure that happens
+// before the machine is in front of anyone."
+//
+// That reason does not reach this file. Both carriers are compiled in and both
+// are fully defined, so there is no forgotten backend for a link error to catch
+// -- there is only a choice between two present things, which is a different
+// question and belongs to whoever is holding the phone. There are still no
+// function pointers here; the selector is an integer and the branch is visible.
+//
+// ONE CARRIER AT A TIME, AND THAT IS A LIMITATION. The stack above has one
+// address, one gateway and one ARP cache, so switching carriers switches the
+// machine's identity with it. Multi-homing -- an address per interface and a
+// route to choose between them -- is a larger change to net/ that this does not
+// pretend to make.
+
+import "link_eem.kr"
+import "link_wifi.kr"
+
+static uint64 LINK_USB  = 0
+static uint64 LINK_WIFI = 1
+
+// USB, because that is the carrier that exists at boot: the radio needs a
+// firmware download, a join and a four-way handshake before it can carry
+// anything, and none of that has happened when the first frame is composed.
+static uint64 link_carrier = 0
+
+fn link_carrier_get() -> uint64 { return link_carrier }
+fn link_carrier_set(uint64 c) -> uint64 {
+    if c != LINK_USB {
+        if c != LINK_WIFI { return 0 }
+    }
+    link_carrier = c
+    // The ARP cache is keyed by IP address and was learned on the OTHER
+    // segment. Nothing in it is true here -- the peers are different machines
+    // -- and net_set_ip flushes for the same reason when the identity changes.
+    arp_cache_flush()
+    return 1
+}
+
+fn link_send(uint64 buf, uint64 len) -> uint64 {
+    if link_carrier == LINK_WIFI { return wifi_link_send(buf, len) }
+    return eem_link_send(buf, len)
+}
+fn link_recv(uint64 out, uint64 cap) -> uint64 {
+    if link_carrier == LINK_WIFI { return wifi_link_recv(out, cap) }
+    return eem_link_recv(out, cap)
+}
+fn link_mac_byte(uint64 i) -> uint64 {
+    if link_carrier == LINK_WIFI { return wifi_link_mac_byte(i) }
+    return eem_link_mac_byte(i)
+}
+// USB keeps the e1000's 65535: EEM holds one packet per GPD and nobody has
+// measured it past that. The radio takes more -- see wifi_link_rx_window.
+fn link_rx_window() -> uint64 {
+    if link_carrier == LINK_WIFI { return wifi_link_rx_window() }
+    return 65535
+}
+fn link_rx_ready() -> uint64 {
+    if link_carrier == LINK_WIFI { return wifi_link_rx_ready() }
+    return eem_link_rx_ready()
+}

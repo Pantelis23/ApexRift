@@ -1,0 +1,3594 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/a64emu.kr — an AArch64 interpreter, so this tree can stop testing
+// against a machine it cannot see inside.
+//
+// WHY REPLACE QEMU AT ALL. Every arm64 claim in this tree is checked by booting
+// qemu-system-aarch64 and grepping a serial log, and that arrangement has a
+// specific blind spot which has already cost real time: QEMU's device models are
+// unobservable from inside the guest. When a witness prints nothing, the log
+// cannot distinguish a kernel that faulted on its first instruction from one
+// that ran to completion writing to a UART that was never wired up -- and this
+// tree has spent hours on exactly that ambiguity, twice (see the arm64 bring-up
+// note in docs/PHONE.md: "a silent spin reads as a slow emulator").
+//
+// An emulator we own can answer the question the log cannot: what was the PC,
+// what did the last instruction do, which address was touched. That is the whole
+// reason for this file. Speed is not.
+//
+// SCOPE, STATED PLAINLY. This is an interpreter for the subset of AArch64 that
+// KernRift actually emits, running FLAT IMAGES built with
+// `--emit=image --arch=arm64` at a known load address. It is not a virtual
+// machine: no MMU, no exception levels beyond what the images use, no interrupt
+// controller yet. Those arrive when a test needs them, not before -- an
+// emulator that models what nothing exercises is a second thing to debug.
+//
+// AN UNKNOWN INSTRUCTION HALTS AND SAYS SO. It does not skip, and it does not
+// guess. A decoder that silently ignores what it does not know produces a run
+// that looks like a pass, which is the failure mode this file exists to remove
+// rather than reproduce.
+
+import "../std/cstr.kr"
+// is_errno only -- for file_open's failure convention (a negative errno, not
+// 0). Imported here, before every declaration below, because an import that
+// does not precede all declarations is silently ignored rather than an error.
+import "../std/io.kr"
+
+// Filled by krc's entry stub on a hosted target, the same way tools/krconsole.kr
+// declares them. --emit=elfexe leaves them at zero if they are not declared.
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+
+// --- the machine --------------------------------------------------------------
+//
+// QEMU's `virt` board, because that is what this tree's images are built for:
+// DRAM at 0x40000000 and a PL011 UART at 0x09000000. Matching those addresses is
+// what lets the existing witnesses run here unmodified, which is the only way to
+// compare the two emulators against each other.
+static uint64 EMU_RAM_BASE = 0x40000000
+// 512 MiB (512 * 1024 * 1024 folds too -- see docs/KERNRIFT_GAPS.md G7). THE SIZE IS NOT A PREFERENCE, IT IS WHAT
+// test-arm64.sh GIVES QEMU -- every row in that gate runs `-m 512`, so RAM there
+// is 0x40000000..0x60000000. This was 256 MiB, which made the emulator a
+// DIFFERENT MACHINE from the one every comparison is against, and the difference
+// was invisible for as long as no fixture touched the top half.
+//
+// tests/arm64_preempt.kr touches it. Its EL0 arena is at 0x50000000 -- exactly
+// one byte past where 256 MiB ends -- so arena_heap_init took an external abort
+// on its first write, the guest's fault handler parked in `b .`, and the run
+// died at a step limit having printed four rows. That symptom was recorded as
+// "a64emu parses garbage and takes a data abort at 0x50200000" and read as a
+// missing device tree for a month. It was a machine two hundred and fifty-six
+// megabytes too small, and the address said so: 0x50200000 is not a plausible
+// device-tree pointer, it is RAM_BASE + 256 MiB + 2.
+static uint64 EMU_RAM_SIZE = 536870912
+// THE RESTORE TARGET, NOT A SECOND SOURCE OF TRUTH -- and it is now DERIVED, so
+// that is true rather than aspirational. emu_machine_set mutates EMU_RAM_SIZE (and
+// the GIC bases/size below) in place, so a virt profile selected AFTER begonia
+// needs something fixed to put back.
+//
+// THIS USED TO BE A SECOND LITERAL, on the stated grounds that "KernRift statics do
+// not const-fold, so `= EMU_RAM_SIZE` would just copy today's mutable value, not
+// 512 MiB". Both halves of that are wrong. Statics DO fold -- measured on the
+// pinned compiler -- and a folded initializer captures the other static's DECLARED
+// value at compile time, not its runtime one: with `A = 536870912`, `B = A` and a
+// later `A = 999`, B is still 536870912. That is exactly the snapshot this wanted,
+// so the two values can no longer drift apart by being edited separately, which is
+// what "not a second source of truth" was asking for.
+static uint64 EMU_RAM_SIZE_VIRT = EMU_RAM_SIZE
+static uint64 EMU_UART_BASE = 0x09000000
+static uint64 EMU_UART_SIZE = 0x1000
+
+// --- machine profiles -----------------------------------------------------------
+//
+// TWO MACHINES, ONE EMULATOR. Everything above describes QEMU's `virt` board,
+// which is what the nine byte-for-byte comparisons in test-arm64.sh run against
+// and what every fixture in this tree is built for. `--machine=begonia` selects
+// a second profile: the Redmi Note 8 Pro this project actually boots on, so an
+// unknown image can be run on the desktop before it is swapped onto a handset
+// that has no console to explain itself with.
+//
+// THE PROFILE IS SELECTED, NEVER INFERRED. An emulator that guessed the machine
+// from the image would run the wrong model on exactly the day the guess was
+// wrong, and the point of this profile is to find out where an image it has
+// never seen stops.
+static uint64 EMU_MACHINE_VIRT    = 0
+static uint64 EMU_MACHINE_BEGONIA = 1
+static uint64 emu_machine_id = 0
+
+// begonia's DRAM starts at 0x40000000 -- the SAME base as virt's, which is why
+// only the size differs here -- and the profile's window is 1 GiB,
+// 0x40000000..0x80000000. That is not a round number picked for comfort: it is
+// the smallest power-of-two window holding every address this board's boot path
+// touches, and the topmost of them is the framebuffer.
+// boards/begonia/board_begonia.kr puts BEGONIA_FB_BASE at 0x7E605000 and paints
+// from BEGONIA_FB_BASE - BEGONIA_FB_SCANOUT_OFFSET (0x269C50) = 0x7E39B3B0 for
+// BEGONIA_VRAM (0x17E8000) bytes, ending at the EXCLUSIVE address 0x7FB833B0 --
+// so the LAST byte actually written is 0x7FB833AF -- inside 1 GiB by under
+// 4.5 MiB, and outside the 512 MiB virt window by a long
+// way. boards/begonia/begonia.kr says the same thing from the other side about
+// its 256 MiB arena at 0x50000000: "the whole span is inside the
+// 0x40000000-0x80000000".
+//
+// 1073741824 is 1 GiB. A literal by choice -- `1024 * 1024 * 1024` folds, and the
+// claim here that `static` initializers do not is false (docs/KERNRIFT_GAPS.md G7).
+static uint64 EMU_BEG_RAM_SIZE = 1073741824
+
+// THE COUNTER RATE IS THIS PROFILE'S SHARPEST EDGE. CNTVCT advances with
+// INSTRUCTIONS here, not wall clock, so CNTFRQ alone decides how many
+// instructions a timed wait in the guest costs -- and this board's boot path is
+// full of them. QEMU virt reports 62.5 MHz; the handset's counter runs at
+// 13 MHz (boards/begonia/msdc.kr: "13 MHz, so ~77 ns each"; docs/PHONE.md), and
+// the board READS CNTFRQ_EL0 rather than assuming, so whatever this answers is
+// what every delay on that path is scaled by. Leaving virt's rate in place
+// would make each of those waits nearly five times longer than the hardware's,
+// inside a check whose entire budget is seconds.
+static uint64 EMU_CNTFRQ_VIRT = 62500000
+static uint64 EMU_CNTFRQ_BEG  = 13000000
+static uint64 emu_cntfrq = 62500000
+
+fn emu_machine() -> uint64 { return emu_machine_id }
+
+// The window and the clock ARE the machine. Selecting a profile is the only
+// thing that may move EMU_RAM_SIZE: virt's 512 MiB is load-bearing for the
+// `-m 512` every QEMU comparison runs with, so it is changed here, once, by an
+// explicit flag, and nowhere else.
+//
+// BOTH BRANCHES SET EVERY FIELD THE OTHER ONE DOES -- THIS IS THE FIX, NOT A
+// STYLE CHOICE. `--machine=begonia --machine=virt` used to leave the RUN
+// labelled virt while the window, the GIC bases and (after this task widened
+// the profile) the GIC size all stayed begonia's: the exact hybrid the -m 512
+// comparison exists to rule out, and invisible because nothing before this
+// passed the flag twice. Nothing here is inferred from "the other value";
+// each branch writes its OWN four fields from its OWN four constants, so a
+// third profile added later cannot leave a field pointing at whichever
+// machine ran before it by accident.
+fn emu_machine_set(uint64 m) {
+    emu_machine_id = m
+    if m == EMU_MACHINE_BEGONIA {
+        EMU_RAM_SIZE = EMU_BEG_RAM_SIZE
+        emu_cntfrq = EMU_CNTFRQ_BEG
+        EMU_GICD_BASE = EMU_BEG_GICD_BASE
+        EMU_GICR_BASE = EMU_BEG_GICR_BASE
+        EMU_GICD_SIZE = EMU_BEG_GICD_SIZE
+        return
+    }
+    EMU_RAM_SIZE = EMU_RAM_SIZE_VIRT
+    emu_cntfrq = EMU_CNTFRQ_VIRT
+    EMU_GICD_BASE = EMU_GICD_BASE_VIRT
+    EMU_GICR_BASE = EMU_GICR_BASE_VIRT
+    EMU_GICD_SIZE = EMU_GICD_SIZE_VIRT
+}
+
+// The exclusive monitor: one address, claimed by LDXR/LDAXR and consumed by a
+// matching STXR/STLXR. See the decoder for what this does and does not model.
+static uint64 emu_excl_valid = 0
+static uint64 emu_excl_addr = 0
+
+static uint64 emu_ram = 0                     // host pointer to guest DRAM
+static uint64 emu_pc  = 0
+static uint64 emu_halt = 0
+static uint64 emu_halt_why = 0
+static uint64 emu_steps = 0
+
+// x0..x30 plus SP at index 31. XZR is NOT a register: it is decoded, because
+// register 31 means XZR in most encodings and SP in a few, and conflating them
+// is the classic AArch64 interpreter bug.
+static u8[256] EMU_X
+static uint64 emu_sp = 0
+// --- exception levels -----------------------------------------------------------
+//
+// `emu_sp` above is SP_EL1. SP IS BANKED: at EL0 the same register name reads a
+// different register, and a kernel that returns to a program does not hand it
+// the kernel's stack. Emulating one SP makes an EL0 program run on the kernel
+// stack, which "works" right up until the program's first push overwrites the
+// frame the kernel will eret through.
+static uint64 emu_sp_el0 = 0
+// 1 at reset: these images enter at EL1 (or EL2 dropping to it). EL0 is only
+// ever reached by an eret whose SPSR says so.
+static uint64 emu_cur_el = 1
+static uint64 emu_svcs_taken = 0
+static uint64 emu_nzcv = 0
+
+// An exception raised by the instruction being executed. The redirect is
+// APPLIED AT THE NEXT FETCH rather than here, because every decode group commits
+// the PC itself -- a fault that wrote emu_pc would be overwritten by whichever
+// `emu_pc = next` followed it, and the exception would silently not happen.
+static uint64 emu_took_exc = 0
+static uint64 emu_exc_pc   = 0
+
+// Exception classes, ESR_EL1 bits 31:26. Both of these are the "without a change
+// in exception level" forms, which is what a kernel faulting at EL1 takes.
+static uint64 EMU_EC_IABT = 33             // 0x21, instruction abort
+static uint64 EMU_EC_DABT = 37             // 0x25, data abort
+
+// Halt reasons, so a stopped run says which kind of stop it was.
+static uint64 EMU_HALT_UNDEF   = 1
+static uint64 EMU_HALT_BADADDR = 2
+static uint64 EMU_HALT_WFI     = 3
+static uint64 EMU_HALT_BRK     = 4
+static uint64 EMU_HALT_STEPS   = 5
+static uint64 EMU_HALT_HLOG    = 6
+
+fn emu_x(uint64 n) -> uint64 {
+    if n == 31 { return 0 }                   // XZR reads zero
+    return load64(EMU_X + n * 8)
+}
+fn emu_setx(uint64 n, uint64 v) {
+    if n == 31 { return }                     // writes to XZR are discarded
+    store64(EMU_X + n * 8, v)
+}
+// The few encodings where 31 means SP rather than XZR.
+fn emu_sp_cur() -> uint64 {
+    if emu_cur_el == 0 { return emu_sp_el0 }
+    return emu_sp
+}
+fn emu_sp_set(uint64 v) {
+    if emu_cur_el == 0 { emu_sp_el0 = v  return }
+    emu_sp = v
+}
+fn emu_xsp(uint64 n) -> uint64 {
+    if n == 31 { return emu_sp_cur() }
+    return load64(EMU_X + n * 8)
+}
+fn emu_setxsp(uint64 n, uint64 v) {
+    if n == 31 { emu_sp_set(v)  return }
+    store64(EMU_X + n * 8, v)
+}
+fn emu_cur_el_v() -> uint64 { return emu_cur_el }
+fn emu_sp_el0_v() -> uint64 { return emu_sp_el0 }
+fn emu_svcs_v() -> uint64 { return emu_svcs_taken }
+
+fn emu_pc_v() -> uint64      { return emu_pc }
+fn emu_halted() -> uint64    { return emu_halt }
+fn emu_halt_why_v() -> uint64 { return emu_halt_why }
+fn emu_steps_v() -> uint64   { return emu_steps }
+fn emu_reg(uint64 n) -> uint64 { return emu_x(n) }
+fn emu_sp_v() -> uint64      { return emu_sp }
+
+fn emu_stop(uint64 why) {
+    emu_halt = 1
+    emu_halt_why = why
+}
+
+// --- memory -------------------------------------------------------------------
+//
+// EVERY ACCESS IS BOUNDS-CHECKED AND AN OUT-OF-RANGE ONE HALTS. A guest that
+// walks off its DRAM is the single most common thing a bring-up does wrong, and
+// under QEMU it produces either a silent wrap or a data abort the guest has no
+// handler for. Here it stops with the address, which is the answer.
+
+fn emu_in_ram(uint64 a, uint64 n) -> uint64 {
+    if a < EMU_RAM_BASE { return 0 }
+    if a - EMU_RAM_BASE >= EMU_RAM_SIZE { return 0 }
+    if n > EMU_RAM_SIZE - (a - EMU_RAM_BASE) { return 0 }
+    return 1
+}
+fn emu_in_uart(uint64 a) -> uint64 {
+    // virt's ONLY. This handset has no PL011 at 0x09000000 -- its console, if
+    // it had one modelled, would be a different block entirely -- so without
+    // this guard an image built for the wrong board that happens to write
+    // 0x09000030 under --machine=begonia gets a working-looking UART instead
+    // of the "block not modelled" the profile promises everything else. Same
+    // shape as emu_in_wdt's begonia-only guard, mirrored the other way.
+    if emu_machine_id == EMU_MACHINE_BEGONIA { return 0 }
+    if a < EMU_UART_BASE { return 0 }
+    if a - EMU_UART_BASE >= EMU_UART_SIZE { return 0 }
+    return 1
+}
+
+// --- a GICv3, modelled only as far as one PPI ----------------------------------
+//
+// EXACTLY WHAT arch/arm64/a64_gic.kr TOUCHES, AND NOTHING MORE. This file's own
+// rule is that devices arrive when a test needs them, and what needs one now is
+// tests/fixtures/a64_timer_witness.kr: GICD_CTLR, the redistributor's WAKER,
+// and three registers in the SGI frame. A fuller GICv3 would be a second thing
+// to debug with nothing exercising it.
+//
+// THE ONE PIECE OF BEHAVIOUR THAT IS NOT STORAGE IS WAKER. A redistributor
+// comes up asleep and forwards nothing, while every register written to it
+// still reads back correctly -- so an emulator that treated WAKER as a plain
+// word would let a driver that never woke the redistributor pass, which is the
+// exact bug the driver's own comment says it was written to avoid. Clearing
+// ProcessorSleep (bit 1) here clears ChildrenAsleep (bit 2), and leaving
+// ProcessorSleep set keeps it set.
+static uint64 EMU_GICD_BASE = 0x8000000
+static uint64 EMU_GICD_SIZE = 65536
+static uint64 EMU_GICR_BASE = 0x80a0000
+static uint64 EMU_GICR_SIZE = 131072
+// RESTORE TARGETS for the three fields above that emu_machine_set mutates, and
+// DERIVED like EMU_RAM_SIZE_VIRT now is. The old note said "a literal copy, not a
+// reference, because static initializers do not const-fold" -- they do, and a
+// folded initializer captures the other static's DECLARED value, which is exactly
+// the snapshot a restore target wants: a later `EMU_GICD_BASE = <begonia>` cannot
+// move it. Three fewer literals that had to be kept in step by hand.
+static uint64 EMU_GICD_BASE_VIRT = EMU_GICD_BASE
+static uint64 EMU_GICD_SIZE_VIRT = EMU_GICD_SIZE
+static uint64 EMU_GICR_BASE_VIRT = EMU_GICR_BASE
+
+// THE SAME GICv3 CONTROLLER, AT begonia's ADDRESSES. This is a RE-BASE, not a
+// second device: the MT6785 carries a GICv3 like QEMU's virt board does, and
+// the difference the guest can see is where its two frames live.
+// boards/begonia/begonia.kr names both, and names them twice over -- once as
+// the fallback when LK's device tree turns out not to be there (which on this
+// handset it never is), and once in a comment that cost a working
+// configuration: "0x0c040000, NOT 0x0c080000. The distributor occupies
+// 0x0c000000 through 0x0c040000 and the redistributor ARRAY begins there."
+static uint64 EMU_BEG_GICD_BASE = 0x0C000000
+static uint64 EMU_BEG_GICR_BASE = 0x0C040000
+
+// begonia's OWN GICD SIZE, not virt's 64 KiB. begonia.kr's comment (quoted
+// above) says the distributor "occupies 0x0c000000 through 0x0c040000" -- a
+// 0x40000 span -- where GICv3's architected distributor FRAME is 64 KiB
+// everywhere, virt included. The extra space is this SoC's own reserved
+// padding before the redistributor array starts, not more distributor
+// registers, but it is still THIS BOARD'S address range for that name, and an
+// access inside it should log as "gicd, not modelled" rather than fall to the
+// generic "block not modelled by --machine=begonia" path, which is what a
+// 64 KiB window would do to it. Nothing on the measured boot path reaches
+// this gap -- it only touches CTLR at +0 and PIDR2 at +0xFFE8, both inside 64
+// KiB already -- so widening it changes a log label, not a stopping point.
+static uint64 EMU_BEG_GICD_SIZE = 262144
+
+// WHY 0x0c08ffe8 (CORE 2'S REDISTRIBUTOR PIDR2) STAYS UNMODELLED, ON PURPOSE.
+// A review of this file asked whether that address should answer a valid
+// PIDR2, since the handset's own frame there does. It should not, and this is
+// the argument: this model has exactly ONE redistributor frame -- core 0's --
+// which is all begonia_gic ever needs, and EMU_GICR_SIZE (131072) bounds it to
+// 0x0c040000..0x0c05ffff. 0x0c08ffe8 is core 2's frame, two frames further
+// into an array this emulator does not build, because core 2 is powered down
+// on this boot and a64_gic_redist_for stops at the first frame whose affinity
+// matches. THIS ADDRESS IS READ, and saying otherwise was wrong: a review of
+// this fix round measured board_begonia.kr's own diagnostic probe reading it
+// once, at PC 0x40085720, step 115,026,675. What the rejection actually rests
+// on is narrower and still true -- nothing downstream branches on the value
+// that read gets back, so answering it would be inventing a SECOND frame for
+// a consumer that takes no decision from it, and it would cost the one fact
+// docs/EMULATOR.md's UFS section rests on: that a 1,000,000,000-instruction
+// run leaves EXACTLY two accesses unanswered by name, and this is one of the
+// two. Widening the redistributor array to cover it is real work with no
+// measured consumer; it belongs to whichever plan needs core 2 modelled, not
+// to this one. The divergence this leaves -- the handset answers a valid
+// PIDR2 here and this emulator does not -- is recorded in docs/EMULATOR.md's
+// "what the profile still will not tell you", where a reader deciding
+// whether to trust a green pre-flight would actually look for it.
+
+// GICR_TYPER, THE REGISTER THAT SAYS WHOSE FRAME THIS IS. PIDR2 identifies a
+// GIC frame; it does not identify a CORE's frame, and arch/arm64/a64_gic.kr
+// exists in its present shape because of exactly that distinction -- on the
+// handset 0x0c080000 passed the identity probe, every register was written to
+// it, and the PPI never fired, because that frame belongs to core 2 and core 2
+// was powered down. a64_gic_find_redist therefore walks the array comparing
+// TYPER's top word against this core's affinity, and stops when TYPER's Last
+// bit says the array has ended.
+//
+// One core here, affinity zero, and Last set on the only frame. The affinity
+// word is what the walk matches; the Last bit is what stops it, and nothing on
+// this boot path reaches it, because the first frame matches. It is modelled
+// anyway rather than left to read zero, because a zero Last bit is the
+// architecture's way of saying "another frame follows" and this model has none.
+static uint64 EMU_GICR_TYPER      = 0x0008
+static uint64 EMU_GICR_TYPER_AFF  = 0x000C
+static uint64 EMU_GICR_TYPER_LAST = 0x10
+
+static uint64 emu_gicd_ctlr   = 0
+static uint64 emu_gicr_waker  = 6          // ProcessorSleep | ChildrenAsleep
+static uint64 emu_gicr_igrp0  = 0
+static uint64 emu_gicr_isen0  = 0
+static uint64 emu_gic_prio30  = 255
+static uint64 emu_irq_active  = 0          // INTID being serviced, 0 = none
+static uint64 emu_irqs_taken  = 0
+fn emu_irqs_taken_v() -> uint64 { return emu_irqs_taken }
+
+fn emu_in_gicd(uint64 a) -> uint64 {
+    if a < EMU_GICD_BASE { return 0 }
+    if a - EMU_GICD_BASE >= EMU_GICD_SIZE { return 0 }
+    return 1
+}
+fn emu_in_gicr(uint64 a) -> uint64 {
+    if a < EMU_GICR_BASE { return 0 }
+    if a - EMU_GICR_BASE >= EMU_GICR_SIZE { return 0 }
+    return 1
+}
+
+// --- per-device decision logging ---------------------------------------------
+//
+// THE REASON THIS EMULATOR EXISTS. QEMU can tell you a guest wrote 0x40000000 to
+// 0x08000100; it cannot tell you that its model dropped the write because that
+// register is not implemented. Those two are indistinguishable from inside the
+// guest -- the write returns, the machine carries on, and the bug surfaces
+// somewhere else entirely. Every access here therefore names a DECISION and a
+// REASON: accepted, and into what; ignored, and why; faulted, and where.
+//
+// IT GOES TO FD 2, WHICH IS NOT A DETAIL. The guest's own output is fd 1 and the
+// whole worth of this emulator rests on that transcript matching QEMU byte for
+// byte. A log on the same stream would make every comparison fail and the
+// feature would have to be off during the only test that matters. On stderr it
+// can be on during the differential run, and a gate row requires exactly that:
+// stdout identical with and without the flag.
+static uint64 emu_devlog = 0
+
+// `<dev> +0xOFF R|W [0xVALUE] -> <decision>`
+fn emu_dlog(uint64 dev, uint64 off, uint64 is_write, uint64 v, uint64 note) {
+    if emu_devlog == 0 { return }
+    emu_msg("[dev] ")
+    emu_msg(dev)
+    emu_msg(" +")
+    emu_hex(off)
+    if is_write != 0 { emu_msg(" W ") } else { emu_msg(" R ") }
+    emu_hex(v)
+    emu_msg(" -> ")
+    emu_msg(note)
+    emu_msg("\n")
+}
+
+// --- begonia: the power wrapper, PWRAP at 0x1000d000 --------------------------
+//
+// THE FIRST DEVICE THIS HANDSET'S BOOT PATH TOUCHES, and with nothing but the
+// zero answer Task 1 gives it, the ONLY one the run ever reaches. Measured:
+// build-phone/Image runs 19,597 instructions and then reads 0x1000dc24, and by
+// the 200 M step limit it has completed 24 PMIC transactions -- 24 writes to
+// WACS2_CMD against 4,544,950 reads of WACS2_RDATA -- and touched no other
+// device address at all. That is 190,000 instructions per PMIC register.
+//
+// WHY ZERO IS SO EXPENSIVE HERE. boards/begonia/pwrap.kr reads the wrapper's
+// state machine out of the TOP of the data register -- pwrap_fsm() is
+// `(pwrap_rd(PWRAP_WACS2_RDATA) >> 16) & 7` -- so a register that answers zero
+// says "IDLE" forever. pwrap_read16 then waits for PWRAP_FSM_WFVLDCLR (6) that
+// never arrives, burns PWRAP_POLL_CAP (200,000) polls, gives up with
+// 0xFFFFFFFF, and the next read does it again.
+//
+// WHAT IS MODELLED IS THE WACS2 HANDSHAKE AND NOTHING ELSE, and every meaning
+// below is read out of boards/begonia/pwrap.kr because that file is the only
+// description of this block this project owns: the MT6785 has no public
+// datasheet, and a value invented here would be a lie the pre-flight tells
+// about the machine. The three offsets, the two FSM states and the poll cap are
+// its own constants (PWRAP_WACS2_CMD 0xC20, PWRAP_WACS2_RDATA 0xC24,
+// PWRAP_WACS2_VLDCLR 0xC28, PWRAP_FSM_IDLE 0, PWRAP_FSM_WFVLDCLR 6).
+//
+// A WRITE COMMAND LEAVES THE FSM IDLE; A READ COMMAND DOES NOT. This is the one
+// piece of behaviour not spelled out as a constant, and it is derived from the
+// board's own two call paths rather than guessed at: pwrap_read16 issues its
+// command and then waits for WFVLDCLR before collecting RDATA and clearing the
+// valid, while pwrap_write16 issues its command and RETURNS -- and the first
+// thing the next transaction does is wait for IDLE. If a write left the machine
+// in WFVLDCLR, the board's own rtc_unlock (two writes and two triggers in a row)
+// could never complete, so on this hardware a write must return to idle by
+// itself. Bit 31 of the command word is what distinguishes the two.
+//
+// NO PMIC ANSWERS. The data half reads zero, so pwrap_read_test_raw() gets 0
+// instead of MT6359_READ_TEST_VAL (0x5AA5) and pwrap_selftest() fails -- which
+// is the honest emulated outcome, because there is no MT6359 here to model, and
+// it is also the cheap one: every PMIC path in boards/begonia checks that value
+// first and gives up, at about thirty instructions per read instead of 200,000.
+static uint64 EMU_PWRAP_BASE = 0x1000d000
+static uint64 EMU_PWRAP_SIZE = 4096
+static uint64 EMU_PWRAP_CMD    = 0xC20
+static uint64 EMU_PWRAP_RDATA  = 0xC24
+static uint64 EMU_PWRAP_VLDCLR = 0xC28
+static uint64 EMU_PWRAP_FSM_IDLE     = 0
+static uint64 EMU_PWRAP_FSM_WFVLDCLR = 6
+// Bit 31 of the command word: set means write, clear means read.
+static uint64 EMU_PWRAP_CMD_WRITE = 0x80000000
+
+static uint64 emu_pwrap_fsm = 0
+static uint64 emu_pwrap_rd_cmds = 0
+static uint64 emu_pwrap_wr_cmds = 0
+static uint64 emu_pwrap_other = 0
+
+// EVERY ACCESS THIS PROFILE DOES NOT MODEL, COUNTED. The device log names each
+// one, but the log cannot be left on -- so the count is what a run that is too
+// big to log still reports. It is also how the gate asks "did the profile meet
+// something it does not know and carry on?" without reading 170 MB of log.
+static uint64 emu_unmod_r = 0
+static uint64 emu_unmod_w = 0
+
+fn emu_in_pwrap(uint64 a) -> uint64 {
+    // ONLY UNDER THE begonia PROFILE. 0x1000d000 is an address on QEMU's virt
+    // board too -- unmapped there, and a fixture that touched it should still
+    // take the abort that says so.
+    if emu_machine_id != EMU_MACHINE_BEGONIA { return 0 }
+    if a < EMU_PWRAP_BASE { return 0 }
+    if a - EMU_PWRAP_BASE >= EMU_PWRAP_SIZE { return 0 }
+    return 1
+}
+
+fn emu_pwrap_write(uint64 a, uint64 v) {
+    uint64 off = a - EMU_PWRAP_BASE
+    if off == EMU_PWRAP_CMD {
+        if (v & EMU_PWRAP_CMD_WRITE) != 0 {
+            emu_pwrap_wr_cmds = emu_pwrap_wr_cmds + 1
+            emu_pwrap_fsm = EMU_PWRAP_FSM_IDLE
+            emu_dlog("pwrap", off, 1, v, "WACS2_CMD: PMIC write accepted and dropped; FSM stays IDLE, nothing to clear")
+            return
+        }
+        emu_pwrap_rd_cmds = emu_pwrap_rd_cmds + 1
+        emu_pwrap_fsm = EMU_PWRAP_FSM_WFVLDCLR
+        emu_dlog("pwrap", off, 1, v, "WACS2_CMD: PMIC read accepted; FSM -> WFVLDCLR")
+        return
+    }
+    if off == EMU_PWRAP_VLDCLR {
+        emu_pwrap_fsm = EMU_PWRAP_FSM_IDLE
+        emu_dlog("pwrap", off, 1, v, "WACS2_VLDCLR: valid cleared; FSM -> IDLE")
+        return
+    }
+    emu_pwrap_other = emu_pwrap_other + 1
+    emu_dlog("pwrap", off, 1, v, "IGNORED: only the WACS2 handshake is modelled")
+}
+
+fn emu_pwrap_read(uint64 a) -> uint64 {
+    uint64 off = a - EMU_PWRAP_BASE
+    if off == EMU_PWRAP_RDATA {
+        uint64 v = emu_pwrap_fsm << 16
+        emu_dlog("pwrap", off, 0, v, "WACS2_RDATA: FSM in bits 18:16, data 0 -- no PMIC behind this wrapper")
+        return v
+    }
+    emu_pwrap_other = emu_pwrap_other + 1
+    emu_dlog("pwrap", off, 0, 0, "ZERO: only the WACS2 handshake is modelled")
+    return 0
+}
+
+// --- begonia: the I2C controllers, ten of them ---------------------------------
+//
+// BLOCK 2, AND THE MEASUREMENT PUT IT HERE. With the power wrapper answered the
+// run's next stop was 2,000,012 accesses to 0x11016000 -- i2c5, and
+// boards/begonia/mtk_i2c.kr's transfer loop spins `while spins < 2000000`
+// reading I2C_INTR_STAT. A status register that answers zero never sets
+// TRANSAC_COMP and never sets ACKERR, so the guest cannot tell "nobody
+// answered" from "not finished yet" and pays the full two million polls for
+// each transfer.
+//
+// THE MODEL IS: THE BUS IS EMPTY, AND IT SAYS SO IMMEDIATELY. Writing
+// I2C_START runs the transaction at once and raises I2C_ACKERR -- which is
+// exactly what a real controller reports when no device acknowledges its
+// address, and there IS no device here. i2c_read_reg then returns 0xFFFFFFFF,
+// mt6360_dev_info_on reports nothing on the bus, and every MT6360 path takes
+// its "the chip did not answer" branch, which mtk_i2c.kr deliberately keeps
+// distinct from "unplugged".
+//
+// Naming a success instead would be the alternative and it would be a lie with
+// consequences: mt6360_pmu_i2c.c's own test is that DEV_INFO's top nibble is 5,
+// so a TRANSAC_COMP with a zero data port would report a chip that answered
+// with a bad signature -- a different and more confusing wrong answer than "no
+// chip".
+//
+// THE BASES ARE mtk_i2c.kr's OWN TABLE, all ten of them, read out of begonia's
+// stock device tree by that file and not invented here:
+//   i2c0 0x11007000  i2c1 0x11008000  i2c2 0x11009000  i2c3 0x1100f000
+//   i2c4 0x11011000  i2c5 0x11016000  i2c6 0x11005000  i2c7 0x1101a000
+//   i2c8 0x1101b000  i2c9 0x11015000
+// Modelling only the one the boot reaches today would make the next bus the
+// board probes look like an unmodelled block and stall the run there instead.
+//
+// Offsets are mt_i2c_regs_v2, as mtk_i2c.kr declares them.
+static uint64 EMU_I2C_DATA_PORT = 0x00
+static uint64 EMU_I2C_INTR_STAT = 0x0C
+static uint64 EMU_I2C_START     = 0x24
+static uint64 EMU_I2C_SOFTRESET = 0x50
+// INTR_STAT bits, mtk_i2c.kr: TRANSAC_COMP is 1, ACKERR is 2.
+static uint64 EMU_I2C_ACKERR = 2
+
+// ONE STATUS REGISTER FOR TEN CONTROLLERS, deliberately. A transfer here is
+// synchronous -- the START write completes it before the instruction retires --
+// and boards/begonia drives one bus at a time through i2c_base_set, so two
+// transactions can never be in flight together. An array would model a
+// concurrency this machine does not have.
+static uint64 emu_i2c_stat = 0
+static uint64 emu_i2c_starts = 0
+// THE POLLS ARE THE NUMBER THIS BLOCK EXISTS TO CHANGE, so they are counted
+// separately from everything else: mtk_i2c.kr reads I2C_INTR_STAT `while spins <
+// 2000000`, and the whole difference between a modelled bus and an unmodelled
+// one is whether that loop ends on its first look or on its two millionth.
+static uint64 emu_i2c_polls = 0
+static uint64 emu_i2c_other = 0
+
+fn emu_i2c_base_of(uint64 a) -> uint64 {
+    if emu_machine_id != EMU_MACHINE_BEGONIA { return 0 }
+    if a < 0x11005000 { return 0 }
+    if a >= 0x1101c000 { return 0 }
+    uint64 b = a & 0xFFFFF000
+    if b == 0x11005000 { return b }
+    if b == 0x11007000 { return b }
+    if b == 0x11008000 { return b }
+    if b == 0x11009000 { return b }
+    if b == 0x1100f000 { return b }
+    if b == 0x11011000 { return b }
+    if b == 0x11015000 { return b }
+    if b == 0x11016000 { return b }
+    if b == 0x1101a000 { return b }
+    if b == 0x1101b000 { return b }
+    return 0
+}
+
+fn emu_i2c_write(uint64 base, uint64 a, uint64 v) {
+    uint64 off = a - base
+    if off == EMU_I2C_START {
+        emu_i2c_starts = emu_i2c_starts + 1
+        emu_i2c_stat = EMU_I2C_ACKERR
+        emu_dlog("i2c", off, 1, v, "I2C_START: transaction runs at once and NACKs -- no device on this bus")
+        return
+    }
+    if off == EMU_I2C_INTR_STAT {
+        // W1C, as mtk_i2c.kr uses it: it writes 0xFFFF to start from a clean
+        // slate and again to acknowledge.
+        emu_i2c_stat = emu_i2c_stat & (v ^ 0xFFFFFFFF)
+        emu_dlog("i2c", off, 1, v, "I2C_INTR_STAT: write-1-to-clear")
+        return
+    }
+    if off == EMU_I2C_SOFTRESET {
+        emu_i2c_stat = 0
+        emu_dlog("i2c", off, 1, v, "I2C_SOFTRESET: status cleared")
+        return
+    }
+    emu_i2c_other = emu_i2c_other + 1
+    emu_dlog("i2c", off, 1, v, "IGNORED: only the transfer handshake is modelled")
+}
+
+fn emu_i2c_read(uint64 base, uint64 a) -> uint64 {
+    uint64 off = a - base
+    if off == EMU_I2C_INTR_STAT {
+        emu_i2c_polls = emu_i2c_polls + 1
+        emu_dlog("i2c", off, 0, emu_i2c_stat, "I2C_INTR_STAT: 2 is ACKERR -- nobody acknowledged")
+        return emu_i2c_stat
+    }
+    if off == EMU_I2C_DATA_PORT {
+        emu_dlog("i2c", off, 0, 0, "ZERO: nothing answered, so there is nothing in the FIFO")
+        return 0
+    }
+    emu_i2c_other = emu_i2c_other + 1
+    emu_dlog("i2c", off, 0, 0, "ZERO: only the transfer handshake is modelled")
+    return 0
+}
+
+// --- begonia: TOPRGU, the watchdog at 0x10007000 -------------------------------
+//
+// THIS BLOCK COSTS NOTHING AND IS MODELLED ANYWAY, which is a different reason
+// from the two above. Zero already terminates here: the boot touches TOPRGU
+// eight times in the whole run and never waits on it. What a zero answer does
+// NOT do is say which of those eight accesses armed a watchdog, which pet it,
+// and which read a reset source -- and an unknown image writing 0x22000001 to
+// an address the log calls "block not modelled" is a fact nobody can read.
+// Naming a decision is what this emulator is for; this block is names.
+//
+// THE WATCHDOG DOES NOT FIRE HERE, AND THAT IS THE LIMITATION TO CARRY AWAY.
+// begonia_wdt_arm(31) asks for a 31-second reset and gets it on the handset --
+// it is what turns a hang into a reboot and a boot-attempt count. This model
+// has no reset of any kind, so an image that hangs under the profile hangs
+// until the step budget ends, where the phone would have rebooted and tried
+// again. A pre-flight cannot see a boot loop.
+//
+// Register meanings are board_begonia.kr's own, including the two keys, which
+// are the part most worth naming: "a write without 0x22 in the top byte is
+// ignored, so a disable that forgets it silently leaves the watchdog armed."
+static uint64 EMU_WDT_BASE    = 0x10007000
+static uint64 EMU_WDT_SIZE    = 4096
+static uint64 EMU_WDT_MODE    = 0x00
+static uint64 EMU_WDT_LENGTH  = 0x04
+static uint64 EMU_WDT_RESTART = 0x08
+static uint64 EMU_WDT_STATUS  = 0x0C
+static uint64 EMU_WDT_NONRST  = 0x20
+static uint64 EMU_WDT_KEY     = 0x22000000
+static uint64 EMU_WDT_PET_KEY = 0x1971
+
+static uint64 emu_wdt_mode = 0
+static uint64 emu_wdt_pets = 0
+static uint64 emu_wdt_arms = 0
+static uint64 emu_wdt_disables = 0
+static uint64 emu_wdt_other = 0
+// COLD AT BOOT, HONOURED WITHIN THE RUN -- not "deliberately dropped". The
+// first version of this register answered zero and threw every write away,
+// on the reasoning that this emulator has no cross-boot state. That reasoning
+// is right about BETWEEN runs and wrong about WITHIN one: begonia_boot_attempts_set(1)
+// then begonia_boot_attempts() is two ordinary MMIO accesses inside the same
+// boot, no different from any other register read-after-write, and a model
+// that drops the write makes the emulated machine disagree with ITSELF --
+// set(1) then a read gives 1 on the handset and 0 here. TOPRGU_NONRST is a
+// plain store32/load32 in board_begonia.kr (no 0x22 key, unlike MODE), so
+// storing it plainly is both simpler and correct: zero-initialised, so a cold
+// boot still reads untagged 0 exactly as before, and read-after-write inside
+// one run behaves like memory, because from the guest's side it is memory.
+static uint64 emu_wdt_nonrst = 0
+
+fn emu_in_wdt(uint64 a) -> uint64 {
+    if emu_machine_id != EMU_MACHINE_BEGONIA { return 0 }
+    if a < EMU_WDT_BASE { return 0 }
+    if a - EMU_WDT_BASE >= EMU_WDT_SIZE { return 0 }
+    return 1
+}
+
+fn emu_wdt_write(uint64 a, uint64 v) {
+    uint64 off = a - EMU_WDT_BASE
+    if off == EMU_WDT_MODE {
+        // THE KEY IS THE WHOLE POINT OF NAMING THIS REGISTER. Without 0x22 in
+        // the top byte the hardware ignores the write entirely, so a disable
+        // that forgot it leaves the watchdog armed and says nothing.
+        if (v & 0xFF000000) != EMU_WDT_KEY {
+            emu_dlog("toprgu", off, 1, v, "MODE IGNORED: no 0x22 key, the hardware drops this write")
+            return
+        }
+        emu_wdt_mode = v & 1
+        if (v & 1) != 0 {
+            emu_wdt_arms = emu_wdt_arms + 1
+            emu_dlog("toprgu", off, 1, v, "MODE: watchdog ARMED -- and nothing here will ever reset")
+            return
+        }
+        emu_wdt_disables = emu_wdt_disables + 1
+        emu_dlog("toprgu", off, 1, v, "MODE: watchdog DISABLED")
+        return
+    }
+    if off == EMU_WDT_RESTART {
+        if v == EMU_WDT_PET_KEY {
+            emu_wdt_pets = emu_wdt_pets + 1
+            emu_dlog("toprgu", off, 1, v, "RESTART: pet -- a no-op here, the counter is not modelled")
+            return
+        }
+        emu_dlog("toprgu", off, 1, v, "RESTART IGNORED: not the 0x1971 pet key")
+        return
+    }
+    if off == EMU_WDT_LENGTH {
+        emu_dlog("toprgu", off, 1, v, "LENGTH: timeout accepted and dropped -- nothing counts down")
+        return
+    }
+    if off == EMU_WDT_NONRST {
+        // STORED, NOT DROPPED -- see emu_wdt_nonrst's declaration for why.
+        // This does NOT model surviving a RESET: emu_wdt_nonrst is itself
+        // zero-initialised same as every other static here, so the next
+        // process invocation (the only "reset" this emulator has) starts cold
+        // again, exactly as before. What changes is that a write and a read
+        // inside the SAME run now agree with each other.
+        emu_wdt_nonrst = v & 0xFFFFFFFF
+        emu_dlog("toprgu", off, 1, v, "NONRST: stored -- cold at the next boot, honoured within this one")
+        return
+    }
+    emu_wdt_other = emu_wdt_other + 1
+    emu_dlog("toprgu", off, 1, v, "IGNORED: register not modelled")
+}
+
+fn emu_wdt_read(uint64 a) -> uint64 {
+    uint64 off = a - EMU_WDT_BASE
+    if off == EMU_WDT_MODE {
+        emu_dlog("toprgu", off, 0, emu_wdt_mode, "MODE: bit 0 is ENABLE")
+        return emu_wdt_mode
+    }
+    if off == EMU_WDT_STATUS {
+        emu_dlog("toprgu", off, 0, 0, "STATUS: zero -- no reset source, because nothing here resets")
+        return 0
+    }
+    if off == EMU_WDT_NONRST {
+        // Cold and untagged on a fresh process, so a boot that never writes
+        // this register still sees begonia_boot_attempts() as 0 and the
+        // fastboot fallback is never exercised under this profile. Stated as
+        // a gap. A boot that DOES write it (begonia_boot_attempts_set) reads
+        // back exactly what it wrote, because this is emu_wdt_nonrst now.
+        emu_dlog("toprgu", off, 0, emu_wdt_nonrst, "NONRST: cold at boot; read-after-write honoured within this run")
+        return emu_wdt_nonrst
+    }
+    emu_wdt_other = emu_wdt_other + 1
+    emu_dlog("toprgu", off, 0, 0, "ZERO: register not modelled")
+    return 0
+}
+
+// --- begonia: the touch probe's four blocks ------------------------------------
+//
+// ONE PROBE, FOUR ADDRESS RANGES, and they are modelled together because that
+// is how the boot uses them. boards/begonia/nvt.kr's nvt_probe() ungates SPI5's
+// clock in INFRACFG_AO, sets GPIO 1's pull-up in an iocfg block, muxes four
+// pins through the pin controller, and then talks to SPI5. Naming two of the
+// four would leave the log calling the other two "block not modelled" in the
+// middle of a sequence whose whole interest is its order.
+//
+// NONE OF THIS IS ABOUT SPEED EITHER. The probe costs about 98,000 accesses
+// across four attempts and every one of its waits is bounded IN TIME rather
+// than in iterations -- mt65xx_spi.kr says so at length, because the bound used
+// to be an iteration count and enabling the instruction cache made the core
+// thirty times faster and turned working transfers into abandoned ones. CNTFRQ
+// is what pays for those waits here, and Task 1 already set it to the
+// handset's 13 MHz.
+//
+// THE TRANSFER MUST NOT COMPLETE, and that is a decision rather than an
+// omission. There is no NT36672A here. A model that set SPI_STATUS0's done bit
+// would hand nvt_read_chip_id six zero bytes, and nvt_id_plausible calls
+// all-zero "MISO is not muxed" -- so the guest would be told a specific wrong
+// thing about its wiring instead of the true thing, which is that nothing
+// answered. spi_wait_done gives up after its 200 ms and the probe fails, which
+// is what a phone with no touch panel attached would do.
+static uint64 EMU_PIO_BASE     = 0x10005000
+static uint64 EMU_IOCFG_BASE   = 0x11F20000
+static uint64 EMU_INFRACFG_BASE = 0x10001000
+static uint64 EMU_SPI5_BASE    = 0x11019000
+static uint64 EMU_BLK_SIZE     = 4096
+
+// mt6785_gpio.kr's four banks. DIR/DO/DI pack 32 pins and step 0x10 per group
+// of 32; MODE packs 8 pins and steps 0x10 per group of 8.
+static uint64 EMU_PIO_DIR  = 0x0000
+static uint64 EMU_PIO_DO   = 0x0100
+static uint64 EMU_PIO_DI   = 0x0200
+static uint64 EMU_PIO_MODE = 0x0300
+
+// nvt.kr: SPI5's clock gate is bit 26 of INFRA2_CG, and MediaTek splits the
+// register into set/clear/status -- a 1 into SET gates the clock OFF, a 1 into
+// CLR ungates it, and STA is what the two produce.
+static uint64 EMU_INFRA2_CG_SET = 0x00A4
+static uint64 EMU_INFRA2_CG_CLR = 0x00A8
+static uint64 EMU_INFRA2_CG_STA = 0x00AC
+
+// mt65xx_spi.kr's offsets.
+static uint64 EMU_SPI_CFG0    = 0x00
+static uint64 EMU_SPI_CFG1    = 0x04
+static uint64 EMU_SPI_TX_DATA = 0x10
+static uint64 EMU_SPI_RX_DATA = 0x14
+static uint64 EMU_SPI_CMD     = 0x18
+static uint64 EMU_SPI_STATUS0 = 0x1C
+
+// EVERY CLOCK STARTS UNGATED. Zero is not laziness here: a 1 bit in INFRA2_CG
+// means gated OFF, so an all-zero status is "every clock in this group is
+// running", which is the state a machine with no clock tree can honestly claim.
+// The alternative -- reporting SPI5 gated -- would be inventing a shutdown this
+// emulator did not perform.
+static uint64 emu_infra2_cg = 0
+static uint64 emu_spi_acts = 0
+static uint64 emu_spi_polls = 0
+// READ AND WRITE, SEPARATELY -- not because the two need different behaviour
+// here (both are named and dropped), but because a single combined counter
+// cannot tell a dispatch that lost its READ half from one that lost its
+// WRITE half: either one still leaves the counter moving, because the other
+// direction still claims the range. That is precisely how three mutants
+// (P1-P3 in tools/mutate_a64emu_machine.sh) SURVIVED the first time this row
+// was written -- removing only the read dispatch left the counter climbing
+// on writes alone -- and the fix at the time was to make the MUTANT remove
+// both directions, which proves less than a row that can tell them apart.
+// Two counters per block closes it properly.
+static uint64 emu_pio_hits_r = 0
+static uint64 emu_pio_hits_w = 0
+static uint64 emu_iocfg_hits_r = 0
+static uint64 emu_iocfg_hits_w = 0
+static uint64 emu_cg_hits_r = 0
+static uint64 emu_cg_hits_w = 0
+
+fn emu_in_blk(uint64 base, uint64 a) -> uint64 {
+    if emu_machine_id != EMU_MACHINE_BEGONIA { return 0 }
+    if a < base { return 0 }
+    if a - base >= EMU_BLK_SIZE { return 0 }
+    return 1
+}
+
+// The pin controller. NO PIN STATE IS KEPT: there are no wires here, so a
+// direction, a latch and a mux are all facts about hardware this model does not
+// have. They are named and dropped, and DI -- the LIVE level, which
+// mt6785_gpio.kr is careful to read instead of the DO latch -- reads low.
+// GPIO 1 is the touch IRQ and is open-drain and active low, so "low" reads as
+// asserted; nothing on this boot path waits on it, and if something ever does,
+// the log says where the level came from.
+fn emu_pio_dlog(uint64 off, uint64 is_write, uint64 v) {
+    if is_write != 0 { emu_pio_hits_w = emu_pio_hits_w + 1 }
+    else { emu_pio_hits_r = emu_pio_hits_r + 1 }
+    if off >= EMU_PIO_MODE {
+        emu_dlog("pio", off, is_write, v, "MODE: pin mux named and dropped -- no pin state is modelled")
+        return
+    }
+    if off >= EMU_PIO_DI {
+        emu_dlog("pio", off, is_write, v, "DI: the LIVE level, and every input reads low -- no wire is modelled")
+        return
+    }
+    if off >= EMU_PIO_DO {
+        emu_dlog("pio", off, is_write, v, "DO: output latch named and dropped")
+        return
+    }
+    emu_dlog("pio", off, is_write, v, "DIR: direction named and dropped")
+}
+
+fn emu_iocfg_dlog(uint64 off, uint64 is_write, uint64 v) {
+    if is_write != 0 { emu_iocfg_hits_w = emu_iocfg_hits_w + 1 }
+    else { emu_iocfg_hits_r = emu_iocfg_hits_r + 1 }
+    emu_dlog("iocfg", off, is_write, v, "pull-up/pull-down named and dropped -- no wire to bias")
+}
+
+fn emu_infracfg_write(uint64 a, uint64 v) {
+    uint64 off = a - EMU_INFRACFG_BASE
+    if off == EMU_INFRA2_CG_SET {
+        emu_cg_hits_w = emu_cg_hits_w + 1
+        emu_infra2_cg = emu_infra2_cg | v
+        emu_dlog("infracfg", off, 1, v, "INFRA2_CG_SET: these clocks are now GATED OFF")
+        return
+    }
+    if off == EMU_INFRA2_CG_CLR {
+        emu_cg_hits_w = emu_cg_hits_w + 1
+        emu_infra2_cg = emu_infra2_cg & (v ^ 0xFFFFFFFF)
+        emu_dlog("infracfg", off, 1, v, "INFRA2_CG_CLR: these clocks are now UNGATED")
+        return
+    }
+    emu_dlog("infracfg", off, 1, v, "IGNORED: only the INFRA2 clock gate is modelled")
+}
+
+fn emu_infracfg_read(uint64 a) -> uint64 {
+    uint64 off = a - EMU_INFRACFG_BASE
+    if off == EMU_INFRA2_CG_STA {
+        emu_cg_hits_r = emu_cg_hits_r + 1
+        emu_dlog("infracfg", off, 0, emu_infra2_cg, "INFRA2_CG_STA: a 1 bit is a GATED clock; 0 means running")
+        return emu_infra2_cg
+    }
+    emu_dlog("infracfg", off, 0, 0, "ZERO: only the INFRA2 clock gate is modelled")
+    return 0
+}
+
+fn emu_spi5_write(uint64 a, uint64 v) {
+    uint64 off = a - EMU_SPI5_BASE
+    if off == EMU_SPI_CMD {
+        if (v & 1) != 0 {
+            emu_spi_acts = emu_spi_acts + 1
+            emu_dlog("spi5", off, 1, v, "CMD.ACT: transfer started, and nothing on the bus will finish it")
+            return
+        }
+        emu_dlog("spi5", off, 1, v, "CMD: accepted and dropped")
+        return
+    }
+    if off == EMU_SPI_TX_DATA {
+        emu_dlog("spi5", off, 1, v, "TX_DATA: pushed into a FIFO nothing drains")
+        return
+    }
+    if off == EMU_SPI_STATUS0 {
+        emu_dlog("spi5", off, 1, v, "STATUS0: write-1-to-clear, and it was already clear")
+        return
+    }
+    if off == EMU_SPI_CFG0 {
+        emu_dlog("spi5", off, 1, v, "CFG0: chip-select timing named and dropped")
+        return
+    }
+    if off == EMU_SPI_CFG1 {
+        emu_dlog("spi5", off, 1, v, "CFG1: packet length named and dropped")
+        return
+    }
+    emu_dlog("spi5", off, 1, v, "IGNORED: register not modelled")
+}
+
+fn emu_spi5_read(uint64 a) -> uint64 {
+    uint64 off = a - EMU_SPI5_BASE
+    if off == EMU_SPI_STATUS0 {
+        emu_spi_polls = emu_spi_polls + 1
+        emu_dlog("spi5", off, 0, 0, "STATUS0: zero -- the transfer never completes, there is no device on this bus")
+        return 0
+    }
+    if off == EMU_SPI_RX_DATA {
+        emu_dlog("spi5", off, 0, 0, "RX_DATA: zero -- nothing was clocked in")
+        return 0
+    }
+    if off == EMU_SPI_CMD {
+        emu_dlog("spi5", off, 0, 0, "CMD: zero -- no bit of it is modelled")
+        return 0
+    }
+    emu_dlog("spi5", off, 0, 0, "ZERO: register not modelled")
+    return 0
+}
+
+// --- begonia: the USB controller, its MAC window and its PHY -------------------
+//
+// THE LAST BLOCK ON THIS BOOT PATH, AND THE MOST EXPENSIVE ONE LEFT. Measured
+// before this model existed: 30,275,450 reads of the IPPC window in a
+// 1,000,000,000-instruction run, against 30,454 of the MAC window and 28 of the
+// PHY. boards/begonia/mtu3.kr's mtu3_wait_bit0 polls a status bit
+// `while i < MTU3_SETTLE_CAP`, which is 2,000,000, and it does that TWICE per
+// bring-up -- once for the PLL and once for the MAC reset -- and the boot
+// re-runs the bring-up several times while it waits for a host that is not
+// there.
+//
+// WHAT IS MODELLED IS THE POWER-UP HANDSHAKE, AND IT IS A FUNCTION, NOT A
+// FICTION. mtu3.kr names the two status bits SSUSB_SYSPLL_STABLE and
+// SSUSB_U2_MAC_SYS_RST_B_STS, and names PW_CTRL0 bit 0 SSUSB_IP_SW_RST. So the
+// statuses here are exactly what those names say: both report ready while
+// software reset is NOT asserted. Nothing is invented -- the model does not
+// decide what the hardware's settle time is, it says that a block held in reset
+// is not ready and a block released from reset is.
+//
+// WHAT THAT COSTS, STATED: mtu3_pll_spins and mtu3_mac_spins come back 0 here,
+// meaning "the bit was already set". On the handset they are small but non-zero
+// numbers, and they are one of the few measurements this tree has of that
+// block. A pre-flight cannot check a settle time it does not model.
+//
+// VBUS IS NOT VALID, AND THAT IS THE POINT RATHER THAN A SHORTCUT. IPPC_OTG_STS
+// bit 9 is SSUSB_VBUS_VALID. There is no host here and there is no cable, so it
+// reads zero and the boot takes the hostless path -- which is the path a swap
+// onto a phone with nothing plugged in takes anyway, and the one the shell's
+// BEG_NOHOST_SECS wait exists for.
+//
+// HW_SUB_ID ANSWERS ZERO AND WILL NOT INVENT A NUMBER. mtu3.kr calls it "the
+// map's own witness": it reads 0 while the IP is in reset and non-zero once it
+// is alive, so a non-zero value afterwards is what tells a wrong base from a
+// block still in reset. This emulator does not know what the MT6785 puts there
+// -- there is no public datasheet -- and a plausible number would be this model
+// claiming to be silicon. Zero, named, and the guest may draw its own
+// conclusion, which under this profile is the correct one: there is no USB
+// controller here.
+//
+// THE PHY IS NAMED AND ANSWERS ZERO for the same reason, and mtu3.kr's own
+// values are why it is worth saying. That file records what a WORKING boot
+// reads -- 0x1e1e1900 at the node base, ACR6 0x00100442 with BIT(20) set -- and
+// it read those bits back after writing them precisely because "a bit that does
+// not stick says the map is wrong". Storing the writes here would tell the
+// guest its map is right, about hardware that is not present.
+//
+// THE IPPC WINDOW IS 256 BYTES, NOT A PAGE. mtu3.kr's MTU3_IPPC is 0x11203e00
+// with offsets up to 0xA4 -- the device tree gives `mac` and `ippc` as two
+// separate, non-contiguous reg entries. Claiming the whole 4 KiB page would
+// swallow addresses this board never names, and an access to one of those is
+// news.
+static uint64 EMU_MTU3_IPPC_BASE = 0x11203e00
+static uint64 EMU_MTU3_IPPC_SIZE = 256
+// THE MAC WINDOW IS 0x2E00 LONG, NOT A PAGE, and getting that wrong cost this
+// commit a measurement. Modelled as 4 KiB, the IPPC handshake worked, the
+// status bits came up -- and 2,699,927 reads then landed on 0x1120341c, which
+// looked like a new unmodelled block and is MAC_COMMON_INTR at USB2_CSR + 0x1C,
+// 0x241c inside a window that docs/USB.md gives as `mac 0x11201000, length
+// 0x2e00` out of the handset's own device tree. The window ends exactly where
+// the ippc window begins, which is why the two are checked in that order.
+static uint64 EMU_MTU3_MAC_BASE  = 0x11201000
+static uint64 EMU_MTU3_MAC_SIZE  = 11776
+static uint64 EMU_MTU3_PHY_BASE  = 0x11e40000
+
+// mac offsets, from docs/USB.md's transcription of mtu3_hw_regs.h.
+static uint64 EMU_MAC_DEVICE_CONF    = 0x0800
+static uint64 EMU_MAC_POWER_MGMT     = 0x2404
+static uint64 EMU_MAC_DEVICE_CONTROL = 0x240C
+static uint64 EMU_MAC_COMMON_INTR    = 0x241C
+
+static uint64 EMU_IPPC_PW_CTRL0   = 0x00
+static uint64 EMU_IPPC_PW_CTRL1   = 0x04
+static uint64 EMU_IPPC_PW_CTRL2   = 0x08
+static uint64 EMU_IPPC_PW_STS1    = 0x10
+static uint64 EMU_IPPC_PW_STS2    = 0x14
+static uint64 EMU_IPPC_OTG_STS    = 0x18
+static uint64 EMU_IPPC_U2_CTRL_0P = 0x50
+static uint64 EMU_IPPC_HW_SUB_ID  = 0xA4
+
+// THE REGISTERS START WHERE THE HANDSET's OWN ARE AT HANDOVER, and these four
+// numbers are MEASURED rather than chosen: docs/USB.md's R7 records them read
+// off the phone, identical across two boots. IP_SW_RST is set, both power
+// domains are down, and the U2 port is disabled, powered down and pointed at
+// the host role -- "what a bootloader that brings USB up ONLY to enter fastboot
+// would do".
+//
+// Starting from zero would have been easier and would have been a different
+// machine: the driver's reset release would be a no-op, PW_STS would never be
+// observed low, and the one interesting transition in this block would never
+// happen. A literal by choice; static initializers fold (G7).
+static uint64 emu_ippc_ctrl0 = 0x10411021
+static uint64 emu_ippc_ctrl1 = 1
+static uint64 emu_ippc_ctrl2 = 1
+static uint64 emu_ippc_u2ctrl = 0x4F
+static uint64 emu_mtu3_intr_polls = 0
+static uint64 emu_mtu3_sts_polls = 0
+static uint64 emu_mtu3_ippc_hits = 0
+static uint64 emu_mtu3_mac_hits = 0
+static uint64 emu_mtu3_phy_hits = 0
+
+fn emu_in_ippc(uint64 a) -> uint64 {
+    if emu_machine_id != EMU_MACHINE_BEGONIA { return 0 }
+    if a < EMU_MTU3_IPPC_BASE { return 0 }
+    if a - EMU_MTU3_IPPC_BASE >= EMU_MTU3_IPPC_SIZE { return 0 }
+    return 1
+}
+
+// Both status bits report ready while software reset is not asserted. One
+// function, two registers, because mtu3.kr waits on them SEPARATELY so that a
+// failure names which one did not come up -- and collapsing them here would
+// make that distinction unavailable to a guest running under this profile.
+fn emu_ippc_ready() -> uint64 {
+    if (emu_ippc_ctrl0 & 1) != 0 { return 0 }
+    return 1
+}
+
+fn emu_in_mac(uint64 a) -> uint64 {
+    if emu_machine_id != EMU_MACHINE_BEGONIA { return 0 }
+    if a < EMU_MTU3_MAC_BASE { return 0 }
+    if a - EMU_MTU3_MAC_BASE >= EMU_MTU3_MAC_SIZE { return 0 }
+    return 1
+}
+
+fn emu_ippc_write(uint64 a, uint64 v) {
+    uint64 off = a - EMU_MTU3_IPPC_BASE
+    emu_mtu3_ippc_hits = emu_mtu3_ippc_hits + 1
+    if off == EMU_IPPC_PW_CTRL0 {
+        emu_ippc_ctrl0 = v
+        if (v & 1) != 0 {
+            emu_dlog("ippc", off, 1, v, "PW_CTRL0: SSUSB_IP_SW_RST asserted -- the IP is held in reset")
+            return
+        }
+        emu_dlog("ippc", off, 1, v, "PW_CTRL0: software reset released -- PW_STS1 and PW_STS2 now read ready")
+        return
+    }
+    if off == EMU_IPPC_PW_CTRL1 {
+        emu_ippc_ctrl1 = v
+        emu_dlog("ippc", off, 1, v, "PW_CTRL1: IP_HOST_PDN stored -- no host role is modelled")
+        return
+    }
+    if off == EMU_IPPC_PW_CTRL2 {
+        emu_ippc_ctrl2 = v
+        emu_dlog("ippc", off, 1, v, "PW_CTRL2: IP_DEV_PDN stored")
+        return
+    }
+    if off == EMU_IPPC_U2_CTRL_0P {
+        emu_ippc_u2ctrl = v
+        emu_dlog("ippc", off, 1, v, "U2_CTRL_0P: port control stored")
+        return
+    }
+    emu_dlog("ippc", off, 1, v, "IGNORED: only the power-up handshake is modelled")
+}
+
+fn emu_ippc_read(uint64 a) -> uint64 {
+    uint64 off = a - EMU_MTU3_IPPC_BASE
+    emu_mtu3_ippc_hits = emu_mtu3_ippc_hits + 1
+    if off == EMU_IPPC_PW_STS1 {
+        emu_mtu3_sts_polls = emu_mtu3_sts_polls + 1
+        uint64 s1 = emu_ippc_ready()
+        emu_dlog("ippc", off, 0, s1, "PW_STS1: SSUSB_SYSPLL_STABLE follows PW_CTRL0's reset bit")
+        return s1
+    }
+    if off == EMU_IPPC_PW_STS2 {
+        emu_mtu3_sts_polls = emu_mtu3_sts_polls + 1
+        uint64 s2 = emu_ippc_ready()
+        emu_dlog("ippc", off, 0, s2, "PW_STS2: SSUSB_U2_MAC_SYS_RST_B_STS follows PW_CTRL0's reset bit")
+        return s2
+    }
+    if off == EMU_IPPC_OTG_STS {
+        emu_dlog("ippc", off, 0, 0, "OTG_STS: VBUS_VALID clear -- there is no cable and no host here")
+        return 0
+    }
+    if off == EMU_IPPC_HW_SUB_ID {
+        emu_dlog("ippc", off, 0, 0, "HW_SUB_ID: ZERO, and not invented -- no datasheet, so no number to give")
+        return 0
+    }
+    if off == EMU_IPPC_PW_CTRL0 {
+        emu_dlog("ippc", off, 0, emu_ippc_ctrl0, "PW_CTRL0")
+        return emu_ippc_ctrl0
+    }
+    if off == EMU_IPPC_PW_CTRL1 {
+        emu_dlog("ippc", off, 0, emu_ippc_ctrl1, "PW_CTRL1")
+        return emu_ippc_ctrl1
+    }
+    if off == EMU_IPPC_PW_CTRL2 {
+        emu_dlog("ippc", off, 0, emu_ippc_ctrl2, "PW_CTRL2")
+        return emu_ippc_ctrl2
+    }
+    if off == EMU_IPPC_U2_CTRL_0P {
+        emu_dlog("ippc", off, 0, emu_ippc_u2ctrl, "U2_CTRL_0P")
+        return emu_ippc_u2ctrl
+    }
+    emu_dlog("ippc", off, 0, 0, "ZERO: only the power-up handshake is modelled")
+    return 0
+}
+
+// THE MAC WINDOW ANSWERS ZERO, AND ONE OF ITS REGISTERS IS THE REASON THE BOOT
+// TAKES AS LONG AS IT DOES. MAC_COMMON_INTR at USB2_CSR + 0x1C is, in mtu3.kr's
+// words, "the bits a host causes" -- a reset, a resume, a connect. Nothing
+// causes any of them here, so it reads zero for as long as the guest cares to
+// look, and the guest's BEG_NOHOST_SECS wait is what ends the looking. That is
+// the honest emulated outcome of a swap onto a phone with nothing plugged in,
+// and it is the single largest remaining cost in the run.
+fn emu_mtu3_mac_dlog(uint64 off, uint64 is_write, uint64 v) {
+    emu_mtu3_mac_hits = emu_mtu3_mac_hits + 1
+    if off == EMU_MAC_COMMON_INTR {
+        if is_write == 0 { emu_mtu3_intr_polls = emu_mtu3_intr_polls + 1 }
+        emu_dlog("mtu3mac", off, is_write, v, "COMMON_INTR: zero -- no host has reset, resumed or connected, because there is none")
+        return
+    }
+    if off == EMU_MAC_DEVICE_CONF {
+        emu_dlog("mtu3mac", off, is_write, v, "DEVICE_CONF: zero -- no address assigned, no speed negotiated")
+        return
+    }
+    if off == EMU_MAC_POWER_MGMT {
+        emu_dlog("mtu3mac", off, is_write, v, "POWER_MANAGEMENT: named and answered zero")
+        return
+    }
+    if off == EMU_MAC_DEVICE_CONTROL {
+        emu_dlog("mtu3mac", off, is_write, v, "DEVICE_CONTROL: named and answered zero")
+        return
+    }
+    emu_dlog("mtu3mac", off, is_write, v, "named and answered zero -- no USB device controller is modelled")
+}
+
+fn emu_mtu3_phy_dlog(uint64 off, uint64 is_write, uint64 v) {
+    emu_mtu3_phy_hits = emu_mtu3_phy_hits + 1
+    emu_dlog("u2phy", off, is_write, v, "named and answered zero -- writes do not stick, because there is no PHY")
+}
+
+// --- what the modelled blocks actually saw -------------------------------------
+//
+// THE DEVICE LOG CANNOT BE THE ONLY WITNESS, because it cannot be left on. A
+// run that reaches the shell is hundreds of millions of instructions and a spin
+// loop inside it produced 4.5 M log lines in Task 1 -- the log costs far more
+// than the emulation. So each modelled block also keeps a count, and the trailer
+// prints them: a cheap, stable, greppable statement of what the guest did to
+// each device, available on every run rather than only on the ones small enough
+// to log.
+fn emu_dev_summary() {
+    // THE GIC LINE PRINTS ON EVERY MACHINE, NOT JUST begonia -- the one line
+    // in this function that is not itself begonia's own state. EMU_GICD_BASE/
+    // EMU_GICR_BASE are mutated by emu_machine_set on EITHER branch now (the
+    // toggle-restore fix), and the failure mode that fix closes is virt's own
+    // bases silently staying at begonia's after `--machine=begonia
+    // --machine=virt` -- which is invisible from inside a virt run's own
+    // MMIO behaviour unless something prints what the bases currently are.
+    // This is that something, and it costs nothing on stdout: emu_msg here
+    // goes to stderr, same as the rest of the trailer, so the nine
+    // byte-for-byte QEMU comparisons (stdout only) are untouched.
+    emu_msg("  gic  gicd ")
+    emu_hex(EMU_GICD_BASE)
+    emu_msg("  gicr ")
+    emu_hex(EMU_GICR_BASE)
+    emu_msg("  gicd-size ")
+    emu_hex(EMU_GICD_SIZE)
+    emu_msg("\n")
+    if emu_machine_id != EMU_MACHINE_BEGONIA { return }
+    emu_msg("  unmodelled  r ")
+    emu_dec(emu_unmod_r)
+    emu_msg("  w ")
+    emu_dec(emu_unmod_w)
+    emu_msg("\n")
+    emu_msg("  pwrap  pmic-r ")
+    emu_dec(emu_pwrap_rd_cmds)
+    emu_msg("  pmic-w ")
+    emu_dec(emu_pwrap_wr_cmds)
+    emu_msg("  other ")
+    emu_dec(emu_pwrap_other)
+    emu_msg("\n")
+    emu_msg("  toprgu  arm ")
+    emu_dec(emu_wdt_arms)
+    emu_msg("  disable ")
+    emu_dec(emu_wdt_disables)
+    emu_msg("  pet ")
+    emu_dec(emu_wdt_pets)
+    emu_msg("  other ")
+    emu_dec(emu_wdt_other)
+    emu_msg("\n")
+    emu_msg("  touch  spi-act ")
+    emu_dec(emu_spi_acts)
+    emu_msg("  spi-poll ")
+    emu_dec(emu_spi_polls)
+    emu_msg("  pio-r ")
+    emu_dec(emu_pio_hits_r)
+    emu_msg("  pio-w ")
+    emu_dec(emu_pio_hits_w)
+    emu_msg("  iocfg-r ")
+    emu_dec(emu_iocfg_hits_r)
+    emu_msg("  iocfg-w ")
+    emu_dec(emu_iocfg_hits_w)
+    emu_msg("  cg-r ")
+    emu_dec(emu_cg_hits_r)
+    emu_msg("  cg-w ")
+    emu_dec(emu_cg_hits_w)
+    emu_msg("\n")
+    emu_msg("  mtu3  ippc ")
+    emu_dec(emu_mtu3_ippc_hits)
+    emu_msg("  sts-poll ")
+    emu_dec(emu_mtu3_sts_polls)
+    emu_msg("  mac ")
+    emu_dec(emu_mtu3_mac_hits)
+    emu_msg("  host-poll ")
+    emu_dec(emu_mtu3_intr_polls)
+    emu_msg("  phy ")
+    emu_dec(emu_mtu3_phy_hits)
+    emu_msg("\n")
+    emu_msg("  i2c  starts ")
+    emu_dec(emu_i2c_starts)
+    emu_msg("  polls ")
+    emu_dec(emu_i2c_polls)
+    emu_msg("  other ")
+    emu_dec(emu_i2c_other)
+    emu_msg("\n")
+}
+
+fn emu_gic_write(uint64 a, uint64 v, uint64 size) {
+    if emu_in_gicd(a) != 0 {
+        // RWP (bit 31) always reads clear: there is no queue here, so a write
+        // is complete when it returns. a64_gic_wait_rwp then succeeds on its
+        // first look, which is what a real controller with nothing pending does.
+        if a - EMU_GICD_BASE == 0 {
+            emu_gicd_ctlr = v & 0x7FFFFFFF
+            emu_dlog("gicd", a - EMU_GICD_BASE, 1, v, "CTLR accepted; RWP forced clear")
+            return
+        }
+        emu_dlog("gicd", a - EMU_GICD_BASE, 1, v, "IGNORED: register not modelled")
+        return
+    }
+    uint64 off = a - EMU_GICR_BASE
+    if off == 20 {
+        // Clearing ProcessorSleep wakes the children.
+        if (v & 2) == 0 {
+            emu_gicr_waker = 0
+            emu_dlog("gicr", off, 1, v, "WAKER: ProcessorSleep cleared, children awake")
+        } else {
+            emu_gicr_waker = 6
+            emu_dlog("gicr", off, 1, v, "WAKER: ProcessorSleep set, children asleep")
+        }
+        return
+    }
+    if off == 65664 { emu_gicr_igrp0 = v  emu_dlog("gicr", off, 1, v, "IGROUPR0 accepted")  return }
+    if off == 65792 {
+        emu_gicr_isen0 = emu_gicr_isen0 | v
+        emu_dlog("gicr", off, 1, v, "ISENABLER0 accepted (set-only, ORed in)")
+        return
+    }
+    if off >= 66560 {                                  // + 0x0400, per-INTID byte
+        if off - 66560 == 30 {
+            emu_gic_prio30 = v & 0xFF
+            emu_dlog("gicr", off, 1, v, "IPRIORITYR[30] accepted")
+            return
+        }
+        emu_dlog("gicr", off, 1, v, "IGNORED: only INTID 30's priority is modelled")
+        return
+    }
+    emu_dlog("gicr", off, 1, v, "IGNORED: register not modelled")
+}
+
+// PIDR2 at 0xFFE8, bits 7:4 = the architecture revision, 3 for GICv3.
+//
+// THIS REGISTER IS HOW A DRIVER KNOWS IT FOUND A GIC AT ALL, and reading zero
+// for it is how the emulator spent a month looking like it had no device tree.
+// tests/arm64_preempt.kr reads the controller's address out of the tree and then
+// CONFIRMS IT AGAINST THE HARDWARE -- a64_gic_init_probe calls a64_gic_is_v3
+// before writing a single register, because the handset has no usable tree and
+// the alternative there is a hardcoded address nobody can check against silicon.
+// So a tree that parsed perfectly still produced "gic found in the device tree:
+// FAIL", and the row's name pointed at the tree while the cause was a
+// redistributor frame that answered zero to the one question that identifies it.
+//
+// 0x30 rather than 0x3: the revision is bits 7:4.
+static uint64 EMU_GIC_PIDR2 = 0xFFE8
+static uint64 EMU_GIC_PIDR2_V3 = 0x30
+
+fn emu_gic_read(uint64 a, uint64 size) -> uint64 {
+    if emu_in_gicd(a) != 0 {
+        if a - EMU_GICD_BASE == 0 {
+            emu_dlog("gicd", a - EMU_GICD_BASE, 0, emu_gicd_ctlr, "CTLR")
+            return emu_gicd_ctlr
+        }
+        if a - EMU_GICD_BASE == EMU_GIC_PIDR2 {
+            emu_dlog("gicd", a - EMU_GICD_BASE, 0, EMU_GIC_PIDR2_V3, "PIDR2: arch rev 3, this frame IS a GICv3")
+            return EMU_GIC_PIDR2_V3
+        }
+        // ZERO IS A DECISION, NOT AN ABSENCE, and saying so is the point of this
+        // log: a driver that probes an unmodelled register cannot tell "reads
+        // zero on the hardware" from "this emulator does not implement it", and
+        // that distinction has cost this project a month before.
+        emu_dlog("gicd", a - EMU_GICD_BASE, 0, 0, "ZERO: register not modelled")
+        return 0
+    }
+    uint64 off = a - EMU_GICR_BASE
+    // THE REDISTRIBUTOR CARRIES ONE TOO, and it is a separate frame with its own
+    // PIDR2. a64_gic_redist_for walks the array asking each frame whether it is
+    // a GIC before reading its affinity, so a redistributor without this looks
+    // like empty space and the search finds nothing.
+    if off == EMU_GIC_PIDR2 {
+        emu_dlog("gicr", off, 0, EMU_GIC_PIDR2_V3, "PIDR2: arch rev 3, this frame IS a GICv3")
+        return EMU_GIC_PIDR2_V3
+    }
+    if off == EMU_GICR_TYPER {
+        emu_dlog("gicr", off, 0, EMU_GICR_TYPER_LAST, "TYPER low: Last is set, no further redistributor follows this one")
+        return EMU_GICR_TYPER_LAST
+    }
+    if off == EMU_GICR_TYPER_AFF {
+        emu_dlog("gicr", off, 0, 0, "TYPER high: affinity 0 -- this frame belongs to core 0, and there is only core 0")
+        return 0
+    }
+    if off == 20 { emu_dlog("gicr", off, 0, emu_gicr_waker, "WAKER")  return emu_gicr_waker }
+    if off == 65664 { emu_dlog("gicr", off, 0, emu_gicr_igrp0, "IGROUPR0")  return emu_gicr_igrp0 }
+    if off == 65792 { emu_dlog("gicr", off, 0, emu_gicr_isen0, "ISENABLER0")  return emu_gicr_isen0 }
+    if off >= 66560 {
+        if off - 66560 == 30 {
+            emu_dlog("gicr", off, 0, emu_gic_prio30, "IPRIORITYR[30]")
+            return emu_gic_prio30
+        }
+        emu_dlog("gicr", off, 0, 0, "ZERO: only INTID 30's priority is modelled")
+        return 0
+    }
+    emu_dlog("gicr", off, 0, 0, "ZERO: register not modelled")
+    return 0
+}
+
+// --- the generic timer ----------------------------------------------------------
+//
+// CNTP_TVAL is a VIEW of CNTP_CVAL, not storage: writing it arms the comparator
+// at "now plus this", and reading it reports how far away that still is. Holding
+// TVAL as a plain register would make a64_timer_rearm() set a value that never
+// counts down, and the timer would fire once and never again -- a machine that
+// preempts exactly once, which is the failure a64_gic.kr's own EOI comment is
+// about.
+// WHY the timer is not firing, not merely that it is not. 0 means it is.
+fn emu_timer_why() -> uint64 {
+    uint64 ctl = emu_sr_read(EMU_SR_CNTP_CTL)
+    if (ctl & 1) == 0 { return 2 }                     // not enabled
+    if (ctl & 2) != 0 { return 3 }                     // IMASK set
+    if emu_cycles < emu_sr_read(EMU_SR_CNTP_CVAL) { return 4 }
+    return 0
+}
+
+fn emu_timer_pending() -> uint64 {
+    if emu_timer_why() == 0 { return 1 }
+    return 0
+}
+
+// Is an IRQ deliverable right now, and if not, WHICH GATE IS SHUT? Every gate
+// the driver sets up has to be open, because a model that skips one lets a
+// driver that forgot it pass.
+//
+// THE REASON IS THE WHOLE VALUE OF THIS FUNCTION TO A PERSON DEBUGGING. "My
+// timer interrupt never fires" has eight possible answers here and they send you
+// to eight different places -- the timer, the redistributor, the distributor,
+// two system registers, the priority mask, or PSTATE. Returning a bare 0 makes
+// the emulator as unhelpful as the silicon.
+fn emu_irq_why() -> uint64 {
+    if emu_irq_active != 0 { return 1 }                // one at a time
+    uint64 tw = emu_timer_why()
+    if tw != 0 { return tw }
+    if (emu_gicr_isen0 & 1073741824) == 0 { return 5 } // ISENABLER0 bit 30
+    if (emu_gicd_ctlr & 2) == 0 { return 6 }           // GICD Group 1 enable
+    if (emu_sr_read(EMU_SR_ICC_IGRPEN1) & 1) == 0 { return 7 }
+    if (emu_sr_read(EMU_SR_ICC_SRE) & 1) == 0 { return 8 }
+    // Priority must be numerically BELOW the mask or the CPU interface filters
+    // it out -- the driver sets 0xA0 against a 0xF0 mask and says so.
+    if emu_gic_prio30 >= emu_sr_read(EMU_SR_ICC_PMR) { return 9 }
+    if (emu_sr_read(EMU_SR_DAIF) & 128) != 0 { return 10 }  // PSTATE.I
+    return 0
+}
+
+fn emu_irq_why_name(uint64 w) -> uint64 {
+    if w == 0  { return "DELIVERABLE: every gate is open" }
+    if w == 1  { return "held: an IRQ is already active" }
+    if w == 2  { return "dropped: CNTP_CTL.ENABLE is clear" }
+    if w == 3  { return "dropped: CNTP_CTL.IMASK is set" }
+    if w == 4  { return "queued: CVAL is in the future" }
+    if w == 5  { return "dropped: GICR ISENABLER0 bit 30 clear, INTID 30 not enabled" }
+    if w == 6  { return "dropped: GICD_CTLR group 1 disabled" }
+    if w == 7  { return "dropped: ICC_IGRPEN1_EL1 disabled" }
+    if w == 8  { return "dropped: ICC_SRE_EL1 clear, system register interface off" }
+    if w == 9  { return "dropped: INTID 30's priority is not below ICC_PMR" }
+    if w == 10 { return "masked: PSTATE.I" }
+    return "unknown"
+}
+
+// ON CHANGE ONLY. emu_irq_pending runs once per instruction, so logging every
+// call would bury the transcript in millions of identical lines and make the
+// feature unusable -- which is the same as not having it. What a reader wants is
+// the transitions: the moment the reason stops being "CVAL is in the future" and
+// becomes "PSTATE.I", and back.
+static uint64 emu_irq_why_last = 0xFFFFFFFF
+
+fn emu_irq_pending() -> uint64 {
+    uint64 w = emu_irq_why()
+    if emu_devlog != 0 {
+        if w != emu_irq_why_last {
+            emu_irq_why_last = w
+            emu_msg("[irq] intid 30 -> ")
+            emu_msg(emu_irq_why_name(w))
+            emu_msg("\n")
+        }
+    }
+    if w == 0 { return 1 }
+    return 0
+}
+
+static u8[8] EMU_OUT1
+// PL011: DR is offset 0x00 and a byte written there is a character. FR (0x18)
+// reads 0 -- transmitter never full -- so a guest that polls TXFF before writing
+// makes progress instead of spinning, which is what a real PL011 would do with
+// nothing attached and is the behaviour every witness in this tree assumes.
+fn emu_mmio_write(uint64 a, uint64 v, uint64 size) {
+    if emu_in_gicd(a) != 0 { emu_gic_write(a, v, size)  return }
+    if emu_in_gicr(a) != 0 { emu_gic_write(a, v, size)  return }
+    if emu_in_uart(a) != 0 {
+        if a - EMU_UART_BASE == 0 {
+            store8(EMU_OUT1, v & 0xFF)
+            write(1, EMU_OUT1, 1)
+            emu_dlog("uart", a - EMU_UART_BASE, 1, v & 0xFF, "DR: character emitted to stdout")
+        } else {
+            emu_dlog("uart", a - EMU_UART_BASE, 1, v, "IGNORED: only DR is modelled")
+        }
+        return
+    }
+    if emu_in_pwrap(a) != 0 { emu_pwrap_write(a, v)  return }
+    if emu_in_wdt(a) != 0 { emu_wdt_write(a, v)  return }
+    if emu_in_blk(EMU_PIO_BASE, a) != 0 { emu_pio_dlog(a - EMU_PIO_BASE, 1, v)  return }
+    if emu_in_ippc(a) != 0 { emu_ippc_write(a, v)  return }
+    if emu_in_mac(a) != 0 { emu_mtu3_mac_dlog(a - EMU_MTU3_MAC_BASE, 1, v)  return }
+    if emu_in_blk(EMU_MTU3_PHY_BASE, a) != 0 { emu_mtu3_phy_dlog(a - EMU_MTU3_PHY_BASE, 1, v)  return }
+    if emu_in_blk(EMU_IOCFG_BASE, a) != 0 { emu_iocfg_dlog(a - EMU_IOCFG_BASE, 1, v)  return }
+    if emu_in_blk(EMU_INFRACFG_BASE, a) != 0 { emu_infracfg_write(a, v)  return }
+    if emu_in_blk(EMU_SPI5_BASE, a) != 0 { emu_spi5_write(a, v)  return }
+    uint64 i2cw = emu_i2c_base_of(a)
+    if i2cw != 0 { emu_i2c_write(i2cw, a, v)  return }
+    if emu_machine_id == EMU_MACHINE_BEGONIA {
+        emu_unmod_w = emu_unmod_w + 1
+        emu_dlog("none", a, 1, v, "DROPPED: block not modelled by --machine=begonia")
+        return
+    }
+    emu_dlog("none", a, 1, v, "DATA ABORT: no device at this address")
+    emu_fault(a, 1, EMU_EC_DABT)
+}
+fn emu_mmio_read(uint64 a, uint64 size) -> uint64 {
+    if emu_in_gicd(a) != 0 { return emu_gic_read(a, size) }
+    if emu_in_gicr(a) != 0 { return emu_gic_read(a, size) }
+    if emu_in_uart(a) != 0 {
+        if a - EMU_UART_BASE == 0x18 {
+            emu_dlog("uart", a - EMU_UART_BASE, 0, 0, "FR: transmitter never full")
+            return 0
+        }
+        emu_dlog("uart", a - EMU_UART_BASE, 0, 0, "ZERO: register not modelled")
+        return 0
+    }
+    // AN UNMODELLED BLOCK ANSWERS ZERO AND SAYS SO, RATHER THAN HALTING, AND
+    // ONLY UNDER THE begonia PROFILE. Halting is the right answer for a fixture
+    // built for this emulator's own machine: every address such an image touches
+    // is one somebody meant to model, so an access to anything else is a bug and
+    // stopping on it is the diagnosis. It is the WRONG answer for a phone. This
+    // board touches MediaTek blocks this file will never model, and halting at
+    // the first of them makes every run of every image stop in the same place --
+    // which is a check that can only ever report one thing.
+    //
+    // So here the model answers zero, names the block in the device log, and
+    // carries on, and where the run actually stops becomes information. Note
+    // what this replaces: the halt above only fires while VBAR_EL1 is still
+    // zero. Once the guest installs its vectors, an unmodelled access on the
+    // default machine turns into a data abort delivered INTO the guest instead,
+    // which reads as a kernel fault rather than as a missing device.
+    if emu_in_pwrap(a) != 0 { return emu_pwrap_read(a) }
+    if emu_in_wdt(a) != 0 { return emu_wdt_read(a) }
+    if emu_in_blk(EMU_PIO_BASE, a) != 0 { emu_pio_dlog(a - EMU_PIO_BASE, 0, 0)  return 0 }
+    if emu_in_ippc(a) != 0 { return emu_ippc_read(a) }
+    if emu_in_mac(a) != 0 { emu_mtu3_mac_dlog(a - EMU_MTU3_MAC_BASE, 0, 0)  return 0 }
+    if emu_in_blk(EMU_MTU3_PHY_BASE, a) != 0 { emu_mtu3_phy_dlog(a - EMU_MTU3_PHY_BASE, 0, 0)  return 0 }
+    if emu_in_blk(EMU_IOCFG_BASE, a) != 0 { emu_iocfg_dlog(a - EMU_IOCFG_BASE, 0, 0)  return 0 }
+    if emu_in_blk(EMU_INFRACFG_BASE, a) != 0 { return emu_infracfg_read(a) }
+    if emu_in_blk(EMU_SPI5_BASE, a) != 0 { return emu_spi5_read(a) }
+    uint64 i2cr = emu_i2c_base_of(a)
+    if i2cr != 0 { return emu_i2c_read(i2cr, a) }
+    if emu_machine_id == EMU_MACHINE_BEGONIA {
+        emu_unmod_r = emu_unmod_r + 1
+        emu_dlog("none", a, 0, 0, "ZERO: block not modelled by --machine=begonia")
+        return 0
+    }
+    emu_dlog("none", a, 0, 0, "DATA ABORT: no device at this address")
+    emu_fault(a, 0, EMU_EC_DABT)
+    return 0
+}
+
+fn emu_read(uint64 a, uint64 size) -> uint64 {
+    if emu_in_ram(a, size) != 0 {
+        uint64 p = emu_ram + (a - EMU_RAM_BASE)
+        if size == 1 { return load8(p) }
+        if size == 2 { return load8(p) | (load8(p + 1) << 8) }
+        if size == 4 { return load32(p) }
+        return load64(p)
+    }
+    return emu_mmio_read(a, size)
+}
+fn emu_write(uint64 a, uint64 v, uint64 size) {
+    if emu_in_ram(a, size) != 0 {
+        uint64 p = emu_ram + (a - EMU_RAM_BASE)
+        if size == 1 { store8(p, v & 0xFF)  return }
+        if size == 2 { store8(p, v & 0xFF)  store8(p + 1, (v >> 8) & 0xFF)  return }
+        if size == 4 { store32(p, v & 0xFFFFFFFF)  return }
+        store64(p, v)
+        return
+    }
+    emu_mmio_write(a, v, size)
+}
+
+
+// --- stage-1 translation --------------------------------------------------------
+//
+// WHY THIS EXISTS, AND WHAT IT REPLACES. Until now every access here was flat
+// physical: this file modelled the MMU's REGISTERS and performed no translation.
+// The comparison against QEMU passed anyway -- including a fixture named
+// `a64_mmu_el1_witness` -- because every image in this tree identity-maps, so
+// translation is observationally a no-op on both sides.
+//
+// THAT AGREEMENT WAS WORTH LESS THAN IT LOOKED. An MMU witness agreeing
+// byte-for-byte with an emulator that has no MMU tests the sysregs and the
+// transcript, and nothing about address translation. It could not have caught a
+// wrong descriptor format, a wrong index width, or a table whose entries point
+// somewhere unintended -- which are the mistakes an MMU bring-up actually makes,
+// and which this handset has already paid for once at a different level
+// (mmu_arm64.kr configured the wrong regime entirely and looked fine under QEMU).
+//
+// SO THE WALK IS REAL, AND A WRONG TABLE NOW FAULTS. Identity maps still behave
+// identically, which is the point: the existing witnesses must not change. What
+// changes is that they are now agreeing for the right reason.
+//
+// SCOPE: 4 KB granule, stage 1, EL1, BOTH translation tables.
+//
+// TTBR1 IS MODELLED THOUGH NOTHING IN THE TREE USES IT, AND THAT NEEDED A
+// REASON. `TTBR1_EL1` is written nowhere, and mmu_tcr_value() sets EPD1 --
+// bit 23, "never walk TTBR1" -- on every image, so the upper half is unmapped
+// by construction today.
+//
+// What earns it is that EPD1 is a BEHAVIOUR the current images rely on. With it
+// set an upper-half address must fault, and it must fault FOR THAT REASON
+// rather than because the emulator never implemented the table. Those two are
+// identical in a transcript and stay identical until someone clears EPD1 -- at
+// which point an unimplemented TTBR1 goes on faulting and the bug reads as a
+// page-table mistake in the guest.
+//
+// tests/fixtures/a64_ttbr1_witness.kr is what keeps it honest: it clears EPD1,
+// programs T1SZ and TTBR1, and proves an upper-half address reaches a real
+// page. Without that fixture this would be exactly the dead modelling this
+// file's header argues against.
+static uint64 emu_walks = 0
+static uint64 emu_xlat_active = 0
+fn emu_walks_v() -> uint64       { return emu_walks }
+fn emu_xlat_active_v() -> uint64 { return emu_xlat_active }
+
+// A descriptor read, which must NOT translate: table walks are physical by
+// definition, and routing them through emu_translate would recurse forever.
+fn emu_desc(uint64 pa) -> uint64 {
+    if emu_in_ram(pa, 8) == 0 { return 0 }
+    return load64(emu_ram + (pa - EMU_RAM_BASE))
+}
+
+// The starting level for a 4 KB granule, from the VA size TCR.T0SZ gives.
+// Level L resolves VA bits [12 + 9*(3-L) + 8 : 12 + 9*(3-L)], so the start is
+// the highest level whose range still covers the top VA bit.
+fn emu_start_level(uint64 vasize) -> uint64 {
+    if vasize > 39 { return 0 }
+    if vasize > 30 { return 1 }
+    if vasize > 21 { return 2 }
+    return 3
+}
+
+// Returns the physical address, or raises a translation fault and returns 0.
+// DFSC for a level-N translation fault is 0b0001NN, so 4 + level.
+fn emu_translate(uint64 va, uint64 is_write) -> uint64 {
+    uint64 sctlr = emu_sr_read(EMU_SR_SCTLR_EL1)
+    if (sctlr & 1) == 0 {
+        emu_xlat_active = 0
+        return va
+    }
+    emu_xlat_active = 1
+    uint64 tcr = emu_sr_read(EMU_SR_TCR_EL1)
+    uint64 t0sz = tcr & 0x3F
+    if t0sz == 0 { t0sz = 25 }              // an unwritten TCR: assume 39-bit
+    uint64 t1sz = (tcr >> 16) & 0x3F
+    if t1sz == 0 { t1sz = 25 }
+    uint64 epd0 = (tcr >> 7) & 1
+    uint64 epd1 = (tcr >> 23) & 1
+    uint64 va0 = 64 - t0sz
+    uint64 va1 = 64 - t1sz
+
+    // WHICH TABLE. The top bits choose it: all zero above the TTBR0 range is
+    // the low half, all one above the TTBR1 range is the high half, and a VA
+    // that is neither belongs to no table and faults. That last case is the
+    // pointer with one bit flipped, and walking it through whichever table is
+    // nearer would invent a mapping for it.
+    uint64 tbl = 0
+    uint64 vasize = 0
+    uint64 hi = 1
+    if va1 < 64 { hi = va >> va1 }
+    uint64 top1 = 0
+    if t1sz < 64 { top1 = (1 << t1sz) - 1 }
+    if (va >> va0) == 0 {
+        if epd0 != 0 {
+            emu_fault_dfsc(va, is_write, EMU_EC_DABT, 4)
+            return 0
+        }
+        tbl = emu_sr_read(EMU_SR_TTBR0_EL1) & 0xFFFFFFFFF000
+        vasize = va0
+    } else if hi == top1 {
+        // EPD1 SET MEANS "NEVER WALK TTBR1", and honouring it is most of the
+        // value here. mmu_tcr_value() sets it on every image in this tree, so
+        // this is the path they all take for an upper-half address: a level-0
+        // translation fault, which is what the hardware reports -- not the
+        // "TTBR1 is unimplemented" fault this emulator used to raise. Those two
+        // are indistinguishable in a transcript, and stay that way right up
+        // until someone clears EPD1 and needs to know which they are looking at.
+        if epd1 != 0 {
+            emu_fault_dfsc(va, is_write, EMU_EC_DABT, 4)
+            return 0
+        }
+        tbl = emu_sr_read(EMU_SR_TTBR1_EL1) & 0xFFFFFFFFF000
+        vasize = va1
+    } else {
+        emu_fault_dfsc(va, is_write, EMU_EC_DABT, 4)
+        return 0
+    }
+    uint64 level = emu_start_level(vasize)
+    // THE INDEX COMES FROM THE VA MASKED TO ITS REGION, NOT THE RAW VA. For
+    // TTBR0 the high bits are already zero and this changes nothing. For TTBR1
+    // they are all ONES, and when the top-level index is PARTIAL -- any T1SZ
+    // that is not 25 with a 4 KiB granule -- an unmasked extraction pulls the
+    // ones-prefix into the index and reads the wrong descriptor entirely.
+    //
+    // Invisible with T1SZ == T0SZ == 25, because then the index is a full nine
+    // bits and the mask drops exactly the prefix anyway. That is why the TTBR1
+    // witness deliberately uses a T1SZ that DIFFERS from T0SZ.
+    uint64 vamask = va
+    if vasize < 64 { vamask = va & ((1 << vasize) - 1) }
+    emu_walks = emu_walks + 1
+    while level < 4 {
+        uint64 shift = 12 + 9 * (3 - level)
+        uint64 idx = (vamask >> shift) & 0x1FF
+        uint64 d = emu_desc(tbl + idx * 8)
+        if (d & 1) == 0 {
+            emu_fault_dfsc(va, is_write, EMU_EC_DABT, 4 + level)
+            return 0
+        }
+        if (d & 2) == 0 {
+            // A BLOCK at level 1 or 2 -- output address bits above `shift`,
+            // with the VA's offset within the block carried through. At level 3
+            // a 0b01 descriptor is reserved, and faulting is correct.
+            if level == 3 {
+                emu_fault_dfsc(va, is_write, EMU_EC_DABT, 7)
+                return 0
+            }
+            uint64 mask = (1 << shift) - 1
+            return (d & 0xFFFFFFFFF000 & (0xFFFFFFFFFFFF - mask)) | (va & mask)
+        }
+        if level == 3 {
+            // 0b11 at level 3 is a PAGE, and the walk ends here.
+            return (d & 0xFFFFFFFFF000) | (va & 0xFFF)
+        }
+        tbl = d & 0xFFFFFFFFF000
+        level = level + 1
+    }
+    emu_fault_dfsc(va, is_write, EMU_EC_DABT, 7)
+    return 0
+}
+
+// The translating accessors. Everything the guest does goes through these; the
+// physical pair above is for the walk and for MMIO decode.
+fn emu_vread(uint64 va, uint64 size) -> uint64 {
+    uint64 pa = emu_translate(va, 0)
+    if emu_halt != 0 { return 0 }
+    if emu_took_exc != 0 { return 0 }
+    return emu_read(pa, size)
+}
+fn emu_vwrite(uint64 va, uint64 v, uint64 size) {
+    uint64 pa = emu_translate(va, 1)
+    if emu_halt != 0 { return }
+    if emu_took_exc != 0 { return }
+    emu_write(pa, v, size)
+}
+
+
+// --- system registers ----------------------------------------------------------
+//
+// MODELLED AS STORAGE, WHICH IS ENOUGH AND IS NOT NOTHING. Reading zero for
+// every system register was the first version, and it fails the moment a witness
+// writes one and reads it back -- which is exactly what a64_vectors_init does
+// with VBAR_EL1, and what the vector witness checks. A register that accepts a
+// write and returns it is right for every control register these images touch.
+//
+// THE THREE THAT ARE NOT STORAGE ARE NAMED. CurrentEL must report where the
+// machine actually is, and QEMU's virt board enters -kernel at EL1, so that is
+// what this reports; CNTVCT must advance or a delay loop never finishes; CNTFRQ
+// must be non-zero or a driver computing ticks-per-microsecond divides by it.
+// Anything else that turns out to need behaviour gets it here, named, rather
+// than by making storage cleverer.
+//
+// The key is bits 20:5 of the instruction -- op0, op1, CRn, CRm, op2 together --
+// which is identical for the MRS and MSR forms of the same register, since only
+// bit 21 distinguishes them.
+static uint64 EMU_SR_MAX = 64
+static u8[512] EMU_SR_KEY
+static u8[512] EMU_SR_VAL
+static uint64 emu_sr_n = 0
+static uint64 emu_cycles = 0
+
+// THE KEY IS INSTRUCTION BITS 20:5, WHICH IS op0(2) op1(3) CRn(4) CRm(4) op2(3)
+// -- and the three constants below used to be derived a different way, with op0
+// treated as ONE bit instead of two. Every one of them was short by bit 15, so
+// none of the three special cases ever fired: CurrentEL returned 0 instead of 4,
+// CNTFRQ returned 0 to anything computing ticks per microsecond, and CNTVCT did
+// not advance.
+//
+// NOTHING CAUGHT THAT UNTIL THE COMPARISON DID. a64emu_smoke reads none of the
+// three, so the emulator's own witness was green throughout; it surfaced as the
+// vector witness reporting a fault "at EL0" where QEMU said EL1, because the
+// exception reporter derives the level from CurrentEL. An emulator checked only
+// against its own tests agrees with itself.
+static uint64 EMU_SR_CURRENTEL = 49682     // 3,0, 4,2,2
+// SP_EL0 is 3,0,4,1,0. A kernel sets it before eret so the program has a stack;
+// reading it back at EL1 is how this tree's own scheduler saves one.
+static uint64 EMU_SR_SP_EL0   = 49672      // 3,0, 4,1,0
+static uint64 EMU_SR_CNTVCT    = 57090     // 3,3,14,0,2
+static uint64 EMU_SR_CNTFRQ    = 57088     // 3,3,14,0,0
+
+// The five an exception writes. Same encoding rule as above: (o0, op1, CRn,
+// CRm, op2) packed and shifted down by five.
+static uint64 EMU_SR_VBAR_EL1 = 50688      // 3,0,12,0,0
+static uint64 EMU_SR_ELR_EL1  = 49665      // 3,0, 4,0,1
+static uint64 EMU_SR_SPSR_EL1 = 49664      // 3,0, 4,0,0
+static uint64 EMU_SR_ESR_EL1  = 49808      // 3,0, 5,2,0
+static uint64 EMU_SR_FAR_EL1  = 49920      // 3,0, 6,0,0
+static uint64 EMU_SR_DAIF     = 55825      // 3,3, 4,2,1
+static uint64 EMU_SR_SCTLR_EL1 = 49280     // 3,0, 1,0,0
+static uint64 EMU_SR_TTBR0_EL1 = 49408     // 3,0, 2,0,0
+static uint64 EMU_SR_TTBR1_EL1 = 49409     // 3,0, 2,0,1
+static uint64 EMU_SR_TCR_EL1   = 49410     // 3,0, 2,0,2
+// The generic timer and the GICv3 CPU interface. Same packing rule:
+// op0(2) op1(3) CRn(4) CRm(4) op2(3), which SCTLR_EL1 = 49280 verifies.
+static uint64 EMU_SR_CNTP_TVAL   = 57104   // 3,3,14, 2,0
+static uint64 EMU_SR_CNTP_CTL    = 57105   // 3,3,14, 2,1
+static uint64 EMU_SR_CNTP_CVAL   = 57106   // 3,3,14, 2,2
+static uint64 EMU_SR_ICC_PMR     = 49712   // 3,0, 4, 6,0
+static uint64 EMU_SR_ICC_IAR1    = 50784   // 3,0,12,12,0
+static uint64 EMU_SR_ICC_EOIR1   = 50785   // 3,0,12,12,1
+static uint64 EMU_SR_ICC_BPR1    = 50787   // 3,0,12,12,3
+static uint64 EMU_SR_ICC_SRE     = 50789   // 3,0,12,12,5
+static uint64 EMU_SR_ICC_IGRPEN1 = 50791   // 3,0,12,12,7
+
+fn emu_sr_find(uint64 key) -> uint64 {
+    uint64 i = 0
+    while i < emu_sr_n {
+        if load64(EMU_SR_KEY + i * 8) == key { return i + 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// Storage, bypassing the computed reads below. CNTP_TVAL and CNTP_CTL are
+// derived from CNTP_CVAL and the cycle count, so they must be able to reach the
+// underlying word without calling back into emu_sr_read.
+fn emu_sr_raw(uint64 key) -> uint64 {
+    uint64 slot = emu_sr_find(key)
+    if slot == 0 { return 0 }
+    return load64(EMU_SR_VAL + (slot - 1) * 8)
+}
+
+fn emu_sr_read(uint64 key) -> uint64 {
+    // CurrentEL is EL << 2, and it is now READ FROM THE TRACKED LEVEL rather
+    // than returning a constant 4. A hardcoded EL1 makes a program that has
+    // eret'd to EL0 report itself as the kernel, which is the exact question
+    // CurrentEL exists to answer.
+    if key == EMU_SR_CURRENTEL { return emu_cur_el << 2 }
+    if key == EMU_SR_SP_EL0 { return emu_sp_el0 }
+    // CNTP_TVAL is how far the comparator still is from now, computed, never
+    // stored -- see emu_timer_pending.
+    if key == EMU_SR_CNTP_TVAL {
+        uint64 cval = emu_sr_raw(EMU_SR_CNTP_CVAL)
+        if cval <= emu_cycles { return 0 }
+        return cval - emu_cycles
+    }
+    // ISTATUS, bit 2, is read-only and set when the comparator has fired --
+    // INDEPENDENTLY of IMASK, which is why a masked timer can still be seen to
+    // have expired. The timer witness leans on exactly that.
+    if key == EMU_SR_CNTP_CTL {
+        uint64 ctl = emu_sr_raw(EMU_SR_CNTP_CTL) & 3
+        if (ctl & 1) != 0 {
+            if emu_cycles >= emu_sr_raw(EMU_SR_CNTP_CVAL) { ctl = ctl | 4 }
+        }
+        return ctl
+    }
+    // ICC_IAR1_EL1 ACKNOWLEDGES: reading it takes the interrupt and makes it
+    // active, so a second read before an EOI gets 1023 rather than the same ID
+    // twice. 1023 is the controller saying it had nothing to give, and the
+    // driver counts those separately -- a model that returned the ID
+    // unconditionally would hide a dispatcher that reads IAR without a pending
+    // interrupt.
+    if key == EMU_SR_ICC_IAR1 {
+        if emu_irq_active != 0 { return 1023 }
+        if emu_timer_pending() == 0 { return 1023 }
+        emu_irq_active = 30
+        return 30
+    }
+    // 62.5 MHz on virt, which is QEMU's rate; 13 MHz under --machine=begonia,
+    // which is the handset's. See EMU_CNTFRQ_BEG for why the difference matters
+    // in an emulator that advances CNTVCT with instructions.
+    if key == EMU_SR_CNTFRQ { return emu_cntfrq }
+    if key == EMU_SR_CNTVCT {
+        // Advances with executed instructions rather than wall clock: a delay
+        // loop must terminate, and it must do so the same way on every run so
+        // two transcripts can be compared at all.
+        return emu_cycles
+    }
+    uint64 slot = emu_sr_find(key)
+    if slot == 0 { return 0 }
+    return load64(EMU_SR_VAL + (slot - 1) * 8)
+}
+
+fn emu_sr_write(uint64 key, uint64 v) {
+    // Writing SP_EL0 at EL1 is how a kernel gives a program its stack before
+    // eret. It must reach the BANK, not the current SP -- writing the live SP
+    // here would move the kernel's own stack out from under it mid-call.
+    if key == EMU_SR_SP_EL0 { emu_sp_el0 = v  return }
+    // Writing TVAL arms the comparator at now + v. This is the whole reason
+    // a64_timer_rearm() works: it writes TVAL every tick, and a stored TVAL
+    // would never count down again.
+    if key == EMU_SR_CNTP_TVAL {
+        emu_sr_write(EMU_SR_CNTP_CVAL, emu_cycles + v)
+        return
+    }
+    // ICC_EOIR1_EL1 drops the priority. Without it the active interrupt would
+    // stay active forever and no later timer would ever be delivered -- the
+    // machine would preempt exactly once, which is the failure a64_gic.kr's own
+    // EOI-before-the-kill comment is about.
+    if key == EMU_SR_ICC_EOIR1 {
+        if emu_irq_active == v { emu_irq_active = 0 }
+        return
+    }
+    uint64 slot = emu_sr_find(key)
+    if slot != 0 { store64(EMU_SR_VAL + (slot - 1) * 8, v)  return }
+    if emu_sr_n >= EMU_SR_MAX { return }
+    store64(EMU_SR_KEY + emu_sr_n * 8, key)
+    store64(EMU_SR_VAL + emu_sr_n * 8, v)
+    emu_sr_n = emu_sr_n + 1
+}
+
+// TAKE THE EXCEPTION IF THERE IS SOMEWHERE TO TAKE IT, AND HALT IF THERE IS NOT.
+//
+// QEMU delivers a data abort to VBAR_EL1 + 0x200 whatever VBAR holds, including
+// zero -- and a guest with no vector table then executes whatever happens to be
+// at address zero, which is not a behaviour worth reproducing. So this diverges
+// deliberately in exactly one case: with VBAR_EL1 still zero, nothing has
+// installed handlers, and stopping with the faulting address is a better answer
+// than jumping into rubbish. Every image that installs vectors -- which is every
+// image where the comparison against QEMU means anything -- takes the exception.
+//
+// THE DIVERGENCE IS NAMED HERE BECAUSE THE POINT OF THIS EMULATOR IS AGREEING
+// WITH QEMU. An undocumented difference would show up as a transcript mismatch
+// and be debugged as a decoder bug.
+// THE FAULT STATUS CODE IS A PARAMETER NOW, AND IT HAD TO BECOME ONE. This
+// function hardcoded DFSC 0x10, "synchronous external abort", with a comment
+// explaining that these images run with the MMU off so there is no walk to
+// fault on. Translation exists here now, so that is no longer true: a genuine
+// translation fault must report 0b0001LL -- 0x04 + level -- and reporting an
+// external abort instead would print "external abort" where QEMU prints
+// "translation fault, level 3 (unmapped)". arch/arm64/a64_vectors.kr already
+// decodes both, so the difference is visible in any transcript that faults.
+fn emu_fault_dfsc(uint64 addr, uint64 is_write, uint64 ec, uint64 dfsc) {
+    uint64 vbar = emu_sr_read(EMU_SR_VBAR_EL1)
+    if vbar == 0 {
+        emu_stop(EMU_HALT_BADADDR)
+        return
+    }
+    emu_sr_write(EMU_SR_ELR_EL1, emu_pc)
+    // SPSR: NZCV in 31:28, the interrupt masks in 9:6, and mode 0b0101 = EL1h,
+    // which is where a kernel running on its own stack faults from.
+    //
+    // DAIF IS TAKEN FROM WHAT THE GUEST WROTE, not assumed. SPSR records the
+    // PSTATE at the moment of the exception, and these images mask interrupts
+    // during boot -- QEMU reports 0x600003c5 where leaving the masks out gives
+    // 0x60000005. The difference is four bits and it is the whole of what a
+    // handler uses to decide whether it can re-enable anything.
+    uint64 daif = emu_sr_read(EMU_SR_DAIF) & 960
+    emu_sr_write(EMU_SR_SPSR_EL1, (emu_nzcv << 28) | daif | emu_spsr_mode())
+    // DFSC 0x10, "synchronous external abort, not on a translation table walk",
+    // with WnR set for a store. NOT a translation fault: these images run with
+    // the MMU off, so there is no walk to fault on, and QEMU reports the
+    // external abort -- ESR 0x96000010 on the vector witness. Guessing
+    // "translation fault" here looked reasonable and was wrong, which is what
+    // the comparison is for.
+    uint64 iss = dfsc
+    if is_write != 0 { iss = iss | 64 }
+    emu_sr_write(EMU_SR_ESR_EL1, (ec << 26) | 33554432 | iss)
+    emu_sr_write(EMU_SR_FAR_EL1, addr)
+    // 0x200 synchronous from the current EL on SP_ELx; 0x400 synchronous from a
+    // LOWER EL in AArch64. Reporting the wrong one sends the fault to a handler
+    // written for a different caller -- the kernel's own fault path instead of
+    // its user-fault path -- and the transcript then blames the kernel for a
+    // program's mistake.
+    emu_exc_pc = vbar + emu_vec_group() + 0
+    emu_took_exc = 1
+    emu_enter_el1()
+}
+
+// The SPSR mode field for the level being left: 0b0000 EL0t, 0b0101 EL1h.
+fn emu_spsr_mode() -> uint64 {
+    if emu_cur_el == 0 { return 0 }
+    return 5
+}
+
+// Vector group base: 0x200 for the current EL on SP_ELx, 0x400 for a lower EL.
+fn emu_vec_group() -> uint64 {
+    if emu_cur_el == 0 { return 1024 }
+    return 512
+}
+
+fn emu_enter_el1() { emu_cur_el = 1 }
+
+// Every pre-existing caller means "external abort", which is what an access
+// outside RAM and every device is.
+fn emu_fault(uint64 addr, uint64 is_write, uint64 ec) {
+    emu_fault_dfsc(addr, is_write, ec, 16)
+}
+
+// --- taking an IRQ ---------------------------------------------------------------
+//
+// VBAR + 0x280, which is the IRQ entry for the CURRENT exception level on SP_ELx.
+// The table is four groups of four 0x80-byte entries: 0x000 is current EL with
+// SP_EL0, 0x200 current EL with SP_ELx, 0x400 a lower EL in AArch64. So an IRQ
+// interrupting the kernel on its own stack lands at 0x280 -- and a64_gic.kr
+// patches entry 5 (5 * 128 = 0x280) and entry 9 (0x480) for exactly that
+// reason, one for the kernel and one for a program at EL0.
+//
+// ESR IS ZERO FOR AN IRQ, and that is not an omission. An interrupt is not a
+// synchronous exception; there is no syndrome to report. QEMU leaves ESR_EL1
+// holding whatever it held, and the tree's own reporter prints
+// "EC=0x00000000 unknown reason" when an IRQ reaches the generic handler --
+// which is how the timer witness discovered it had never installed the IRQ
+// vector at all.
+fn emu_take_irq() {
+    uint64 vbar = emu_sr_read(EMU_SR_VBAR_EL1)
+    if vbar == 0 {
+        emu_stop(EMU_HALT_BADADDR)
+        return
+    }
+    emu_sr_write(EMU_SR_ELR_EL1, emu_pc)
+    uint64 daif = emu_sr_read(EMU_SR_DAIF) & 960
+    emu_sr_write(EMU_SR_SPSR_EL1, (emu_nzcv << 28) | daif | emu_spsr_mode())
+    // Taking an IRQ masks IRQs: PSTATE.I is set on entry, and the handler's
+    // eret restores it from SPSR. Without this the handler would be
+    // re-interrupted on its first instruction and recurse until the stack ran
+    // out, which is a hang rather than a diagnosis.
+    emu_sr_write(EMU_SR_DAIF, emu_sr_read(EMU_SR_DAIF) | 128)
+    emu_irqs_taken = emu_irqs_taken + 1
+    // 0x280 is the IRQ entry for the CURRENT EL on SP_ELx; 0x480 is the one for
+    // a LOWER EL in AArch64. Hardcoding 0x280 sent a timer interrupt that
+    // arrived while an EL0 program was running to the kernel's own IRQ vector --
+    // the handler for "the kernel was interrupted" -- so the saved context was
+    // read as kernel state and the program was never preempted. a64_gic.kr
+    // patches both entry 5 (0x280) and entry 9 (0x480) precisely because the
+    // hardware distinguishes them.
+    emu_exc_pc = vbar + emu_vec_group() + 128
+    emu_took_exc = 1
+}
+
+// --- decoding helpers ----------------------------------------------------------
+
+fn emu_bits(uint64 insn, uint64 hi, uint64 lo) -> uint64 {
+    uint64 width = hi - lo + 1
+    uint64 mask = 0xFFFFFFFFFFFFFFFF
+    if width < 64 { mask = (1 << width) - 1 }
+    return (insn >> lo) & mask
+}
+
+// Sign-extend `v`, which is `bits` wide.
+fn emu_sext(uint64 v, uint64 bits) -> uint64 {
+    uint64 sign = 1 << (bits - 1)
+    if (v & sign) != 0 {
+        uint64 ext = 0xFFFFFFFFFFFFFFFF << bits
+        return v | ext
+    }
+    return v
+}
+
+// Truncate to the operand size the `sf` bit selects.
+fn emu_sz(uint64 v, uint64 sf) -> uint64 {
+    if sf != 0 { return v }
+    return v & 0xFFFFFFFF
+}
+
+
+// AArch64's bitmask immediate, which encodes a repeating run of ones. This is
+// the fiddliest decode in the base instruction set and it is written out in full
+// rather than special-cased, because the common values (0xFF, 0xFFFF, a single
+// bit) all fall out of the general form and a table of the common ones would be
+// wrong for the first uncommon one.
+static uint64 emu_bm_ok = 0
+fn emu_decode_bitmask(uint64 N, uint64 imms, uint64 immr, uint64 sf) -> uint64 {
+    emu_bm_ok = 0
+    // len = position of the highest set bit of (N:NOT(imms)), over 7 bits.
+    uint64 comb = (N << 6) | ((~imms) & 63)
+    uint64 len = 0
+    uint64 i = 6
+    uint64 found = 0
+    while found == 0 {
+        if ((comb >> i) & 1) != 0 { len = i  found = 1 }
+        if i == 0 { found = 1 }
+        if found == 0 { i = i - 1 }
+    }
+    if len == 0 { return 0 }                  // reserved encoding
+    if sf == 0 {
+        if N != 0 { return 0 }                // N must be 0 for 32-bit
+    }
+    uint64 levels = (1 << len) - 1
+    uint64 S = imms & levels
+    uint64 R = immr & levels
+    if S == levels { return 0 }               // reserved
+    uint64 esize = 1 << len
+    // A run of S+1 ones, rotated right by R within the element.
+    uint64 welem = 0
+    if S + 1 >= 64 { welem = 0xFFFFFFFFFFFFFFFF }
+    else { welem = (1 << (S + 1)) - 1 }
+    uint64 elem = welem
+    if R != 0 {
+        uint64 emask = 0xFFFFFFFFFFFFFFFF
+        if esize < 64 { emask = (1 << esize) - 1 }
+        elem = ((welem >> R) | (welem << (esize - R))) & emask
+    }
+    // Replicate the element up to 64 bits.
+    uint64 out = 0
+    uint64 pos = 0
+    while pos < 64 {
+        out = out | (elem << pos)
+        pos = pos + esize
+    }
+    emu_bm_ok = 1
+    return emu_sz(out, sf)
+}
+
+// --- flags ---------------------------------------------------------------------
+//
+// NZCV as four bits, N=8 Z=4 C=2 V=1, set from a full add so that subtraction
+// (which is add of the complement) produces the right carry and overflow without
+// a second implementation. Getting C backwards for subtraction is the other
+// classic interpreter bug, and it only shows up on unsigned comparisons.
+fn emu_setflags_add(uint64 a, uint64 b, uint64 cin, uint64 sf) -> uint64 {
+    uint64 res = 0
+    uint64 c = 0
+    uint64 v = 0
+    if sf != 0 {
+        res = a + b + cin
+        // Carry out of 64 bits, detected by wrap rather than by a 65th bit.
+        if res < a { c = 1 }
+        if cin != 0 {
+            if res == a { c = 1 }
+        }
+        uint64 sa = (a >> 63) & 1
+        uint64 sb = (b >> 63) & 1
+        uint64 sr = (res >> 63) & 1
+        if sa == sb {
+            if sr != sa { v = 1 }
+        }
+    } else {
+        uint64 a32 = a & 0xFFFFFFFF
+        uint64 b32 = b & 0xFFFFFFFF
+        uint64 wide = a32 + b32 + cin
+        res = wide & 0xFFFFFFFF
+        if (wide >> 32) != 0 { c = 1 }
+        uint64 sa = (a32 >> 31) & 1
+        uint64 sb = (b32 >> 31) & 1
+        uint64 sr = (res >> 31) & 1
+        if sa == sb {
+            if sr != sa { v = 1 }
+        }
+    }
+    uint64 n = 0
+    if sf != 0 {
+        if ((res >> 63) & 1) != 0 { n = 1 }
+    } else {
+        if ((res >> 31) & 1) != 0 { n = 1 }
+    }
+    uint64 z = 0
+    if emu_sz(res, sf) == 0 { z = 1 }
+    emu_nzcv = (n << 3) | (z << 2) | (c << 1) | v
+    return res
+}
+
+fn emu_flag_n() -> uint64 { return (emu_nzcv >> 3) & 1 }
+fn emu_flag_z() -> uint64 { return (emu_nzcv >> 2) & 1 }
+fn emu_flag_c() -> uint64 { return (emu_nzcv >> 1) & 1 }
+fn emu_flag_v() -> uint64 { return emu_nzcv & 1 }
+
+fn emu_cond(uint64 cc) -> uint64 {
+    uint64 hi = cc >> 1
+    uint64 r = 0
+    if hi == 0 { if emu_flag_z() != 0 { r = 1 } }
+    if hi == 1 { if emu_flag_c() != 0 { r = 1 } }
+    if hi == 2 { if emu_flag_n() != 0 { r = 1 } }
+    if hi == 3 { if emu_flag_v() != 0 { r = 1 } }
+    if hi == 4 {
+        if emu_flag_c() != 0 { if emu_flag_z() == 0 { r = 1 } }
+    }
+    if hi == 5 { if emu_flag_n() == emu_flag_v() { r = 1 } }
+    if hi == 6 {
+        if emu_flag_n() == emu_flag_v() { if emu_flag_z() == 0 { r = 1 } }
+    }
+    if hi == 7 { r = 1 }
+    // The low bit inverts, EXCEPT for 0b1111 which stays "always" -- 0b1110 and
+    // 0b1111 are both AL. Inverting it would make `b.nv` never taken, which is
+    // wrong and is a case real code does contain.
+    if (cc & 1) != 0 {
+        if hi != 7 {
+            if r != 0 { r = 0 } else { r = 1 }
+        }
+    }
+    return r
+}
+
+fn emu_ram_ptr() -> uint64 { return emu_ram }
+fn emu_ram_base() -> uint64 { return EMU_RAM_BASE }
+fn emu_ram_size() -> uint64 { return EMU_RAM_SIZE }
+
+fn emu_init() -> uint64 {
+    emu_ram = alloc(EMU_RAM_SIZE)
+    if emu_ram == 0 { return 0 }
+    memset(emu_ram, 0, EMU_RAM_SIZE)
+    uint64 i = 0
+    while i < 32 { store64(EMU_X + i * 8, 0)  i = i + 1 }
+    emu_sp = 0
+    emu_nzcv = 0
+    emu_halt = 0
+    emu_halt_why = 0
+    emu_steps = 0
+    emu_took_exc = 0
+    // PSTATE.DAIF IS ALL-MASKED OUT OF RESET, and modelling that is not a
+    // detail: it is what SPSR_EL1 records on the first exception. QEMU reports
+    // 0x600003c5 on the vector witness and leaving DAIF at zero gives
+    // 0x60000005 -- a four-bit difference that decides whether a handler thinks
+    // it may re-enable interrupts. The guest never writes these bits, so there
+    // was nothing to observe; they arrive already set and stay set.
+    emu_sr_write(EMU_SR_DAIF, 960)
+    // SCTLR_EL1 COMES OUT OF RESET WITH ITS RES1 BITS ALREADY SET, and storage
+    // defaulting to zero loses them for good: every guest turns the MMU on by
+    // reading this register, setting M and I and C, and writing it back, so a
+    // zero initial read makes those bits disappear from the value that is stored
+    // and read back afterwards. QEMU's cortex-a72 resets it to 0x00C50838, and
+    // the mmu witness reads back 0x00C5183D there against 0x00001005 here --
+    // which is the same defect as DAIF above, found the same way, and was
+    // present before any of this exception work.
+    emu_sr_write(EMU_SR_SCTLR_EL1, 12912696)
+    return 1
+}
+
+fn emu_load(uint64 addr, uint64 src, uint64 len) -> uint64 {
+    if emu_in_ram(addr, len) == 0 { return 0 }
+    memcpy(emu_ram + (addr - EMU_RAM_BASE), src, len)
+    return 1
+}
+
+// --- the device tree ------------------------------------------------------------
+//
+// THE GUEST HAS TO BE ABLE TO FIND THE GIC, and this emulator has had one at
+// QEMU virt's addresses for weeks while `tests/arm64_preempt.kr` still could not
+// run on it. That test does what boards/begonia does: scan RAM for a flattened
+// device tree and read the interrupt controller's address out of it. There was
+// no tree, so the scan found whatever bytes happened to look like one, parsed
+// garbage, and took a data abort whose handler parks in `b .` -- a symptom three
+// wrong diagnoses deep from its cause.
+//
+// HARDCODING THE GIC ADDRESS IN THE GUEST WOULD NOT DO. The point of that test
+// is the discovery path, which is the same code the handset runs; a guest told
+// where the GIC is proves nothing about a guest that has to find out.
+//
+// SO THE EMULATOR DESCRIBES ITSELF. Everything below is built from the same
+// constants the MMIO decoders use -- EMU_GICD_BASE, EMU_GICR_BASE, EMU_RAM_BASE
+// -- so the tree cannot drift from the machine it describes. A tree written as a
+// blob of literal bytes could, and would do it silently.
+static uint64 FDT_MAGIC_W  = 0xD00DFEED
+static uint64 FDT_BEGIN    = 1
+static uint64 FDT_END_NODE = 2
+static uint64 FDT_PROP     = 3
+static uint64 FDT_END      = 9
+// QEMU virt puts its tree here. Matching it is not required -- the guest scans
+// -- but keeping the two machines identical where it costs nothing means a
+// difference in a fixture is never explained by "the tree moved".
+static uint64 EMU_DTB_ADDR = 0x48000000
+
+static uint64 emu_dtb_p = 0        // write cursor, an offset into the blob
+static uint64 emu_dtb_base = 0     // host address of the blob
+static uint64 emu_dtb_strs = 0     // offset of the strings block
+static uint64 emu_dtb_strp = 0     // write cursor within the strings block
+// What x0 was handed at reset: the tree's address on virt, and ZERO on begonia,
+// which hands the kernel nothing. Kept so the trailer can SAY which, because
+// "no device tree" is otherwise unobservable from outside -- the guest clobbers
+// x0 within a few instructions and every later look reports the guest's value.
+static uint64 emu_dtb_given = 0
+
+fn emu_dtb_u8(uint64 v) {
+    store8(emu_dtb_base + emu_dtb_p, v & 0xFF)
+    emu_dtb_p = emu_dtb_p + 1
+}
+// BIG-ENDIAN, EVERY FIELD. A flattened device tree is big-endian regardless of
+// the machine, and this one is assembled on a little-endian host for a
+// little-endian guest -- so every store here is the one place a byte order
+// exists at all, and getting it wrong produces a blob whose magic alone is
+// enough to reject it.
+fn emu_dtb_be32(uint64 v) {
+    emu_dtb_u8(v >> 24)
+    emu_dtb_u8(v >> 16)
+    emu_dtb_u8(v >> 8)
+    emu_dtb_u8(v)
+}
+fn emu_dtb_be64(uint64 v) {
+    emu_dtb_be32(v >> 32)
+    emu_dtb_be32(v & 0xFFFFFFFF)
+}
+fn emu_dtb_align4() {
+    while (emu_dtb_p & 3) != 0 { emu_dtb_u8(0) }
+}
+fn emu_dtb_str(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 { emu_dtb_u8(load8(s + i))  i = i + 1 }
+    emu_dtb_u8(0)
+}
+
+// Append a property name to the strings block and return its offset. Names are
+// not deduplicated: the tree is a few hundred bytes and a second copy of
+// "compatible" costs eleven of them.
+fn emu_dtb_name(uint64 s) -> uint64 {
+    uint64 off = emu_dtb_strp
+    uint64 i = 0
+    while load8(s + i) != 0 {
+        store8(emu_dtb_base + emu_dtb_strs + emu_dtb_strp, load8(s + i))
+        emu_dtb_strp = emu_dtb_strp + 1
+        i = i + 1
+    }
+    store8(emu_dtb_base + emu_dtb_strs + emu_dtb_strp, 0)
+    emu_dtb_strp = emu_dtb_strp + 1
+    return off
+}
+
+fn emu_dtb_begin(uint64 name) {
+    emu_dtb_be32(FDT_BEGIN)
+    emu_dtb_str(name)
+    emu_dtb_align4()
+}
+fn emu_dtb_end_node() { emu_dtb_be32(FDT_END_NODE) }
+
+fn emu_dtb_prop_str(uint64 name, uint64 val) {
+    uint64 n = 0
+    while load8(val + n) != 0 { n = n + 1 }
+    emu_dtb_be32(FDT_PROP)
+    emu_dtb_be32(n + 1)
+    emu_dtb_be32(emu_dtb_name(name))
+    emu_dtb_str(val)
+    emu_dtb_align4()
+}
+fn emu_dtb_prop_u32(uint64 name, uint64 val) {
+    emu_dtb_be32(FDT_PROP)
+    emu_dtb_be32(4)
+    emu_dtb_be32(emu_dtb_name(name))
+    emu_dtb_be32(val)
+}
+fn emu_dtb_prop_empty(uint64 name) {
+    emu_dtb_be32(FDT_PROP)
+    emu_dtb_be32(0)
+    emu_dtb_be32(emu_dtb_name(name))
+}
+// Two address/size pairs, #address-cells = #size-cells = 2, which is what
+// a64_gic_init_fdt reads: distributor base and size, then redistributor base
+// and size. It refuses anything shorter than 32 bytes rather than take a size
+// for a base, so this is exactly four 64-bit cells.
+fn emu_dtb_prop_reg2(uint64 name, uint64 a0, uint64 s0, uint64 a1, uint64 s1) {
+    emu_dtb_be32(FDT_PROP)
+    emu_dtb_be32(32)
+    emu_dtb_be32(emu_dtb_name(name))
+    emu_dtb_be64(a0)
+    emu_dtb_be64(s0)
+    emu_dtb_be64(a1)
+    emu_dtb_be64(s1)
+}
+fn emu_dtb_prop_reg1(uint64 name, uint64 a0, uint64 s0) {
+    emu_dtb_be32(FDT_PROP)
+    emu_dtb_be32(16)
+    emu_dtb_be32(emu_dtb_name(name))
+    emu_dtb_be64(a0)
+    emu_dtb_be64(s0)
+}
+
+// Build the tree into guest RAM at EMU_DTB_ADDR and return that address.
+//
+// THE LAYOUT IS HEADER, STRUCT, STRINGS, and the strings block is written into
+// a region reserved ahead of time rather than appended afterwards, because the
+// struct block's property records have to carry offsets INTO it while the
+// struct block is still being written. Two cursors, one region each.
+fn emu_dtb_build() -> uint64 {
+    if emu_in_ram(EMU_DTB_ADDR, 4096) == 0 { return 0 }
+    emu_dtb_base = emu_ram + (EMU_DTB_ADDR - EMU_RAM_BASE)
+    memset(emu_dtb_base, 0, 4096)
+    // 56-byte header, then the struct block. The strings block gets the top
+    // half of the page; the tree below uses about ninety bytes of it.
+    emu_dtb_strs = 2048
+    emu_dtb_strp = 0
+    emu_dtb_p = 56
+
+    uint64 struct_off = emu_dtb_p
+    emu_dtb_begin("")                      // the root's name is the empty string
+    emu_dtb_prop_u32("#address-cells", 2)
+    emu_dtb_prop_u32("#size-cells", 2)
+    emu_dtb_prop_str("compatible", "linux,dummy-virt")
+    emu_dtb_prop_str("model", "a64emu")
+
+    emu_dtb_begin("memory@40000000")
+    emu_dtb_prop_str("device_type", "memory")
+    emu_dtb_prop_reg1("reg", EMU_RAM_BASE, EMU_RAM_SIZE)
+    emu_dtb_end_node()
+
+    // THE NODE NAME MATTERS. a64_gic_init_fdt looks for a node whose name
+    // contains "interrupt-controller@" and falls back to "intc@"; QEMU's virt
+    // machine emits the latter, so this does too -- a tree that only the
+    // fallback finds would leave the first path untested against this machine.
+    emu_dtb_begin("intc@8000000")
+    emu_dtb_prop_str("compatible", "arm,gic-v3")
+    emu_dtb_prop_empty("interrupt-controller")
+    emu_dtb_prop_u32("#interrupt-cells", 3)
+    emu_dtb_prop_reg2("reg", EMU_GICD_BASE, EMU_GICD_SIZE, EMU_GICR_BASE, EMU_GICR_SIZE)
+    emu_dtb_end_node()
+
+    emu_dtb_end_node()                     // close the root
+    emu_dtb_be32(FDT_END)
+    uint64 struct_size = emu_dtb_p - struct_off
+
+    uint64 total = emu_dtb_strs + emu_dtb_strp
+    // The header, written last because three of its fields are sizes that are
+    // not known until the blocks are laid down.
+    emu_dtb_p = 0
+    emu_dtb_be32(FDT_MAGIC_W)
+    emu_dtb_be32(total)
+    emu_dtb_be32(struct_off)
+    emu_dtb_be32(emu_dtb_strs)
+    emu_dtb_be32(0)                        // off_mem_rsvmap -- see below
+    emu_dtb_be32(17)                       // version
+    emu_dtb_be32(16)                       // last_compatible_version
+    emu_dtb_be32(0)                        // boot_cpuid_phys
+    emu_dtb_be32(emu_dtb_strp)
+    emu_dtb_be32(struct_size)
+    // THE RESERVATION MAP IS NOT OPTIONAL EVEN WHEN IT IS EMPTY. off_mem_rsvmap
+    // is written as 0 above, which points at the magic -- a reader that walks
+    // the map from there sees 0xD00DFEED as an address and a size and treats it
+    // as a live reservation. It is pointed at a real terminator instead: two
+    // zero 64-bit words immediately after the header.
+    emu_dtb_p = 4 * 4
+    emu_dtb_be32(40)
+    emu_dtb_p = 40
+    emu_dtb_be64(0)
+    emu_dtb_be64(0)
+    return EMU_DTB_ADDR
+}
+
+fn emu_start(uint64 pc, uint64 sp) {
+    emu_pc = pc
+    emu_sp = sp
+    // THE BOOT PROTOCOL PUTS THE TREE IN x0, and a guest that scans for one
+    // still needs it to exist. arm64_preempt scans rather than reading x0 --
+    // exactly as boards/begonia does, because that handset's bootloader passes
+    // nothing useful -- so both paths are served: the blob is in RAM where a
+    // scan will find it, and its address is in x0 where the protocol says.
+    // NO TREE UNDER --machine=begonia, AND x0 STAYS ZERO. This handset's
+    // bootloader hands the kernel nothing: boards/begonia harvests a tree out of
+    // the stock boot image instead, and with guest RAM zero-filled its scan finds
+    // none and takes BEG_SRC_FALLBACK. That is the CORRECT emulated outcome, and
+    // building a tree here would be the emulator quietly giving the guest
+    // something the machine does not -- the one lie that would make this profile
+    // worthless for the thing it is for.
+    uint64 dtb = 0
+    if emu_machine_id != EMU_MACHINE_BEGONIA { dtb = emu_dtb_build() }
+    emu_dtb_given = dtb
+    emu_setx(0, dtb)
+    emu_setx(1, 0)
+    emu_setx(2, 0)
+    emu_setx(3, 0)
+}
+
+// --- execute -------------------------------------------------------------------
+//
+// ONE INSTRUCTION PER CALL, decoded top-down by the fixed fields AArch64 uses to
+// split its encoding space. The order below follows the architecture's own
+// grouping rather than being a flat list of masks, because a flat list is how a
+// decoder acquires two entries that both match and silently disagree.
+
+static u8[32] EMU_HEX
+
+fn emu_ldst_size(uint64 sz) -> uint64 {
+    if sz == 0 { return 1 }
+    if sz == 1 { return 2 }
+    if sz == 2 { return 4 }
+    return 8
+}
+
+
+// The `opc` field of a load/store: 0 stores, 1 loads zero-extended, 2 and 3 load
+// SIGN-extended (to 64 and to 32 bits respectively). A reader that treats 2 and
+// 3 as ordinary loads gets the right bytes and the wrong value for every
+// negative byte, halfword or word, which is invisible until something compares.
+fn emu_ldst_do(uint64 opc, uint64 addr, uint64 n, uint64 Rt) {
+    if opc == 0 { emu_vwrite(addr, emu_x(Rt), n)  return }
+    uint64 v = emu_vread(addr, n)
+    if opc == 1 { emu_setx(Rt, v)  return }
+    uint64 sv = emu_sext(v, n * 8)
+    if opc == 3 { sv = sv & 0xFFFFFFFF }
+    emu_setx(Rt, sv)
+}
+
+fn emu_step() -> uint64 {
+    if emu_halt != 0 { return 0 }
+    if emu_took_exc != 0 {
+        emu_pc = emu_exc_pc
+        emu_took_exc = 0
+    }
+    // AN INTERRUPT IS CHECKED BEFORE THE FETCH, at an instruction boundary,
+    // which is the only place a real core takes one. Checking after the fetch
+    // would let an instruction half-execute; checking only on some instructions
+    // would make delivery depend on what the guest was doing.
+    if emu_irq_pending() != 0 {
+        emu_take_irq()
+        if emu_halt != 0 { return 0 }
+        emu_pc = emu_exc_pc
+        emu_took_exc = 0
+    }
+    // FETCH TRANSLATES TOO. An image that maps its own text somewhere other
+    // than where it runs is a real bring-up mistake, and a fetch that skipped
+    // translation would execute the right bytes through a wrong mapping and
+    // never notice.
+    uint64 fpc = emu_translate(emu_pc, 0)
+    if emu_halt != 0 { return 0 }
+    if emu_took_exc != 0 { return 1 }
+    if emu_in_ram(fpc, 4) == 0 {
+        emu_fault(emu_pc, 0, EMU_EC_IABT)
+        return 0
+    }
+    uint64 insn = load32(emu_ram + (fpc - EMU_RAM_BASE))
+    uint64 next = emu_pc + 4
+    emu_steps = emu_steps + 1
+    emu_cycles = emu_cycles + 4
+
+    uint64 op28 = emu_bits(insn, 28, 25)      // the architecture's top-level split
+    uint64 sf   = emu_bits(insn, 31, 31)
+    uint64 Rd   = emu_bits(insn, 4, 0)
+    uint64 Rn   = emu_bits(insn, 9, 5)
+    uint64 Rm   = emu_bits(insn, 20, 16)
+
+    // --- data processing, immediate: op28 = 100x ---
+    if (op28 & 14) == 8 {
+        uint64 op23 = emu_bits(insn, 25, 23)
+        // PC-relative: ADR / ADRP
+        if (emu_bits(insn, 28, 24) & 31) == 16 {
+            uint64 immlo = emu_bits(insn, 30, 29)
+            uint64 immhi = emu_bits(insn, 23, 5)
+            uint64 imm = emu_sext((immhi << 2) | immlo, 21)
+            if emu_bits(insn, 31, 31) != 0 {
+                // ADRP: page-relative, so the PC is truncated to its page too.
+                emu_setx(Rd, (emu_pc & 0xFFFFFFFFFFFFF000) + (imm << 12))
+            } else {
+                emu_setx(Rd, emu_pc + imm)
+            }
+            emu_pc = next
+            return 1
+        }
+        // ADD/SUB immediate
+        if op23 == 2 {
+            uint64 op   = emu_bits(insn, 30, 30)
+            uint64 S    = emu_bits(insn, 29, 29)
+            uint64 sh   = emu_bits(insn, 23, 22)
+            uint64 imm12 = emu_bits(insn, 21, 10)
+            uint64 imm = imm12
+            if (sh & 1) != 0 { imm = imm12 << 12 }
+            uint64 a = emu_xsp(Rn)
+            uint64 res = 0
+            if op != 0 {
+                // SUB is add of the complement with carry in, which is what
+                // makes the C flag come out right for comparisons.
+                if S != 0 { res = emu_setflags_add(a, ~imm, 1, sf) }
+                else { res = a - imm }
+            } else {
+                if S != 0 { res = emu_setflags_add(a, imm, 0, sf) }
+                else { res = a + imm }
+            }
+            if S != 0 { emu_setx(Rd, emu_sz(res, sf)) }
+            else { emu_setxsp(Rd, emu_sz(res, sf)) }
+            emu_pc = next
+            return 1
+        }
+        // MOVZ / MOVN / MOVK
+        if op23 == 5 {
+            uint64 opc = emu_bits(insn, 30, 29)
+            uint64 hw  = emu_bits(insn, 22, 21)
+            uint64 imm16 = emu_bits(insn, 20, 5)
+            uint64 shift = hw * 16
+            if opc == 2 { emu_setx(Rd, emu_sz(imm16 << shift, sf)) }
+            if opc == 0 { emu_setx(Rd, emu_sz(~(imm16 << shift), sf)) }
+            if opc == 3 {
+                uint64 cur = emu_x(Rd)
+                uint64 m = 0xFFFF << shift
+                emu_setx(Rd, emu_sz((cur & ~m) | (imm16 << shift), sf))
+            }
+            emu_pc = next
+            return 1
+        }
+    }
+
+    // --- branches, exception generating, system: op28 = 101x ---
+    if (op28 & 14) == 10 {
+        // B / BL
+        if emu_bits(insn, 30, 26) == 5 {
+            uint64 imm26 = emu_bits(insn, 25, 0)
+            uint64 off = emu_sext(imm26, 26) << 2
+            if emu_bits(insn, 31, 31) != 0 { emu_setx(30, next) }
+            emu_pc = emu_pc + off
+            return 1
+        }
+        // B.cond
+        if emu_bits(insn, 31, 24) == 84 {
+            uint64 imm19 = emu_bits(insn, 23, 5)
+            uint64 cc = emu_bits(insn, 3, 0)
+            if emu_cond(cc) != 0 { emu_pc = emu_pc + (emu_sext(imm19, 19) << 2) }
+            else { emu_pc = next }
+            return 1
+        }
+        // CBZ / CBNZ
+        if emu_bits(insn, 30, 25) == 26 {
+            uint64 opb = emu_bits(insn, 24, 24)
+            uint64 imm19 = emu_bits(insn, 23, 5)
+            uint64 v = emu_sz(emu_x(Rd), sf)
+            uint64 take = 0
+            if opb == 0 { if v == 0 { take = 1 } }
+            else { if v != 0 { take = 1 } }
+            if take != 0 { emu_pc = emu_pc + (emu_sext(imm19, 19) << 2) }
+            else { emu_pc = next }
+            return 1
+        }
+        // TBZ / TBNZ
+        if emu_bits(insn, 30, 25) == 27 {
+            uint64 opb = emu_bits(insn, 24, 24)
+            uint64 b5 = emu_bits(insn, 31, 31)
+            uint64 b40 = emu_bits(insn, 23, 19)
+            uint64 bit = (b5 << 5) | b40
+            uint64 imm14 = emu_bits(insn, 18, 5)
+            uint64 v = (emu_x(Rd) >> bit) & 1
+            uint64 take = 0
+            if opb == 0 { if v == 0 { take = 1 } }
+            else { if v != 0 { take = 1 } }
+            if take != 0 { emu_pc = emu_pc + (emu_sext(imm14, 14) << 2) }
+            else { emu_pc = next }
+            return 1
+        }
+        // BR / BLR / RET / ERET
+        if emu_bits(insn, 31, 25) == 107 {
+            uint64 opc = emu_bits(insn, 24, 21)
+            // ERET IS IN THIS GROUP AND WAS SILENTLY BRANCHING TO ZERO. It
+            // encodes with opc 0100 and Rn = 31, so falling through to the
+            // register branch below read XZR and jumped to address 0 -- no
+            // undefined instruction, no report, just a PC of 0 and a halt.
+            //
+            // Nothing exercised it until now: every exception this emulator
+            // could take parked in a reporter rather than returning, so the
+            // first `eret` in its life was the one at the end of the IRQ stub.
+            //
+            // The return restores BOTH the PC and PSTATE: ELR_EL1 into the PC
+            // and SPSR_EL1's masks back into DAIF. Restoring the PC alone would
+            // leave interrupts masked forever after the first one -- a machine
+            // that preempts exactly once, and a stall rather than an error.
+            if opc == 4 {
+                uint64 spsr = emu_sr_read(EMU_SR_SPSR_EL1)
+                emu_sr_write(EMU_SR_DAIF, spsr & 960)
+                emu_nzcv = (spsr >> 28) & 15
+                emu_pc = emu_sr_read(EMU_SR_ELR_EL1)
+                // AND THE EXCEPTION LEVEL. SPSR's M[3:0] says where to return
+                // to: 0b0000 is EL0t, anything else here is EL1. Restoring the
+                // PC without the level leaves a user program running with
+                // kernel privilege and the kernel's stack -- which passes every
+                // test that does not check privilege, and is the one thing an
+                // emulator of exception levels exists to get right.
+                if (spsr & 15) == 0 { emu_cur_el = 0 } else { emu_cur_el = 1 }
+                return 1
+            }
+            uint64 target = emu_x(Rn)
+            if opc == 1 { emu_setx(30, next) }
+            emu_pc = target
+            return 1
+        }
+        // SVC / BRK
+        if emu_bits(insn, 31, 24) == 212 {
+            uint64 _ll = emu_bits(insn, 4, 0)
+            uint64 opc = emu_bits(insn, 23, 21)
+            if opc == 1 { emu_stop(EMU_HALT_BRK)  return 0 }
+            // SVC: opc 000 with LL 01. This branch owns the whole 0xD4 opcode
+            // byte, which is why the SVC case has to live HERE -- a decode
+            // written after it, further down emu_step, is unreachable and looks
+            // exactly like a decoder that does not work.
+            //
+            // The comment this replaces said "SVC with no exception model yet:
+            // halting is honest, where pretending to service it would be a
+            // silent wrong answer." That was right, and it stayed right until
+            // there was an exception model. There is one now.
+            if opc == 0 {
+                if _ll == 1 {
+                    uint64 vbar2 = emu_sr_read(EMU_SR_VBAR_EL1)
+                    if vbar2 == 0 {
+                        emu_stop(EMU_HALT_BADADDR)
+                        return 0
+                    }
+                    // ELR is the instruction AFTER the svc: a syscall returns to
+                    // what follows it. Recording the svc's own address is an
+                    // infinite loop that reads as a hung program.
+                    emu_sr_write(EMU_SR_ELR_EL1, emu_pc + 4)
+                    uint64 daif2 = emu_sr_read(EMU_SR_DAIF) & 960
+                    emu_sr_write(EMU_SR_SPSR_EL1, (emu_nzcv << 28) | daif2 | emu_spsr_mode())
+                    // EC 0x15 is "SVC instruction execution in AArch64 state";
+                    // 0x11 is the AArch32 form and would send a 64-bit call down
+                    // a 32-bit path. The imm16 goes in the ISS where a handler
+                    // reads it.
+                    emu_sr_write(EMU_SR_ESR_EL1, (21 << 26) | 33554432 | emu_bits(insn, 20, 5))
+                    emu_exc_pc = vbar2 + emu_vec_group() + 0
+                    emu_took_exc = 1
+                    emu_svcs_taken = emu_svcs_taken + 1
+                    emu_enter_el1()
+                    return 1
+                }
+            }
+            emu_stop(EMU_HALT_UNDEF)
+            return 0
+        }
+        // System: barriers, hints, MRS/MSR
+        // 1101010100 -- bits 31:22 of EVERY system instruction, with L at bit
+        // 21 selecting MRS from MSR. Written 853 first, which is that pattern
+        // with L folded in, so the whole group never matched and WFI fell
+        // through to "undefined" at the end of an otherwise perfect run.
+        if emu_bits(insn, 31, 22) == 852 {
+            uint64 l = emu_bits(insn, 21, 21)
+            uint64 op0 = emu_bits(insn, 20, 19)
+            if op0 == 0 {
+                // op0 == 0 IS NOT ALL HINTS, AND TREATING IT AS SUCH SILENTLY
+                // DISCARDED EVERY DAIF WRITE. CRn selects: 2 is hints, 3 is
+                // barriers, and 4 is MSR (immediate) -- the PSTATE field form,
+                // which is how `msr daifclr, #2` is encoded. That fell into the
+                // no-op below, so a64_irq_unmask() did nothing, PSTATE.I stayed
+                // set, and the timer witness spun to its step limit with the
+                // interrupt permanently masked. No instruction was undefined
+                // and nothing was reported: exactly the failure this file's
+                // header calls out -- a decoder that quietly ignores what it
+                // does not know produces a run that looks like a pass.
+                uint64 crn = emu_bits(insn, 15, 12)
+                uint64 crm = emu_bits(insn, 11, 8)
+                uint64 op2 = emu_bits(insn, 7, 5)
+                if crn == 4 {
+                    // The imm4 in CRm names PSTATE bits: bit 0 F, 1 I, 2 A,
+                    // 3 D, which sit at DAIF bits 6..9 respectively -- so DAIF
+                    // bit = 6 + k. op2 6 is DAIFSet, 7 is DAIFClr.
+                    uint64 mask = 0
+                    if (crm & 1) != 0 { mask = mask | 64 }
+                    if (crm & 2) != 0 { mask = mask | 128 }
+                    if (crm & 4) != 0 { mask = mask | 256 }
+                    if (crm & 8) != 0 { mask = mask | 512 }
+                    if op2 == 6 {
+                        emu_sr_write(EMU_SR_DAIF, emu_sr_read(EMU_SR_DAIF) | mask)
+                        emu_pc = next
+                        return 1
+                    }
+                    if op2 == 7 {
+                        emu_sr_write(EMU_SR_DAIF, emu_sr_read(EMU_SR_DAIF) - (emu_sr_read(EMU_SR_DAIF) & mask))
+                        emu_pc = next
+                        return 1
+                    }
+                    // Any other PSTATE field -- SPSel, SSBS, PAN, UAO -- is not
+                    // modelled, and is STOPPED rather than ignored. A guest that
+                    // needs one gets an answer instead of a silent divergence.
+                    emu_stop(EMU_HALT_UNDEF)
+                    return 0
+                }
+                // Hints (CRn 2) and barriers (CRn 3) -- NOP, DSB, DMB, ISB,
+                // WFI. No-ops because this interpreter is in-order with one
+                // core and no caches, so each is architecturally satisfied by
+                // doing nothing. WFI stops: with the timer now modelled it
+                // could in principle wake, but nothing in this tree sleeps
+                // waiting for one, so ending the run is still the honest answer
+                // and every witness that reaches WFI means to stop.
+                if crn == 2 {
+                    if crm == 0 {
+                        if op2 == 3 { emu_stop(EMU_HALT_WFI)  return 0 }
+                    }
+                }
+                // CLREX, CRn 3 op2 2: the one barrier-group instruction that is
+                // not architecturally a no-op here, because it touches the
+                // exclusive monitor this file DOES model. Falling into the
+                // generic no-op below (as every version before this one did)
+                // left a CLREX behaving like a DSB -- harmless for KernRift's
+                // own retry loops, which never emit CLREX, but wrong for any
+                // guest that does, and cheap enough to get right regardless.
+                // CRm (bits 11:8) is an implementation-defined hint on real
+                // hardware and is not checked, matching the architecture.
+                if crn == 3 {
+                    if op2 == 2 {
+                        emu_excl_valid = 0
+                        emu_pc = next
+                        return 1
+                    }
+                }
+                emu_pc = next
+                return 1
+            }
+            // MRS/MSR against a system register, backed by the store above.
+            uint64 key = emu_bits(insn, 20, 5)
+            if l != 0 { emu_setx(Rd, emu_sr_read(key)) }
+            else { emu_sr_write(key, emu_x(Rd)) }
+            emu_pc = next
+            return 1
+        }
+    }
+
+    // --- loads and stores: op28 = x1x0 ---
+    if (op28 & 5) == 4 {
+        uint64 sz = emu_bits(insn, 31, 30)
+        // --- load/store exclusive and acquire/release: bits 29:24 = 001000 ---
+        //
+        // FOUND BY GETTING FAR ENOUGH TO REACH IT, which is what this emulator
+        // is for. With the power wrapper answered, the begonia profile ran
+        // 121,577,789 instructions and then halted on 0xc89ffe98 at PC
+        // 0x400d4340 -- `STLR X24, [X20]`, the store-release KernRift emits for
+        // atomic_store (ci/.krc/kernrift/src/ir_aarch64.kr, IR_ATOMIC_STORE 90).
+        // The whole family was missing: the compiler also emits LDAR for
+        // atomic_load, LDAXR/STLXR retry loops for atomic add/sub/and/or/xor and
+        // CAS, and width-correct STLRB/STLRH/LDARB/LDARH for the volatile device
+        // accessors. No arm64 fixture in this tree uses an atomic, so no gate
+        // row could have found this; only a real image did.
+        //
+        // ORDERING IS NOT MODELLED, AND DOES NOT NEED TO BE. This is one core
+        // executing one instruction at a time with nothing else touching memory,
+        // so acquire, release and plain are the same thing here. What that
+        // costs is stated rather than left implicit: a missing barrier in guest
+        // code is invisible to this emulator, and always will be.
+        //
+        // THE EXCLUSIVE MONITOR IS REAL BUT NEVER LOSES. LDXR/LDAXR claim the
+        // address; STXR/STLXR succeed if the claim is still held FOR THAT SAME
+        // ADDRESS and fail otherwise, reporting 0 or 1 in Ws as the architecture
+        // says. With no second agent nothing can steal the line, so a retry loop
+        // never retries -- which means a guest bug that only shows up on a
+        // contended retry is another thing this cannot catch.
+        if emu_bits(insn, 29, 24) == 8 {
+            uint64 xo2 = emu_bits(insn, 23, 23)
+            uint64 xL  = emu_bits(insn, 22, 22)
+            // o1 = 1 is the PAIR forms (LDXP/STXP) and the CAS family. KernRift
+            // emits neither, so they stay undefined and this emulator halts on
+            // them and says so -- which is exactly how this commit's own bug was
+            // found, and is worth more than a guess.
+            if emu_bits(insn, 21, 21) == 0 {
+                uint64 xn = emu_ldst_size(sz)
+                uint64 xaddr = emu_xsp(Rn)
+                uint64 xrs = emu_bits(insn, 20, 16)
+                if xL != 0 {
+                    // LDXR / LDAXR / LDLAR / LDAR. The narrow forms zero-extend,
+                    // which emu_vread already does.
+                    emu_setx(Rd, emu_vread(xaddr, xn))
+                    if xo2 == 0 {
+                        emu_excl_valid = 1
+                        emu_excl_addr = xaddr
+                    }
+                    emu_pc = next
+                    return 1
+                }
+                if xo2 != 0 {
+                    // STLLR / STLR: a plain store with ordering this model does
+                    // not have. No status register.
+                    emu_vwrite(xaddr, emu_x(Rd), xn)
+                    emu_pc = next
+                    return 1
+                }
+                // STXR / STLXR: Ws gets 0 on success, 1 on failure, and getting
+                // that backwards is the classic version of this bug -- the retry
+                // loop then spins for ever on a store that worked.
+                if emu_excl_valid != 0 {
+                    if emu_excl_addr == xaddr {
+                        emu_vwrite(xaddr, emu_x(Rd), xn)
+                        emu_excl_valid = 0
+                        emu_setx(xrs, 0)
+                        emu_pc = next
+                        return 1
+                    }
+                }
+                // A FAILING STXR STILL CLEARS THE MONITOR. The architecture
+                // treats any store-exclusive as consuming the local monitor's
+                // claim, success or not -- it is a single-use permission, not
+                // a lock that a mismatched address leaves standing. Without
+                // this, a STXR to some OTHER address that fails (because it
+                // never matched what was claimed) left the ORIGINAL claim
+                // alive, so a later STXR to the address that WAS claimed could
+                // still succeed even though an exclusive attempt happened in
+                // between -- which is exactly the reordering a retry loop
+                // depends on the monitor to prevent. KernRift's own lowering
+                // never issues that sequence (its retry loops use one pointer
+                // throughout), so this could not have been seen by getting far
+                // enough into any image this compiler produces; it is fixed
+                // because it is one line and correct, not because anything
+                // here reached it.
+                emu_excl_valid = 0
+                emu_setx(xrs, 1)
+                emu_pc = next
+                return 1
+            }
+        }
+        // LDP / STP
+        if emu_bits(insn, 29, 27) == 5 {
+            uint64 L = emu_bits(insn, 22, 22)
+            uint64 mode = emu_bits(insn, 24, 23)
+            uint64 Rt2 = emu_bits(insn, 14, 10)
+            uint64 imm7 = emu_bits(insn, 21, 15)
+            uint64 scale = 4
+            if (sz & 2) != 0 { scale = 8 }
+            uint64 off = emu_sext(imm7, 7) * scale
+            uint64 base = emu_xsp(Rn)
+            uint64 addr = base
+            // mode 1 = post-index, 2 = signed offset, 3 = pre-index.
+            if mode != 1 { addr = base + off }
+            if L != 0 {
+                emu_setx(Rd, emu_vread(addr, scale))
+                emu_setx(Rt2, emu_vread(addr + scale, scale))
+            } else {
+                emu_vwrite(addr, emu_x(Rd), scale)
+                emu_vwrite(addr + scale, emu_x(Rt2), scale)
+            }
+            if mode == 1 { emu_setxsp(Rn, base + off) }
+            if mode == 3 { emu_setxsp(Rn, base + off) }
+            emu_pc = next
+            return 1
+        }
+        // LDR/STR immediate, unsigned offset
+        if emu_bits(insn, 29, 27) == 7 {
+            if emu_bits(insn, 25, 24) == 1 {
+                uint64 opc = emu_bits(insn, 23, 22)
+                uint64 imm12 = emu_bits(insn, 21, 10)
+                uint64 n = emu_ldst_size(sz)
+                uint64 addr = emu_xsp(Rn) + imm12 * n
+                emu_ldst_do(opc, addr, n, Rd)
+                emu_pc = next
+                return 1
+            }
+            // LDR/STR with a REGISTER offset, which is how an indexed array
+            // access arrives: `str x21, [x20, x19, lsl #3]`. The S bit selects
+            // whether the index is scaled by the access size.
+            if emu_bits(insn, 25, 24) == 0 {
+                if emu_bits(insn, 21, 21) != 0 {
+                    if emu_bits(insn, 11, 10) == 2 {
+                        uint64 opc = emu_bits(insn, 23, 22)
+                        uint64 option = emu_bits(insn, 15, 13)
+                        uint64 S = emu_bits(insn, 12, 12)
+                        uint64 n = emu_ldst_size(sz)
+                        uint64 idx = emu_x(Rm)
+                        if option == 2 { idx = idx & 0xFFFFFFFF }
+                        if option == 6 { idx = emu_sext(idx & 0xFFFFFFFF, 32) }
+                        if S != 0 {
+                            if n == 2 { idx = idx << 1 }
+                            if n == 4 { idx = idx << 2 }
+                            if n == 8 { idx = idx << 3 }
+                        }
+                        uint64 addr = emu_xsp(Rn) + idx
+                        emu_ldst_do(opc, addr, n, Rd)
+                        emu_pc = next
+                        return 1
+                    }
+                }
+            }
+            // LDR/STR immediate, pre/post index and unscaled
+            if emu_bits(insn, 25, 24) == 0 {
+                if emu_bits(insn, 21, 21) == 0 {
+                    uint64 opc = emu_bits(insn, 23, 22)
+                    uint64 imm9 = emu_bits(insn, 20, 12)
+                    uint64 mode = emu_bits(insn, 11, 10)
+                    uint64 n = emu_ldst_size(sz)
+                    uint64 base = emu_xsp(Rn)
+                    uint64 off = emu_sext(imm9, 9)
+                    uint64 addr = base
+                    if mode == 3 { addr = base + off }     // pre-index
+                    if mode == 0 { addr = base + off }     // unscaled offset
+                    emu_ldst_do(opc, addr, n, Rd)
+                    if mode == 1 { emu_setxsp(Rn, base + off) }
+                    if mode == 3 { emu_setxsp(Rn, base + off) }
+                    emu_pc = next
+                    return 1
+                }
+            }
+        }
+    }
+
+    // --- data processing, register: op28 = x101 ---
+    if (op28 & 7) == 5 {
+        // ADD/SUB shifted register
+        if emu_bits(insn, 28, 24) == 11 {
+            if emu_bits(insn, 21, 21) == 0 {
+                uint64 op = emu_bits(insn, 30, 30)
+                uint64 S  = emu_bits(insn, 29, 29)
+                uint64 sh = emu_bits(insn, 23, 22)
+                uint64 amt = emu_bits(insn, 15, 10)
+                uint64 b = emu_x(Rm)
+                if sh == 0 { b = b << amt }
+                if sh == 1 { b = emu_sz(b, sf) >> amt }
+                if sh == 2 {
+                    // ASR, arithmetic on the operand size.
+                    if sf != 0 {
+                        if ((b >> 63) & 1) != 0 { b = (b >> amt) | (0xFFFFFFFFFFFFFFFF << (64 - amt)) }
+                        else { b = b >> amt }
+                    } else {
+                        uint64 b32 = b & 0xFFFFFFFF
+                        if ((b32 >> 31) & 1) != 0 { b = ((b32 >> amt) | (0xFFFFFFFF << (32 - amt))) & 0xFFFFFFFF }
+                        else { b = b32 >> amt }
+                    }
+                }
+                uint64 a = emu_x(Rn)
+                uint64 res = 0
+                if op != 0 {
+                    if S != 0 { res = emu_setflags_add(a, ~b, 1, sf) }
+                    else { res = a - b }
+                } else {
+                    if S != 0 { res = emu_setflags_add(a, b, 0, sf) }
+                    else { res = a + b }
+                }
+                emu_setx(Rd, emu_sz(res, sf))
+                emu_pc = next
+                return 1
+            }
+        }
+        // ADD/SUB EXTENDED register. Bit 21 separates this from the shifted
+        // form above, and it is the encoding anything involving SP uses --
+        // `add x11, sp, x11` cannot be written as a shifted-register add
+        // because register 31 means XZR there and SP here. Missing it is why
+        // the first real witness stopped after 33.5 million instructions.
+        if emu_bits(insn, 28, 24) == 11 {
+            if emu_bits(insn, 21, 21) != 0 {
+                uint64 op = emu_bits(insn, 30, 30)
+                uint64 S  = emu_bits(insn, 29, 29)
+                uint64 option = emu_bits(insn, 15, 13)
+                uint64 imm3 = emu_bits(insn, 12, 10)
+                uint64 b = emu_x(Rm)
+                // The option field selects which part of Rm is taken and
+                // whether it is sign- or zero-extended, before the shift.
+                if option == 0 { b = b & 0xFF }
+                if option == 1 { b = b & 0xFFFF }
+                if option == 2 { b = b & 0xFFFFFFFF }
+                if option == 4 { b = emu_sext(b & 0xFF, 8) }
+                if option == 5 { b = emu_sext(b & 0xFFFF, 16) }
+                if option == 6 { b = emu_sext(b & 0xFFFFFFFF, 32) }
+                b = b << imm3
+                // Rn IS SP-ENCODED HERE, which is the whole point of the form.
+                uint64 a = emu_xsp(Rn)
+                uint64 res = 0
+                if op != 0 {
+                    if S != 0 { res = emu_setflags_add(a, ~b, 1, sf) }
+                    else { res = a - b }
+                } else {
+                    if S != 0 { res = emu_setflags_add(a, b, 0, sf) }
+                    else { res = a + b }
+                }
+                // With S set the destination is XZR-encoded (this is CMP/CMN);
+                // without it, SP-encoded.
+                if S != 0 { emu_setx(Rd, emu_sz(res, sf)) }
+                else { emu_setxsp(Rd, emu_sz(res, sf)) }
+                emu_pc = next
+                return 1
+            }
+        }
+        // Logical shifted register: AND/BIC/ORR/ORN/EOR/EON/ANDS/BICS
+        if emu_bits(insn, 28, 24) == 10 {
+            uint64 opc = emu_bits(insn, 30, 29)
+            uint64 N   = emu_bits(insn, 21, 21)
+            uint64 sh  = emu_bits(insn, 23, 22)
+            uint64 amt = emu_bits(insn, 15, 10)
+            uint64 b = emu_x(Rm)
+            if sh == 0 { b = b << amt }
+            if sh == 1 { b = emu_sz(b, sf) >> amt }
+            if N != 0 { b = ~b }
+            uint64 a = emu_x(Rn)
+            uint64 res = 0
+            if opc == 0 { res = a & b }
+            if opc == 1 { res = a | b }
+            if opc == 2 { res = a ^ b }
+            if opc == 3 {
+                res = a & b
+                uint64 n2 = 0
+                if sf != 0 { if ((res >> 63) & 1) != 0 { n2 = 1 } }
+                else { if ((res >> 31) & 1) != 0 { n2 = 1 } }
+                uint64 z2 = 0
+                if emu_sz(res, sf) == 0 { z2 = 1 }
+                // ANDS clears C and V by definition.
+                emu_nzcv = (n2 << 3) | (z2 << 2)
+            }
+            emu_setx(Rd, emu_sz(res, sf))
+            emu_pc = next
+            return 1
+        }
+    }
+
+        // Data-processing (2 source): UDIV/SDIV and the variable shifts.
+        if emu_bits(insn, 30, 21) == 214 {
+            uint64 opcode = emu_bits(insn, 15, 10)
+            uint64 a = emu_sz(emu_x(Rn), sf)
+            uint64 b = emu_sz(emu_x(Rm), sf)
+            uint64 res = 0
+            if opcode == 2 {
+                // DIVISION BY ZERO YIELDS ZERO ON AArch64. It does not trap,
+                // and an interpreter that divided anyway would fault where the
+                // hardware quietly returns 0.
+                if b == 0 { res = 0 } else { res = a / b }
+            }
+            if opcode == 3 {
+                if b == 0 { res = 0 }
+                else {
+                    // Signed, done on the sign-extended values.
+                    uint64 sa = a
+                    uint64 sb = b
+                    if sf == 0 { sa = emu_sext(a, 32)  sb = emu_sext(b, 32) }
+                    uint64 na = 0
+                    uint64 nb = 0
+                    if ((sa >> 63) & 1) != 0 { sa = 0 - sa  na = 1 }
+                    if ((sb >> 63) & 1) != 0 { sb = 0 - sb  nb = 1 }
+                    res = sa / sb
+                    if na != nb { res = 0 - res }
+                }
+            }
+            uint64 amt = b & 63
+            if sf == 0 { amt = b & 31 }
+            if opcode == 8 { res = a << amt }
+            if opcode == 9 { res = a >> amt }
+            if opcode == 10 {
+                uint64 w = 64
+                if sf == 0 { w = 32 }
+                uint64 sv = a
+                if sf == 0 { sv = emu_sext(a, 32) }
+                if ((sv >> 63) & 1) != 0 {
+                    if amt == 0 { res = sv }
+                    else { res = (sv >> amt) | (0xFFFFFFFFFFFFFFFF << (64 - amt)) }
+                } else { res = sv >> amt }
+            }
+            emu_setx(Rd, emu_sz(res, sf))
+            emu_pc = next
+            return 1
+        }
+        // Data-processing (3 source): MADD / MSUB, which is how `*` arrives.
+        if emu_bits(insn, 28, 24) == 27 {
+            uint64 op31 = emu_bits(insn, 23, 21)
+            uint64 o0 = emu_bits(insn, 15, 15)
+            uint64 Ra = emu_bits(insn, 14, 10)
+            uint64 a = emu_x(Rn)
+            uint64 b = emu_x(Rm)
+            uint64 acc = emu_x(Ra)
+            uint64 res = 0
+            if op31 == 0 {
+                if o0 == 0 { res = acc + a * b } else { res = acc - a * b }
+            } else {
+                // The widening forms multiply the low 32 bits into 64.
+                uint64 a32 = a & 0xFFFFFFFF
+                uint64 b32 = b & 0xFFFFFFFF
+                if op31 == 1 {
+                    uint64 sa = emu_sext(a32, 32)
+                    uint64 sb = emu_sext(b32, 32)
+                    if o0 == 0 { res = acc + sa * sb } else { res = acc - sa * sb }
+                } else {
+                    if o0 == 0 { res = acc + a32 * b32 } else { res = acc - a32 * b32 }
+                }
+            }
+            emu_setx(Rd, emu_sz(res, sf))
+            emu_pc = next
+            return 1
+        }
+        // Conditional select: CSEL / CSINC / CSINV / CSNEG.
+        if emu_bits(insn, 28, 21) == 212 {
+            uint64 cc = emu_bits(insn, 15, 12)
+            uint64 op2 = emu_bits(insn, 11, 10)
+            uint64 op = emu_bits(insn, 30, 30)
+            uint64 res = 0
+            if emu_cond(cc) != 0 { res = emu_x(Rn) }
+            else {
+                uint64 b = emu_x(Rm)
+                if op2 == 0 { res = b }
+                if op2 == 1 { res = b + 1 }
+                if op == 0 {
+                    if op2 == 2 { res = ~b }
+                    if op2 == 3 { res = 0 - b }
+                } else {
+                    if op2 == 2 { res = ~b }
+                    if op2 == 3 { res = 0 - b }
+                }
+            }
+            emu_setx(Rd, emu_sz(res, sf))
+            emu_pc = next
+            return 1
+        }
+
+    // --- bitfield and logical immediate, both in the immediate group ---
+    if (op28 & 14) == 8 {
+        uint64 g23 = emu_bits(insn, 25, 23)
+        // Bitfield: SBFM / BFM / UBFM. This is how LSL, LSR, ASR, UBFX, SXTB
+        // and friends are actually encoded -- there is no separate shift-by-
+        // immediate instruction.
+        if g23 == 6 {
+            uint64 opc = emu_bits(insn, 30, 29)
+            uint64 immr = emu_bits(insn, 21, 16)
+            uint64 imms = emu_bits(insn, 15, 10)
+            uint64 regsize = 64
+            if sf == 0 { regsize = 32 }
+            uint64 src = emu_sz(emu_x(Rn), sf)
+            uint64 res = 0
+            if imms >= immr {
+                uint64 width = imms - immr + 1
+                uint64 m = 0xFFFFFFFFFFFFFFFF
+                if width < 64 { m = (1 << width) - 1 }
+                res = (src >> immr) & m
+                if opc == 0 { res = emu_sext(res, width) }
+            } else {
+                uint64 width = imms + 1
+                uint64 m = 0xFFFFFFFFFFFFFFFF
+                if width < 64 { m = (1 << width) - 1 }
+                uint64 shifted = (src & m) << (regsize - immr)
+                res = shifted
+                if opc == 0 { res = emu_sext(shifted, width + regsize - immr) }
+            }
+            if opc == 1 {
+                // BFM keeps the bits of Rd that the field does not cover.
+                uint64 width = 0
+                if imms >= immr { width = imms - immr + 1 } else { width = imms + 1 }
+                uint64 m = 0xFFFFFFFFFFFFFFFF
+                if width < 64 { m = (1 << width) - 1 }
+                uint64 pos = 0
+                if imms < immr { pos = regsize - immr }
+                uint64 keep = emu_x(Rd) & ~(m << pos)
+                res = keep | (res & (m << pos))
+            }
+            emu_setx(Rd, emu_sz(res, sf))
+            emu_pc = next
+            return 1
+        }
+        // Logical immediate: AND / ORR / EOR / ANDS against a bitmask.
+        if g23 == 4 {
+            uint64 opc = emu_bits(insn, 30, 29)
+            uint64 N = emu_bits(insn, 22, 22)
+            uint64 immr = emu_bits(insn, 21, 16)
+            uint64 imms = emu_bits(insn, 15, 10)
+            uint64 imm = emu_decode_bitmask(N, imms, immr, sf)
+            if emu_bm_ok == 0 { emu_stop(EMU_HALT_UNDEF)  return 0 }
+            uint64 a = emu_sz(emu_x(Rn), sf)
+            uint64 res = 0
+            if opc == 0 { res = a & imm }
+            if opc == 1 { res = a | imm }
+            if opc == 2 { res = a ^ imm }
+            if opc == 3 {
+                res = a & imm
+                uint64 n2 = 0
+                if sf != 0 { if ((res >> 63) & 1) != 0 { n2 = 1 } }
+                else { if ((res >> 31) & 1) != 0 { n2 = 1 } }
+                uint64 z2 = 0
+                if emu_sz(res, sf) == 0 { z2 = 1 }
+                emu_nzcv = (n2 << 3) | (z2 << 2)
+            }
+            if opc == 3 { emu_setx(Rd, emu_sz(res, sf)) }
+            else { emu_setxsp(Rd, emu_sz(res, sf)) }
+            emu_pc = next
+            return 1
+        }
+    }
+
+    // NOTHING MATCHED. Halting with the encoding is the whole design: a decoder
+    // that skips what it does not know turns a wrong answer into a passing run.
+    emu_stop(EMU_HALT_UNDEF)
+    return 0
+}
+
+fn emu_undef_insn() -> uint64 {
+    if emu_in_ram(emu_pc, 4) == 0 { return 0 }
+    return load32(emu_ram + (emu_pc - EMU_RAM_BASE))
+}
+
+// --- the handoff log, read out of the guest's own DRAM -------------------------
+//
+// WHY THIS EXISTS AT ALL: nothing in the gate asserted that a begonia image
+// reaches its shell. The deepest row runs 130,000,000 steps and `KX SHELL`
+// appears somewhere past 540,000,000, so a regression in any of the seven
+// blocks between them would lose the single fact this whole profile exists to
+// establish, with every existing row still green. The plan called that out and
+// said Task 3 owes the row; this is the reader that makes it writable.
+//
+// The layout is begonia.kr's, and it is read rather than transcribed: magic
+// "HLOGHOFF" at +0, the count at +8, then 8-byte tags, cap 256
+// (beg_hlog_base/beg_hlog_magic/beg_hlog_cap).
+//
+// A BYTE-GREP FOR "KX SHELL" FINDS NOTHING, which is the trap this reader
+// exists to avoid: the guest writes each tag with store64, so the characters
+// sit in memory reversed. The comparison is against the u64 VALUE.
+static uint64 EMU_HLOG_BASE  = 0x4D090000
+static uint64 EMU_HLOG_MAGIC = 0x484C4F47484F4646     // "HLOGHOFF"
+static uint64 EMU_HLOG_CAP   = 256
+
+// A RAM-ONLY READ, ON PURPOSE. emu_read falls through to emu_mmio_read when an
+// address is outside RAM, and this runs once per step: a poll that could reach
+// a device model would log device lines, perturb device state, or halt the run
+// -- the instrument changing what it measures. Outside RAM this answers "no
+// log", which is the right answer under --machine=virt, where 0x4D090000 is
+// not memory at all.
+fn emu_hlog_word(uint64 off) -> uint64 {
+    if emu_in_ram(EMU_HLOG_BASE + off, 8) == 0 { return 0 }
+    return load64(emu_ram + (EMU_HLOG_BASE + off - EMU_RAM_BASE))
+}
+
+fn emu_hlog_count() -> uint64 {
+    if emu_hlog_word(0) != EMU_HLOG_MAGIC { return 0 }
+    uint64 n = emu_hlog_word(8)
+    // CLAMPED, because the count is guest-written memory and this reader must
+    // not index past the log on a corrupt or half-initialised one.
+    if n > EMU_HLOG_CAP { return EMU_HLOG_CAP }
+    return n
+}
+
+fn emu_hlog_tag(uint64 i) -> uint64 { return emu_hlog_word(16 + i * 8) }
+
+static uint64 emu_until_on   = 0
+static uint64 emu_until_tag  = 0
+static uint64 emu_until_seen = 0
+fn emu_until_on_v() -> uint64 { return emu_until_on }
+fn emu_until_tag_v() -> uint64 { return emu_until_tag }
+
+fn emu_run(uint64 max_steps) -> uint64 {
+    while emu_halt == 0 {
+        if emu_steps >= max_steps { emu_stop(EMU_HALT_STEPS)  return 0 }
+        // POLLED ON THE COUNT WORD, NOT ON A STEP INTERVAL. One load per step
+        // is cheap and exact; a "check every N steps" poll would report a step
+        // number rounded up to N, and the step at which a tag appears is the
+        // number this is for. The tag scan only runs when the count MOVED.
+        if emu_until_on != 0 {
+            uint64 hn = emu_hlog_count()
+            if hn != emu_until_seen {
+                // A COUNT THAT WENT DOWN IS beg_hlog_reset(), which the jump
+                // path calls immediately before "KX OLD" -- so the log really
+                // does restart mid-run, and rescanning from zero is correct
+                // rather than defensive.
+                uint64 hi = emu_until_seen
+                if hn < hi { hi = 0 }
+                while hi < hn {
+                    if emu_hlog_tag(hi) == emu_until_tag {
+                        emu_stop(EMU_HALT_HLOG)
+                        return 0
+                    }
+                    hi = hi + 1
+                }
+                emu_until_seen = hn
+            }
+        }
+        if emu_step() == 0 { return 0 }
+    }
+    return 1
+}
+
+// --- the driver ----------------------------------------------------------------
+
+static u8[64] EMU_NUM
+fn emu_dec(uint64 v) { uint64 n = fmt_uint(EMU_NUM, v)  write(2, EMU_NUM, n) }
+fn emu_msg(uint64 s) { write(2, s, cstr_len(s)) }
+fn emu_hex(uint64 v) {
+    cstr_u64_hex0x(EMU_HEX, 32, v, 8)
+    write(2, EMU_HEX, cstr_len(EMU_HEX))
+}
+
+fn emu_why_name(uint64 w) -> uint64 {
+    if w == 1 { return "undefined instruction" }
+    if w == 2 { return "access outside RAM and outside any device" }
+    if w == 3 { return "wfi with no interrupt source -- end of run" }
+    if w == 4 { return "brk" }
+    if w == 5 { return "step limit" }
+    if w == 6 { return "handoff tag reached" }
+    return "unknown"
+}
+
+// THE ONE SOURCE OF TRUTH, FOR REAL THIS TIME. The previous version of this
+// comment said the array bracket below must be an integer literal --
+// "KernRift's grammar is `"[" INT_LIT "]"`" -- and that claim was FALSE, not
+// a language limitation worked around. A fix round's review compiled it:
+// `static u8[EMU_IMG_MAX] EMU_IMG` with `const uint64 EMU_IMG_MAX` builds
+// clean and produces a BYTE-IDENTICAL binary to the literal form, and halving
+// the const alone genuinely shrinks the allocation (16,839,104 B ->
+// 8,450,496 B), so the name drives the array size at compile time exactly
+// the way a literal would. `src/parser.kr:parse_const_array_size()` in
+// KernRift's own compiler documents this: a NAME in an array bracket means
+// its declared const value. (`docs/GRAMMAR.md` still says `"[" INT_LIT "]"`
+// -- that doc is stale, confirmed by compiling rather than trusted from a
+// grep; it is a KernRift-repo fix, not an ApexRift one, and is not made
+// here.)
+//
+// So the array's capacity and the runtime guard in main() now read the SAME
+// declaration -- not two literals that have to be kept in sync by hand, which
+// is what the row this used to require (grep both, fail on DRIFT) existed to
+// catch. That row, and the mutant that motivated it, are retired: there is no
+// way left to make the two numbers disagree, because there is only one
+// number.
+const uint64 EMU_IMG_MAX = 16777216
+static u8[EMU_IMG_MAX] EMU_IMG
+
+// The positional arguments, with any flags removed. Compacted rather than
+// index-shifted so `--devlog` can appear anywhere on the line -- a flag that only
+// works in one position is a flag people put in the wrong place.
+static u64[8] emu_pos
+static uint64 emu_pos_n = 0
+// An unknown --machine value is refused, not defaulted. Falling back to virt
+// would run a phone image against QEMU's board and report a stopping point that
+// means nothing -- a typo would come back as a result.
+static uint64 emu_argerr = 0
+
+fn emu_parse_args() {
+    emu_pos_n = 0
+    emu_argerr = 0
+    uint64 i = 0
+    while i < cli_argc {
+        uint64 a = load64(cli_argv + i * 8)
+        if cstr_eq(a, "--devlog") != 0 { emu_devlog = 1 }
+        else if cstr_eq(a, "--machine=virt") != 0 { emu_machine_set(EMU_MACHINE_VIRT) }
+        else if cstr_eq(a, "--machine=begonia") != 0 { emu_machine_set(EMU_MACHINE_BEGONIA) }
+        else if cstr_starts_with(a, "--machine=") != 0 { emu_argerr = 1 }
+        else if cstr_starts_with(a, "--until-hlog=") != 0 {
+            uint64 ue = 0
+            emu_until_tag = cstr_parse_hex(a + 13, ue)
+            emu_until_on = 1
+        }
+        else {
+            if emu_pos_n < 8 { emu_pos[emu_pos_n] = a  emu_pos_n = emu_pos_n + 1 }
+        }
+        i = i + 1
+    }
+}
+
+fn main() -> uint64 {
+    emu_parse_args()
+    if emu_argerr != 0 {
+        emu_msg("a64emu: unknown --machine; the profiles are virt and begonia\n")
+        return 2
+    }
+    if emu_pos_n < 2 {
+        emu_msg("usage: a64emu [--devlog] [--machine=virt|begonia] <image> [load-addr-hex] [max-steps]\n")
+        emu_msg("  a flat arm64 image, as `krc --emit=image --arch=arm64` produces.\n")
+        emu_msg("  --devlog names every device access and what the model DECIDED,\n")
+        emu_msg("           on stderr, so the guest transcript on stdout is unchanged.\n")
+        emu_msg("  --machine picks the board: virt is QEMU's (the default, and what\n")
+        emu_msg("           every comparison runs against), begonia is this handset.\n")
+        emu_msg("  --until-hlog=<hex> stops when that tag appears in the guest's handoff\n")
+        emu_msg("           log at 0x4D090000. The tag is the u64 VALUE, not the text:\n")
+        emu_msg("           store64 writes the characters reversed, so a byte-grep for\n")
+        emu_msg("           \"KX SHELL\" finds nothing. That tag is 0x4B58205348454C4C.\n")
+        emu_msg("           The trailer prints every tag, in hex and as text.\n")
+        return 2
+    }
+    uint64 path = emu_pos[1]
+    uint64 load_addr = 0x40080000
+    if emu_pos_n >= 3 {
+        uint64 e = 0
+        load_addr = cstr_parse_hex(emu_pos[2], e)
+    }
+    uint64 max_steps = 200000000
+    if emu_pos_n >= 4 { max_steps = cstr_parse_u64(emu_pos[3], 0) }
+
+    uint64 h = file_open(path, 0)
+    // is_errno, NOT h == 0. file_open returns a negative errno (a huge u64 in
+    // two's complement) on failure, not 0 -- std/io.kr's own read_file learned
+    // this the same way. A missing path used to fail this check silently and
+    // fall through to file_size(h) on a bogus handle, which came back large
+    // enough that `--machine begonia` (a space typo for `--machine=begonia`,
+    // which is not a recognised flag and so becomes a positional image path)
+    // was reported as "image larger than 16 MiB" -- a size problem that was
+    // actually a missing-file problem wearing the wrong message. Pre-existing,
+    // and newly reachable now that this file has a second flag worth typoing.
+    if is_errno(h) != 0 {
+        emu_msg("a64emu: cannot open ")
+        emu_msg(path)
+        emu_msg("\n")
+        return 1
+    }
+    uint64 len = file_size(h)
+    if len > EMU_IMG_MAX {
+        emu_msg("a64emu: image larger than 16 MiB\n")
+        return 1
+    }
+    uint64 got = file_read(h, EMU_IMG, len)
+    file_close(h)
+
+    if emu_init() == 0 { emu_msg("a64emu: cannot allocate guest RAM\n")  return 1 }
+    if emu_load(load_addr, EMU_IMG, got) == 0 {
+        emu_msg("a64emu: image does not fit at that address\n")
+        return 1
+    }
+    // THE STACK IS PLACED, NOT INHERITED. These images are built with an
+    // explicit --stack-top and set SP themselves in their entry stub, but an
+    // image that does not gets a defined SP here rather than zero, so a fault
+    // reports the real problem instead of a null dereference on the first push.
+    emu_start(load_addr, EMU_RAM_BASE + EMU_RAM_SIZE - 4096)
+
+    emu_run(max_steps)
+
+    emu_msg("\n--- a64emu: ")
+    emu_msg(emu_why_name(emu_halt_why_v()))
+    emu_msg(" ---\n  pc    ")
+    emu_hex(emu_pc_v())
+    emu_msg("\n  steps ")
+    emu_dec(emu_steps_v())
+    if emu_halt_why_v() == 1 {
+        emu_msg("\n  insn  ")
+        emu_hex(emu_undef_insn())
+    }
+    // AND THE INSTRUCTION AT THE PC WHEN THE STEPS RUN OUT. A step limit says
+    // where a run stopped making progress; the word there says what it was
+    // doing. Without it, "spinning at 0x4020a9ec" is a number that has to be
+    // matched against a build by hand -- and when the PC is past the end of the
+    // image, in memory the guest generated at runtime, there is no file to match
+    // it against at all.
+    if emu_halt_why_v() == 5 {
+        emu_msg("\n  insn  ")
+        emu_hex(emu_read(emu_pc_v(), 4))
+    }
+    // --- THE LADDER, WHENEVER THERE IS ONE ------------------------------------
+    //
+    // Printed on every begonia run and not only under --until-hlog: "how far did
+    // it get" is the question this profile exists to answer, and a run that
+    // stopped early is exactly the run whose ladder matters most. Under
+    // --machine=virt the magic is absent and nothing is printed.
+    //
+    // EACH TAG TWICE, HEX AND TEXT. The text is what a reader recognises; the
+    // hex is what `--until-hlog=` takes, and having to convert one into the
+    // other by hand is how the byte-grep mistake gets made in the first place.
+    uint64 hln = emu_hlog_count()
+    if hln != 0 {
+        emu_msg("\n  hlog  ")
+        emu_dec(hln)
+        emu_msg(" tags")
+        uint64 hi = 0
+        while hi < hln {
+            uint64 t = emu_hlog_tag(hi)
+            emu_msg("\n        ")
+            emu_hex(t)
+            emu_msg("  ")
+            // HIGH BYTE FIRST: store64 put the first character in the most
+            // significant byte, so reading low-to-high prints it backwards.
+            uint64 b = 0
+            while b < 8 {
+                uint64 c = (t >> (56 - b * 8)) & 0xFF
+                if c < 32 { c = 46 }
+                store8(EMU_NUM, c)
+                write(2, EMU_NUM, 1)
+                b = b + 1
+            }
+            hi = hi + 1
+        }
+    }
+    if emu_until_on_v() != 0 {
+        emu_msg("\n  want  ")
+        emu_hex(emu_until_tag_v())
+        if emu_halt_why_v() == 6 { emu_msg("  FOUND") }
+        else { emu_msg("  NOT FOUND") }
+    }
+    // TRANSLATION STATS IN THE TRAILER, so "the MMU is on" is never inferred.
+    // A walk count of zero with SCTLR.M set would mean the guest enabled
+    // translation and this emulator never walked a table -- which is what was
+    // true before translation existed and what every identity-mapped witness
+    // would have hidden.
+    emu_msg("\n  xlat  ")
+    if emu_xlat_active_v() != 0 { emu_msg("on") } else { emu_msg("off") }
+    emu_msg("  walks ")
+    emu_dec(emu_walks_v())
+    emu_msg("\n  x0 ")
+    emu_hex(emu_reg(0))
+    emu_msg("  x1 ")
+    emu_hex(emu_reg(1))
+    emu_msg("  sp ")
+    emu_hex(emu_sp_v())
+    // INTERRUPT AND PRIVILEGE STATE IN THE TRAILER TOO, for the same reason the
+    // translation stats are here. A run that stops making progress has several
+    // causes that look identical from a PC alone: an interrupt masked in DAIF,
+    // an interrupt acknowledged and never EOI'd (so the GIC will deliver no
+    // more), or a program spinning at EL0 that the kernel was supposed to
+    // preempt. Without these three numbers the transcript cannot tell them
+    // apart, and the difference is which subsystem is broken.
+    emu_msg("\n  el ")
+    emu_dec(emu_cur_el_v())
+    emu_msg("  daif ")
+    emu_hex(emu_sr_read(EMU_SR_DAIF))
+    emu_msg("  irq_active ")
+    emu_dec(emu_irq_active)
+    emu_msg("  irqs ")
+    emu_dec(emu_irqs_taken)
+    emu_msg("  svcs ")
+    emu_dec(emu_svcs_v())
+    // WHICH MACHINE THIS WAS, AND WITH WHAT CLOCK. Nothing reported either
+    // before, and both are now selectable -- so a transcript carrying neither
+    // cannot be told apart from one produced against the other board, and a
+    // stopping point read out of it means nothing. The frequency is read back
+    // through emu_sr_read, i.e. the value the GUEST would get, not the static
+    // that was meant to reach it.
+    emu_msg("\n  machine ")
+    if emu_machine() == EMU_MACHINE_BEGONIA { emu_msg("begonia") } else { emu_msg("virt") }
+    emu_msg("  ram ")
+    emu_hex(emu_ram_base())
+    emu_msg("+")
+    emu_hex(emu_ram_size())
+    emu_msg("  cntfrq ")
+    emu_dec(emu_sr_read(EMU_SR_CNTFRQ))
+    emu_msg("  dtb ")
+    if emu_dtb_given == 0 { emu_msg("none") } else { emu_hex(emu_dtb_given) }
+    emu_msg("\n")
+    emu_dev_summary()
+    // TWO ENDINGS ARE NORMAL, NOT ONE. WFI is how a witness that means to stop
+    // stops. A STEP LIMIT is the other: most of this tree's arm64 witnesses end
+    // with `while 1 { }` and say so -- "the runner reads the verdict off the
+    // serial log and kills QEMU" -- so running out of steps here is the exact
+    // analogue of QEMU being killed, and calling it a failure would fail every
+    // witness that passes.
+    //
+    // The three that ARE failures stay failures: an undefined instruction, an
+    // access outside RAM and any device, and a BRK.
+    if emu_halt_why_v() == 3 { return 0 }
+    if emu_halt_why_v() == 5 { return 0 }
+    // AND REACHING THE TAG THAT WAS ASKED FOR IS THE THIRD NORMAL ENDING.
+    // --until-hlog names a milestone and stops there; answering "yes, it got
+    // that far" with a failure exit would make every caller special-case the
+    // success case, starting with the pre-flight wrapper this flag exists for.
+    // NOT reaching it still ends however the run ended -- a step limit, an
+    // undefined instruction -- and the trailer prints NOT FOUND either way.
+    if emu_halt_why_v() == 6 { return 0 }
+    return 1
+}

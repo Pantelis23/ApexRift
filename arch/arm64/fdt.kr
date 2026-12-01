@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// fdt.kr — a minimal flattened-device-tree reader.
+//
+// WHY THIS EXISTS. The Redmi Note 8 Pro's framebuffer address is NOT a constant.
+// The static DTB inside boot.img has 934 nodes and no framebuffer node at all;
+// LK injects the address at boot, from the DRAM layout it detected, as
+// `atag,videolfb-fb_base_l` / `_h` under /chosen -- and as `mblock-*-framebuffer`
+// reserved-memory entries. Hardcoding a measured value is how a first boot ends
+// up painting into the wrong gigabyte, which is exactly what happened.
+//
+// The blob's address is not guessed either: `tags_addr` in the boot image header
+// says where LK puts it, which for begonia is 0x4bc80000.
+//
+// EVERY WALK IS BOUNDED AND EVERY OFFSET CHECKED. This parses data that a
+// bootloader wrote, on a machine with no console, where a runaway loop is
+// indistinguishable from a blank screen. The structure is a linked walk of
+// length-prefixed records, so a corrupt length is an infinite loop unless the
+// bound is explicit -- the same lesson DNS name compression taught, on a
+// different format.
+
+static uint64 FDT_MAGIC       = 0xD00DFEED
+static uint64 FDT_BEGIN_NODE  = 1
+static uint64 FDT_END_NODE    = 2
+static uint64 FDT_PROP        = 3
+static uint64 FDT_NOP         = 4
+static uint64 FDT_END         = 9
+static uint64 FDT_MAX_TOKENS  = 200000        // a real DTB is a few thousand
+
+// The header is big-endian, whatever the CPU is.
+fn fdt_be32(uint64 p) -> uint64 {
+    return (load8(p) << 24) | (load8(p + 1) << 16) | (load8(p + 2) << 8) | load8(p + 3)
+}
+fn fdt_be64(uint64 p) -> uint64 {
+    return (fdt_be32(p) << 32) | fdt_be32(p + 4)
+}
+
+fn fdt_valid(uint64 blob) -> uint64 {
+    if fdt_be32(blob) != FDT_MAGIC { return 0 }
+    uint64 total = fdt_be32(blob + 4)
+    // A plausible size. Rejecting absurd ones stops a stray pointer from being
+    // walked as though it were a device tree.
+    if total < 64 { return 0 }
+    if total > 0x400000 { return 0 }
+    return 1
+}
+
+fn fdt_totalsize(uint64 blob) -> uint64   { return fdt_be32(blob + 4) }
+fn fdt_off_struct(uint64 blob) -> uint64  { return fdt_be32(blob + 8) }
+fn fdt_off_strings(uint64 blob) -> uint64 { return fdt_be32(blob + 12) }
+
+// Does the NUL-terminated string at `s` contain `needle`? Used on node names,
+// because LK's injected names carry an index -- `mblock-15-framebuffer` -- that
+// is not stable across DRAM configurations, so an exact match is the wrong test.
+fn fdt_contains(uint64 s, uint64 needle) -> uint64 {
+    // THE EMPTY HAYSTACK. Without this line the loop below never runs when `s`
+    // is the empty string and the function returns 0 -- so THE ROOT NODE, whose
+    // name IS the empty string, matched nothing at all, not even the empty
+    // needle this file documents as matching it.
+    //
+    // FOUND BY DISAGREEMENT, not by reading. fdt_witness.kr asked for the root's
+    // `compatible` on QEMU's own device tree and got "arm,psci-1.0" -- /psci is
+    // the first node with a non-empty name, so it became the first match. The
+    // value was a real string from a real node, which is why this could never
+    // have been caught by a plausibility check; only tools/fdt_ref.py, walking
+    // the same blob independently, said "linux,dummy-virt".
+    //
+    // On the phone this bug does not produce an error. It produces the wrong
+    // node's properties, silently, and a framebuffer address from somewhere
+    // else -- a black screen indistinguishable from the one that sent us here.
+    if load8(needle) == 0 { return 1 }
+    uint64 i = 0
+    while load8(s + i) != 0 {
+        uint64 k = 0
+        while 1 == 1 {
+            uint64 c = load8(needle + k)
+            if c == 0 { return 1 }
+            if load8(s + i + k) != c { break }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn fdt_streq(uint64 a, uint64 b) -> uint64 {
+    uint64 i = 0
+    while 1 == 1 {
+        uint64 ca = load8(a + i)
+        uint64 cb = load8(b + i)
+        if ca != cb { return 0 }
+        if ca == 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// The value of the first property named `prop` inside the first node whose name
+// contains `node_needle`. Returns the value pointer, or 0. Length lands in
+// fdt_last_len.
+//
+// `node_needle` of "" matches the first node, which is the root -- so /chosen is
+// found by asking for a node containing "chosen".
+//
+// A node that matches but lacks the property does not end the search: the walk
+// continues and later matching nodes are tried, so asking for "framebuffer" finds
+// the framebuffer node that HAS a `reg` rather than stopping at one that does not.
+static uint64 fdt_last_len = 0
+fn fdt_prop_len() -> uint64 { return fdt_last_len }
+
+fn fdt_find_prop(uint64 blob, uint64 node_needle, uint64 prop) -> uint64 {
+    fdt_last_len = 0
+    if fdt_valid(blob) == 0 { return 0 }
+    uint64 strings = blob + fdt_off_strings(blob)
+    uint64 p = blob + fdt_off_struct(blob)
+    uint64 limit = blob + fdt_totalsize(blob)
+    uint64 depth = 0
+    uint64 in_match = 0
+    uint64 match_depth = 0
+    uint64 tokens = 0
+
+    while p < limit {
+        tokens = tokens + 1
+        if tokens > FDT_MAX_TOKENS { return 0 }
+        uint64 tok = fdt_be32(p)
+        p = p + 4
+        if tok == FDT_BEGIN_NODE {
+            uint64 name = p
+            uint64 n = 0
+            while p + n < limit {
+                if load8(name + n) == 0 { break }
+                n = n + 1
+            }
+            p = p + n + 1
+            // Records are 4-byte aligned; the name is padded to the boundary.
+            while (p - blob) % 4 != 0 { p = p + 1 }
+            depth = depth + 1
+            if in_match == 0 {
+                if fdt_contains(name, node_needle) != 0 {
+                    in_match = 1
+                    match_depth = depth
+                }
+            }
+            continue
+        }
+        if tok == FDT_END_NODE {
+            if in_match != 0 {
+                if depth == match_depth { in_match = 0 }
+            }
+            if depth == 0 { return 0 }
+            depth = depth - 1
+            continue
+        }
+        if tok == FDT_PROP {
+            uint64 plen = fdt_be32(p)
+            uint64 noff = fdt_be32(p + 4)
+            p = p + 8
+            uint64 val = p
+            // A length that runs past the blob is corruption, not a property.
+            if (val + plen) > limit { return 0 }
+            // THE MATCHED NODE'S OWN PROPERTIES, not its descendants'. Letting a
+            // match stay live through the subtree meant a request for /chosen's
+            // framebuffer address could be answered by a child of /chosen, and
+            // with the empty needle matching the root it meant "the root's
+            // compatible" was answered by whichever node in the entire tree
+            // happened to carry one first. Properties of a node appear at that
+            // node's depth; children are deeper.
+            if in_match != 0 {
+                if depth == match_depth {
+                    if fdt_streq(strings + noff, prop) != 0 {
+                        fdt_last_len = plen
+                        return val
+                    }
+                }
+            }
+            p = p + plen
+            while (p - blob) % 4 != 0 { p = p + 1 }
+            continue
+        }
+        if tok == FDT_NOP { continue }
+        if tok == FDT_END { return 0 }
+        // An unknown token means the walk has lost sync; stopping is the only
+        // safe response on a machine that cannot report anything.
+        return 0
+    }
+    return 0
+}
+
+// A 32-bit big-endian property as a number, with a caller-supplied default.
+fn fdt_u32(uint64 blob, uint64 node_needle, uint64 prop, uint64 dflt) -> uint64 {
+    uint64 v = fdt_find_prop(blob, node_needle, prop)
+    if v == 0 { return dflt }
+    if fdt_last_len < 4 { return dflt }
+    return fdt_be32(v)
+}
+
+// --- finding the tree at all --------------------------------------------------
+//
+// THE ADDRESS OF THE DEVICE TREE IS ITSELF NOT RELIABLY KNOWN. The arm64 boot
+// protocol passes it in x0, which this compiler's entry stub does not preserve,
+// and `tags_addr` from the boot image header is where the bootloader SAYS it will
+// go rather than where it went. On QEMU the two are not even close: virt puts its
+// tree at 0x48000000, nowhere near the kernel.
+//
+// So it is searched for. The search is cheap -- fdt_valid rejects a non-magic
+// word after four byte loads -- and it is the same code on both targets, which is
+// the point: fdt_witness.kr exercises this scan on real arm64 before the phone
+// depends on it.
+// THE STRIDE IS AN ASSUMPTION, so it is a parameter rather than a constant buried
+// in the loop. A bootloader-placed device tree is page-aligned -- QEMU's lands at
+// 0x48000000, MediaTek's tags_addr is 0x4BC80000 -- and stepping 4 KiB instead of
+// 4 bytes is the difference between scanning half a gigabyte in milliseconds and
+// in minutes. MEASURED: the 4-byte stride cost 6m40s per witness run under TCG,
+// three scans' worth, which is more than the whole rest of the arm64 gate.
+//
+// A caller that does not believe the assumption passes 4 and pays for it.
+fn fdt_scan_stride(uint64 lo, uint64 hi, uint64 stride) -> uint64 {
+    uint64 p = lo
+    while p < hi {
+        if fdt_valid(p) != 0 { return p }
+        p = p + stride
+    }
+    return 0
+}
+
+fn fdt_scan(uint64 lo, uint64 hi) -> uint64 {
+    return fdt_scan_stride(lo, hi, 4096)
+}
+
+// A tree is not enough: it has to be THE RIGHT TREE. A phone's DRAM can hold
+// several device trees at once -- the one in the boot image we were unpacked
+// from, the one LK edited, and whatever the preloader left -- and only the edited
+// one carries the framebuffer address. Worse, a wrong tree parses perfectly and
+// answers confidently.
+//
+// `needle` is matched against the root's `model` and then its `compatible`, both
+// of which name the handset ("Xiaomi Redmi Note 8 Pro", "xiaomi,begonia"). A blob
+// that identifies itself as this device is the one to trust.
+fn fdt_scan_model_stride(uint64 lo, uint64 hi, uint64 needle, uint64 stride) -> uint64 {
+    uint64 p = lo
+    while p < hi {
+        if fdt_valid(p) != 0 {
+            uint64 m = fdt_find_prop(p, "", "model")
+            if m != 0 {
+                if fdt_contains(m, needle) != 0 { return p }
+            }
+            uint64 c = fdt_find_prop(p, "", "compatible")
+            if c != 0 {
+                if fdt_contains(c, needle) != 0 { return p }
+            }
+            // Not this one. Advance by the stride rather than by its totalsize:
+            // a blob whose declared size is wrong would otherwise skip over a
+            // good tree that follows it.
+        }
+        p = p + stride
+    }
+    return 0
+}
+
+fn fdt_scan_model(uint64 lo, uint64 hi, uint64 needle) -> uint64 {
+    return fdt_scan_model_stride(lo, hi, needle, 4096)
+}

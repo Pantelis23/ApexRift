@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// devices.kr — enumerate what is plugged into this machine.
+//
+// std/pci.kr has been a complete 369-line config-space driver that nothing
+// imported. This is the consumer: one bus walk at boot, kept in a table, so
+// every later question about the hardware is a table lookup rather than another
+// scan.
+//
+// TWO CALLERS, PRESENT AND FUTURE, and both matter for how this is shaped:
+//
+//   * machine.kr's rung 3. PCI answers "am I virtualised" with high confidence
+//     and answers "am I a laptop" with none, so this file reports only the
+//     former. See mach_platform_kind below for why that distinction is kept
+//     sharp instead of inferring a form factor from a chipset.
+//   * a network stack. You cannot write a NIC driver without first finding the
+//     NIC, so this is that step, done once, rather than a second enumeration
+//     bolted on later.
+
+import "../std/pci.kr"
+
+static uint64 DEV_MAX     = 64
+static uint64 DEV_ENTSZ   = 16
+// 64 * 16. Written as a literal. The stated reason -- that a `static` initialiser
+// "does not const-fold an expression, it would silently store something else" -- was
+// wrong: `64 * 16` folds (docs/KERNRIFT_GAPS.md G7). An ARRAY SIZE has always
+// folded, which is what this one is.
+static u8[1024] dev_table
+static uint64 dev_n = 0
+static uint64 dev_scanned = 0
+static uint64 dev_truncated = 0
+
+// Entry layout.
+static uint64 DE_BDF      = 0
+static uint64 DE_VENDOR   = 4
+static uint64 DE_DEVICE   = 6
+static uint64 DE_CLASS    = 8
+static uint64 DE_SUBCLASS = 9
+static uint64 DE_PROGIF   = 10
+static uint64 DE_HDR      = 11
+
+// Platform kind. Deliberately NOT a form factor: these are different questions
+// with different confidence, and merging them is how "runs in QEMU" turns into
+// "is a desktop".
+static uint64 MP_UNKNOWN  = 0
+static uint64 MP_PHYSICAL = 1
+static uint64 MP_VIRTUAL  = 2
+
+fn dev_count() -> uint64 { return dev_n }
+fn dev_was_truncated() -> uint64 { return dev_truncated }
+fn dev_entry(uint64 i) -> uint64 { return dev_table + i * DEV_ENTSZ }
+fn dev_bdf(uint64 i) -> uint64 { return load32(dev_entry(i) + DE_BDF) }
+fn dev_vendor(uint64 i) -> uint64 { return load16(dev_entry(i) + DE_VENDOR) }
+fn dev_device(uint64 i) -> uint64 { return load16(dev_entry(i) + DE_DEVICE) }
+fn dev_class(uint64 i) -> uint64 { return load8(dev_entry(i) + DE_CLASS) }
+fn dev_subclass(uint64 i) -> uint64 { return load8(dev_entry(i) + DE_SUBCLASS) }
+
+fn dev_record(uint64 bus, uint64 slot, uint64 fn_no) {
+    // TRUNCATION IS RECORDED, NOT SILENT. A machine with more than DEV_MAX
+    // functions would otherwise report a short inventory that reads exactly
+    // like a complete one, and every later lookup would be answering from a
+    // partial table with no way to tell.
+    if dev_n >= DEV_MAX {
+        dev_truncated = 1
+        return
+    }
+    uint64 e = dev_entry(dev_n)
+    store32(e + DE_BDF, pci_bdf(bus, slot, fn_no))
+    store16(e + DE_VENDOR, pci_vendor_id(bus, slot, fn_no))
+    store16(e + DE_DEVICE, pci_device_id(bus, slot, fn_no))
+    store8(e + DE_CLASS, pci_class(bus, slot, fn_no))
+    store8(e + DE_SUBCLASS, pci_subclass(bus, slot, fn_no))
+    store8(e + DE_PROGIF, pci_prog_if(bus, slot, fn_no))
+    store8(e + DE_HDR, pci_header_type(bus, slot, fn_no))
+    dev_n = dev_n + 1
+}
+
+// A brute-force walk of all 256 buses.
+//
+// Not bridge-following recursion, deliberately: recursion needs a visited set
+// to survive a malformed or looping bridge topology, and the flat walk costs
+// 8192 config reads -- two port accesses each, no allocation, once at boot.
+// Buying simplicity with a few milliseconds of boot time is the right trade
+// here, and a loop in the bus graph cannot hang it.
+fn dev_scan() -> uint64 {
+    dev_n = 0
+    dev_truncated = 0
+    uint64 bus = 0
+    while bus < 256 {
+        uint64 slot = 0
+        while slot < 32 {
+            // Function 0 decides. An absent function 0 means the whole device
+            // is absent -- that is architectural, not an optimisation -- and
+            // probing 1-7 anyway would be pure bus traffic.
+            if pci_device_exists(bus, slot, 0) != 0 {
+                dev_record(bus, slot, 0)
+                if pci_is_multifunction(bus, slot, 0) != 0 {
+                    uint64 f = 1
+                    while f < 8 {
+                        if pci_device_exists(bus, slot, f) != 0 { dev_record(bus, slot, f) }
+                        f = f + 1
+                    }
+                }
+            }
+            slot = slot + 1
+        }
+        bus = bus + 1
+    }
+    dev_scanned = 1
+    return dev_n
+}
+
+// --- what the inventory means -------------------------------------------------
+
+// Vendor IDs that only ever appear under a hypervisor. This is the ONE thing PCI
+// answers with real confidence, which is why it is the only conclusion drawn.
+static uint64 PCIV_VIRTIO    = 0x1AF4      // Red Hat / virtio
+static uint64 PCIV_QEMU      = 0x1234      // QEMU/Bochs display adapter
+static uint64 PCIV_VMWARE    = 0x15AD
+static uint64 PCIV_VIRTUALBOX = 0x80EE
+static uint64 PCIV_XEN       = 0x5853
+static uint64 PCIV_MICROSOFT = 0x1414      // Hyper-V synthetic devices
+
+fn dev_vendor_is_virtual(uint64 v) -> uint64 {
+    if v == PCIV_VIRTIO { return 1 }
+    if v == PCIV_QEMU { return 1 }
+    if v == PCIV_VMWARE { return 1 }
+    if v == PCIV_VIRTUALBOX { return 1 }
+    if v == PCIV_XEN { return 1 }
+    if v == PCIV_MICROSOFT { return 1 }
+    return 0
+}
+
+// Virtual, physical, or unknown.
+//
+// ASYMMETRIC ON PURPOSE. A hypervisor vendor ID is proof of virtualisation;
+// its absence is NOT proof of bare metal -- a VM can present entirely
+// emulated-real hardware, and this walk would see an Intel chipset and nothing
+// else. So a hit returns MP_VIRTUAL and a miss returns MP_UNKNOWN, never
+// MP_PHYSICAL. Claiming bare metal from the absence of evidence is exactly the
+// overreach machine.kr's inference rung already refuses to make about touch.
+//
+// MP_PHYSICAL therefore has no producer yet and is reserved for a signal that
+// can actually establish it.
+fn dev_platform_kind() -> uint64 {
+    if dev_scanned == 0 { return MP_UNKNOWN }
+    uint64 i = 0
+    while i < dev_n {
+        if dev_vendor_is_virtual(dev_vendor(i)) != 0 { return MP_VIRTUAL }
+        i = i + 1
+    }
+    return MP_UNKNOWN
+}
+
+fn dev_platform_name(uint64 k) -> uint64 {
+    if k == MP_VIRTUAL { return "virtual" }
+    if k == MP_PHYSICAL { return "physical" }
+    return "unknown"
+}
+
+// Is there a device of this class/subclass? The question a driver asks.
+fn dev_find_class(uint64 cls, uint64 sub) -> uint64 {
+    uint64 i = 0
+    while i < dev_n {
+        if dev_class(i) == cls {
+            if dev_subclass(i) == sub { return i }
+        }
+        i = i + 1
+    }
+    return DEV_MAX
+}
+
+// Class 0x02 is a network controller, subclass 0x00 Ethernet. The first thing a
+// network stack will ask, and the reason this file exists as much as rung 3 is.
+fn dev_find_ethernet() -> uint64 {
+    return dev_find_class(0x02, 0x00)
+}
+
+fn dev_class_name(uint64 c) -> uint64 {
+    if c == 0x00 { return "unclassified" }
+    if c == 0x01 { return "storage" }
+    if c == 0x02 { return "network" }
+    if c == 0x03 { return "display" }
+    if c == 0x04 { return "multimedia" }
+    if c == 0x05 { return "memory" }
+    if c == 0x06 { return "bridge" }
+    if c == 0x07 { return "comm" }
+    if c == 0x08 { return "system" }
+    if c == 0x09 { return "input" }
+    if c == 0x0C { return "serial-bus" }
+    if c == 0x0D { return "wireless" }
+    return "other"
+}

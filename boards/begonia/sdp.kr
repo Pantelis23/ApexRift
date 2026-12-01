@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/sdp.kr — a service record of our own, so the channel can be found.
+//
+// The handset serves RFCOMM on a channel, and until now the only way to reach it
+// was to be TOLD the number. A peer that has to be told is not discovering a
+// service, it is being handed a constant -- which is fine for a test and useless
+// for anything else. This answers the question `sdptool browse` and every
+// Bluetooth settings panel asks.
+//
+// --- data elements ------------------------------------------------------------
+//
+// SDP encodes everything as a type/size byte followed by a value:
+//
+//     0x08 <b>          unsigned 8
+//     0x09 <hi> <lo>    unsigned 16
+//     0x0A <4 bytes>    unsigned 32
+//     0x19 <hi> <lo>    UUID, 16-bit
+//     0x25 <n> <bytes>  text, 8-bit length
+//     0x35 <n> <bytes>  sequence, 8-bit length
+//
+// A SEQUENCE'S LENGTH IS THE LENGTH OF ITS CONTENTS AND NOT OF ITSELF, and a
+// record whose outer length counts its own two header bytes parses as a truncated
+// element -- which the peer reports as no services at all rather than as a
+// malformed one.
+//
+// --- the record ---------------------------------------------------------------
+//
+//   0x0000 ServiceRecordHandle       uint32
+//   0x0001 ServiceClassIDList        { SerialPort 0x1101 }
+//   0x0004 ProtocolDescriptorList    { { L2CAP }, { RFCOMM, channel } }
+//   0x0005 BrowseGroupList           { PublicBrowseRoot 0x1002 }
+//   0x0100 ServiceName               "ApexRift SPP"
+//
+// The BrowseGroupList is what makes it appear in a browse rather than only in a
+// search for its exact UUID, and leaving it out is why a record can be present
+// and invisible.
+
+import "l2cap.kr"
+
+static uint64 SDP_SS_REQ   = 0x02
+static uint64 SDP_SS_RSP   = 0x03
+static uint64 SDP_SA_REQ   = 0x04
+static uint64 SDP_SA_RSP   = 0x05
+static uint64 SDP_SSA_REQ  = 0x06
+static uint64 SDP_SSA_RSP  = 0x07
+
+static uint64 SDP_HANDLE = 0x00010001
+static uint64 sdp_channel = 1
+fn sdp_set_channel(uint64 c) { sdp_channel = c }
+
+static uint64 sdp_requests = 0
+fn sdp_requests_v() -> uint64 { return sdp_requests }
+
+// Build the attribute list for our one record into `p`, returning its length.
+// This is the INNER sequence's contents; the callers add the two sequence
+// headers around it.
+fn sdp_record(uint64 p) -> uint64 {
+    uint64 o = 0
+    // ServiceRecordHandle
+    store8(p + o, 0x09)  store8(p + o + 1, 0x00)  store8(p + o + 2, 0x00)
+    store8(p + o + 3, 0x0A)
+    store8(p + o + 4, (SDP_HANDLE >> 24) & 0xFF)
+    store8(p + o + 5, (SDP_HANDLE >> 16) & 0xFF)
+    store8(p + o + 6, (SDP_HANDLE >> 8) & 0xFF)
+    store8(p + o + 7, SDP_HANDLE & 0xFF)
+    o = o + 8
+    // ServiceClassIDList = { SerialPort }
+    store8(p + o, 0x09)  store8(p + o + 1, 0x00)  store8(p + o + 2, 0x01)
+    store8(p + o + 3, 0x35)  store8(p + o + 4, 0x03)
+    store8(p + o + 5, 0x19)  store8(p + o + 6, 0x11)  store8(p + o + 7, 0x01)
+    o = o + 8
+    // ProtocolDescriptorList = { { L2CAP }, { RFCOMM, channel } }
+    store8(p + o, 0x09)  store8(p + o + 1, 0x00)  store8(p + o + 2, 0x04)
+    store8(p + o + 3, 0x35)  store8(p + o + 4, 0x0C)
+    store8(p + o + 5, 0x35)  store8(p + o + 6, 0x03)
+    store8(p + o + 7, 0x19)  store8(p + o + 8, 0x01)  store8(p + o + 9, 0x00)
+    store8(p + o + 10, 0x35) store8(p + o + 11, 0x05)
+    store8(p + o + 12, 0x19) store8(p + o + 13, 0x00) store8(p + o + 14, 0x03)
+    store8(p + o + 15, 0x08) store8(p + o + 16, sdp_channel)
+    o = o + 17
+    // BrowseGroupList = { PublicBrowseRoot }
+    store8(p + o, 0x09)  store8(p + o + 1, 0x00)  store8(p + o + 2, 0x05)
+    store8(p + o + 3, 0x35)  store8(p + o + 4, 0x03)
+    store8(p + o + 5, 0x19)  store8(p + o + 6, 0x10)  store8(p + o + 7, 0x02)
+    o = o + 8
+    // ServiceName
+    store8(p + o, 0x09)  store8(p + o + 1, 0x01)  store8(p + o + 2, 0x00)
+    store8(p + o + 3, 0x25)  store8(p + o + 4, 12)
+    uint64 nm = "ApexRift SPP"
+    uint64 i = 0
+    while i < 12 { store8(p + o + 5 + i, load8(nm + i))  i = i + 1 }
+    o = o + 17
+    return o
+}
+
+static u8[256] SDP_BUF
+
+// Answer one SDP request. `tid` is echoed; a response carrying the wrong
+// transaction id is discarded by the peer without a word.
+fn sdp_answer(uint64 pdu, uint64 tid) -> uint64 {
+    if pdu == SDP_SSA_REQ {
+        uint64 inner = sdp_record(SDP_BUF)
+        // AttributeLists: a sequence holding one record sequence.
+        uint64 total = inner + 2
+        // SDP header, then AttributeListsByteCount, the lists, and a
+        // continuation state of zero -- which says "there is no more", and
+        // omitting it entirely is a truncated response.
+        hci_acl_put(0, 0)  hci_acl_put(1, 0)      // L2CAP length, filled below
+        hci_acl_put(2, l2_dcid_v() & 0xFF)
+        hci_acl_put(3, (l2_dcid_v() >> 8) & 0xFF)
+        hci_acl_put(4, SDP_SSA_RSP)
+        hci_acl_put(5, (tid >> 8) & 0xFF)
+        hci_acl_put(6, tid & 0xFF)
+        uint64 plen = 2 + total + 2 + 1
+        hci_acl_put(7, (plen >> 8) & 0xFF)
+        hci_acl_put(8, plen & 0xFF)
+        hci_acl_put(9, ((total + 2) >> 8) & 0xFF)
+        hci_acl_put(10, (total + 2) & 0xFF)
+        hci_acl_put(11, 0x35)  hci_acl_put(12, total)
+        hci_acl_put(13, 0x35)  hci_acl_put(14, inner)
+        uint64 i = 0
+        while i < inner { hci_acl_put(15 + i, load8(SDP_BUF + i))  i = i + 1 }
+        hci_acl_put(15 + inner, 0)               // continuation state
+        uint64 l2len = 5 + plen
+        hci_acl_put(0, l2len & 0xFF)
+        hci_acl_put(1, (l2len >> 8) & 0xFF)
+        sdp_requests = sdp_requests + 1
+        return hci_send_acl(l2_handle_v(), 4 + l2len, 0)
+    }
+    if pdu == SDP_SS_REQ {
+        // One handle, and the counts are "total" and "current", both 1.
+        hci_acl_put(2, l2_dcid_v() & 0xFF)
+        hci_acl_put(3, (l2_dcid_v() >> 8) & 0xFF)
+        hci_acl_put(4, SDP_SS_RSP)
+        hci_acl_put(5, (tid >> 8) & 0xFF)
+        hci_acl_put(6, tid & 0xFF)
+        hci_acl_put(7, 0)  hci_acl_put(8, 9)
+        hci_acl_put(9, 0)  hci_acl_put(10, 1)     // total service records
+        hci_acl_put(11, 0) hci_acl_put(12, 1)     // current count
+        hci_acl_put(13, (SDP_HANDLE >> 24) & 0xFF)
+        hci_acl_put(14, (SDP_HANDLE >> 16) & 0xFF)
+        hci_acl_put(15, (SDP_HANDLE >> 8) & 0xFF)
+        hci_acl_put(16, SDP_HANDLE & 0xFF)
+        hci_acl_put(17, 0)
+        hci_acl_put(0, 14)  hci_acl_put(1, 0)
+        sdp_requests = sdp_requests + 1
+        return hci_send_acl(l2_handle_v(), 18, 0)
+    }
+    if pdu == SDP_SA_REQ {
+        uint64 inner = sdp_record(SDP_BUF)
+        hci_acl_put(2, l2_dcid_v() & 0xFF)
+        hci_acl_put(3, (l2_dcid_v() >> 8) & 0xFF)
+        hci_acl_put(4, SDP_SA_RSP)
+        hci_acl_put(5, (tid >> 8) & 0xFF)
+        hci_acl_put(6, tid & 0xFF)
+        uint64 plen = 2 + inner + 2 + 1
+        hci_acl_put(7, (plen >> 8) & 0xFF)
+        hci_acl_put(8, plen & 0xFF)
+        hci_acl_put(9, ((inner + 2) >> 8) & 0xFF)
+        hci_acl_put(10, (inner + 2) & 0xFF)
+        hci_acl_put(11, 0x35)  hci_acl_put(12, inner)
+        uint64 i = 0
+        while i < inner { hci_acl_put(13 + i, load8(SDP_BUF + i))  i = i + 1 }
+        hci_acl_put(13 + inner, 0)
+        uint64 l2len = 5 + plen
+        hci_acl_put(0, l2len & 0xFF)
+        hci_acl_put(1, (l2len >> 8) & 0xFF)
+        sdp_requests = sdp_requests + 1
+        return hci_send_acl(l2_handle_v(), 4 + l2len, 0)
+    }
+    return 0
+}
+
+// Serve SDP on an already-open channel until the peer goes away.
+fn sdp_serve(uint64 ms) -> uint64 {
+    uint64 w = 0
+    uint64 spins = 0
+    uint64 served = 0
+    while w < ms {
+        spins = spins + 1
+        if spins > 2000 { w = ms }
+        begonia_wdt_pet()
+        l2_rx_clear()
+        if l2_pump(100) == 0 { w = w + 100 } else {
+            if l2_rx_len_v() >= 5 {
+                uint64 pdu = l2_rx_byte(0)
+                uint64 tid = (l2_rx_byte(1) << 8) | l2_rx_byte(2)
+                if sdp_answer(pdu, tid) != 0 { served = served + 1 }
+            }
+        }
+        if l2_is_open() == 0 { w = ms }
+    }
+    return served
+}

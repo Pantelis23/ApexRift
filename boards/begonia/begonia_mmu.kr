@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// begonia_mmu.kr — map the framebuffer, then paint it.
+//
+// The first thing in this sequence that has never been tried on this handset by
+// ApexRift: our own page tables. Everything else here is already established --
+// the code runs, the address is right, the panel is video mode.
+//
+// WHAT EACH OUTCOME MEANS. The image paints, holds long enough to be seen, then
+// PSCI-resets, so the reset is a completion receipt and the screen is the result:
+//
+//   TEAL, then the phone reboot-cycles  -> SOLVED. Mapping the framebuffer
+//                                          Device-nGnRE was the missing piece.
+//   splash, then it reboot-cycles       -> every instruction ran, including the
+//                                          25 MB fill, and the pixels still are
+//                                          not scanned out. The scanout model
+//                                          (fb_base minus 0x269C50) is then what
+//                                          is wrong, not the memory attributes.
+//   splash forever, no reset            -> mmu_setup itself faulted. The tables
+//                                          or the TCR are wrong for this regime.
+//
+// It boot-loops on purpose; that is the price of a completion receipt.
+// Recovery: hold Power ~10 s, then Volume-Down + Power.
+
+import "../../arch/arm64/mmu_arm64.kr"
+
+static uint64 FB_BASE    = 0x7E605000        // confirmed from rooted Android
+static uint64 FB_SCANOUT = 0x269C50          // calibrated on this panel
+static uint64 FB_BYTES   = 0x17E8000         // confirmed vramSize
+static uint64 TEAL       = 0x0000C0C0
+
+static uint64 TOPRGU_MODE = 0x10007000
+static uint64 TOPRGU_KEY  = 0x22000000
+
+fn psci_system_reset() {
+    asm {
+        "movz x0, #0x0009";
+        "movk x0, #0x8400, lsl #16";
+        "smc #0"
+    } clobbers(x0, x1, x2, x3)
+}
+
+fn spin_units(uint64 units) {
+    uint64 u = 0
+    while u < units {
+        uint64 o = 0
+        while o < 1000 {
+            uint64 i = 0
+            while i < 250000 { i = i + 1 }
+            o = o + 1
+        }
+        u = u + 1
+    }
+}
+
+fn main() -> uint64 {
+    // 1. Our own translation regime. Until this runs, neither the framebuffer nor
+    //    the watchdog is reliably reachable, which is why the watchdog write comes
+    //    after it rather than first as in earlier probes.
+    mmu_setup()
+
+    // 2. Peripherals are now mapped Device-nGnRnE by L1[0], so this store has a
+    //    defined destination for the first time.
+    store32(TOPRGU_MODE, TOPRGU_KEY)
+    asm { "dsb sy" }
+
+    // 3. The framebuffer is now Device-nGnRE: stores go straight to memory, in
+    //    order, with no cache maintenance needed.
+    uint64 base = FB_BASE - FB_SCANOUT
+    uint64 words = FB_BYTES / 4
+    uint64 i = 0
+    while i < words {
+        store32(base + i * 4, TEAL)
+        i = i + 1
+    }
+    asm { "dsb sy" }
+
+    // 4. Long enough to look at and photograph, then the receipt.
+    spin_units(8)
+    psci_system_reset()
+    while 1 { }
+    return 0
+}

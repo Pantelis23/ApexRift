@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/rfcomm.kr — RFCOMM, so the open channel on PSM 3 has something to say.
+//
+// `btif l2app <addr> 3 hello-rfcomm` pages, pairs, encrypts and opens an L2CAP
+// channel on PSM 3, and then nothing comes back -- correctly, because twelve
+// bytes of plain text are not an RFCOMM frame and BlueZ dropped them. PSM 3 is
+// a multiplexer, not a pipe.
+//
+// --- the frame ----------------------------------------------------------------
+//
+//     address | control | length | [credits] | information | fcs
+//
+//   address   EA(1) | C/R(1) | DLCI(6)
+//   control   SABM 0x2F, UA 0x63, DM 0x0F, DISC 0x43, UIH 0xEF, each OR 0x10
+//             when the poll/final bit is set
+//   length    EA form: one octet (len << 1) | 1 while len < 128
+//   fcs       ones complement of a CRC-8 over the first THREE octets for
+//             SABM/UA/DM/DISC and over the first TWO for UIH
+//
+// THE TWO/THREE SPLIT IS THE CLASSIC WAY TO GET THIS WRONG. A UIH frame whose
+// FCS covers the length octet is rejected with no diagnostic whatsoever -- the
+// peer simply does not answer, which reads exactly like a peer that is not
+// there. BlueZ's own macros are `__fcs(p) = 0xff - crc8(p, 2)` and `__fcs2(p) =
+// 0xff - crc8(p, 3)`, and the reason there are two of them is this.
+//
+// --- who is who ---------------------------------------------------------------
+//
+// DLCI = (server channel << 1) | direction. The direction bit is the INITIATOR'S
+// view: BlueZ computes an outgoing DLC as `__dlci(!s->initiator, channel)`, so
+// the side that sent SABM on DLCI 0 uses direction 0. This tree always
+// initiates, so connecting to server channel 5 is DLCI 10.
+//
+// C/R is not the same bit and does not follow the same rule: the initiator sends
+// COMMANDS with C/R 1 and RESPONSES with C/R 0.
+//
+// --- the sequence -------------------------------------------------------------
+//
+//   -> SABM  DLCI 0        establish the multiplexer
+//   <- UA    DLCI 0
+//   -> UIH   DLCI 0, PN    negotiate the DLC: frame size, credit flow control
+//   <- UIH   DLCI 0, PN response
+//   -> SABM  DLCI n        establish the data link
+//   <- UA    DLCI n
+//   -> UIH   DLCI 0, MSC   modem status, which many stacks require before data
+//   <- UIH   DLCI 0, MSC response, and its own MSC command to answer
+//   -> UIH   DLCI n        data at last
+//
+// Credit-based flow control is not optional in practice: BlueZ asks for it in
+// the PN response, and once it is on, every UIH frame with the poll bit set
+// carries a credit octet the receiver uses to say how many more frames it will
+// accept. Sending data without credits to a peer expecting them stalls after
+// the first frame.
+
+import "l2cap.kr"
+
+static uint64 RF_SABM = 0x2F
+static uint64 RF_UA   = 0x63
+static uint64 RF_DM   = 0x0F
+static uint64 RF_DISC = 0x43
+static uint64 RF_UIH  = 0xEF
+static uint64 RF_PF   = 0x10
+
+static uint64 RF_MCC_PN  = 0x20
+static uint64 RF_MCC_MSC = 0x38
+
+static uint64 rf_dlci     = 0
+static uint64 rf_mux_up   = 0
+static uint64 rf_dlc_up   = 0
+static uint64 rf_cfc      = 0
+static uint64 rf_peer_mtu = 0
+static uint64 rf_credits_out = 0
+static uint64 rf_credits_in  = 0
+static uint64 rf_last_dm   = 0
+static uint64 rf_msc_done  = 0
+
+fn rf_mux_up_v() -> uint64   { return rf_mux_up }
+fn rf_dlc_up_v() -> uint64   { return rf_dlc_up }
+fn rf_cfc_v() -> uint64      { return rf_cfc }
+fn rf_peer_mtu_v() -> uint64 { return rf_peer_mtu }
+fn rf_last_dm_v() -> uint64  { return rf_last_dm }
+fn rf_msc_done_v() -> uint64 { return rf_msc_done }
+fn rf_credits_out_v() -> uint64 { return rf_credits_out }
+
+// Application data received on the DLC.
+static u8[512] RF_RXDATA
+static uint64 rf_rx_len = 0
+fn rf_rx_len_v() -> uint64 { return rf_rx_len }
+fn rf_rx_byte(uint64 i) -> uint64 { return load8(RF_RXDATA + i) }
+fn rf_rx_clear() { rf_rx_len = 0 }
+
+// The frame under construction. It is a static rather than a local because it
+// is handed to l2_send_data, which reads it after this function returns.
+static u8[300] RF_TX
+
+// CRC-8, initial value 0xFF, polynomial 0xE0 (the reversed x^8+x^2+x+1).
+fn rf_crc8(uint64 p, uint64 n) -> uint64 {
+    uint64 fcs = 0xFF
+    uint64 i = 0
+    while i < n {
+        fcs = fcs ^ load8(p + i)
+        uint64 b = 0
+        while b < 8 {
+            if (fcs & 1) != 0 { fcs = ((fcs >> 1) ^ 0xE0) & 0xFF }
+            else { fcs = (fcs >> 1) & 0xFF }
+            b = b + 1
+        }
+        i = i + 1
+    }
+    return fcs
+}
+
+fn rf_addr(uint64 cr, uint64 dlci) -> uint64 {
+    return ((dlci & 0x3F) << 2) | ((cr & 1) << 1) | 1
+}
+
+// A frame with no information field: SABM, UA, DM, DISC. The FCS covers three
+// octets for these.
+fn rf_send_ctl(uint64 dlci, uint64 ctl, uint64 cr) -> uint64 {
+    store8(RF_TX + 0, rf_addr(cr, dlci))
+    store8(RF_TX + 1, ctl | RF_PF)
+    store8(RF_TX + 2, 1)                       // length 0, EA set
+    store8(RF_TX + 3, (0xFF - rf_crc8(RF_TX, 3)) & 0xFF)
+    return l2_send_data(RF_TX, 4)
+}
+
+// A UIH frame. The FCS covers TWO octets. `credits` is written only when the
+// poll bit is asked for, which is how the credit octet is signalled.
+fn rf_send_uih(uint64 dlci, uint64 cr, uint64 payload, uint64 plen, uint64 credits, uint64 withcred) -> uint64 {
+    uint64 ctl = RF_UIH
+    if withcred != 0 { ctl = RF_UIH | RF_PF }
+    store8(RF_TX + 0, rf_addr(cr, dlci))
+    store8(RF_TX + 1, ctl)
+    store8(RF_TX + 2, ((plen & 0x7F) << 1) | 1)
+    uint64 o = 3
+    if withcred != 0 { store8(RF_TX + o, credits)  o = o + 1 }
+    uint64 i = 0
+    while i < plen { store8(RF_TX + o + i, load8(payload + i))  i = i + 1 }
+    o = o + plen
+    store8(RF_TX + o, (0xFF - rf_crc8(RF_TX, 2)) & 0xFF)
+    return l2_send_data(RF_TX, o + 1)
+}
+
+// --- multiplexer control messages, which ride inside UIH on DLCI 0 ------------
+static u8[32] RF_MCC
+fn rf_send_mcc(uint64 mcctype, uint64 cr, uint64 vlen) -> uint64 {
+    // type octet: EA(1) | C/R(1) | type(6), then a length octet in EA form.
+    store8(RF_MCC + 0, (mcctype << 2) | ((cr & 1) << 1) | 1)
+    store8(RF_MCC + 1, ((vlen & 0x7F) << 1) | 1)
+    return rf_send_uih(0, 1, RF_MCC, 2 + vlen, 0, 0)
+}
+
+fn rf_send_pn(uint64 dlci) -> uint64 {
+    store8(RF_MCC + 2, dlci & 0x3F)     // DLCI
+    // CL = 0xF0 asks for credit-based flow control. Priority 0x07 and an ack
+    // timer of 0 are what every stack sends here.
+    store8(RF_MCC + 3, 0xF0)
+    store8(RF_MCC + 4, 0x07)
+    store8(RF_MCC + 5, 0)
+    store8(RF_MCC + 6, 0xF0)  store8(RF_MCC + 7, 0x03)   // max frame size 1008
+    store8(RF_MCC + 8, 0)                                 // max retransmissions
+    store8(RF_MCC + 9, 7)                                 // initial credits
+    return rf_send_mcc(RF_MCC_PN, 1, 8)
+}
+
+fn rf_send_msc(uint64 dlci, uint64 cr) -> uint64 {
+    store8(RF_MCC + 2, rf_addr(1, dlci))
+    // V.24 signals: RTC, RTR and DV asserted, EA set. 0x8D is what a port that
+    // is ready and has nothing to say sends.
+    store8(RF_MCC + 3, 0x8D)
+    return rf_send_mcc(RF_MCC_MSC, cr, 2)
+}
+
+// --- receive -------------------------------------------------------------------
+//
+// One L2CAP frame, parsed as RFCOMM. Everything the peer asks is answered here
+// for the reason l2cap.kr's pump gives: a caller waiting for its own reply will
+// otherwise drop the peer's requests, and a multiplexer that does not answer an
+// MSC command never carries data.
+fn rf_pump(uint64 ms) -> uint64 {
+    l2_rx_clear()
+    if l2_pump(ms) == 0 { return 0 }
+    if l2_rx_len_v() < 4 { return 1 }
+
+    uint64 b = l2_rx_byte(0)
+    uint64 dlci = (b >> 2) & 0x3F
+    uint64 ctl = l2_rx_byte(1) & 0xEF          // mask off the poll/final bit
+    uint64 pf  = l2_rx_byte(1) & RF_PF
+
+    if ctl == RF_SABM {
+        // AN INBOUND LINK. The peer is establishing the multiplexer (DLCI 0) or
+        // a data link, and a UA is the whole of the answer. Without it nothing
+        // can open a serial port TO this handset.
+        rf_send_ctl(dlci, RF_UA, 0)
+        if dlci == 0 { rf_mux_up = 1 } else {
+            rf_dlci = dlci
+            rf_dlc_up = 1
+            // The peer will not send until the port is declared ready, and it
+            // is our turn to say so.
+            rf_send_msc(dlci, 1)
+        }
+        return 1
+    }
+    if ctl == RF_UA {
+        if dlci == 0 { rf_mux_up = 1 } else { rf_dlc_up = 1 }
+        return 1
+    }
+    if ctl == RF_DM {
+        // A refusal, and it is worth keeping: DM on the DLC means the server
+        // channel is not there, which is a different problem from silence.
+        rf_last_dm = dlci
+        if dlci == 0 { rf_mux_up = 0 } else { rf_dlc_up = 0 }
+        return 1
+    }
+    if ctl == RF_DISC {
+        rf_send_ctl(dlci, RF_UA, 0)
+        if dlci == 0 { rf_mux_up = 0 } else { rf_dlc_up = 0 }
+        return 1
+    }
+    if ctl != RF_UIH { return 1 }
+
+    uint64 o = 3
+    if pf != 0 {
+        // A credit octet, which is the peer telling us how many more frames it
+        // will accept. Without adding these the second frame never goes out.
+        rf_credits_out = rf_credits_out + l2_rx_byte(3)
+        o = 4
+    }
+    uint64 ilen = (l2_rx_byte(2) >> 1) & 0x7F
+
+    if dlci != 0 {
+        if ilen != 0 {
+            uint64 keep = ilen
+            if keep > 512 { keep = 512 }
+            uint64 i = 0
+            while i < keep { store8(RF_RXDATA + i, l2_rx_byte(o + i))  i = i + 1 }
+            rf_rx_len = keep
+        }
+        return 1
+    }
+
+    // Multiplexer control on DLCI 0.
+    if ilen < 2 { return 1 }
+    uint64 mcc = l2_rx_byte(o)
+    uint64 mtype = (mcc >> 2) & 0x3F
+    uint64 mcr = (mcc >> 1) & 1
+    if mtype == RF_MCC_PN {
+        if mcr != 0 {
+            // THEIR PN COMMAND, which arrives when the peer is opening the
+            // link. The response echoes the DLCI and answers the two things
+            // that matter: credit-based flow control, and a frame size we can
+            // actually hold. CL 0xE0 is the response form of "yes, credits".
+            uint64 pdlci = l2_rx_byte(o + 2) & 0x3F
+            rf_cfc = 1
+            rf_credits_out = l2_rx_byte(o + 9)
+            store8(RF_MCC + 2, pdlci)
+            store8(RF_MCC + 3, 0xE0)
+            store8(RF_MCC + 4, 0)
+            store8(RF_MCC + 5, 0)
+            // 120 bytes, which is what rf_send will accept -- promising more
+            // than the receive path can hold is how a peer's first large frame
+            // is silently truncated.
+            store8(RF_MCC + 6, 120)  store8(RF_MCC + 7, 0)
+            store8(RF_MCC + 8, 0)
+            store8(RF_MCC + 9, 7)
+            rf_send_mcc(RF_MCC_PN, 0, 8)
+            return 1
+        }
+        // The response says whether credit-based flow control is on, and the
+        // frame size the peer will accept. CL 0xE0 in a response means yes.
+        if (l2_rx_byte(o + 3) & 0xF0) == 0xE0 { rf_cfc = 1 }
+        rf_peer_mtu = l2_rx_byte(o + 6) | (l2_rx_byte(o + 7) << 8)
+        rf_credits_out = l2_rx_byte(o + 9)
+        return 1
+    }
+    if mtype == RF_MCC_MSC {
+        if mcr != 0 {
+            // Their COMMAND: answer it, or nothing else will happen.
+            uint64 theirdlci = (l2_rx_byte(o + 2) >> 2) & 0x3F
+            rf_send_msc(theirdlci, 0)
+        } else {
+            rf_msc_done = 1
+        }
+        return 1
+    }
+    return 1
+}
+
+// Establish the multiplexer and one data link to `channel`. The L2CAP channel
+// on PSM 3 must already be open.
+fn rf_open(uint64 channel, uint64 ms) -> uint64 {
+    rf_mux_up = 0
+    rf_dlc_up = 0
+    rf_cfc = 0
+    rf_peer_mtu = 0
+    rf_credits_out = 0
+    rf_last_dm = 0xFF
+    rf_msc_done = 0
+    rf_rx_len = 0
+    // This tree always initiates, so the direction bit is 0.
+    rf_dlci = (channel << 1)
+
+    if rf_send_ctl(0, RF_SABM, 1) == 0 { return 0 }
+    uint64 w = 0
+    uint64 spins = 0
+    while w < ms {
+        spins = spins + 1
+        if spins > 400 { return 0 }
+        begonia_wdt_pet()
+        if rf_pump(100) == 0 { w = w + 100 }
+        if rf_mux_up != 0 { w = ms }
+    }
+    if rf_mux_up == 0 { return 0 }
+
+    rf_send_pn(rf_dlci)
+    w = 0
+    spins = 0
+    while w < 3000 {
+        spins = spins + 1
+        if spins > 200 { w = 3000 }
+        begonia_wdt_pet()
+        if rf_pump(100) == 0 { w = w + 100 }
+        if rf_peer_mtu != 0 { w = 3000 }
+    }
+
+    if rf_send_ctl(rf_dlci, RF_SABM, 1) == 0 { return 0 }
+    w = 0
+    spins = 0
+    while w < ms {
+        spins = spins + 1
+        if spins > 400 { return 0 }
+        begonia_wdt_pet()
+        if rf_pump(100) == 0 { w = w + 100 }
+        if rf_dlc_up != 0 { w = ms }
+        if rf_last_dm == rf_dlci { return 0 }
+    }
+    if rf_dlc_up == 0 { return 0 }
+
+    // Modem status, both ways. Many stacks will not deliver data until the
+    // port is declared ready.
+    rf_send_msc(rf_dlci, 1)
+    w = 0
+    spins = 0
+    while w < 3000 {
+        spins = spins + 1
+        if spins > 200 { w = 3000 }
+        begonia_wdt_pet()
+        if rf_pump(100) == 0 { w = w + 100 }
+        if rf_msc_done != 0 { w = 3000 }
+    }
+    return 1
+}
+
+// Wait for a peer to bring up the multiplexer and a data link to us. The L2CAP
+// channel on PSM 3 must already be open.
+fn rf_serve(uint64 ms) -> uint64 {
+    rf_mux_up = 0
+    rf_dlc_up = 0
+    rf_cfc = 0
+    rf_peer_mtu = 0
+    rf_credits_out = 0
+    rf_last_dm = 0xFF
+    rf_msc_done = 0
+    rf_rx_len = 0
+    uint64 w = 0
+    uint64 spins = 0
+    while w < ms {
+        spins = spins + 1
+        if spins > 2000 { return 0 }
+        begonia_wdt_pet()
+        if rf_pump(100) == 0 { w = w + 100 }
+        if rf_dlc_up != 0 { return 1 }
+    }
+    return 0
+}
+
+fn rf_send(uint64 buf, uint64 len) -> uint64 {
+    if rf_dlc_up == 0 { return 0 }
+    if len > 120 { return 0 }
+    // Hand back credits as we send, so the peer may keep talking. Seven is what
+    // the PN asked for and is plenty for an exchange this size.
+    return rf_send_uih(rf_dlci, 1, buf, len, 7, rf_cfc)
+}
+
+fn rf_close() {
+    if rf_dlc_up != 0 { rf_send_ctl(rf_dlci, RF_DISC, 1) }
+    if rf_mux_up != 0 { rf_send_ctl(0, RF_DISC, 1) }
+    rf_dlc_up = 0
+    rf_mux_up = 0
+}

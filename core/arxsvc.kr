@@ -1,0 +1,735 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arxsvc.kr — the services a hosted ARX program calls back into.
+//
+// A program built with --target=none emits NO syscalls, by design, so it cannot
+// open, read, write or allocate on its own. @builtin_override lets it supply its
+// own file_open/file_read/... on every backend; this file is what those
+// overrides reach. The loader hands the program a pointer to the table below
+// when its WANTS_SERVICES flag is set (docs/ARX_FORMAT.md, Stage 1.5).
+//
+// ISOLATION EXISTS NOW, ON BOTH ARCHITECTURES, and this comment said the
+// opposite for a long time after it stopped being true. What it claimed --
+// "same address space, no MMU, one heap shared with the kernel" -- was written
+// when a program was a function call, and every clause of it is now false:
+//
+//   * the program runs UNPRIVILEGED. ring 3 on x86_64 under SMEP, EL0 on arm64.
+//   * it allocates from the ARENA, not from ar_heap. svc_mem_alloc is
+//     arena_alloc, and svc_mem_free REFUSES any pointer outside the arena and
+//     records the attempt -- a program can no longer free a kernel pointer at
+//     all, let alone corrupt the heap with one.
+//   * BMP_BUF is a static store, not a heap allocation. It moved out with the
+//     other five filesystem buffers when a volume started outliving the machine.
+//   * the kernel's memory is unreachable from the program BY THE PAGE TABLES:
+//     not user-mapped on x86_64, AP=00 on arm64.
+//   * W^X holds inside the program: its text is read-only, its data and stack
+//     are no-execute, per ARX segment.
+//   * a program that faults is KILLED and the machine keeps running.
+//
+// WHAT IT IS STILL NOT, and this is the part worth carrying forward. There is
+// ONE address space and one arena: this is a privilege and permission boundary,
+// not a process model, and two programs would share everything a second process
+// should not. Preemption exists on BOTH architectures now -- a program that
+// loops forever is killed, x86_64 through the PIT and arm64 through a GICv3 and
+// the generic timer -- so this paragraph no longer lists that among the gaps; it
+// listed it until the timer landed. And handle validation below
+// is STILL not the security boundary; the page tables and svc_ptr_ok are. It is
+// the difference between a clear refusal and a silent wrong-file operation.
+//
+// REENTRANCY, stated as an invariant because this project keeps finding
+// aliasing bugs: every service wrapper is a LEAF filesystem call, and the
+// kernel never enters the program while an FS operation is in flight. So no
+// scratch buffer (SB/BMP/INO/DIR/DATA/IND/DIND_BUF) is ever live across a
+// service call. IRQ handlers touch neither the FS nor the heap.
+
+// Error codes 171-173 and 182-183. See docs/ERRORS.md (source of truth).
+//
+// 170 (E_ARX_FLAGS_UNKNOWN) used to live here and now lives in arx.kr, which is
+// its only user: it is raised by arx_load_image's unknown-flag-bit check, and
+// having it here forced anything embedding the LOADER to also take this file --
+// which is full of x86_64 inline asm and therefore cannot be built for arm64.
+static uint64 E_SVC_HANDLE_RANGE  = 171
+static uint64 E_SVC_HANDLE_CLOSED = 172
+static uint64 E_SVC_HANDLES_FULL  = 173
+
+static uint64 E_RING3_NO_THUNK    = 238
+
+static uint64 E_SVC_PTR_RANGE     = 182
+static uint64 E_SVC_PATH_RANGE    = 183
+
+// The third guard on this boundary, and the only one that had no code. `free`
+// is the sharpest of the pointer attacks -- dealloc is a store into the header
+// BELOW the pointer -- and arena_free has always refused an out-of-arena one,
+// silently: it returned 0, which is also what a program freeing a null pointer
+// gets. A refusal the operator cannot name is a refusal the record cannot carry,
+// and the hostile program's `free(0x400000)` was the one attack of its six that
+// left no trace anywhere.
+static uint64 E_SVC_FREE_RANGE    = 241
+
+// A path with no length argument still needs a bound, or a string that is never
+// terminated walks the arena to its end. 4096 is ArFS's own block size and far
+// beyond any legal path.
+static uint64 SVC_PATH_MAX = 4096
+
+// EVERY ADDRESS A PROGRAM HANDS THE KERNEL IS UNTRUSTED, and until now every one
+// of them was taken on faith. svc_con_write READ from any address the caller
+// named; svc_f_read WROTE to one. A program that passed a kernel address got the
+// kernel to dereference it on its behalf -- which is not a ring-3 problem to be
+// solved later, it is the whole reason ring 3 would otherwise buy nothing.
+//
+// The check is arena membership, because the arena is exactly the memory the
+// program is entitled to: its image, its heap and its stack are all allocated
+// from it (arx_load, svc_mem_alloc, svc_stack_init), so a legitimate pointer is
+// an arena pointer by construction.
+//
+// Zero length is allowed through. It touches nothing, and a program asking to
+// write zero bytes from a null pointer is doing something legal and useless
+// rather than something hostile.
+// RECORDED, AND ONLY ON THE REFUSAL. Both early returns above are the success
+// path -- a zero length and an in-arena pointer are what every legitimate call
+// looks like, and this guard runs on every buffer argument of every syscall, so
+// an event there would be seven stores and an rdtsc per read and per write.
+// The refusal is the rare branch by construction: a program that hits it is
+// either broken or attacking, and ar_errno only survives until the next
+// operation overwrites it while the ring survives the reboot.
+fn svc_ptr_ok(uint64 p, uint64 len) -> uint64 {
+    if len == 0 { return 1 }
+    if ar_arena_contains(p, len) != 0 { return 1 }
+    ar_set_err(E_SVC_PTR_RANGE)
+    rec_event(4, E_SVC_PTR_RANGE, p)
+    return 0
+}
+
+// A path is NUL-terminated, so its length is not known until it has been read
+// -- and reading it is the thing that must be bounded. Check each byte is in the
+// arena BEFORE loading it, never after: the load is the fault.
+//
+// BOTH REFUSALS RECORD `p`, THE ARGUMENT, not `p + i`. 183 covers two conditions
+// -- the walk left the arena, and it ran to SVC_PATH_MAX without a terminator --
+// and only the first has an offending byte to point at, so an arg that meant
+// different things on the two branches would be undecodable from the entry
+// alone. The argument the program passed is the one datum both branches share,
+// and in the case that actually happens (a pointer that was never in the arena)
+// the walk stops at i = 0 and the two are the same address anyway.
+fn svc_path_ok(uint64 p) -> uint64 {
+    uint64 i = 0
+    while i < SVC_PATH_MAX {
+        if ar_arena_contains(p + i, 1) == 0 {
+            ar_set_err(E_SVC_PATH_RANGE)
+            rec_event(4, E_SVC_PATH_RANGE, p)
+            return 0
+        }
+        if load8(p + i) == 0 { return 1 }
+        i = i + 1
+    }
+    // Ran to the cap without a terminator: inside the arena, but not a string.
+    ar_set_err(E_SVC_PATH_RANGE)
+    rec_event(4, E_SVC_PATH_RANGE, p)
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Handle table. 16 slots, 1-based: 0 is reserved for failure, matching f_open.
+//
+// A handle is a small integer, never an inode number: returning the inode would
+// let a program hand back any number and have the kernel act on it. Each slot
+// is {inode, offset, used}.
+//
+// CLOSED AND NEVER-OPENED ARE THE SAME OBSERVABLE STATE here -- both are a free
+// slot. Telling them apart needs generation counters, which nothing needs yet,
+// so there are two handle codes and not three: out of range, and not open.
+// Rule 2 asks for one code per distinct condition, not for distinctions the
+// state cannot express.
+// ---------------------------------------------------------------------------
+static uint64 SVC_MAX_HANDLES = 16
+static uint64 svc_h_inode = 0      // 16 u64
+static uint64 svc_h_off   = 0      // 16 u64
+static uint64 svc_h_used  = 0      // 16 u64
+static uint64 svc_table   = 0      // the services table handed to programs
+
+// Reset every slot. Called by the launcher AFTER a program returns, never by
+// the program: a program that exits without closing leaks its slots, and with
+// nothing reclaiming they would accumulate across runs until every run failed.
+// Programs run one at a time, so a full reset is complete and cheap.
+fn svc_handles_reset() {
+    uint64 i = 0
+    while i < SVC_MAX_HANDLES {
+        store64(svc_h_used + i * 8, 0)
+        store64(svc_h_inode + i * 8, 0)
+        store64(svc_h_off + i * 8, 0)
+        i = i + 1
+    }
+}
+
+// Validate and convert to a slot index, or SVC_MAX_HANDLES on refusal (with the
+// code set). Every entry point runs this before touching a slot.
+fn svc_slot(uint64 h) -> uint64 {
+    if h == 0 { ar_set_err(E_SVC_HANDLE_RANGE); return SVC_MAX_HANDLES }
+    if h > SVC_MAX_HANDLES { ar_set_err(E_SVC_HANDLE_RANGE); return SVC_MAX_HANDLES }
+    uint64 s = h - 1
+    if load64(svc_h_used + s * 8) == 0 {
+        ar_set_err(E_SVC_HANDLE_CLOSED)
+        return SVC_MAX_HANDLES
+    }
+    return s
+}
+
+// ---------------------------------------------------------------------------
+// The slots. Each is a dedicated wrapper of exactly the arity the table
+// declares -- call_ptr's caller signature must match the target's or the result
+// is undefined, so a slot may never point at a function of a different shape.
+// ---------------------------------------------------------------------------
+
+fn svc_con_write(uint64 buf, uint64 len) -> uint64 {
+    if svc_ptr_ok(buf, len) == 0 { return 0 }
+    uint64 i = 0
+    while i < len { putc(load8(buf + i)); i = i + 1 }
+    return len
+}
+
+// mode 0 = read an existing file, 1 = create/truncate for writing.
+// Paths resolve from the ROOT, not the shell's cwd: a program's idea of where
+// it is should not depend on where the user happened to be standing.
+fn svc_f_open(uint64 path, uint64 mode) -> uint64 {
+    if fs_ready == 0 { return 0 }
+    if svc_path_ok(path) == 0 { return 0 }
+    uint64 slot = 0
+    while slot < SVC_MAX_HANDLES {
+        if load64(svc_h_used + slot * 8) == 0 { break }
+        slot = slot + 1
+    }
+    if slot >= SVC_MAX_HANDLES { return ar_set_err(E_SVC_HANDLES_FULL) }
+    uint64 ino = fs_resolve(1, path)
+    if mode != 0 {
+        if ino == 0 { ino = fs_create(1, path) }
+        else {
+            if fs_truncate(ino) == 0 { return 0 }
+        }
+    }
+    if ino == 0 { return 0 }
+    store64(svc_h_inode + slot * 8, ino)
+    store64(svc_h_off + slot * 8, 0)
+    store64(svc_h_used + slot * 8, 1)
+    return slot + 1
+}
+
+fn svc_f_read(uint64 h, uint64 buf, uint64 len) -> uint64 {
+    // The WRITE direction: fs_read fills `buf`. An unchecked pointer here does
+    // not leak kernel memory, it overwrites it.
+    if svc_ptr_ok(buf, len) == 0 { return 0 }
+    uint64 s = svc_slot(h)
+    if s >= SVC_MAX_HANDLES { return 0 }
+    uint64 off = load64(svc_h_off + s * 8)
+    uint64 n = fs_read(load64(svc_h_inode + s * 8), off, buf, len)
+    if n == FS_ERR { return 0 }
+    store64(svc_h_off + s * 8, off + n)
+    return n
+}
+
+fn svc_f_write(uint64 h, uint64 buf, uint64 len) -> uint64 {
+    if svc_ptr_ok(buf, len) == 0 { return 0 }
+    uint64 s = svc_slot(h)
+    if s >= SVC_MAX_HANDLES { return 0 }
+    uint64 off = load64(svc_h_off + s * 8)
+    uint64 n = fs_write(load64(svc_h_inode + s * 8), off, buf, len)
+    if n == FS_ERR { return 0 }
+    store64(svc_h_off + s * 8, off + n)
+    return n
+}
+
+fn svc_f_close(uint64 h) -> uint64 {
+    uint64 s = svc_slot(h)
+    if s >= SVC_MAX_HANDLES { return 0 }
+    store64(svc_h_used + s * 8, 0)
+    return 1
+}
+
+fn svc_f_size(uint64 h) -> uint64 {
+    uint64 s = svc_slot(h)
+    if s >= SVC_MAX_HANDLES { return 0 }
+    u8[24] st_arr
+    uint64 st = st_arr
+    if fs_stat(load64(svc_h_inode + s * 8), st) == 0 { return 0 }
+    return load64(st + 8)
+}
+
+// PRE-CHECKS, because alloc never returns 0 -- it hlt-loops, on exhaustion AND
+// on rounding overflow. Handing a program's request straight to alloc would
+// halt the machine instead of giving it a testable 0, which would make the
+// table's "every slot returns something you can test" rule false at exactly the
+// moment a big program pushes the heap.
+// Asks the allocator directly instead of pre-flighting with
+// ar_heap_largest_free(). That pre-check existed only because alloc halts on
+// failure, and it coalesced the whole arena EVERY TIME -- measured at 21,005
+// sweeps over 2.77M blocks for one krc self-compile, more sweeps than frees.
+// ar_heap_try does the same work alloc would and reports 0 instead of halting.
+fn svc_mem_alloc(uint64 n) -> uint64 {
+    if n == 0 { return 0 }
+    return arena_alloc(n)
+}
+
+// REFUSES a pointer outside the arena instead of freeing it.
+//
+// This is what makes "a program that frees a kernel pointer no longer corrupts
+// ar_heap" true, and the MMU does NOT deliver it: the program never writes
+// kernel memory itself, it asks the kernel to. dealloc is
+// `store64(p - 16 + 8, 0)` with no range check, so a hostile pointer had the
+// kernel scribble on its own heap header on the program's behalf -- a confused
+// deputy, reachable from ring 3 with memory protection fully working.
+// FREEING NULL IS NOT A REFUSAL, and the guard is here rather than left to
+// arena_free's own `p == 0` return. C has made free(NULL) a no-op for forty
+// years, every allocator shim on this tree's targets relies on it, and a
+// program tearing down a partly-built structure does it repeatedly -- so
+// stamping an error code and writing a ring entry for each would flood the
+// record with the one "failure" that is idiomatic correct code. arena_free
+// returns 0 for it either way; the only thing that changes here is that the
+// kernel does not report it as an attack.
+//
+// EVERYTHING ELSE IT REFUSES IS ONE. arena_free's remaining rejections are a
+// pointer below the arena heap, a pointer past its end, and an arena that does
+// not exist -- and the first two are exactly the confused-deputy attack this
+// guard was written for, since dealloc is a store into the header BELOW the
+// pointer. Recorded on the refusal branch only: a legitimate free returns 1 and
+// writes nothing.
+fn svc_mem_free(uint64 p) -> uint64 {
+    if p == 0 { return 0 }
+    if arena_free(p) != 0 { return 1 }
+    ar_set_err(E_SVC_FREE_RANGE)
+    rec_event(4, E_SVC_FREE_RANGE, p)
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// The table itself.
+//
+// VERSION 2 ADDS proc_exit (slot 72), and `count` is how a program tells the
+// difference. v1 shipped without it because a slot reached from the program
+// returns to the program by construction -- it runs on the kernel's stack,
+// entered through a call -- so a real exit needs the launcher's context saved
+// and restored. That was unwritable until KernRift b9309fe added `call <reg>`;
+// the trampoline below is what it unblocked.
+//
+// A program needing exit must check `count >= 9`, not just the version.
+static uint64 SVC_VERSION = 1        // the ABI shape; `count` carries the growth
+static uint64 SVC_COUNT   = 12
+
+fn svc_init() {
+    svc_h_inode = alloc(SVC_MAX_HANDLES * 8)
+    svc_h_off   = alloc(SVC_MAX_HANDLES * 8)
+    svc_h_used  = alloc(SVC_MAX_HANDLES * 8)
+    svc_handles_reset()
+    svc_table = alloc(8 + SVC_COUNT * 8)
+    store32(svc_table, SVC_VERSION)
+    store32(svc_table + 4, SVC_COUNT)
+    store64(svc_table + 8,  fn_addr("svc_con_write"))
+    store64(svc_table + 16, fn_addr("svc_f_open"))
+    store64(svc_table + 24, fn_addr("svc_f_read"))
+    store64(svc_table + 32, fn_addr("svc_f_write"))
+    store64(svc_table + 40, fn_addr("svc_f_close"))
+    store64(svc_table + 48, fn_addr("svc_f_size"))
+    store64(svc_table + 56, fn_addr("svc_mem_alloc"))
+    store64(svc_table + 64, fn_addr("svc_mem_free"))
+    store64(svc_table + 72, fn_addr("svc_proc_exit"))
+    store64(svc_table + 80, fn_addr("svc_cmdline"))
+    store64(svc_table + 88, fn_addr("svc_time_ns"))
+    store64(svc_table + 96, fn_addr("svc_progname"))
+}
+
+// Slot 80. The arguments `run` was given after the program path, as one
+// NUL-terminated string. A program that wants argv splits it itself -- the
+// kernel has no opinion about quoting, and inventing one here would be a
+// second parser to keep in step with the shell's.
+//
+// krc needs this because it reads cli_argc/cli_argv, statics its entry stub
+// fills on hosted targets and which --emit=arx leaves at 0.
+static uint64 svc_cmdline_buf = 0
+
+// COPIED INTO THE ARENA, not handed over as a pointer into the shell's line.
+//
+// Two reasons, and the first one is new. Now that svc_ptr_ok refuses any address
+// outside the arena, a program doing the obvious thing -- taking a word out of
+// its command line and passing it to f_open -- would hand back a KERNEL address
+// and be refused for doing nothing wrong. The strings a program is given must
+// be memory the program is allowed to name.
+//
+// The second reason predates that and is worse: splitting a command line into
+// argv means writing NULs into it, and shim_build_argv does exactly that, IN
+// PLACE. Without a copy that is a write into the shell's own input buffer --
+// harmless only because the program still runs in ring 0, and a fault the
+// moment it does not. docs/ISOLATION.md lists it among the allocation sites
+// ring 3 forces.
+//
+// Freed on the next launch rather than after the run: the program may still be
+// holding the pointer when it returns, and one buffer per run is bounded.
+fn svc_set_cmdline(uint64 p) -> uint64 {
+    if svc_cmdline_buf != 0 {
+        arena_free(svc_cmdline_buf)
+        svc_cmdline_buf = 0
+    }
+    uint64 n = 0
+    while load8(p + n) != 0 { n = n + 1 }
+    uint64 c = arena_alloc(n + 1)
+    if c == 0 { return 0 }
+    memcpy(c, p, n + 1)
+    svc_cmdline_buf = c
+    return c
+}
+fn svc_cmdline() -> uint64 { return svc_cmdline_buf }
+
+// The name the program was invoked as, for its argv[0]. Slot 12.
+//
+// A slot rather than folding it into the cmdline: the cmdline is the
+// ARGUMENTS, and a program re-parsing its own name out of that has to guess
+// where the name ends, which breaks on any path containing a space. Separate
+// fields cannot be misparsed.
+//
+// A basename, not the path -- diagnostics should say "krc", not "/bin/krc",
+// matching argv[0] on a hosted system.
+static uint64 svc_progname_buf = 0
+
+// Copied into the arena for the same reason as the cmdline: a program printing
+// its own argv[0] passes this pointer to con_write, and con_write now refuses
+// anything the program does not own.
+fn svc_set_progname(uint64 p) -> uint64 {
+    if svc_progname_buf != 0 {
+        arena_free(svc_progname_buf)
+        svc_progname_buf = 0
+    }
+    uint64 base = p
+    uint64 i = 0
+    while load8(p + i) != 0 {
+        if load8(p + i) == 47 { base = p + i + 1 }
+        i = i + 1
+    }
+    uint64 n = 0
+    while load8(base + n) != 0 { n = n + 1 }
+    uint64 c = arena_alloc(n + 1)
+    if c == 0 { return 0 }
+    memcpy(c, base, n + 1)
+    svc_progname_buf = c
+    return c
+}
+fn svc_progname() -> uint64 { return svc_progname_buf }
+
+// Slot 88. Real monotonic time, not a fake one: the PIT ticks at 100 Hz, so
+// this is coarse (10 ms) but it genuinely advances. A clock that always
+// returned 0 would be the easy answer and a lie -- and a caller computing a
+// rate from an elapsed time of zero divides by zero.
+//
+// Coarseness is the honest limitation to state: a compile shorter than 10 ms
+// reports 0 ns elapsed, which is wrong in magnitude but not in direction.
+// SLOT 11, AND IT USED TO LIE ON HALF THE MACHINES IT RAN ON.
+//
+// This was `tick_count * 10000000` -- the x86 PIT tick counter, scaled. On
+// arm64 nothing increments tick_count: arch/arm64/arm64_heap.kr declares it as
+// a permanent 0 and says so, because arfs.kr stamps mtimes from it and there is
+// no timer interrupt there. So every arm64 program that asked the time got 0,
+// got it again a second later, and had no way to tell that from a clock that
+// had genuinely not moved.
+//
+// It was found by a program that could not run without it: progs/batload.kr
+// burns CPU for a wall-clock duration, refused to spin on a comparison that
+// could never come true, and returned its no-time-base code -- which is the
+// only reason the load it was supposed to apply was not silently absent.
+//
+// Split per architecture like the rest of this file's machine-dependent half.
+// The arm64 side reads CNTVCT_EL0, which is what mtk_udelay has been using all
+// along; the two now agree instead of one of them being fictional.
+fn svc_time_ns() -> uint64 { return svc_time_ns_arch() }
+
+fn svc_table_ptr() -> uint64 { return svc_table }
+
+// ---------------------------------------------------------------------------
+// WHY THERE IS NO PROGRAM-OWNED STACK, and what would be needed for one.
+//
+// The plan was a @naked trampoline: park the kernel's rsp in a callee-saved
+// register, switch rsp to a heap block, call the program, switch back. It is
+// not implementable in this tree, and the reason is worth recording so nobody
+// re-derives it: **the x86_64 inline assembler has no `call` form at all.**
+// Checked in codegen.kr's instruction dispatcher rather than guessed -- it
+// accepts reg-to-reg `mov`, push/pop, ret/iretq, the cr0/cr3/cr4 moves, port
+// I/O and a fixed set of no-operand instructions. It also takes no memory
+// operand (`mov [rcx], rsp`) and no immediate `and` (`and rsp, -16`). Calls go
+// through the `call_ptr` language feature, which the compiler frames normally
+// -- and a compiler-managed frame is exactly what cannot survive rsp being
+// changed underneath it.
+//
+// So the program runs on the KERNEL's stack, and the stack is made large
+// enough for the job at build time instead (--stack-top; see build.sh and
+// docs/SELF_HOSTING.md for the measurement that sets it). A program-owned
+// stack would need either a `call reg` form added to KernRift's assembler or a
+// different mechanism entirely; it is not required for the goal, only nicer.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// The launcher trampoline (services v2).
+//
+// Runs a program on its OWN stack and gives proc_exit somewhere to land. Both
+// need the same thing -- the kernel's rsp remembered across the program -- so
+// they are one piece of machinery, not two.
+//
+// This was unwritable until KernRift b9309fe added `call <reg>`: the compiler's
+// call_ptr frames a call normally, and a compiler-managed frame cannot survive
+// rsp moving underneath it. The remaining constraints still shape every line --
+// the assembler has NO memory operand and NO immediate arithmetic, so saved
+// state lives in registers and the caller does the alignment.
+//
+// WHY CALLEE-SAVED REGISTERS, and why r15 was the wrong first instinct: SysV
+// says a callee RESTORES those registers before returning, not that it leaves
+// them alone while running. So a value parked in one is readable again once the
+// program RETURNS -- which is what the normal path needs -- but is NOT readable
+// from inside the program, which is what proc_exit needs. Hence both: r13 for
+// the return path, and a static for the exit path.
+//
+// ALIGNMENT. At entry rsp is 8 (mod 16). Five pushes make it 0 (mod 16), so the
+// `call` below leaves the callee at 8 (mod 16) -- the SysV entry condition.
+// r14 is pushed purely to make the count odd; dropping it would misalign every
+// program this launches.
+
+static uint64 svc_kernel_rsp = 0
+
+// THE LAUNCHER'S RFLAGS, AND WHY THEY HAVE TO BE SAVED.
+//
+// The int 0x80 gate is an INTERRUPT gate (IDT_TYPE_INT_DPL3), so the CPU clears
+// IF on entry -- correct, a syscall should not be interruptible halfway
+// through. Every ordinary syscall then returns through iretq, which restores
+// RFLAGS from the trap frame and puts IF back.
+//
+// proc_exit does not return through iretq. It cannot: it is not going back to
+// the program, it is unwinding to the launcher, and svc_exit_asm gets there
+// with `mov rsp` and `ret`. So IF stayed 0 from the moment a program called
+// proc_exit -- FOREVER, for the whole kernel. The timer stopped and the
+// keyboard stopped, and the shell kept working because it is driven over a
+// polled serial line, which is also why a 557-row suite never saw it.
+//
+// MEASURED, and the reason this was found at all: a ring-3 program that spins
+// reported `ticks: 140` run on its own and `ticks: 0` run after `ring3test` or
+// `arxtest` -- the two commands that launch a program that exits. The
+// interrupts were not slow, they were gone.
+static uint64 svc_kernel_flags = 0
+// RETURNS ITS THIRD ARGUMENT, which looks pointless and is the only way the
+// ring-3 trampoline can hand the program its argument at all.
+//
+// rdi has to hold the program's argument at the iretq, and every callee-saved
+// register in that function is already carrying something across the `call`
+// here -- rbx entry, rbp SS, r12 stack_top, r13 ksp, r14 CS. r15 is the only
+// one left and is NOT among the five pushed, so writing it would corrupt the
+// caller; pushing it as a sixth would put rsp at 8 mod 16 at the call and
+// misalign the callee, and a seventh (to fix that) would have to be matched in
+// svc_trampoline and svc_exit_asm, which is three functions changed to move one
+// value. A caller-saved register cannot survive the call by definition.
+//
+// So the value goes THROUGH the call: in as rdx, out as rax, `mov rdi, rax` on
+// the other side. No register pressure and nothing else moves.
+// --- preemption: taking the machine back from a program -----------------------
+//
+// WHAT THIS FIXES. Every other way a program could hurt the machine is closed --
+// it cannot reach the kernel, cannot rewrite its own code, cannot execute its
+// data, and a fault kills it rather than the machine. It could still LOOP
+// FOREVER, and that hung everything: the shell never returns, and on begonia the
+// launcher disables the watchdog for the duration precisely because a long
+// compile is indistinguishable from a hang from outside.
+//
+// THE BUDGET IS UNINTERRUPTED USER CODE WITH NO SYSCALL, not wall-clock since
+// launch, and that distinction is what makes it safe to arm by default. A real
+// program is a stream of syscalls -- krc allocates, reads and writes constantly
+// -- so every service call resets the deadline and a working program never
+// approaches it however long it runs. A spin loop issues nothing, so it trips.
+// A wall-clock budget would have to be set above the slowest legitimate compile,
+// which is minutes, and would let a hang sit there for minutes too.
+//
+// svc_in_service IS THE OTHER HALF AND IT IS NOT OPTIONAL. svc_kernel_rsp is set
+// for as long as a program is loaded, INCLUDING while the kernel is inside a
+// service on its behalf. Killing there would abandon the kernel mid-operation --
+// mid fs_write, with the volume bitmap half-updated -- so the timer only ever
+// preempts a program that is executing its own instructions.
+static uint64 PROG_EXIT_OVERRUN = 0xE000
+
+// 100 Hz on x86_64, so 3000 ticks is thirty seconds of straight-line user code
+// without one syscall. Generous by design: the number that matters is that it is
+// finite, and a false kill is far worse than a slow one. 0 disables.
+static uint64 prog_tick_budget = 3000
+static uint64 prog_deadline    = 0
+static uint64 prog_overruns    = 0
+static uint64 svc_in_service   = 0
+
+// THE DEADLINE IS CLEARED HERE, BY THE SYSCALL, NOT BY THE TIMER.
+//
+// The first version had prog_tick clear it whenever a tick landed while
+// svc_in_service was raised. That reset was UNREACHABLE, and the reason is the
+// gate: `int 0x80` goes through an INTERRUPT gate, which clears IF for the whole
+// service, so a timer tick cannot land inside one. The timer therefore never
+// observed a service in progress, no deadline was ever reset, and a program
+// making a million and a half syscalls was killed at exactly the same tick as a
+// spin loop -- ring3busy caught it, and nothing that only tested the spin loop
+// ever could have.
+//
+// Clearing it on entry is also simply the more direct statement of the rule: the
+// budget is user code with no syscall, and this IS the syscall.
+fn svc_service_enter() {
+    svc_in_service = svc_in_service + 1
+    prog_deadline = 0
+}
+fn svc_service_leave() { if svc_in_service != 0 { svc_in_service = svc_in_service - 1 } }
+fn svc_in_service_v() -> uint64 { return svc_in_service }
+fn prog_budget_v() -> uint64 { return prog_tick_budget }
+fn prog_budget_set(uint64 t) { prog_tick_budget = t }
+fn prog_overruns_v() -> uint64 { return prog_overruns }
+fn prog_deadline_v() -> uint64 { return prog_deadline }
+
+// Called from the timer interrupt with the current tick. 1 means "kill it now".
+//
+// EVERY EARLY RETURN ALSO CLEARS THE DEADLINE where clearing is the right
+// answer, so a program that goes back to making syscalls gets its full budget
+// again rather than carrying a stale one toward a kill it no longer deserves.
+// THE DECISION IS A PURE FUNCTION OF FIVE NUMBERS, split out for the reason
+// ufs_write_allowed and pwrap_burst_live_of are: this runs inside a timer
+// interrupt, on a machine where the only way to reach the interesting branches
+// is to have a program in exactly the right state at exactly the right tick.
+// Every branch here is reachable from a build machine with five arguments.
+//
+// Returns 0 to leave it alone, 1 to kill it, and 2 to mean "arm the deadline" --
+// three answers rather than a bool because the caller has to write the deadline
+// back and a function that both decided and mutated could not be tested at all.
+fn prog_kill_verdict(uint64 ksp, uint64 budget, uint64 in_svc,
+                     uint64 deadline, uint64 now) -> uint64 {
+    if ksp == 0 { return 0 }            // no program is running
+    if budget == 0 { return 0 }         // preemption disabled
+    if in_svc != 0 { return 0 }         // the kernel is working on its behalf
+    if deadline == 0 { return 2 }       // first tick in user code: start the clock
+    if now < deadline { return 0 }
+    return 1
+}
+
+// NON-ZERO WHILE THE PROGRAM RUNS ON ANOTHER CORE. This tick is the boot
+// core's timer, and a kill from here unwinds THIS core to a launcher frame that
+// lives on the other core's stack. The core running the program is watched
+// instead by the launcher's service loop -- see beg_run_remote.
+static uint64 prog_remote = 0
+fn prog_remote_set(uint64 on) { prog_remote = on }
+
+fn prog_tick(uint64 now) -> uint64 {
+    if prog_remote != 0 { return 0 }
+    uint64 v = prog_kill_verdict(svc_kernel_rsp, prog_tick_budget,
+                                 svc_in_service, prog_deadline, now)
+    if v == 2 { prog_deadline = now + prog_tick_budget  return 0 }
+    if v == 0 {
+        // A program that has finished leaves no deadline behind for the next
+        // one. The in-service case is handled by svc_service_enter, which is
+        // where it is actually reachable -- see the note there.
+        if svc_kernel_rsp == 0 { prog_deadline = 0 }
+        return 0
+    }
+    prog_deadline = 0
+    prog_overruns = prog_overruns + 1
+    return 1
+}
+
+// The branches above, with no timer and no program. Returns the number of
+// FAILURES, so 0 is a pass.
+fn prog_preempt_selftest() -> uint64 {
+    uint64 bad = 0
+    // No program: never, whatever the clock says.
+    if prog_kill_verdict(0, 100, 0, 1, 9999) != 0 { bad = bad + 1 }
+    // Disabled by a zero budget, even with the deadline long past.
+    if prog_kill_verdict(1, 0, 0, 1, 9999) != 0 { bad = bad + 1 }
+    // IN A SERVICE IS NEVER KILLED. The one branch whose absence would not show
+    // up as a hang or a failed row -- it would show up as a half-written volume.
+    if prog_kill_verdict(1, 100, 1, 1, 9999) != 0 { bad = bad + 1 }
+    if prog_kill_verdict(1, 100, 5, 1, 9999) != 0 { bad = bad + 1 }
+    // First tick in user code arms the clock rather than killing.
+    if prog_kill_verdict(1, 100, 0, 0, 500) != 2 { bad = bad + 1 }
+    // Armed and not yet due.
+    if prog_kill_verdict(1, 100, 0, 600, 599) != 0 { bad = bad + 1 }
+    // Due exactly, and past due.
+    if prog_kill_verdict(1, 100, 0, 600, 600) != 1 { bad = bad + 1 }
+    if prog_kill_verdict(1, 100, 0, 600, 601) != 1 { bad = bad + 1 }
+    return bad
+}
+
+fn svc_save_ksp(uint64 v, uint64 fl, uint64 arg) -> uint64 {
+    svc_kernel_rsp = v
+    svc_kernel_flags = fl
+    // ZEROED AT EVERY LAUNCH, not decremented back to zero. Service 9 is
+    // proc_exit, which unwinds to the launcher and never returns through the
+    // dispatch wrapper, so its svc_service_leave() is never reached; a fault
+    // kill does the same. Trusting the balance would leave the count raised and
+    // the NEXT program unpreemptible -- a hang that only appears after some
+    // earlier program exited normally, which is the worst kind to chase.
+    svc_in_service = 0
+    prog_deadline = 0
+    return arg
+}
+
+// The program's stack IS the arena's first 2 MiB page, reserved by
+// arena_heap_init and never handed out by the allocator.
+//
+// It was an arena_alloc of 1 MiB, which is a stack in the same 2 MiB page as
+// whatever came next -- the image, the heap, the exit thunk. Page attributes
+// are per-page, so that stack could not be marked no-execute without marking
+// the code that runs from those pages no-execute too. A page of its own is
+// what makes NX possible without a 4 KiB page-table allocator.
+//
+// Still user-accessible, and still inside ar_arena_contains, because a program
+// hands the kernel stack addresses constantly. What it is not is executable.
+static uint64 SVC_STACK_BYTES = 0x200000
+static uint64 svc_stack_base = 0
+fn svc_stack_init() { svc_stack_base = ar_arena_start() }
+
+// Slot 72. Does not return to the caller: it unwinds to the launcher.
+// A PROGRAM THAT FAULTED, NOT A PROGRAM THAT CHOSE ITS EXIT CODE. The fault is
+// added to this base so the shell can tell "the program returned 11" from "the
+// program died of vector 11", which are different events with the same number
+// otherwise. Shared by both architectures deliberately: it was defined in the
+// x86_64 half alone, and the arm64 half needed the same spelling the moment it
+// learned to kill a program -- two copies of an ABI constant is how they drift.
+// x86_64 adds the vector; arm64 adds the ESR exception class.
+static uint64 FAULT_EXIT_BASE = 0xF000
+
+fn svc_proc_exit(uint64 code) -> uint64 {
+    return svc_exit_asm(code, svc_kernel_rsp, svc_kernel_flags)
+}
+
+// The four arena objects the kernel owns, handed to the sweep. Here rather than
+// in kernel.kr so the list sits with the statics it names: a fifth kernel-owned
+// arena allocation added to this file and not to this line is a use-after-free,
+// and this is the line a reader of this file will see.
+//
+// CALLED FROM THE LAUNCHERS, not from their callers. It began in cmd_run, which
+// worked and was fragile in a way worth naming: teardown then belonged to
+// whoever remembered to ask for it, and a new launcher that forgot would leak
+// an entire program's allocations with no symptom until some later run died of
+// exhaustion -- which is exactly how the original bug presented. Both
+// ring3_run and svc_run_program now reclaim on the way out, so a program's
+// arena is released by the thing that ran it and there is nothing to forget.
+//
+// Safe at that point because the program has already exited: everything the
+// launcher's own caller allocated in the arena beforehand (a payload's code and
+// stack pages, a loaded image) is dead by then, and freeing an already-free
+// block is a no-op, so the explicit arena_free calls that follow still read
+// correctly.
+// The ring-3 exit thunk's arena block. DECLARED HERE, SET ONLY BY THE x86 HALF.
+// The sweep below is architecture-neutral and names it; on arm64 nothing ever
+// assigns it, so it stays 0 and arena_reclaim ignores it -- which is the same
+// no-op the x86 path takes on a boot that never launched a ring-3 program.
+static uint64 ring3_thunk_blk = 0
+
+fn svc_arena_reclaim() -> uint64 {
+    return arena_reclaim(svc_stack_base, svc_cmdline_buf, svc_progname_buf,
+                         ring3_thunk_blk)
+}
+
+// One definition of the program stack's top, because there are now three
+// launchers and three copies of `base + BYTES - 64, masked` is three chances to
+// disagree about where a program's stack starts.
+fn svc_stack_top() -> uint64 {
+    uint64 top = svc_stack_base + SVC_STACK_BYTES - 64
+    return top & 0xFFFFFFFFFFFFFFF0        // the trampolines assume 16-aligned
+}
+
+fn svc_run_program(uint64 entry, uint64 arg) -> uint64 {
+    uint64 top = svc_stack_top()
+    uint64 r = svc_trampoline(entry, arg, top, fn_addr("svc_save_ksp"))
+    svc_kernel_rsp = 0                    // see ring3_run
+    svc_arena_reclaim()
+    return r
+}

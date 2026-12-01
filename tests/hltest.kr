@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tests/hltest.kr — core/health.kr's self-test: synthetic checks through the
+// entry's test-mode eval table. Touches no storage; journal lines it raises are
+// real events and go wherever the live journal goes.
+//
+// See docs/superpowers/specs/2026-09-15-kernel-self-diagnosis-design.md,
+// section "core/health.kr — checks and the verdict".
+
+static u8[64] HLT_ANS          // hl_board_eval's answer per id (id < 64), test mode only
+static uint64 hl_test_mode = 0
+static uint64 hlt_verdicts = 0 // how many times hl_board_verdict ran
+static uint64 hlt_last_v   = 0
+
+fn hlt_set(uint64 id, uint64 st) { store8(HLT_ANS + id, st) }
+
+fn hl_assert(uint64 cond, uint64 label) -> uint64 {
+    if cond != 0 { return 1 }
+    puts("HLTEST FAIL: ")
+    putsn(label)
+    return 0
+}
+
+fn hltest() -> uint64 {
+    uint64 ok = 1
+    uint64 HZ = 100
+    hl_test_mode = 1
+    // --- empty table: UNKNOWN on the first armed poll, hook once -----------
+    hl_reset_for_test()
+    hlt_verdicts = 0
+    hl_start(HZ)
+    if hl_assert(hl_poll(0) == HV_NONE, "unarmed-poll-is-none") == 0 { ok = 0 }
+    hl_arm(1000)
+    if hl_assert(hl_poll(1000) == HV_UNKNOWN, "empty-table-unknown") == 0 { ok = 0 }
+    hl_poll(1001)
+    if hl_assert(hlt_verdicts == 1, "empty-hook-once") == 0 { ok = 0 }
+    // --- all pass: GOOD --------------------------------------------------------
+    hl_reset_for_test()
+    hlt_verdicts = 0
+    hl_start(HZ)
+    hlt_set(1, HL_PENDING)
+    hlt_set(2, HL_PASS)
+    if hl_assert(hl_add(1, "usb", 20) == 1, "add-1") == 0 { ok = 0 }
+    if hl_assert(hl_add(2, "dram", 0) == 1, "add-2") == 0 { ok = 0 }
+    hl_arm(0)
+    if hl_assert(hl_poll(10) == HV_NONE, "one-pending-no-verdict") == 0 { ok = 0 }
+    if hl_assert(hl_state(1) == HL_PASS, "second-resolved-pass") == 0 { ok = 0 }
+    if hl_assert(hl_resolved_at(1) == 10, "resolved-at-ticks") == 0 { ok = 0 }
+    if hl_assert(hlt_verdicts == 0, "no-hook-while-pending") == 0 { ok = 0 }
+    hlt_set(1, HL_PASS)
+    if hl_assert(hl_poll(20) == HV_GOOD, "all-pass-good") == 0 { ok = 0 }
+    if hl_assert(hlt_verdicts == 1 && hlt_last_v == HV_GOOD, "hook-got-good") == 0 { ok = 0 }
+    // --- an unknown without a fail: UNKNOWN -----------------------------------
+    hl_reset_for_test()
+    hlt_verdicts = 0
+    hl_start(HZ)
+    hlt_set(1, HL_UNKNOWN)
+    hlt_set(2, HL_PASS)
+    hl_add(1, "usb", 20)
+    hl_add(2, "dram", 0)
+    hl_arm(0)
+    if hl_assert(hl_poll(1) == HV_UNKNOWN, "unknown-verdict") == 0 { ok = 0 }
+    // --- a fail beats an unknown: BAD -----------------------------------------
+    hl_reset_for_test()
+    hl_start(HZ)
+    hlt_set(1, HL_UNKNOWN)
+    hlt_set(2, HL_FAIL)
+    hl_add(1, "usb", 20)
+    hl_add(2, "dram", 0)
+    hl_arm(0)
+    if hl_assert(hl_poll(1) == HV_BAD, "fail-beats-unknown") == 0 { ok = 0 }
+    // --- the deadline: pending at 20 s is FAIL, one tick earlier is not ------
+    hl_reset_for_test()
+    hlt_verdicts = 0
+    hl_start(HZ)
+    hlt_set(1, HL_PENDING)
+    hl_add(1, "usb", 20)
+    hl_arm(500)
+    if hl_assert(hl_poll(500 + 20 * HZ - 1) == HV_NONE, "pending-before-deadline") == 0 { ok = 0 }
+    if hl_assert(hl_state(0) == HL_PENDING, "still-pending") == 0 { ok = 0 }
+    if hl_assert(hl_poll(500 + 20 * HZ) == HV_BAD, "deadline-is-fail") == 0 { ok = 0 }
+    if hl_assert(hl_state(0) == HL_FAIL, "state-fail") == 0 { ok = 0 }
+    if hl_assert(ar_errno() == E_HL_DEADLINE, "deadline-code") == 0 { ok = 0 }
+    // --- a resolved check is never re-evaluated -------------------------------
+    hlt_set(1, HL_PASS)
+    hl_poll(500 + 30 * HZ)
+    if hl_assert(hl_state(0) == HL_FAIL, "fail-is-final") == 0 { ok = 0 }
+    if hl_assert(hlt_verdicts == 1, "hook-exactly-once") == 0 { ok = 0 }
+    // --- the table is 8 --------------------------------------------------------
+    hl_reset_for_test()
+    hl_start(HZ)
+    uint64 k = 0
+    while k < 8 { hl_add(10 + k, "fill", 1)  k = k + 1 }
+    if hl_assert(hl_count() == 8, "eight-fit") == 0 { ok = 0 }
+    if hl_assert(hl_add(30, "ninth", 1) == 0, "ninth-refused") == 0 { ok = 0 }
+    if hl_assert(ar_errno() == E_HL_TABLE_FULL, "full-code") == 0 { ok = 0 }
+    if hl_assert(hl_count() == 8, "still-eight") == 0 { ok = 0 }
+    // --- names truncate inside the entry --------------------------------------
+    hl_reset_for_test()
+    hl_start(HZ)
+    hl_add(1, "a-name-far-longer-than-sixteen", 1)
+    if hl_assert(cstr_eq(hl_name(0), "a-name-far-long") != 0, "name-truncated-15") == 0 { ok = 0 }
+    // --- no clock: a pending check is UNKNOWN on the first armed poll -------
+    hl_reset_for_test()
+    hlt_verdicts = 0
+    hl_start(0)
+    hlt_set(1, HL_PENDING)
+    hlt_set(2, HL_PASS)
+    hl_add(1, "usb", 20)
+    hl_add(2, "dram", 0)
+    hl_arm(0)
+    if hl_assert(hl_poll(0) == HV_UNKNOWN, "no-clock-unknown") == 0 { ok = 0 }
+    if hl_assert(hl_state(0) == HL_UNKNOWN, "no-clock-pending-is-unknown") == 0 { ok = 0 }
+    if hl_assert(hlt_verdicts == 1, "no-clock-hook-runs") == 0 { ok = 0 }
+    // --- who acts ---------------------------------------------------------------
+    if hl_assert(hl_should_act(HV_BAD, 1, 0) == 1, "act-bad-jumped") == 0 { ok = 0 }
+    if hl_assert(hl_should_act(HV_BAD, 0, 0) == 0, "flashed-never-acts") == 0 { ok = 0 }
+    if hl_assert(hl_should_act(HV_BAD, 1, 1) == 0, "hold-stops-act") == 0 { ok = 0 }
+    if hl_assert(hl_should_act(HV_UNKNOWN, 1, 0) == 0, "unknown-never-acts") == 0 { ok = 0 }
+    if hl_assert(hl_should_act(HV_GOOD, 1, 0) == 0, "good-never-acts") == 0 { ok = 0 }
+    if hl_assert(hl_should_act(HV_NONE, 1, 0) == 0, "none-never-acts") == 0 { ok = 0 }
+    // --- words ------------------------------------------------------------------
+    if hl_assert(cstr_eq(hl_verdict_word(HV_BAD), "BAD") != 0, "word-bad") == 0 { ok = 0 }
+    if hl_assert(cstr_eq(hl_state_word(HL_FAIL), "FAIL") != 0, "word-fail") == 0 { ok = 0 }
+    hl_test_mode = 0
+    hl_reset_for_test()
+    if ok != 0 { putsn("HLTEST OK") } else { putsn("HLTEST FAIL") }
+    return ok
+}

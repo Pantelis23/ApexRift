@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// krcimg_arm64.kr — the arm64 import list for the compiler image. NOTHING ELSE.
+// See krcimg_x86.kr for why this file may contain only imports and why the
+// order is load-bearing. The only differences are the board file and the UART:
+// std/uart_16550.kr is port I/O and exists on no other architecture, and
+// importing both providers is a duplicate definition of `write`.
+import "krcimg_board_arm64.kr"
+import "../arch/arm64/a64_fp.kr"
+import "../core/heap_core.kr"
+import "../std/uart_pl011.kr"
+import "../std/cstr.kr"
+import "../core/blockdev.kr"
+import "../core/blockdev_novirtio.kr"
+import "../core/blockdev_noufs.kr"
+import "../core/blockdev_ram.kr"
+import "../core/errno.kr"
+import "../core/arfs.kr"
+import "../core/fsjournal.kr"
+import "../tests/fixtures/krcimg_prog.kr"

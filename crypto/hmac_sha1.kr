@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// hmac_sha1.kr — HMAC-SHA1, RFC 2104.
+//
+// WPA2's four-way handshake PRF is HMAC-SHA1, and PBKDF2 below it is defined in
+// terms of this exact construction. See crypto/sha1.kr's header for why a
+// collision-broken hash is in this tree at all, and for the list of places it
+// may not go.
+//
+//   HMAC(K, m) = H( (K' ^ opad) || H( (K' ^ ipad) || m ) )
+//
+// with K' the key padded to the 64-byte block, or H(K) first if the key is
+// longer than a block.
+//
+// A KEY LONGER THAN THE BLOCK IS HASHED, NOT TRUNCATED, and that distinction is
+// not cosmetic: truncating produces a MAC that is self-consistent and wrong for
+// every long key, which for WPA2 means a passphrase-derived key that no access
+// point agrees with. RFC 2202's test case 6 uses an 80-byte key precisely to
+// catch it, and the test rows here include it.
+//
+// The whole message is passed in one call rather than streamed. Every WPA2
+// caller has the message in hand, and an incremental HMAC would need its inner
+// context carried across calls -- more surface for no user.
+
+import "sha1.kr"
+
+const u64 HMAC_SHA1_BLOCK = 64
+const u64 HMAC_SHA1_LEN   = 20
+
+// Statics rather than a heap, for the reason crypto/sha1.kr gives: PBKDF2 calls
+// this 8192 times for one PMK, and an allocation that can fail inside a crypto
+// primitive is a silent wrong answer waiting to happen. `dealloc` does exist
+// (kernel.kr:690) -- that is not the argument.
+static u8[64]  HS1_KEY
+static u8[64]  HS1_PAD
+static u8[32]  HS1_INNER
+static u8[104] HS1_CTX
+
+// `out` takes 20 bytes.
+fn hmac_sha1(u64 key, u64 keylen, u64 msg, u64 msglen, u64 out) {
+    u64 i = 0
+    while i < HMAC_SHA1_BLOCK { store8(HS1_KEY + i, 0)  i = i + 1 }
+
+    if keylen > HMAC_SHA1_BLOCK {
+        // H(K) into the first 20 bytes, the rest already zero.
+        sha1(key, keylen, HS1_KEY)
+    } else {
+        i = 0
+        while i < keylen { store8(HS1_KEY + i, load8(key + i))  i = i + 1 }
+    }
+
+    // Inner: H((K' ^ 0x36) || msg)
+    i = 0
+    while i < HMAC_SHA1_BLOCK { store8(HS1_PAD + i, load8(HS1_KEY + i) ^ 0x36)  i = i + 1 }
+    sha1_init(HS1_CTX)
+    sha1_update(HS1_CTX, HS1_PAD, HMAC_SHA1_BLOCK)
+    sha1_update(HS1_CTX, msg, msglen)
+    sha1_final(HS1_CTX, HS1_INNER)
+
+    // Outer: H((K' ^ 0x5C) || inner)
+    i = 0
+    while i < HMAC_SHA1_BLOCK { store8(HS1_PAD + i, load8(HS1_KEY + i) ^ 0x5C)  i = i + 1 }
+    sha1_init(HS1_CTX)
+    sha1_update(HS1_CTX, HS1_PAD, HMAC_SHA1_BLOCK)
+    sha1_update(HS1_CTX, HS1_INNER, HMAC_SHA1_LEN)
+    sha1_final(HS1_CTX, out)
+}

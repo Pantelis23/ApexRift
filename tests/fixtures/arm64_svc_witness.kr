@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arm64_svc_witness.kr — does the arm64 program launcher actually work?
+//
+// arch/arm64/arxsvc_a64.kr is thirty lines of hand-written AAPCS64 that switch
+// stacks, call into a program, and unwind back from arbitrary depth. None of
+// that can be checked by compiling it. This runs it.
+//
+// DELIBERATELY NOT THE WHOLE SERVICE LAYER. core/arxsvc.kr pulls in the arena,
+// the heap and the filesystem, none of which the trampoline touches. The three
+// things it genuinely needs -- two statics and svc_save_ksp -- are 8 lines, so
+// they are here, and what is under test is only the assembly.
+//
+// WHAT EACH ROW WOULD CATCH:
+//   returns      the ordinary path: enter a program, come back with its result
+//   stackswitch  that the program really ran on the stack it was given, not on
+//                the kernel's. Without `mov sp, x21` everything else still
+//                passes -- the program runs, returns the right value, and
+//                quietly shares the launcher's stack.
+//   exit         the unwind from inside the program, which is the path a fault
+//                or proc_exit takes and the one that trusts the frame layout
+//   after        that the launcher's own stack survived both paths, by doing
+//                real work afterwards and checking the answer
+
+import "../../std/uart_pl011.kr"
+import "../../arch/arm64/a64_fp.kr"
+import "../../arch/arm64/arxsvc_a64.kr"
+
+fn ar_set_err(uint64 code) -> uint64 { return 0 }
+
+// The three things arch/arm64/arxsvc_a64.kr needs from the service layer.
+static uint64 svc_kernel_rsp = 0
+static uint64 svc_kernel_flags = 0
+fn svc_save_ksp(uint64 v, uint64 fl, uint64 arg) -> uint64 {
+    svc_kernel_rsp = v
+    svc_kernel_flags = fl
+    return arg
+}
+fn svc_proc_exit(uint64 code) -> uint64 {
+    return svc_exit_asm(code, svc_kernel_rsp, svc_kernel_flags)
+}
+
+// The program's stack. Static rather than heap: this witness has no allocator,
+// and the trampoline only cares that it is 16-aligned and not the kernel's.
+static u8[8192] PROG_STACK
+fn prog_stack_top() -> uint64 {
+    uint64 t = PROG_STACK + 8192 - 64
+    return t & 0xFFFFFFFFFFFFFFF0
+}
+
+// READ SP THROUGH MEMORY, because KernRift's inline-asm I/O constraints accept
+// x86 register names only -- `out(x0 -> v)` is rejected with "want rax rcx rdx
+// ...". The same detour arch/arm64/a64_el.kr and mmu_arm64.kr take: pass a
+// scratch address in x0 and have the asm store through it.
+static u8[16] SP_SLOT
+static u8[64] SEEDS
+
+@naked
+fn a64_store_sp(uint64 dst) {
+    asm { "mov x1, sp" }
+    asm { "str x1, [x0]" }
+    asm { "ret" }
+}
+fn read_sp() -> uint64 {
+    a64_store_sp(SP_SLOT)
+    return load64(SP_SLOT)
+}
+
+static uint64 prog_saw_sp = 0
+static uint64 prog_saw_arg = 0
+
+// An ordinary program: returns a value derived from its argument.
+fn prog_return(uint64 arg) -> uint64 {
+    prog_saw_sp = read_sp()
+    prog_saw_arg = arg
+    return arg + 1
+}
+
+// A program that leaves through proc_exit instead of returning. The `return 0`
+// below is unreachable -- svc_exit_asm does not come back here -- and if the
+// unwind is wrong that is exactly the value the launcher would see.
+fn prog_exit(uint64 arg) -> uint64 {
+    prog_saw_sp = read_sp()
+    svc_proc_exit(arg + 7)
+    return 0
+}
+
+static u8[32] NUMBUF
+fn say(uint64 tag, uint64 v) {
+    write(1, tag, str_len(tag))
+    uint64 n = fmt_uint(NUMBUF, v)
+    write(1, NUMBUF, n)
+    uint64 nl = "\n"
+    write(1, nl, 1)
+}
+fn row(uint64 name, uint64 ok) {
+    if ok != 0 { write(1, "PASS ", 5) } else { write(1, "FAIL ", 5) }
+    write(1, name, str_len(name))
+    uint64 nl = "\n"
+    write(1, nl, 1)
+}
+
+fn main() -> uint64 {
+    pl011_init()
+    a64_fp_enable()
+    uint64 m = "=== arm64 svc trampoline witness ===\n"
+    write(1, m, str_len(m))
+
+    uint64 ksp = read_sp()
+    uint64 top = prog_stack_top()
+
+    // 1. the ordinary path
+    uint64 r = svc_trampoline(fn_addr("prog_return"), 41, top, fn_addr("svc_save_ksp"))
+    row("returns", r == 42)
+    say("  returned ", r)
+    row("arg-arrived", prog_saw_arg == 41)
+
+    // 2. the program ran on ITS stack, not the launcher's. Compared against the
+    // stack it was handed rather than merely "different from the kernel's":
+    // a wrong-but-different SP would pass the weaker test.
+    uint64 sp_ok = 0
+    if prog_saw_sp <= top { if prog_saw_sp > top - 4096 { sp_ok = 1 } }
+    row("stackswitch", sp_ok)
+    say("  program sp ", prog_saw_sp)
+    say("  stack top  ", top)
+
+    // 3. the unwind from inside the program.
+    //
+    // EIGHT LIVE VALUES SPAN THIS CALL, and they are the row that matters. The
+    // first version of this witness checked only the exit CODE, and a mutant
+    // that read the exit path's frame at the wrong offset -- `ldp x21, x22,
+    // [sp, #40]` instead of `#32` -- passed every row. It restored two
+    // callee-saved registers from the wrong 16 bytes and nothing noticed,
+    // because nothing in this function needed x21 or x22 afterwards.
+    //
+    // A caller of svc_run_program does. Values that must survive a call are
+    // exactly what a compiler puts in x19-x28, so holding several across the
+    // launcher and checking them afterwards is what makes the exit path's frame
+    // layout observable at all.
+    prog_saw_sp = 0
+    // SEEDED FROM MEMORY AT RUNTIME, not written as literals. The first
+    // attempt used constants and the mutant still survived: `uint64 c1 =
+    // 0x1111` followed by `if c1 != 0x1111` folds away entirely, so nothing was
+    // live across the call and no register had to survive anything.
+    uint64 i2 = 0
+    while i2 < 8 { store64(SEEDS + i2 * 8, 0x1111 * (i2 + 1))  i2 = i2 + 1 }
+    uint64 c1 = load64(SEEDS + 0)
+    uint64 c2 = load64(SEEDS + 8)
+    uint64 c3 = load64(SEEDS + 16)
+    uint64 c4 = load64(SEEDS + 24)
+    uint64 c5 = load64(SEEDS + 32)
+    uint64 c6 = load64(SEEDS + 40)
+    uint64 c7 = load64(SEEDS + 48)
+    uint64 c8 = load64(SEEDS + 56)
+    uint64 e = svc_trampoline(fn_addr("prog_exit"), 5, top, fn_addr("svc_save_ksp"))
+    row("exit", e == 12)
+    say("  exit code  ", e)
+    uint64 saved_ok = 1
+    if c1 != load64(SEEDS + 0) { saved_ok = 0 }
+    if c2 != load64(SEEDS + 8) { saved_ok = 0 }
+    if c3 != load64(SEEDS + 16) { saved_ok = 0 }
+    if c4 != load64(SEEDS + 24) { saved_ok = 0 }
+    if c5 != load64(SEEDS + 32) { saved_ok = 0 }
+    if c6 != load64(SEEDS + 40) { saved_ok = 0 }
+    if c7 != load64(SEEDS + 48) { saved_ok = 0 }
+    if c8 != load64(SEEDS + 56) { saved_ok = 0 }
+    // NAMED FOR WHAT IT CHECKS: the CALLER'S FRAME, not callee-saved registers.
+    //
+    // These eight values live across the launcher, and after the unwind they
+    // must still read back -- which they only can if svc_exit_asm restored SP
+    // to the launcher's frame. It does NOT prove x19-x24 came back correctly:
+    // a mutant that reads the exit frame at the wrong offset passes this row,
+    // because which registers hold which locals is the compiler's choice and
+    // not something a test can pin. The offsets are checked instead by
+    // test-arm64.sh, which compares the two lists in the source directly.
+    row("caller-frame-intact", saved_ok)
+
+    // 4. the launcher's own stack survived both. A trampoline that unwound to
+    // the wrong place usually still returns SOMETHING; doing real work after it
+    // and checking the answer is what notices.
+    uint64 acc = 0
+    uint64 i = 0
+    while i < 100 { acc = acc + i  i = i + 1 }
+    row("after", acc == 4950)
+    uint64 sp2 = read_sp()
+    row("kernel-sp-restored", sp2 == ksp)
+
+    uint64 done = "SVCWITNESS DONE\n"
+    write(1, done, str_len(done))
+    while 1 { }
+    return 0
+}

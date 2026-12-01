@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/usb_cdc.kr — the two byte pipes between the console and the bulk
+// endpoints.
+//
+// Above this file the console writes bytes and reads keystrokes. Below it a
+// controller moves packets. Neither knows about the other, and this is the only
+// place that has to think about what happens when the two run at different
+// speeds -- or when one of them is not there at all, which on a USB console is
+// the normal case rather than the exception.
+//
+// SINGLE PRODUCER, SINGLE CONSUMER, AND THE TRANSPORT POLLS. Nothing here takes
+// a lock or masks interrupts, because the transport on begonia is polled -- we
+// install no exception vectors there, so the controller's interrupt is never
+// taken. If that ever changes, every ring index here becomes a shared variable
+// between a handler and the shell and this file needs the same treatment
+// rec_write got. Recorded now, while it is still true, rather than discovered
+// later as a corruption that only happens under load.
+
+import "usb_ch9.kr"
+
+// TX is the one that has to absorb a burst: a kernel printing a page of
+// diagnostics can outrun a host that polls its bulk IN every millisecond. RX
+// only has to hold what a person types between two polls of read_line.
+//
+// SIXTEEN KiB, RAISED FROM FOUR, AND THE OLD FIGURE WAS MEASURED TOO SMALL BY
+// FOUR BYTES. begonia's boot log is 4004 bytes and nothing consumes it until a
+// host opens the tty, which on that board is a minute later. The banner and
+// shell prompt then pushed the ring past 4096 and the overwrite landed in the
+// MIDDLE of the log, so the console emitted a splice of old and new bytes --
+// "ApexRift on begokde1 01pw ctrl2 000000help" -- which reads like a transport
+// corruption and is not one. usb_tx_dropped counted it correctly the whole
+// time; nobody looked.
+//
+// 16 KiB is four boot logs, so the margin is not another coincidence waiting
+// to be rediscovered.
+static uint64 USB_TX_CAP = 16384
+static uint64 USB_RX_CAP = 256
+static u8[USB_TX_CAP] USB_TX_RING
+static u8[USB_RX_CAP] USB_RX_RING
+
+static uint64 usb_tx_head = 0      // next write position
+static uint64 usb_tx_tail = 0      // next byte to hand to the transport
+static uint64 usb_tx_count = 0
+static uint64 usb_tx_dropped = 0
+
+static uint64 usb_rx_head = 0
+static uint64 usb_rx_tail = 0
+static uint64 usb_rx_count = 0
+static uint64 usb_rx_dropped = 0
+
+static uint64 usb_cdc_up = 0
+
+fn usb_cdc_init() {
+    usb_tx_head = 0
+    usb_tx_tail = 0
+    usb_tx_count = 0
+    usb_tx_dropped = 0
+    usb_rx_head = 0
+    usb_rx_tail = 0
+    usb_rx_count = 0
+    usb_rx_dropped = 0
+    usb_cdc_up = 1
+}
+
+fn usb_cdc_ready() -> uint64    { return usb_cdc_up }
+fn usb_cdc_tx_count() -> uint64 { return usb_tx_count }
+fn usb_cdc_rx_count() -> uint64 { return usb_rx_count }
+fn usb_cdc_tx_dropped() -> uint64 { return usb_tx_dropped }
+// THE CAPACITY, EXPORTED, so a test can assert against the real ring instead of
+// a literal it has to remember to update. usbtest.kr hardcoded 4096 in four
+// places; raising the ring turned three passing assertions into failures that
+// were about the test, not the code.
+fn usb_cdc_tx_cap() -> uint64 { return USB_TX_CAP }
+fn usb_cdc_rx_cap() -> uint64 { return USB_RX_CAP }
+fn usb_cdc_rx_dropped() -> uint64 { return usb_rx_dropped }
+
+// Is a host program actually reading? DTR is set by SET_CONTROL_LINE_STATE when
+// something opens the tty and cleared when it closes -- see usb_ch9.kr.
+//
+// THIS IS NOT A GATE ON WRITING, deliberately, and that is the central decision
+// in this file. See usb_cdc_putc.
+fn usb_cdc_attached() -> uint64 { return usb_ctrl_dtr() }
+
+// --- the console side ---------------------------------------------------------
+//
+// BUFFER ALWAYS, EVEN WITH NOBODY LISTENING, AND OVERWRITE THE OLDEST BYTE ON
+// OVERFLOW. Three options were available and only one of them is useful:
+//
+//   * Block until there is room. Fatal: the kernel stops when no host is
+//     attached, which is every boot until somebody plugs a cable in.
+//   * Drop while DTR is clear. Loses exactly the output you plug in to read --
+//     the boot messages -- and produces a console that is silent until after
+//     the interesting part is over.
+//   * Keep a ring and let new output overwrite old. Attaching then gets you the
+//     last 4 KB of whatever the machine has been saying, which is the same
+//     bargain a kernel log ring makes and the same reason.
+//
+// The cost is that output can be lost silently, so it is not silent:
+// usb_cdc_tx_dropped counts every overwritten byte, and a console that reports a
+// non-zero count is telling you it printed more than you are seeing.
+fn usb_cdc_putc(uint64 c) {
+    if usb_cdc_up == 0 { return }
+    if usb_tx_count == USB_TX_CAP {
+        // Full: advance the tail, which discards the oldest byte and makes room.
+        usb_tx_tail = usb_tx_tail + 1
+        if usb_tx_tail == USB_TX_CAP { usb_tx_tail = 0 }
+        usb_tx_count = usb_tx_count - 1
+        usb_tx_dropped = usb_tx_dropped + 1
+    }
+    store8(USB_TX_RING + usb_tx_head, c & 0xFF)
+    usb_tx_head = usb_tx_head + 1
+    if usb_tx_head == USB_TX_CAP { usb_tx_head = 0 }
+    usb_tx_count = usb_tx_count + 1
+}
+
+fn usb_cdc_write(uint64 buf, uint64 len) {
+    uint64 i = 0
+    while i < len {
+        usb_cdc_putc(load8(buf + i))
+        i = i + 1
+    }
+}
+
+// Returns the next byte from the host, or 0 for "nothing".
+//
+// A LITERAL NUL IS INDISTINGUISHABLE FROM AN EMPTY RING, and that is inherited
+// rather than invented: serial_poll() has the same contract and read_line
+// already ignores every control character except CR, LF and backspace, so a NUL
+// from the host was going to be discarded anyway. Named here because a future
+// caller that wants binary input needs usb_cdc_rx_count() instead, not this.
+fn usb_cdc_getc() -> uint64 {
+    if usb_rx_count == 0 { return 0 }
+    uint64 c = load8(USB_RX_RING + usb_rx_tail)
+    usb_rx_tail = usb_rx_tail + 1
+    if usb_rx_tail == USB_RX_CAP { usb_rx_tail = 0 }
+    usb_rx_count = usb_rx_count - 1
+    return c
+}
+
+// --- the transport side -------------------------------------------------------
+
+// Hand the controller up to `cap` bytes to put in a bulk IN packet. Returns how
+// many were taken, 0 if there is nothing to send.
+//
+// NO ZERO-LENGTH PACKET LOGIC HERE, and that is a decision rather than an
+// omission. A ZLP is needed when a TRANSFER whose length is a multiple of
+// wMaxPacketSize has to be terminated, so the host knows it ended. A console is
+// a stream with no transfer boundaries: the host's bulk IN URB completes when it
+// fills or when a short packet arrives, and either way the bytes are delivered.
+// Nothing here ever needs to say "that was the end", because there is no end.
+//
+// Where it WOULD matter: a future control path that sends a bounded reply the
+// host reads with a single sized URB. That is not this.
+fn usb_cdc_tx_take(uint64 buf, uint64 cap) -> uint64 {
+    uint64 n = usb_tx_count
+    if n > cap { n = cap }
+    uint64 i = 0
+    while i < n {
+        store8(buf + i, load8(USB_TX_RING + usb_tx_tail))
+        usb_tx_tail = usb_tx_tail + 1
+        if usb_tx_tail == USB_TX_CAP { usb_tx_tail = 0 }
+        i = i + 1
+    }
+    usb_tx_count = usb_tx_count - n
+    return n
+}
+
+// Accept a bulk OUT packet from the host. Returns how many bytes were kept.
+//
+// DROPS THE NEWEST ON OVERFLOW, WHICH IS THE OPPOSITE OF THE TX RING, and the
+// asymmetry is deliberate. TX holds output, where the most recent bytes are the
+// ones worth keeping. RX holds keystrokes the user has already typed and is
+// waiting to see echoed; discarding those to make room for later ones would
+// scramble a command line into an order nobody typed. Refusing the tail of an
+// over-long paste loses the end of it, which is at least the part the user can
+// see did not arrive.
+fn usb_cdc_rx_put(uint64 buf, uint64 len) -> uint64 {
+    uint64 room = USB_RX_CAP - usb_rx_count
+    uint64 n = len
+    if n > room {
+        n = room
+        usb_rx_dropped = usb_rx_dropped + (len - room)
+    }
+    uint64 i = 0
+    while i < n {
+        store8(USB_RX_RING + usb_rx_head, load8(buf + i))
+        usb_rx_head = usb_rx_head + 1
+        if usb_rx_head == USB_RX_CAP { usb_rx_head = 0 }
+        i = i + 1
+    }
+    usb_rx_count = usb_rx_count + n
+    return n
+}

@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tls_record.kr — the TLS 1.3 record layer, RFC 8446 s5.
+//
+// Everything after the ServerHello travels through this: EncryptedExtensions, the
+// certificate, both Finished messages, and all application data. It is small, and
+// three of its details are the kind that produce a record the other side silently
+// refuses to authenticate.
+//
+//   1. THE ADDITIONAL DATA IS THE RECORD HEADER ITSELF -- all five bytes, INCLUDING
+//      the length field, which is the length of the ciphertext plus the tag rather
+//      than of the plaintext. Getting that length wrong is not a framing error; it
+//      is an authentication failure with no diagnostic.
+//
+//   2. THE CONTENT TYPE MOVES INSIDE THE ENCRYPTION. The outer type is always
+//      application_data(23) and the real one is the last non-zero byte of the
+//      decrypted inner plaintext. A receiver that reads the outer type sees every
+//      record as application data.
+//
+//   3. THE NONCE IS THE SEQUENCE NUMBER XORED INTO THE STATIC IV, not concatenated
+//      with it and not the sequence number alone. The sequence number is never
+//      transmitted -- both sides count -- so a mismatch appears only as a tag
+//      failure on the first record after the divergence.
+//
+// Anchored where it can be: the key and iv derivation is checked against RFC 8448's
+// published values for its client_handshake_traffic_secret (key
+// dbfaa693d1762c5b666af5d950258d01, iv 5bd3c71b836e0b76bb73265f). RFC 8448's trace
+// uses AES-128-GCM, which this tree does not implement -- but the DERIVATION is
+// cipher-independent, so the published 16-byte key still pins the "key" and "iv"
+// labels. The AEAD itself is ChaCha20-Poly1305, already gated against OpenSSL and
+// python-cryptography, and the framing is cross-checked by sealing records here and
+// opening them in Python and vice versa. That is a stronger check than comparing
+// bytes: a mismatched nonce or AAD does not produce different output, it produces a
+// tag that will not verify.
+
+static uint64 TLS_CT_ALERT     = 21
+static uint64 TLS_CT_HANDSHAKE = 22
+static uint64 TLS_CT_APPDATA   = 23
+
+static uint64 TLS_TAG_LEN      = 16
+static uint64 TLS_IV_LEN       = 12
+static uint64 TLS_HDR_LEN      = 5
+
+// RFC 8446 s5.1: a plaintext fragment is at most 2^14 bytes, and s5.2 allows the
+// ciphertext to exceed that by the content type and the tag.
+static uint64 TLS_MAX_PLAINTEXT = 16384
+static uint64 TLS_MAX_RECORD    = 16645
+
+// Scratch for the inner plaintext. A static rather than the heap: this is on the
+// path of every record, and a per-record allocation would be a failure mode in the
+// middle of a connection.
+static u8[16640] tls_inner_buf
+
+fn tls_inner() -> uint64 { return tls_inner_buf }
+
+// key = HKDF-Expand-Label(secret, "key", "", keylen)
+// iv  = HKDF-Expand-Label(secret, "iv",  "", ivlen)
+//
+// The context is EMPTY for both -- unlike the traffic secrets themselves, which take
+// a transcript hash. Passing a transcript here yields keys that are wrong and
+// self-consistent.
+fn tls_traffic_key(uint64 secret32, uint64 out, uint64 keylen) -> uint64 {
+    uint64 KEY = "key"
+    u8[1] empty
+    uint64 pe = empty
+    return tls13_expand_label(secret32, KEY, 3, pe, 0, out, keylen)
+}
+
+fn tls_traffic_iv(uint64 secret32, uint64 out, uint64 ivlen) -> uint64 {
+    uint64 IV = "iv"
+    u8[1] empty
+    uint64 pe = empty
+    return tls13_expand_label(secret32, IV, 2, pe, 0, out, ivlen)
+}
+
+// The per-record nonce, RFC 8446 s5.3: the 64-bit sequence number as an 8-byte
+// big-endian value, left-padded with zeros to the IV length, XORed with the static IV.
+fn tls_nonce(uint64 out12, uint64 iv12, uint64 seq) {
+    uint64 i = 0
+    while i < TLS_IV_LEN { store8(out12 + i, load8(iv12 + i)); i = i + 1 }
+    // The sequence number occupies the LAST eight bytes; the first four are the IV
+    // unchanged. Writing it at the front is a plausible mistake that still produces
+    // a 12-byte nonce.
+    i = 0
+    while i < 8 {
+        uint64 shift = (7 - i) * 8
+        uint64 b = (seq >> shift) & 0xFF
+        uint64 at_i = (TLS_IV_LEN - 8) + i
+        store8(out12 + at_i, load8(out12 + at_i) ^ b)
+        i = i + 1
+    }
+}
+
+// Write the 5-byte record header. The outer type is ALWAYS application_data, even for
+// handshake records -- that is what makes a TLS 1.3 stream opaque on the wire.
+fn tls_write_header(uint64 out, uint64 ctlen) {
+    store8(out,     TLS_CT_APPDATA)
+    store8(out + 1, 0x03)                   // legacy_record_version, always 0x0303
+    store8(out + 2, 0x03)
+    store8(out + 3, (ctlen >> 8) & 0xFF)
+    store8(out + 4, ctlen & 0xFF)
+}
+
+// Seal one record. Returns its total length on the wire, or 0 on refusal.
+//
+// `npad` zero bytes of padding are appended after the content type. Padding is
+// optional in TLS 1.3 and exists to hide message lengths; it is a parameter rather
+// than a policy so the caller decides.
+fn tls_seal(uint64 key32, uint64 iv12, uint64 seq, uint64 ctype,
+            uint64 content, uint64 clen, uint64 npad,
+            uint64 out, uint64 outcap) -> uint64 {
+    uint64 inner_len = clen + 1 + npad
+    if inner_len > TLS_MAX_PLAINTEXT { return 0 }
+    uint64 ct_len = inner_len + TLS_TAG_LEN
+    uint64 total = TLS_HDR_LEN + ct_len
+    if total > outcap { return 0 }
+    if inner_len > 16640 { return 0 }
+
+    // TLSInnerPlaintext: content, then the real content type, then zero padding.
+    uint64 ip = tls_inner()
+    uint64 i = 0
+    while i < clen { store8(ip + i, load8(content + i)); i = i + 1 }
+    store8(ip + clen, ctype)
+    i = 0
+    while i < npad { store8(ip + clen + 1 + i, 0); i = i + 1 }
+
+    // The header is written first because it IS the additional data, and its length
+    // field covers the ciphertext plus the tag.
+    tls_write_header(out, ct_len)
+
+    u8[12] nonce
+    uint64 pn = nonce
+    tls_nonce(pn, iv12, seq)
+
+    u8[16] tag
+    uint64 ptag = tag
+    if aead_seal(key32, pn, out, TLS_HDR_LEN, ip, inner_len,
+                 out + TLS_HDR_LEN, ptag) == 0 { return 0 }
+    i = 0
+    while i < TLS_TAG_LEN {
+        store8(out + TLS_HDR_LEN + inner_len + i, load8(ptag + i))
+        i = i + 1
+    }
+    return total
+}
+
+// Open one record. Returns the plaintext length, or 0 on any failure, and writes the
+// recovered content type to `ctype_out`.
+//
+// AUTHENTICATION FAILS CLOSED. aead_open verifies before it decrypts, so a tampered
+// record never becomes plaintext a parser could act on -- and this returns 0 without
+// touching `out`.
+fn tls_open(uint64 key32, uint64 iv12, uint64 seq, uint64 rec, uint64 reclen,
+            uint64 out, uint64 outcap, uint64 ctype_out) -> uint64 {
+    if reclen < (TLS_HDR_LEN + TLS_TAG_LEN + 1) { return 0 }
+    uint64 ct_len = (load8(rec + 3) << 8) | load8(rec + 4)
+    // The declared length must match what arrived. A record whose header disagrees
+    // with its own size is malformed, and trusting the header would read past the end.
+    if (TLS_HDR_LEN + ct_len) != reclen { return 0 }
+    if ct_len < (TLS_TAG_LEN + 1) { return 0 }
+
+    uint64 inner_len = ct_len - TLS_TAG_LEN
+    if inner_len > outcap { return 0 }
+    if inner_len > 16640 { return 0 }
+
+    u8[12] nonce
+    uint64 pn = nonce
+    tls_nonce(pn, iv12, seq)
+
+    uint64 ip = tls_inner()
+    if aead_open(key32, pn, rec, TLS_HDR_LEN, rec + TLS_HDR_LEN, inner_len,
+                 rec + TLS_HDR_LEN + inner_len, ip) == 0 { return 0 }
+
+    // Strip padding by scanning back for the last non-zero byte: that byte is the
+    // real content type. An all-zero inner plaintext has no content type at all and
+    // RFC 8446 s5.4 requires rejecting it rather than guessing.
+    uint64 n = inner_len
+    while n > 0 {
+        if load8(ip + n - 1) != 0 { break }
+        n = n - 1
+    }
+    if n == 0 { return 0 }
+
+    store8(ctype_out, load8(ip + n - 1))
+    uint64 plen = n - 1
+    uint64 i = 0
+    while i < plen { store8(out + i, load8(ip + i)); i = i + 1 }
+    return plen
+}

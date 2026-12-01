@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/blockdev_noufs.kr — the "there is no UFS controller here" half.
+//
+// THE SAME ARCH SPLIT core/blockdev_novirtio.kr IS, and for the same reason,
+// mirrored. blockdev.kr dispatches to a UFS backend by name; the driver behind
+// that name is boards/begonia/blockdev_ufs.kr, which talks to a MediaTek UFSHCI
+// controller at a fixed physical address through a DMA window that only exists
+// in begonia's memory map. It cannot exist anywhere else.
+//
+// So an entry imports EXACTLY ONE of these two, next to blockdev.kr:
+//
+//     begonia  ->  boards/begonia/blockdev_ufs.kr  (the real driver)
+//     everyone else -> core/blockdev_noufs.kr      (this file)
+//
+// bdufs_init returning 0 means "no device", which is the path bd_init already
+// takes when no backend answers. So this is not a special case in the
+// dispatcher, it is the ordinary no-device case with no way to become anything
+// else.
+//
+// NOT A STUB THAT LIES, on the same terms as blockdev_novirtio.kr: every entry
+// point reports E_BD_NODEV rather than success, and the read path zeroes the
+// caller's buffer first so a stale block can never be parsed as this one.
+
+fn bdufs_init() -> uint64     { return 0 }
+fn bdufs_blocks() -> uint64   { return 0 }
+fn bdufs_present() -> uint64  { return 0 }
+fn bdufs_writable() -> uint64 { return 0 }
+fn bdufs_first_lba() -> uint64 { return 0 }
+
+fn bdufs_read(uint64 _n, uint64 buf) -> uint64 {
+    if buf != 0 { memset(buf, 0, BLOCK_SIZE) }
+    return ar_set_err(E_BD_NODEV)
+}
+fn bdufs_write(uint64 _n, uint64 _buf) -> uint64 { return ar_set_err(E_BD_NODEV) }
+fn bdufs_zero(uint64 _n) -> uint64               { return ar_set_err(E_BD_NODEV) }
+fn bdufs_flush() -> uint64                       { return ar_set_err(E_BD_NODEV) }

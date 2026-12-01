@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// board_begonia.kr — Redmi Note 8 Pro (codename `begonia`, MediaTek MT6785).
+//
+// THE FIRST REAL MACHINE THIS TREE HAS EVER TARGETED. Everything else here runs
+// under QEMU, where the memory map is documented, the UART answers, and a wrong
+// write costs a restarted process. On this device a wrong write costs a phone
+// that no longer boots, recovered by flashing a stock image back over fastboot.
+//
+// EVERY CONSTANT BELOW WAS MEASURED ON THE DEVICE, not read from a datasheet.
+// They come from the phone-os-project bring-up, which got a framebuffer and a
+// touch panel working on this exact handset over many flash cycles. They are
+// copied rather than re-derived because re-deriving them costs flash cycles and
+// risks a bricked phone for no new information.
+//
+// THERE IS NO CONSOLE. The UART at 0x11002000 is real and LK configures it
+// (`console=ttyS0,921600n1` in the stock bootargs) but the pads are not exposed
+// without opening the case, so nothing written there can be read. Worse,
+// phone-os-project probed EIGHT candidate cross-boot persistence slots --
+// 0x10007050, 0x10007080, 0x100070A0, 0x10007100, 0x42020000, 0x6FF00000,
+// 0x10001020 (INFRACFG) and 0x10007020 (NONRST_REG) -- and the preloader
+// scrubs or rewrites all of them before LK hands over. So there is no serial,
+// no persistent log, and no post-mortem: THE PANEL IS THE ONLY OUTPUT.
+//
+// Which is why the boot sequence draws before it computes. Any operation that
+// can kill the display must be preceded by something visible, so a black screen
+// still narrows down where it stopped.
+
+// --- the panel ----------------------------------------------------------------
+//
+// 1080x2340 at 32bpp. `METRIC_DISPLAY_PIXELS` in the phone BSP is 2527200,
+// which is exactly 1080 * 2340 -- the two agree, which is the only cross-check
+// available for a number nobody here can measure.
+static uint64 BEGONIA_FB_W    = 1080
+static uint64 BEGONIA_FB_H    = 2340
+static uint64 BEGONIA_FB_BPP  = 32
+static uint64 BEGONIA_VRAM    = 0x17E8000       // ~2.47 screens' worth
+
+// The framebuffer LK leaves behind, live, with the boot logo in it.
+//
+// NOT IN THE DEVICE TREE. The stock DTB inside boot.img has 934 nodes and none
+// of them is a framebuffer: LK INJECTS the `mblock-*` reserved-memory entries at
+// boot from the detected DRAM layout, so a running Android shows
+// `mblock-15-framebuffer` while the static DTB does not. The proper fix is to
+// parse the DTB pointer LK passes in x0; until that exists this is the address
+// that was measured, and it is marked so nobody mistakes it for authoritative.
+static uint64 BEGONIA_FB_BASE = 0x7E605000
+
+// THE MOST EXPENSIVE CONSTANT IN THIS FILE. The display controller does not
+// scan out from fb_base -- it starts a fixed distance earlier. This offset was
+// found by drawing a calibration ruler on the real panel and reading off where
+// column zero actually landed: at 0x269AC0 our x=0 appeared at panel x=100, so
+// the true scanout base is a further 400 bytes (100 pixels) in, giving 0x269C50.
+//
+// It cannot be derived, only measured, and it is worth more than any code here.
+static uint64 BEGONIA_FB_SCANOUT_OFFSET = 0x269C50
+
+// Where LK leaves the device tree, from `tags_addr` in the boot image header --
+// read out of the stock image rather than guessed. LK copies the DTB here and
+// injects the addresses it decided at runtime.
+//
+// TRIED FIRST, NOT TRUSTED. `tags_addr` is where the bootloader declares it will
+// put the tree, which is not the same as where it put it; on QEMU virt the
+// equivalent declaration and the actual address are 128 MiB apart. If the tree is
+// not here, or the one here is not this handset's, DRAM is searched -- see
+// fdt_scan_model, which is witnessed on real arm64 by fdt_witness.kr.
+static uint64 BEGONIA_DTB = 0x4BC80000
+static uint64 BEG_DTB_SCAN_LO = 0x40000000
+// 256 MiB, not more. The search is a fallback for a declared address that did not
+// hold, and every extra megabyte scanned is another chance to read into a
+// TrustZone-reserved window -- which on this SoC is a secure violation and a
+// silent SoC reset, i.e. it destroys the diagnostic instead of producing one.
+// tags_addr is 0x4BC80000, comfortably inside this.
+static uint64 BEG_DTB_SCAN_HI = 0x50000000
+
+// The handset naming itself. The stock tree's root says model "Xiaomi Redmi Note
+// 8 Pro" and compatible "xiaomi,begonia\0mediatek,mt6785"; LK edits a COPY of
+// that tree, so the copy carrying the framebuffer address still says begonia.
+// Matching on this is what distinguishes LK's edited tree from any other blob in
+// memory -- including the unedited one inside our own boot image, which parses
+// perfectly and has no framebuffer address in it at all.
+// A FUNCTION, NOT A STATIC, AND IT HAD TO BE. This was declared as a
+// `static uint64` initialised with the literal, which compiled and read back as
+// ZERO: the compiler had no way to put a string literal's address into a
+// static's initialiser and said nothing about it, so the needle was a null
+// pointer. fdt_contains opens with `if load8(needle) == 0 { return 1 }`, so a
+// null needle dereferences address 0 and then matches EVERYTHING -- the
+// distinction described above, between LK's edited tree and the unedited one
+// inside our own boot image, was not being made at all.
+//
+// KernRift refuses that form now rather than storing 0. This is the shape the
+// rest of the tree already uses for a constant byte string: crypto/chain.kr and
+// crypto/der.kr spell their OIDs the same way, five times between them.
+fn beg_dtb_needle() -> uint64 { return "xiaomi,begonia" }
+
+// Which source the address came from. Painted on screen, because on this device
+// "it did not work" and "it worked somewhere I cannot see" look identical.
+static uint64 BEG_SRC_NONE     = 0
+static uint64 BEG_SRC_VIDEOLFB = 1
+static uint64 BEG_SRC_RESERVED = 2
+static uint64 BEG_SRC_FALLBACK = 3
+// A FOURTH OUTCOME, distinct from the other three: the device tree was found and
+// read and it named an address that failed the range check. On screen that must
+// not look like "there was no device tree", because the two call for opposite
+// next moves -- one is a parser or address problem, the other is a placement
+// problem.
+static uint64 BEG_SRC_REJECTED = 4
+static uint64 begonia_fb_src = 0
+static uint64 begonia_fb_found = 0
+static uint64 begonia_dtb_at  = 0
+fn begonia_fb_source() -> uint64 { return begonia_fb_src }
+// Where the tree was actually found. Worth a line on the panel by itself: it is
+// the one number that says whether tags_addr can be believed on this device.
+fn begonia_dtb_addr() -> uint64 { return begonia_dtb_at }
+
+// Locate LK's device tree: the declared address if the tree there is this
+// handset's, otherwise a search of DRAM for one that is.
+fn begonia_dtb_find() -> uint64 {
+    if fdt_valid(BEGONIA_DTB) != 0 {
+        uint64 m = fdt_find_prop(BEGONIA_DTB, "", "compatible")
+        if m != 0 {
+            if fdt_contains(m, beg_dtb_needle()) != 0 {
+                begonia_dtb_at = BEGONIA_DTB
+                return BEGONIA_DTB
+            }
+        }
+    }
+    uint64 f = fdt_scan_model(BEG_DTB_SCAN_LO, BEG_DTB_SCAN_HI, beg_dtb_needle())
+    begonia_dtb_at = f
+    return f
+}
+
+// --- is this address safe to write? -------------------------------------------
+//
+// THE DISCOVERY IS PARSED FROM MEMORY A BOOTLOADER WROTE, so its result has to be
+// range-checked before it is used as a write target. This is not defensive
+// programming for its own sake: on this SoC a store into TEE-reserved DRAM raises
+// a secure violation and the chip resets, which looks identical to our code
+// crashing -- so an unchecked bad address destroys the very diagnostic this boot
+// exists to produce.
+//
+// What is rejected:
+//   * anything below DRAM, or past 8 GiB (this handset has at most 8)
+//   * our own image, stack and heap -- 0x40080000 up through the 16 MiB heap at
+//     0x42000000. Painting over ourselves is a crash with no message.
+//   * the device tree at tags_addr, which is the source of the address itself:
+//     overwriting it while reading from it is the one failure that could not be
+//     diagnosed even in principle.
+static uint64 BEG_DRAM_LO   = 0x40000000
+static uint64 BEG_DRAM_HI   = 0x200000000
+static uint64 BEG_OURS_LO   = 0x40000000        // image, stack ...
+static uint64 BEG_OURS_HI   = 0x43000000        // ... and the end of the heap
+static uint64 BEG_DTB_LO    = 0x4BC00000
+static uint64 BEG_DTB_HI    = 0x4BD80000
+
+fn beg_overlaps(uint64 lo, uint64 hi, uint64 rlo, uint64 rhi) -> uint64 {
+    if hi <= rlo { return 0 }
+    if lo >= rhi { return 0 }
+    return 1
+}
+
+// `base` is the SCANOUT base (what we actually store into); `bytes` how much.
+fn begonia_addr_sane(uint64 base, uint64 bytes) -> uint64 {
+    if base < BEG_DRAM_LO { return 0 }
+    uint64 top = base + bytes
+    if top > BEG_DRAM_HI { return 0 }
+    if top < base { return 0 }                  // wrapped: the address was junk
+    if beg_overlaps(base, top, BEG_OURS_LO, BEG_OURS_HI) != 0 { return 0 }
+    if beg_overlaps(base, top, BEG_DTB_LO, BEG_DTB_HI) != 0 { return 0 }
+    return 1
+}
+
+// ASK THE BOOTLOADER, do not assert. MediaTek's LK publishes the framebuffer it
+// allocated as `atag,videolfb-fb_base_l`/`_h` under /chosen; the same information
+// also appears as an injected `mblock-*-framebuffer` reserved-memory node. The
+// hardcoded value below is the last resort, and MEASURED WRONG on this handset:
+// booting with it left LK's splash untouched on the panel, which is what a paint
+// into the wrong gigabyte looks like.
+fn begonia_fb_discover() -> uint64 {
+    begonia_fb_src = BEG_SRC_FALLBACK
+    uint64 base = BEGONIA_FB_BASE
+
+    uint64 dtb = begonia_dtb_find()
+    if dtb != 0 {
+        uint64 lo = fdt_u32(dtb, "chosen", "atag,videolfb-fb_base_l", 0)
+        uint64 hi = fdt_u32(dtb, "chosen", "atag,videolfb-fb_base_h", 0)
+        if lo != 0 {
+            uint64 cand = (hi << 32) | lo
+            // Checked, not trusted. A plausible-looking property that names our
+            // own heap would have us paint over the allocator.
+            if begonia_addr_sane(cand - BEGONIA_FB_SCANOUT_OFFSET, BEGONIA_VRAM) != 0 {
+                base = cand
+                begonia_fb_src = BEG_SRC_VIDEOLFB
+                begonia_fb_found = base
+                return base
+            }
+            // Read, understood, and refused. Recorded as its own outcome so the
+            // panel can say which of the two very different problems this is.
+            begonia_fb_src = BEG_SRC_REJECTED
+            begonia_fb_found = cand
+        }
+        // Second choice: the injected reserved-memory node. Its `reg` is two
+        // address cells then two size cells, big-endian.
+        uint64 v = fdt_find_prop(dtb, "framebuffer", "reg")
+        if v != 0 {
+            if fdt_prop_len() >= 16 {
+                uint64 c2 = fdt_be64(v)
+                if begonia_addr_sane(c2 - BEGONIA_FB_SCANOUT_OFFSET, BEGONIA_VRAM) != 0 {
+                    base = c2
+                    begonia_fb_src = BEG_SRC_RESERVED
+                    begonia_fb_found = base
+                    return base
+                }
+                begonia_fb_src = BEG_SRC_REJECTED
+                begonia_fb_found = c2
+            }
+        }
+    }
+    begonia_fb_found = base
+    return base
+}
+
+fn begonia_fb_raw() -> uint64 { return begonia_fb_found }
+
+// THE CONFIRMED ADDRESS, WITH NOTHING BETWEEN IT AND THE FIRST PIXEL.
+//
+// Rooted Android settled this: atag,videolfb-fb_base_l is 0x7E605000 and
+// vramSize is 0x17E8000, exactly the constants below. So painting does not need
+// the device tree at all, and must not wait on it -- begonia_fb_discover() walks
+// a tree LK edited at run time, which this parser has never seen, and a hang in
+// there produces the same dark panel as every other failure. Discovery still runs
+// afterwards, for the report and for handsets that may disagree, but it is no
+// longer upstream of the only output this machine has.
+fn begonia_fb_base_static() -> uint64 {
+    if BEGONIA_FB_BASE > BEGONIA_FB_SCANOUT_OFFSET {
+        return BEGONIA_FB_BASE - BEGONIA_FB_SCANOUT_OFFSET
+    }
+    return BEGONIA_FB_BASE
+}
+
+fn begonia_fb_base() -> uint64 {
+    uint64 base = begonia_fb_found
+    if base == 0 { base = begonia_fb_discover() }
+    if base > BEGONIA_FB_SCANOUT_OFFSET {
+        return base - BEGONIA_FB_SCANOUT_OFFSET
+    }
+    return base
+}
+// STRIDE IS WIDTH * BPP HERE, and the 4352 in the live driver is a red herring.
+//
+// /sys/kernel/debug/mtkfb on the running handset reports `linebytes=4352` with
+// `framebuffer line alignment(for gpu)=32` -- 1080*4 padded up to a 32-byte
+// boundary. I changed this to 4352 on the strength of that and then reverted it:
+// that number describes ANDROID's framebuffer, configured by the Linux display
+// driver, not the buffer LK leaves behind for us.
+//
+// The evidence for 4320 is stronger and it is empirical. phone-os-project's
+// calibration was performed against a 1080*4 stride, and its ruler landed
+// column zero at panel column zero and rendered READABLE TEXT across the top
+// rows. A 32-byte-per-line error would shear that by 3.4 rows over 466 lines,
+// which nobody could have read.
+static uint64 BEGONIA_FB_STRIDE = 4320
+fn begonia_fb_stride() -> uint64 { return BEGONIA_FB_STRIDE }
+
+// --- the watchdog -------------------------------------------------------------
+//
+// TOPRGU. On MediaTek this is armed by the preloader and WILL reset the SoC a
+// few seconds after LK hands over if nothing services it -- which presents as a
+// phone that boots, shows something, and then reboots into Android, i.e. exactly
+// like a kernel that crashed. Disabling it is the difference between "our code
+// ran and stopped" and "our code ran and the watchdog fired", and those are not
+// distinguishable from the outside.
+static uint64 TOPRGU_BASE    = 0x10007000
+static uint64 TOPRGU_MODE    = 0x10007000       // + 0x00
+static uint64 TOPRGU_RESTART = 0x10007008       // + 0x08
+static uint64 TOPRGU_STATUS  = 0x1000700C       // + 0x0C
+
+// The key in the high half is mandatory: a write without 0x22 in the top byte is
+// ignored, so a "disable" that forgets it silently leaves the watchdog armed.
+// Clearing bit 0 (ENABLE) with the key present is what actually stops it --
+// measured on the device, after which the kernel can hold indefinitely.
+static uint64 TOPRGU_KEY     = 0x22000000
+static uint64 TOPRGU_PET_KEY = 0x1971
+
+static uint64 TOPRGU_LENGTH  = 0x10007004       // + 0x04
+static uint64 TOPRGU_NONRST  = 0x10007020       // + 0x20, survives a reset
+
+// --- custody of bring-up, and why a pet is not always honoured ----------------
+//
+// THERE ARE ~90 PET SITES IN THIS FAMILY AND EVERY ONE OF THEM IS CORRECT.
+// Legitimate bring-up work holds the CPU for far longer than the 31 s the
+// hardware allows between pets -- a 13.5 MB image read off UFS, a WiFi firmware
+// download, a panel init -- so each of those loops pets as it goes. What no pet
+// site can answer is whether the loop AROUND it is getting anywhere: at the
+// register, a spin that pets forever and a long read that pets forever are the
+// same phone. The first is the 2026-09-20/21 failure -- a swapped-in kernel
+// that came up with no console, fed the dog perfectly, and needed a hand on the
+// power button.
+//
+// So the watchdog takes CUSTODY of bring-up. From the moment main arms it until
+// the instant before the shell's first prompt, a pet is honoured only if a
+// bring-up MILESTONE advanced within the last 30 s; after that the pets stop,
+// the watchdog fires, and the phone resets into the flashed kernel instead of
+// sitting there alive and broken. Custody ends before the shell takes a
+// command, because a person at a prompt is progress this gate cannot see.
+//
+// THIS FILE NAMES NOTHING OUTSIDE ITSELF AND THE ARCH REGISTERS, which is a
+// build constraint and not taste: test-arm64.sh compiles every boards/begonia
+// file with an `fn main` standalone, and begonia_r1probe.kr imports this file
+// without the record, the journal or core/health.kr. A rec_event or an
+// E_HL_CUSTODY here would redden the arm64 gate. So the gate reports through a
+// hook the ENTRY supplies -- begonia.kr's writes the tag and the record, and
+// every other standalone importer carries a one-line empty one.
+static uint64 wdt_custody   = 0     // 1 from the watchdog arm until shell start
+static uint64 wdt_last_mark = 0     // CNTVCT of the last bring-up milestone
+static uint64 wdt_withheld  = 0     // pets refused this boot
+static uint64 WDT_CUSTODY_S = 30
+
+// The mark is taken BEFORE custody opens, or the gate starts its 30 s from
+// whatever CNTVCT the last milestone happened to leave behind -- which on a
+// kernel entered by a jump is the previous kernel's.
+fn wdt_custody_on()  { wdt_last_mark = a64_cntvct()  wdt_custody = 1 }
+fn wdt_custody_off() { wdt_custody = 0 }
+fn wdt_milestone()   { wdt_last_mark = a64_cntvct() }
+fn wdt_withheld_v() -> uint64 { return wdt_withheld }
+
+fn begonia_wdt_pet() {
+    if wdt_custody != 0 {
+        uint64 frq = a64_cntfrq()
+        // NO TIMER, NO CUSTODY: with CNTFRQ_EL0 = 0 there is no way to measure
+        // 30 s at all, so every pet is honoured, exactly as before custody
+        // existed. A gate that cannot measure its own condition must not act
+        // on it -- the alternative is a phone with a dead timer resetting
+        // itself every 31 s for ever.
+        if frq != 0 {
+            uint64 span = a64_cntvct() - wdt_last_mark
+            if span > frq * WDT_CUSTODY_S {
+                // NO PROGRESS FOR 30 s: STARVE THE DOG. Reported once per boot,
+                // by the entry's hook, because the hook writes to DRAM and a
+                // gate that reported on every refused pet would fill the
+                // handoff log with one tag repeated.
+                if wdt_withheld == 0 { wdt_custody_starved(span) }
+                wdt_withheld = wdt_withheld + 1
+                return
+            }
+        }
+    }
+    store32(TOPRGU_RESTART, TOPRGU_PET_KEY)
+}
+fn begonia_wdt_disable() { store32(TOPRGU_MODE, TOPRGU_KEY) }
+fn begonia_wdt_status() -> uint64 { return load32(TOPRGU_STATUS) }
+
+// ARM IT, which this board has never done -- it only ever turned the thing off.
+//
+// WHY THAT WAS WRONG, and it took a hang to see it. Disabling the watchdog buys
+// one thing: a stopped kernel stays stopped instead of rebooting, so "our code
+// died" cannot be confused with "the watchdog fired". That is worth having
+// during first bring-up and it is worth very little afterwards, because the
+// price is that EVERY hang needs the power button. On a handset whose only
+// console is the USB link the dead kernel was serving, a hang is unrecoverable
+// without hands -- measured the hard way.
+//
+// The ambiguity the disable was protecting against is better answered by
+// LOOKING: TOPRGU_STATUS records the reset source and NONRST survives the
+// reset, so the boot after a watchdog fire can say so outright.
+//
+// LENGTH: [31:5] is the timeout in units of 1/64 s, and the low five bits are a
+// mandatory key of 0x08 -- the same shape as MODE's, and the same silent
+// no-write if it is missing. Linux caps this at 31 s and so does the hardware's
+// field, which is the ceiling on how long a legitimate operation may hold the
+// CPU without petting.
+fn begonia_wdt_arm(uint64 seconds) {
+    uint64 sec = seconds
+    if sec == 0 { sec = 1 }
+    if sec > 31 { sec = 31 }
+    store32(TOPRGU_LENGTH, ((sec * 64) << 5) | 8)
+    // Restart before enabling, or the counter enables wherever it happened to
+    // be and the first timeout is some fraction of the one that was asked for.
+    store32(TOPRGU_RESTART, TOPRGU_PET_KEY)
+    store32(TOPRGU_MODE, TOPRGU_KEY | 1)
+}
+
+fn begonia_wdt_armed() -> uint64 { return load32(TOPRGU_MODE) & 1 }
+
+// THE BOOT-ATTEMPT COUNTER, in the one register that survives a reset.
+//
+// A watchdog that reboots a kernel which hangs in the same place every time is
+// a boot loop, not a recovery -- it replaces "needs the power button" with
+// "needs the power button, repeatedly". So the count of consecutive boots that
+// never reached a shell is kept here, and the boot that finds it too high stops
+// trying and goes to fastboot instead, where a host can flash something else.
+//
+// TAGGED IN THE TOP BYTE because this register belongs to nobody and the
+// preloader is documented as touching it. An untagged value is somebody else's
+// and reads as zero rather than as a large count.
+static uint64 WDT_NONRST_TAG = 0xA5000000
+fn begonia_boot_attempts() -> uint64 {
+    uint64 v = load32(TOPRGU_NONRST)
+    if (v & 0xFF000000) != WDT_NONRST_TAG { return 0 }
+    return v & 0xFF
+}
+fn begonia_boot_attempts_set(uint64 n) {
+    store32(TOPRGU_NONRST, WDT_NONRST_TAG | (n & 0xFF))
+}
+
+// --- what is deliberately absent ----------------------------------------------
+//
+// NO PMIC, NO I2C, NO CHARGER. The MT6360 sits behind pwrap and i2c5, and
+// phone-os-project's bring-up log records that calling into it from main
+// BOOTLOCKED THE PHONE AT THE SPLASH -- recovery needed BROM plus mtkclient, not
+// fastboot. Its frontier is still "PDMA operational writes are not tolerable".
+//
+// None of it is needed to put pixels on the screen, so none of it is here. Touch
+// needs MT6360 LDO2 (the `vtp` rail) powered, which is the first thing that will
+// require crossing that line -- and it should be crossed on its own, in its own
+// flash cycle, with the display already proven and drawing checkpoints.
+
+// --- bring-up -----------------------------------------------------------------
+//
+// Draws FIRST, then disables the watchdog, then returns. The order is chosen so
+// that a machine which dies during the watchdog write still leaves a screen that
+// says it got that far.
+fn begonia_early_paint(uint64 color) {
+    // STATIC BASE, not the discovering one. This is the first pixel the machine
+    // ever produces; routing it through begonia_fb_base() put a run-time
+    // device-tree walk in front of it, which is precisely what must not be there.
+    uint64 base = begonia_fb_base_static()
+    uint64 words = BEGONIA_VRAM / 4
+    uint64 i = 0
+    while i < words {
+        store32(base + i * 4, color)
+        i = i + 1
+    }
+}
+
+fn begonia_init() -> uint64 {
+    // A solid fill before anything else: it is the only "we are alive" signal
+    // this device can give, and it costs one pass over VRAM.
+    begonia_early_paint(0xFF202060)
+    begonia_wdt_disable()
+    return fb_init(begonia_fb_base(), BEGONIA_FB_W, BEGONIA_FB_H,
+                   begonia_fb_stride(), BEGONIA_FB_BPP)
+}
+
+// --- warm reset, and a delay you can read a screen in -------------------------
+//
+// SHARED HERE BECAUSE TWO FILES NEED IT. begonia_r1probe.kr used to carry its own
+// copy of both; it imports this file, so the copy is gone and this is the one
+// definition. The other spikes in this directory (begonia_mmu.kr,
+// begonia_fbwrite.kr, begonia_where.kr, begonia_probe.kr) are standalone
+// single-file programs that import nothing from here and keep theirs.
+//
+// PSCI, NOT TOPRGU, AND THE DIFFERENCE IS THE WHOLE POINT. A long press on the
+// power button is a PMIC power-OFF: the rails drop, DRAM loses self-refresh, and
+// anything in the crash record is gone. `SYSTEM_RESET` through the secure monitor
+// is a WARM reset -- the one a crashing kernel would actually take, and the only
+// one the record is claimed to survive. Measuring retention with a long press
+// measures the wrong thing, which is a mistake this project made once already.
+//
+//   movz x0, #0x0009        D2800120
+//   movk x0, #0x8400, lsl16 F2B08000   -> x0 = 0x84000009, PSCI SYSTEM_RESET
+//   smc  #0                 D4000003
+//
+// x0 is BUILT here rather than passed in, so unlike the words in a64_sysreg.kr
+// this makes no bet about the prologue and needs no row in check_mmu_abi.py.
+// Only `smc` is a raw word: krc's arm64 assembler has movz/movk and lacks smc
+// (docs/KERNRIFT_GAPS.md G18).
+fn psci_system_reset() {
+    asm {
+        "movz x0, #0x0009";
+        "movk x0, #0x8400, lsl #16";
+        "smc #0"
+    } clobbers(x0, x1, x2, x3)
+}
+
+// PSCI SYSTEM_OFF = 0x84000008 -- the same call one lower, and the difference
+// matters more than one bit suggests.
+//
+// THIS IS THE ONLY THING THAT STOPS A FLAT BATTERY, and a flat battery on this
+// handset is not merely inconvenient: it comes back up in a boot loop that
+// repeats every time it collects enough charge to try, and getting out of that
+// state by hand is unpleasant. This board disables the watchdog, installs no
+// idle path, and spins a display at whatever brightness LK left it at, so it
+// will happily run until the cell is empty with nobody watching. A clean
+// power-off is the difference between "put it down for the night" and "spend
+// an evening recovering it".
+//
+//   movz x0, #0x0008        D2800100   (reset uses #0x0009 -> D2800120)
+//   movk x0, #0x8400, lsl16 F2B08000   -> x0 = 0x84000008, PSCI SYSTEM_OFF
+//   smc  #0                 D4000003
+//
+// x0 is BUILT here, like the reset above, so this makes no bet about the
+// prologue and needs no row in check_mmu_abi.py.
+fn psci_system_off() {
+    asm {
+        "movz x0, #0x0008";
+        "movk x0, #0x8400, lsl #16";
+        "smc #0"
+    } clobbers(x0, x1, x2, x3)
+}
+
+// A busy-wait calibrated by eye on this handset: spin_units(20) is roughly the
+// twenty seconds it takes to read a panel of hex and photograph it. There is no
+// timer wired up on this board -- cntvct_el0 is readable through
+// arch/arm64/a64_sysreg.kr's rdtsc(), but its frequency is unmeasured here, so a
+// count of loop iterations is the honest primitive rather than a fake duration.
+fn spin_units(uint64 units) {
+    uint64 u = 0
+    while u < units {
+        uint64 o = 0
+        while o < 1000 {
+            uint64 i = 0
+            while i < 250000 { i = i + 1 }
+            o = o + 1
+        }
+        u = u + 1
+    }
+}

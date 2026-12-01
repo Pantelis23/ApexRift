@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// wpa2_ptk.kr — the IEEE 802.11i PRF, the PTK, and the EAPOL-Key MIC.
+//
+// This is the four-way handshake's arithmetic. The radio is not involved: given
+// the PMK (crypto/pbkdf2.kr), the two MAC addresses and the two nonces, both
+// ends must independently arrive at the SAME 48 bytes. That is the whole point
+// of the handshake -- neither side ever transmits the key.
+//
+//   PRF-n(K, A, B) = HMAC-SHA1(K, A || 0x00 || B || i) for i = 0, 1, 2, ...
+//                    concatenated, then truncated to n bits
+//
+//   PTK = PRF-384(PMK, "Pairwise key expansion",
+//                 min(AA,SPA) || max(AA,SPA) ||
+//                 min(ANonce,SNonce) || max(ANonce,SNonce))
+//
+// THE SORTING IS THE PART THAT IS EASY TO GET WRONG, and it is wrong silently.
+// Each end knows the addresses and nonces in a different order -- the
+// authenticator's own address is "AA" to it and "the peer" to us -- so the
+// inputs are SORTED rather than taken in the order each side happens to hold
+// them. Concatenating them in local order gives two different PTKs, both
+// internally consistent, and the only symptom is a MIC that never matches.
+//
+// The 0x00 byte between A and B is a separator, not padding. Without it,
+// "Pairwise key expansion" followed directly by the data would let a different
+// (A, B) split produce the same input.
+//
+// 384 bits for CCMP, laid out as:
+//     KCK  bytes  0..15   the MIC key, keys the EAPOL-Key MIC below
+//     KEK  bytes 16..31   encrypts the GTK in message 3
+//     TK   bytes 32..47   the temporal key, handed to AES-CCM for data frames
+
+// HOW STRONGLY THIS IS CHECKED, STATED PLAINLY because it is weaker than the
+// files around it. crypto/sha1.kr, hmac_sha1.kr, pbkdf2.kr, aes.kr and ccm.kr
+// are each judged against an INDEPENDENT third-party implementation anchored on
+// published vectors. The PRF below is judged against a from-spec
+// reimplementation in tools/wpa2_ref.py -- a separate code path written from
+// the same standard, which catches transcription errors but is not an
+// independent implementation the way hashlib is.
+//
+// What does carry weight: the PMK fed into it is one of the two IEEE 802.11i
+// vectors that ARE gated against published values, and the sort invariance
+// below is a property no amount of agreeing-with-myself can fake.
+//
+// If a published PTK vector turns up, it belongs here and this note shrinks.
+
+import "hmac_sha1.kr"
+
+static u8[128] PTK_A         // label || 0x00 || B || counter
+static u8[32]  PTK_BLK
+
+// Compare two byte strings. Returns 1 if a < b, else 0. Used to sort the
+// handshake inputs; a plain byte-wise comparison is what the standard means.
+fn ptk_lt(u64 a, u64 b, u64 n) -> uint64 {
+    u64 i = 0
+    while i < n {
+        u64 x = load8(a + i)
+        u64 y = load8(b + i)
+        if x < y { return 1 }
+        if x > y { return 0 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn ptk_copy(u64 dst, u64 src, u64 n) {
+    u64 i = 0
+    while i < n { store8(dst + i, load8(src + i))  i = i + 1 }
+}
+
+// PRF-n. `label` is a NUL-terminated string, `data` is `datalen` bytes, and
+// `outlen` bytes land in `out`.
+fn wpa2_prf(u64 key, u64 keylen, u64 label, u64 labellen,
+            u64 data, u64 datalen, u64 out, u64 outlen) -> uint64 {
+    if labellen + 1 + datalen + 1 > 128 { return 0 }
+    u64 i = 0
+    while i < labellen { store8(PTK_A + i, load8(label + i))  i = i + 1 }
+    store8(PTK_A + labellen, 0)
+    i = 0
+    while i < datalen { store8(PTK_A + labellen + 1 + i, load8(data + i))  i = i + 1 }
+
+    u64 total = labellen + 1 + datalen + 1
+    u64 done = 0
+    u64 counter = 0
+    while done < outlen {
+        // The counter is a single byte and starts at ZERO. Starting at one --
+        // the natural reflex, and what PBKDF2 does -- shifts every byte of the
+        // PTK, so nothing matches and nothing says why.
+        store8(PTK_A + total - 1, counter)
+        hmac_sha1(key, keylen, PTK_A, total, PTK_BLK)
+        u64 take = 20
+        if outlen - done < take { take = outlen - done }
+        i = 0
+        while i < take { store8(out + done + i, load8(PTK_BLK + i))  i = i + 1 }
+        done = done + take
+        counter = counter + 1
+    }
+    return 1
+}
+
+static u8[76] PTK_DATA       // 6 + 6 + 32 + 32
+
+// The PTK. `aa` and `spa` are 6-byte MAC addresses, the nonces are 32 bytes,
+// and `out` takes 48. Returns 1 on success.
+fn wpa2_ptk(u64 pmk, u64 aa, u64 spa, u64 anonce, u64 snonce, u64 out) -> uint64 {
+    // Addresses first, lower one first.
+    if ptk_lt(aa, spa, 6) != 0 {
+        ptk_copy(PTK_DATA + 0, aa, 6)
+        ptk_copy(PTK_DATA + 6, spa, 6)
+    } else {
+        ptk_copy(PTK_DATA + 0, spa, 6)
+        ptk_copy(PTK_DATA + 6, aa, 6)
+    }
+    // Then the nonces, same rule.
+    if ptk_lt(anonce, snonce, 32) != 0 {
+        ptk_copy(PTK_DATA + 12, anonce, 32)
+        ptk_copy(PTK_DATA + 44, snonce, 32)
+    } else {
+        ptk_copy(PTK_DATA + 12, snonce, 32)
+        ptk_copy(PTK_DATA + 44, anonce, 32)
+    }
+    return wpa2_prf(pmk, 32, "Pairwise key expansion", 22, PTK_DATA, 76, out, 48)
+}
+
+// The EAPOL-Key MIC over a frame, keyed by the KCK -- the PTK's first 16 bytes.
+//
+// THE MIC FIELD MUST BE ZERO WHILE IT IS COMPUTED. The MIC covers the whole
+// EAPOL-Key frame including the field the MIC itself goes in, so both ends zero
+// it first. Computing over a frame that still holds the received MIC gives a
+// value that never matches and looks like a wrong key.
+//
+// WPA2 with HMAC-SHA1 truncates to 16 bytes; the full digest is 20.
+fn wpa2_eapol_mic(u64 kck, u64 frame, u64 framelen, u64 out) {
+    u8[32] full
+    u64 pf = full
+    hmac_sha1(kck, 16, frame, framelen, pf)
+    u64 i = 0
+    while i < 16 { store8(out + i, load8(pf + i))  i = i + 1 }
+}

@@ -1,0 +1,2471 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/ui_check.kr -- the toolkit checker of test.sh section ui-host (rows H2). It runs
+// std/ui.kr on tools/ui_trap_fake.kr, which answers the four UI services from statics and
+// fills every heap block with 0xA5, so a buffer the toolkit forgot to clear reads poison.
+//
+// Imports are relative, so a copy built inside <dir>/tools/ checks <dir>/std/.
+//
+// Every assertion is one line, `<ID>: ok <detail>` or `<ID>: FAIL <detail>`, and the run
+// ends with `ui_check: <n>/<n> ok, <bad> bad` (exit 0 only when bad is 0). The gate makes
+// one row per ID and pins the exact count line.
+//
+//   H2.L     layout rules (plan D11): a column, a label, a row of three buttons
+//   H2.2     button hit-testing at the edges, an unmatched up, a press dragged off
+//   H2.5     theme px per class, a refused surface_info / buffer, the cleared buffer,
+//            EV_RESIZE and visible_h, a flush that stays above the keyboard
+//   H2.fill  every text draw fills its rect with the background first (no stale pixels),
+//            negative origins, the baseline row, a button's colours, a label's centring
+//   H2.T     the fake trap refuses in the kernel's order and poisons fresh and freed blocks
+//   H2.1     apps/hello.kr's widget rects per class, and its --rects console lines
+//   H2.6s    apps/hello.kr's first frame per class: sanity (ink, opaque), and the FNV-1a 64 of the
+//            whole screen, printed as
+//            `H2.6 frame <class> fnv=<hex>` for the gate to compare with its pin (and, when
+//            argv[1] names a directory, written there as h26_<class>.ppm)
+//   H2.7     hello's clock text, its console lines, its tap counter and echo, its exit codes
+//
+// The font data is the CHECKED-IN std/font_data_NN.kr. Until Task F6 the seed holds only a
+// few glyphs, so the strings below use ones it has (H, n, o, p, x, a, e, g, 0, Ω, ά, ;);
+// any other character draws the tofu box.
+
+import "../std/ui.kr"
+import "ui_trap_fake.kr"
+import "../std/font_data_16.kr"
+import "../std/font_data_24.kr"
+import "../std/font_data_32.kr"
+import "../std/font_aa.kr"
+import "../std/fb.kr"
+import "../std/color.kr"
+import "../std/font.kr"
+import "../std/widget.kr"
+import "../apps/hello.kr"
+
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+static uint64 uc_ok = 0
+static uint64 uc_bad = 0
+static u8[512] uc_line
+static uint64 uc_ll = 0
+static u8[64] uc_num
+static u64[8] uc_r
+
+// ---- output -------------------------------------------------------------------------------
+
+fn uc_s(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 {
+        if uc_ll < 500 {
+            store8(uc_line + uc_ll, load8(s + i))
+            uc_ll = uc_ll + 1
+        }
+        i = i + 1
+    }
+}
+
+fn uc_d(uint64 v) {
+    uint64 n = 0
+    uint64 t = v
+    if t == 0 {
+        store8(uc_num, 48)
+        n = 1
+    }
+    while t != 0 {
+        store8(uc_num + n, 48 + (t % 10))
+        t = t / 10
+        n = n + 1
+    }
+    uint64 i = 0
+    while i < n {
+        if uc_ll < 500 {
+            store8(uc_line + uc_ll, load8(uc_num + (n - 1 - i)))
+            uc_ll = uc_ll + 1
+        }
+        i = i + 1
+    }
+}
+
+fn uc_flush() {
+    store8(uc_line + uc_ll, 10)
+    file_write(1, uc_line, uc_ll + 1)
+    uc_ll = 0
+}
+
+fn uc_begin(uint64 id, uint64 verdict) {
+    uc_ll = 0
+    uc_s(id)
+    if verdict != 0 {
+        uc_s(": ok ")
+        uc_ok = uc_ok + 1
+    } else {
+        uc_s(": FAIL ")
+        uc_bad = uc_bad + 1
+    }
+}
+
+// one assertion: `<id>: ok|FAIL <what>`
+fn ck(uint64 id, uint64 verdict, uint64 what) {
+    uc_begin(id, verdict)
+    uc_s(what)
+    uc_flush()
+}
+
+// one assertion that compares two numbers; the line shows both
+fn ck_eq(uint64 id, uint64 got, uint64 want, uint64 what) {
+    uint64 v = 0
+    if got == want { v = 1 }
+    uc_begin(id, v)
+    uc_s(what)
+    uc_s(" = ")
+    uc_d(got)
+    if v == 0 {
+        uc_s(" (want ")
+        uc_d(want)
+        uc_s(")")
+    }
+    uc_flush()
+}
+
+fn uc_summary() {
+    uc_ll = 0
+    uc_s("ui_check: ")
+    uc_d(uc_ok)
+    uc_s("/")
+    uc_d(uc_ok + uc_bad)
+    uc_s(" ok, ")
+    uc_d(uc_bad)
+    uc_s(" bad")
+    uc_flush()
+}
+
+// ---- helpers --------------------------------------------------------------------------------
+
+fn uc_px(uint64 ctx, uint64 x, uint64 y) -> uint64 {
+    return load32(load64(ctx + UC_BUF) + (y * load64(ctx + UC_W) + x) * 4)
+}
+
+// pixels of the whole buffer that hold colour c
+fn uc_count(uint64 ctx, uint64 c) -> uint64 {
+    uint64 n = load64(ctx + UC_W) * load64(ctx + UC_H)
+    uint64 buf = load64(ctx + UC_BUF)
+    uint64 k = 0
+    uint64 i = 0
+    while i < n {
+        if load32(buf + i * 4) == c { k = k + 1 }
+        i = i + 1
+    }
+    return k
+}
+
+// pixels in rows [y0, y1) of the whole width that are NOT colour c
+fn uc_rows_not(uint64 ctx, uint64 y0, uint64 y1, uint64 c) -> uint64 {
+    uint64 k = 0
+    uint64 y = y0
+    while y < y1 {
+        uint64 x = 0
+        while x < load64(ctx + UC_W) {
+            if uc_px(ctx, x, y) != c { k = k + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return k
+}
+
+// pixels of the rect (x, y, w, h) that are NOT colour c
+fn uc_rect_not(uint64 ctx, uint64 x, uint64 y, uint64 w, uint64 h, uint64 c) -> uint64 {
+    uint64 k = 0
+    uint64 j = 0
+    while j < h {
+        uint64 i = 0
+        while i < w {
+            if uc_px(ctx, x + i, y + j) != c { k = k + 1 }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    return k
+}
+
+// pixels of the rect (x, y, w, h) that ARE colour c
+fn uc_count_in(uint64 ctx, uint64 x, uint64 y, uint64 w, uint64 h, uint64 c) -> uint64 {
+    return w * h - uc_rect_not(ctx, x, y, w, h, c)
+}
+
+// one click: a left press and release at (x, y); the widget ui_next reports, or 0
+fn uc_click(uint64 ctx, uint64 x, uint64 y) -> uint64 {
+    fake_post(5, 0, x, y, 1, 1, 0)
+    fake_post(5, 0, x, y, 1, 0, 0)
+    return ui_next(ctx, 0)
+}
+
+fn uc_rect_is(uint64 id, uint64 w, uint64 x, uint64 y, uint64 wd, uint64 ht, uint64 what) {
+    ui_rect(w, uc_r)
+    uint64 v = 0
+    if load64(uc_r) == x && load64(uc_r + 8) == y && load64(uc_r + 16) == wd && load64(uc_r + 24) == ht { v = 1 }
+    uc_begin(id, v)
+    uc_s(what)
+    uc_s(" = ")
+    uc_d(load64(uc_r))
+    uc_s(" ")
+    uc_d(load64(uc_r + 8))
+    uc_s(" ")
+    uc_d(load64(uc_r + 16))
+    uc_s(" ")
+    uc_d(load64(uc_r + 24))
+    if v == 0 {
+        uc_s(" (want ")
+        uc_d(x)
+        uc_s(" ")
+        uc_d(y)
+        uc_s(" ")
+        uc_d(wd)
+        uc_s(" ")
+        uc_d(ht)
+        uc_s(")")
+    }
+    uc_flush()
+}
+
+// ---- H2.L: the layout rules -----------------------------------------------------------------
+
+fn uc_layout() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    ck("H2.L", ctx != 0, "ui_open on class 1")
+    if ctx == 0 { return }
+    uint64 root = ui_root(ctx)
+    uint64 lab = ui_label(root, "Hello")
+    uint64 row = ui_row(root)
+    uint64 b1 = ui_button(row, "One")
+    uint64 b2 = ui_button(row, "Two")
+    uint64 b3 = ui_button(row, "Three")
+    ui_layout(ctx)
+    // the ROOT pads by the unit (8); every other container pads 0; gap is the unit (8) everywhere
+    uc_rect_is("H2.L", root, 0, 0, 640, 480, "root rect")
+    uc_rect_is("H2.L", lab, 8, 8, 624, 24, "label rect (h = body 16 + unit 8)")
+    uc_rect_is("H2.L", row, 8, 40, 624, 32, "row rect (y = 8 + 24 + gap 8; h = tallest child; its pad is 0)")
+    // 624 wide, two gaps of 8 leave 608; 608 / 3 = 202 rem 2 -> the last takes it
+    uc_rect_is("H2.L", b1, 8, 40, 202, 32, "button 1 (body + 2 unit = 32 high), flush with the label")
+    uc_rect_is("H2.L", b2, 218, 40, 202, 32, "button 2 (x = 8 + 202 + gap 8)")
+    uc_rect_is("H2.L", b3, 428, 40, 204, 32, "button 3 takes the remainder of the division")
+    // a row whose LAST child is not the tallest: its height is the tallest's (32), not the last's (24)
+    uint64 row2 = ui_row(root)
+    uint64 r2b = ui_button(row2, "Four")
+    uint64 r2l = ui_label(row2, "Five")
+    // a nested column with its own pad: 2 * 4 + 24 + 8 + 24 = 64 high, its labels inset by 4
+    uint64 col2 = ui_col(root)
+    ui_set_pad(col2, 4)
+    uint64 c2a = ui_label(col2, "Six")
+    uint64 c2b = ui_label(col2, "Seven")
+    ui_layout(ctx)
+    uc_rect_is("H2.L", row2, 8, 80, 624, 32, "row 2 is as tall as its button, not its shorter last child")
+    uc_rect_is("H2.L", r2b, 8, 80, 308, 32, "row 2: button gets half of 616")
+    uc_rect_is("H2.L", r2l, 324, 80, 308, 24, "row 2: label, top aligned, 24 high")
+    uc_rect_is("H2.L", col2, 8, 120, 624, 64, "a column's height is 2 * pad + children + gap")
+    uc_rect_is("H2.L", c2a, 12, 124, 616, 24, "the column's first label is inset by its pad")
+    uc_rect_is("H2.L", c2b, 12, 156, 616, 24, "its second label is a gap below the first")
+    ui_close(ctx)
+}
+
+// ---- H2.2: button hit-testing --------------------------------------------------------------
+
+fn uc_hit() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    if ctx == 0 {
+        ck("H2.2", 0, "ui_open failed")
+        return
+    }
+    uint64 root = ui_root(ctx)
+    uint64 btn = ui_button(root, "Go")
+    ui_layout(ctx)
+    uc_rect_is("H2.2", btn, 8, 8, 624, 32, "the button's rect")
+    ui_rect(btn, uc_r)
+    uint64 x = load64(uc_r)
+    uint64 y = load64(uc_r + 8)
+    uint64 w = load64(uc_r + 16)
+    uint64 h = load64(uc_r + 24)
+    ck("H2.2", uc_click(ctx, x, y) == btn, "click at (x, y) activates")
+    ck("H2.2", uc_click(ctx, x + w - 1, y + h - 1) == btn, "click at (x+w-1, y+h-1) activates")
+    ck("H2.2", uc_click(ctx, x + w / 2, y + h / 2) == btn, "click in the middle activates")
+    ck("H2.2", uc_click(ctx, x + w, y) == 0, "click at (x+w, y) does nothing")
+    ck("H2.2", uc_click(ctx, x, y + h) == 0, "click at (x, y+h) does nothing")
+    ck("H2.2", uc_click(ctx, x - 1, y) == 0, "click at (x-1, y) does nothing")
+    ck("H2.2", uc_click(ctx, x, y - 1) == 0, "click at (x, y-1) does nothing")
+    // an up with no down (the down was dropped from a full queue): nothing (SPEC 4.4)
+    fake_post(5, 0, x + 2, y + 2, 1, 0, 0)
+    ck("H2.2", ui_next(ctx, 0) == 0, "an up with no press held activates nothing")
+    // pressed inside, released outside: nothing; and the next click still works
+    fake_post(5, 0, x + 2, y + 2, 1, 1, 0)
+    fake_post(5, 0, x + w + 5, y, 1, 0, 0)
+    ck("H2.2", ui_next(ctx, 0) == 0, "a press released outside activates nothing")
+    ck("H2.2", uc_click(ctx, x + 3, y + 3) == btn, "the click after it activates")
+    // a right-button click is not a click
+    fake_post(5, 0, x + 2, y + 2, 2, 1, 0)
+    fake_post(5, 0, x + 2, y + 2, 2, 0, 0)
+    ck("H2.2", ui_next(ctx, 0) == 0, "the right button activates nothing")
+    // touch: down and up on the button
+    fake_post(1, 0, x + 4, y + 4, 0, 0, 0)
+    fake_post(3, 0, x + 4, y + 4, 0, 0, 0)
+    ck("H2.2", ui_next(ctx, 0) == btn, "a touch down and up activates")
+    ui_close(ctx)
+}
+
+// ---- H2.5: theme, open, visible_h --------------------------------------------------------------
+
+// every pixel of the buffer is UI_C_BG: the count of the ones that are not
+fn uc_not_bg(uint64 ctx) -> uint64 {
+    uint64 n = load64(ctx + UC_W) * load64(ctx + UC_H)
+    uint64 buf = load64(ctx + UC_BUF)
+    uint64 bad = 0
+    uint64 i = 0
+    while i < n {
+        if load32(buf + i * 4) != UI_C_BG { bad = bad + 1 }
+        i = i + 1
+    }
+    return bad
+}
+
+fn uc_theme_one(uint64 cls, uint64 body, uint64 small, uint64 title, uint64 unit) {
+    fake_setup(cls)
+    uint64 ctx = ui_open(0)
+    if ctx == 0 {
+        ck("H2.5", 0, "ui_open failed")
+        return
+    }
+    uc_ll = 0
+    uc_s("class ")
+    uc_d(cls)
+    ck_eq("H2.5", ui_theme_px(ctx, UI_PX_BODY), body, "body px")
+    ck_eq("H2.5", ui_theme_px(ctx, UI_PX_SMALL), small, "small px")
+    ck_eq("H2.5", ui_theme_px(ctx, UI_PX_TITLE), title, "title px")
+    ck_eq("H2.5", ui_theme_px(ctx, UI_PX_UNIT), unit, "unit px")
+    ck_eq("H2.5", uc_not_bg(ctx), 0, "pixels of the fresh buffer that are not UI_C_BG, the arena poisoned")
+    ck_eq("H2.5", ui_visible_h(ctx), load64(ctx + UC_H), "visible_h starts at the surface height")
+    ui_close(ctx)
+}
+
+fn uc_open_refused() {
+    fake_setup(1)
+    fake_fail_info(397)
+    uint64 ctx = ui_open(0)
+    ck_eq("H2.5", ctx, 0, "ui_open when surface_info is refused")
+    ck_eq("H2.5", ui_open_why(), 1, "ui_open_why after a refused surface_info")
+    ck_eq("H2.5", ui_last_code(), 397, "ui_last_code after a refused surface_info")
+    fake_setup(1)
+    fake_fail_alloc()
+    ctx = ui_open(0)
+    ck_eq("H2.5", ctx, 0, "ui_open when the buffer allocation is refused")
+    ck_eq("H2.5", ui_open_why(), 2, "ui_open_why after a refused buffer allocation")
+    // a good open afterwards clears both
+    fake_setup(1)
+    ctx = ui_open(0)
+    ck("H2.5", ctx != 0, "ui_open succeeds after the refusals")
+    ck_eq("H2.5", ui_open_why(), 0, "ui_open_why after a good open")
+    ui_close(ctx)
+}
+
+fn uc_resize() {
+    fake_setup(2)
+    uint64 ctx = ui_open(0)
+    if ctx == 0 {
+        ck("H2.5", 0, "ui_open failed")
+        return
+    }
+    uint64 root = ui_root(ctx)
+    ui_label(root, "Hello")
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ck_eq("H2.5", ui_flush(ctx), 1, "the first flush is presented")
+    ck_eq("H2.5", fake_presents(), 1, "one present so far")
+    ck_eq("H2.5", fake_last_rect() >> 48, 2276, "the first flush sends the whole visible height")
+    // the keyboard comes up: EV_RESIZE(1080, 1506)
+    fake_post(9, 0, 0, 0, 1080, 1506, 0)
+    ui_next(ctx, 0)
+    ck_eq("H2.5", ui_visible_h(ctx), 1506, "visible_h after EV_RESIZE b = 1506")
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ck_eq("H2.5", ui_flush(ctx), 1, "the flush after the resize is presented")
+    uint64 r = fake_last_rect()
+    uint64 ry = (r >> 16) & 0xFFFF
+    uint64 rh = (r >> 48) & 0xFFFF
+    ck("H2.5", ry + rh <= 1506, "the flush's rect ends at or above row 1506")
+    ck_eq("H2.5", rh, 1506, "the flush repaints the whole smaller area")
+    // and goes down again
+    fake_post(9, 0, 0, 0, 1080, 2276, 0)
+    ui_next(ctx, 0)
+    ck_eq("H2.5", ui_visible_h(ctx), 2276, "visible_h after a second EV_RESIZE b = 2276")
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_flush(ctx)
+    ck_eq("H2.5", fake_last_rect() >> 48, 2276, "the flush after the keyboard hides repaints all 2276 rows")
+    // the rest of the batch after a resize is still handled
+    fake_post(9, 0, 0, 0, 1080, 1506, 0)
+    fake_post(11, 0, 0, 0, 0, 0, 0)
+    ui_next(ctx, 0)
+    ck_eq("H2.5", ui_quit_requested(ctx), 1, "an EV_QUIT behind an EV_RESIZE is still handled")
+    ui_close(ctx)
+}
+
+// a dirty rect is clipped to the visible rows: 20 labels run past a 470-row visible area
+fn uc_dirty_clip() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    if ctx == 0 {
+        ck("H2.5", 0, "ui_open failed")
+        return
+    }
+    uint64 root = ui_root(ctx)
+    uint64 l14 = 0
+    uint64 l19 = 0
+    uint64 i = 0
+    while i < 20 {
+        uint64 l = ui_label(root, "Hello")
+        if i == 14 { l14 = l }
+        if i == 19 { l19 = l }
+        i = i + 1
+    }
+    ui_layout(ctx)
+    uc_rect_is("H2.5", l14, 8, 456, 624, 24, "label 14 crosses row 470")
+    fake_post(9, 0, 0, 0, 640, 470, 0)
+    ui_next(ctx, 0)
+    ck_eq("H2.5", ui_visible_h(ctx), 470, "visible_h after EV_RESIZE b = 470")
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_flush(ctx)
+    ck_eq("H2.5", ((fake_last_rect() >> 16) & 0xFFFF) + (fake_last_rect() >> 48), 470, "the repaint after a resize ends at row 470")
+    ui_invalidate(l19)
+    ui_flush(ctx)
+    ck_eq("H2.5", fake_last_rect(), 0, "a label wholly below the visible rows marks nothing: a flags-only present")
+    ui_invalidate(l14)
+    ui_draw(ctx)
+    ui_flush(ctx)
+    ck_eq("H2.5", ((fake_last_rect() >> 16) & 0xFFFF) + (fake_last_rect() >> 48), 470, "a label crossing the visible edge marks only rows above it")
+    ck_eq("H2.5", (fake_last_rect() >> 16) & 0xFFFF, 456, "the marked rect starts at the label's top")
+    // DRAWING is clipped to the visible rows too: rows 470..479 hold garbage and stay so
+    uint64 garbage = 0xFF123456
+    fb_rect(load64(ctx + UC_FB), 0, 470, 640, 10, garbage)
+    ui_invalidate(l14)
+    ui_draw(ctx)
+    ck_eq("H2.5", uc_rows_not(ctx, 470, 480, garbage), 0, "pixels under the keyboard changed by a repaint of a label that crosses its edge")
+    ui_fill(ctx, 0, 460, 640, 20, 0xFF00FF00)
+    ui_text(ctx, 8, 462, 16, "HHH", UI_C_FG, UI_C_BG)
+    ck_eq("H2.5", uc_rows_not(ctx, 470, 480, garbage), 0, "pixels under the keyboard changed by an app's own ui_fill and ui_text")
+    ck_eq("H2.5", uc_rows_not(ctx, 460, 462, 0xFF00FF00) , 0, "the visible part of that fill was painted")
+    // a repaint touches only the dirty rect: label 5 is garbage, four rows of it are marked
+    ui_flush(ctx)
+    fb_rect(load64(ctx + UC_FB), 8, 168, 624, 24, garbage)
+    ui_mark(ctx, 8, 168, 624, 4)
+    ui_draw(ctx)
+    ck_eq("H2.5", uc_rect_not(ctx, 8, 172, 624, 20, garbage), 0, "pixels outside the dirty rect (4 rows of label 5) changed by ui_draw")
+    ui_close(ctx)
+}
+
+// ---- H2.fill: the fill rule ---------------------------------------------------------------------
+
+// is `c` one of the four palette colours of fg over bg (SPEC 6.4)?
+fn uc_is_pal(uint64 c, uint64 fg, uint64 bg) -> uint64 {
+    if c == fa_mix(fg, bg, 0) { return 1 }
+    if c == fa_mix(fg, bg, 1) { return 1 }
+    if c == fa_mix(fg, bg, 2) { return 1 }
+    if c == fa_mix(fg, bg, 3) { return 1 }
+    return 0
+}
+
+fn uc_fill_direct() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    if ctx == 0 {
+        ck("H2.fill", 0, "ui_open failed")
+        return
+    }
+    uint64 garbage = 0xFF123456
+    fb_rect(load64(ctx + UC_FB), 0, 0, 200, 80, garbage)
+    // "Hgp": a capital, and two descenders (the rows below the baseline are filled too)
+    uint64 adv = ui_text(ctx, 20, 20, 16, "Hgp", UI_C_FG, UI_C_BG)
+    uint64 th = ui_text_h(16)
+    ck("H2.fill", adv > 0, "ui_text returns an advance")
+    ck_eq("H2.fill", adv, font_text_width(16, "Hgp", 3), "ui_text's advance is font_text_width's")
+    uint64 stale = 0
+    uint64 outside = 0
+    uint64 ink = 0
+    uint64 y = 0
+    while y < 80 {
+        uint64 x = 0
+        while x < 200 {
+            uint64 c = uc_px(ctx, x, y)
+            uint64 inside = 0
+            if x >= 20 && x < 20 + adv && y >= 20 && y < 20 + th { inside = 1 }
+            if inside == 1 {
+                if c == UI_C_FG { ink = ink + 1 }
+                if uc_is_pal(c, UI_C_FG, UI_C_BG) == 0 { stale = stale + 1 }
+            } else {
+                if c != garbage { outside = outside + 1 }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    ck("H2.fill", ink > 20, "the text left solid ink in its rect")
+    ck_eq("H2.fill", stale, 0, "pixels inside the text rect that still hold what was there before")
+    ck_eq("H2.fill", outside, 0, "pixels outside the text rect that changed")
+    // a second draw over the first, narrower: nothing of the first is left inside the second's
+    // rect. The reference is the same text drawn on a clean buffer (context B).
+    fb_rect(load64(ctx + UC_FB), 0, 0, 200, 80, garbage)
+    ui_text(ctx, 20, 20, 16, "HHH", UI_C_FG, UI_C_BG)
+    uint64 adv2 = ui_text(ctx, 20, 20, 16, "ooo", UI_C_FG, UI_C_BG)
+    uint64 refc = ui_open(0)
+    ui_text(refc, 20, 20, 16, "ooo", UI_C_FG, UI_C_BG)
+    ck_eq("H2.fill", uc_rect_diff(ctx, refc, 20, 20, adv2, th), 0, "pixels of ooo drawn over HHH that differ from ooo on a clean buffer")
+    ui_close(refc)
+    ui_close(ctx)
+}
+
+// the pixels of a rect, read back: equal in two contexts?
+fn uc_rect_diff(uint64 a, uint64 b, uint64 x, uint64 y, uint64 w, uint64 h) -> uint64 {
+    uint64 d = 0
+    uint64 j = 0
+    while j < h {
+        uint64 i = 0
+        while i < w {
+            if uc_px(a, x + i, y + j) != uc_px(b, x + i, y + j) { d = d + 1 }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    return d
+}
+
+fn uc_fill_label() {
+    fake_setup(1)
+    // context A: a label drawn "HHH", then changed to "ooo" (narrower: the H's right edge must go)
+    uint64 a = ui_open(0)
+    uint64 la = ui_label(ui_root(a), "HHH")
+    ui_layout(a)
+    ui_draw(a)
+    ui_flush(a)
+    ui_label_set(la, "ooo")
+    ui_draw(a)
+    ui_flush(a)
+    // the screen the kernel keeps shows the same
+    uint64 sd = 0
+    uint64 k = 0
+    uint64 n = 640 * 480
+    while k < n {
+        if load32(fake_screen() + k * 4) != (load32(load64(a + UC_BUF) + k * 4) | 0xFF000000) { sd = sd + 1 }
+        k = k + 1
+    }
+    // context B: a label that says "ooo" from the start
+    uint64 b = ui_open(0)
+    uint64 lb = ui_label(ui_root(b), "ooo")
+    ui_layout(b)
+    ui_draw(b)
+    ui_flush(b)
+    ui_rect(la, uc_r)
+    uint64 x = load64(uc_r)
+    uint64 y = load64(uc_r + 8)
+    uint64 w = load64(uc_r + 16)
+    uint64 h = load64(uc_r + 24)
+    uint64 ink = 0
+    uint64 jj = y
+    while jj < y + h {
+        uint64 ii = x
+        while ii < x + w {
+            if uc_px(b, ii, jj) == UI_C_FG { ink = ink + 1 }
+            ii = ii + 1
+        }
+        jj = jj + 1
+    }
+    ck("H2.fill", ink > 20, "the reference label has solid ink")
+    uint64 d = uc_rect_diff(a, b, x, y, w, h)
+    ck_eq("H2.fill", d, 0, "pixels of a label redrawn with a shorter text that differ from a fresh draw")
+    ck_eq("H2.fill", uc_rect_diff(a, b, 0, 0, 640, 480), 0, "pixels of the whole buffer that differ from a fresh draw")
+    ck_eq("H2.fill", sd, 0, "pixels of the kernel's screen that differ from the app buffer after the flushes")
+    ck("H2.fill", lb != 0, "the reference label exists")
+    ui_close(a)
+    ui_close(b)
+}
+
+// ---- H2.5: refusals, clamps, the dirty rect's edges, allocation failures ---------------------
+
+fn uc_refusals() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    if ctx == 0 {
+        ck("H2.5", 0, "ui_open failed")
+        return
+    }
+    uint64 lab = ui_label(ui_root(ctx), "Hello")
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ck_eq("H2.5", ui_flush(ctx), 1, "the first flush is presented")
+    ui_invalidate(lab)
+    ui_rect(lab, uc_r)
+    uint64 want = load64(uc_r) | (load64(uc_r + 8) << 16) | (load64(uc_r + 16) << 32) | (load64(uc_r + 24) << 48)
+    uint64 n0 = fake_presents()
+    fake_fail_present(398)
+    ck_eq("H2.5", ui_flush(ctx), 398, "ui_flush returns the code a refused present answered")
+    ck_eq("H2.5", ui_last_code(), 398, "ui_last_code after a refused present")
+    ck_eq("H2.5", fake_presents(), n0, "a refused present is not counted as presented")
+    fake_fail_present(0)
+    ck_eq("H2.5", ui_flush(ctx), 1, "the flush after the refusal is presented")
+    ck_eq("H2.5", fake_last_rect(), want, "and it re-sends the rect the refused flush had (the dirty rect survives a refusal)")
+    fake_fail_event(404)
+    ck_eq("H2.5", ui_next(ctx, 0), 0, "ui_next when event_wait is refused")
+    ck_eq("H2.5", ui_last_code(), 404, "ui_last_code after a refused event_wait")
+    fake_fail_event(0)
+    ui_close(ctx)
+}
+
+fn uc_clamps() {
+    // visible_h is never above the height, from surface_info or from EV_RESIZE (memory safety:
+    // the clip would reach past the buffer)
+    fake_setup(1)
+    fake_set_visible(580)
+    uint64 ctx = ui_open(0)
+    if ctx == 0 {
+        ck("H2.5", 0, "ui_open failed")
+        return
+    }
+    ck_eq("H2.5", ui_visible_h(ctx), 480, "visible_h from surface_info above the height is clamped to it")
+    fake_post(9, 0, 0, 0, 640, 580, 0)
+    ui_next(ctx, 0)
+    ck_eq("H2.5", ui_visible_h(ctx), 480, "visible_h from EV_RESIZE above the height is clamped to it")
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_flush(ctx)
+    // the dirty rect is clipped to the surface width and to 0, SIGNED
+    ui_mark(ctx, 600, 0, 100, 10)
+    ui_flush(ctx)
+    ck_eq("H2.5", fake_last_rect(), 600 | (10 << 48) | (40 << 32), "a mark running past the right edge ends at the surface width")
+    ui_mark(ctx, 0 - 10, 5, 30, 10)
+    ui_flush(ctx)
+    ck_eq("H2.5", fake_last_rect(), (5 << 16) | (20 << 32) | (10 << 48), "a mark starting left of column 0 starts at 0")
+    ui_mark(ctx, 4, 0 - 3, 30, 10)
+    ui_flush(ctx)
+    ck_eq("H2.5", fake_last_rect(), 4 | (30 << 32) | (7 << 48), "a mark starting above row 0 starts at 0")
+    // two marks make ONE bounding rect, in either order
+    ui_mark(ctx, 100, 50, 10, 10)
+    ui_mark(ctx, 20, 200, 10, 10)
+    ui_flush(ctx)
+    ck_eq("H2.5", fake_last_rect(), 20 | (50 << 16) | (90 << 32) | (160 << 48), "two marks, upper right first, flush as their bounding rect")
+    ui_mark(ctx, 20, 200, 10, 10)
+    ui_mark(ctx, 100, 50, 10, 10)
+    ui_flush(ctx)
+    ck_eq("H2.5", fake_last_rect(), 20 | (50 << 16) | (90 << 32) | (160 << 48), "the same two marks in the other order give the same rect")
+    ui_mark(ctx, 0 - 50, 5, 20, 10)
+    ui_flush(ctx)
+    ck_eq("H2.5", fake_last_rect(), 0, "a mark wholly left of the surface marks nothing")
+    ui_mark(ctx, 5, 0 - 30, 20, 10)
+    ui_flush(ctx)
+    ck_eq("H2.5", fake_last_rect(), 0, "a mark wholly above the surface marks nothing")
+    ui_close(ctx)
+}
+
+// a refused allocation is "return 0", never a store to address 0, and nothing leaks
+fn uc_allocs() {
+    uint64 n = 1
+    while n <= 5 {
+        fake_setup(1)
+        fake_fail_alloc_nth(n)
+        uint64 c = ui_open(0)
+        uc_ll = 0
+        uc_s("allocation ")
+        uc_d(n)
+        uc_s(" of ui_open: ")
+        uint64 v = 0
+        if c == 0 && ui_open_why() == 2 && fake_live() == 0 { v = 1 }
+        uc_begin("H2.5", v)
+        uc_s("ui_open returns 0 with why 2 and frees what it had (live blocks ")
+        uc_d(fake_live())
+        uc_s(")")
+        uc_flush()
+        n = n + 1
+    }
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    uint64 root = ui_root(ctx)
+    uint64 live0 = fake_live()
+    fake_fail_alloc_nth(1)
+    ck_eq("H2.5", ui_label(root, "A"), 0, "ui_label when the text copy is refused")
+    fake_fail_alloc_nth(2)
+    ck_eq("H2.5", ui_label(root, "A"), 0, "ui_label when the node is refused")
+    fake_fail_alloc_nth(1)
+    ck_eq("H2.5", ui_button(root, "A"), 0, "ui_button when the text copy is refused")
+    fake_fail_alloc_nth(2)
+    ck_eq("H2.5", ui_button(root, "A"), 0, "ui_button when the node is refused")
+    fake_fail_alloc_nth(0)
+    ck_eq("H2.5", fake_live(), live0, "the four refusals leaked nothing")
+    ck_eq("H2.5", load64(root + UW_FIRST), 0, "and linked nothing into the tree")
+    uint64 row = ui_row(root)
+    ui_label(row, "A")
+    ui_button(row, "B")
+    ui_close(ctx)
+    ck_eq("H2.5", fake_live(), 0, "ui_close frees every block ui_open and the widgets took")
+}
+
+// ---- H2.fill (second half): negative origins, the baseline, colours, centring ------------------
+
+fn uc_fill_signed() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    if ctx == 0 {
+        ck("H2.fill", 0, "ui_open failed")
+        return
+    }
+    ui_fill(ctx, 0 - 10, 10, 50, 10, 0xFFFF0000)
+    ck_eq("H2.fill", uc_count(ctx, 0xFFFF0000), 400, "ui_fill at x = -10: the 40 visible columns of 10 rows")
+    ui_fill(ctx, 10, 0 - 5, 20, 10, 0xFF00FF00)
+    ck_eq("H2.fill", uc_count(ctx, 0xFF00FF00), 100, "ui_fill at y = -5: the 5 visible rows of 20 columns")
+    // and nothing was written ABOVE the buffer: the memory there (the fake screen, never drawn
+    // into in this test) is still zero at the five rows an unclipped fill would have reached
+    uint64 above = 0
+    uint64 r = 1
+    while r <= 5 {
+        if load32(load64(ctx + UC_BUF) - r * 2560 + 40) != 0 { above = above + 1 }
+        r = r + 1
+    }
+    ck_eq("H2.fill", above, 0, "words above the buffer written by a fill at y = -5")
+    ui_fill(ctx, 0 - 50, 10, 20, 5, 0xFF0000FF)
+    ui_fill(ctx, 10, 0 - 30, 20, 10, 0xFF0000FF)
+    ck_eq("H2.fill", uc_count(ctx, 0xFF0000FF), 0, "ui_fill wholly left of or wholly above the surface draws nothing")
+    ui_fill(ctx, 600, 100, 100, 5, 0xFFFFFF00)
+    ck_eq("H2.fill", uc_count(ctx, 0xFFFFFF00), 200, "ui_fill past the right edge is cut at the surface width")
+    ui_fill(ctx, 300, 470, 20, 30, 0xFF00FFFF)
+    ck_eq("H2.fill", uc_count(ctx, 0xFF00FFFF), 200, "ui_fill past the bottom is cut at the visible rows")
+    // a text whose pen starts left of column 0 still fills the rect under its visible part
+    uint64 garbage = 0xFF123456
+    fb_rect(load64(ctx + UC_FB), 0, 300, 100, 40, garbage)
+    uint64 adv = ui_text(ctx, 0 - 4, 310, 16, "HHH", UI_C_FG, UI_C_BG)
+    ck_eq("H2.fill", uc_count_in(ctx, 0, 310, adv - 4, ui_text_h(16), garbage), 0, "garbage pixels left in the visible part of a text drawn at x = -4")
+    // the same for a text whose line box starts above row 0
+    fb_rect(load64(ctx + UC_FB), 0, 0, 100, 40, garbage)
+    ui_text(ctx, 20, 0 - 6, 16, "HHH", UI_C_FG, UI_C_BG)
+    ck_eq("H2.fill", uc_count_in(ctx, 20, 0, 20, ui_text_h(16) - 6, garbage), 0, "garbage pixels left in the visible part of a text drawn at y = -6")
+    ui_close(ctx)
+}
+
+// the baseline row, the palette of another bg, a button's colours, a label's centring
+fn uc_paint() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    if ctx == 0 {
+        ck("H2.fill", 0, "ui_open failed")
+        return
+    }
+    // (a) another background: every pixel of the rect is in THAT palette
+    uint64 garbage = 0xFF123456
+    uint64 bg2 = 0xFF102030
+    fb_rect(load64(ctx + UC_FB), 0, 0, 200, 60, garbage)
+    uint64 adv = ui_text(ctx, 10, 10, 16, "Hnp", UI_C_FG, bg2)
+    uint64 th = ui_text_h(16)
+    uint64 bad = 0
+    uint64 y = 10
+    while y < 10 + th {
+        uint64 x = 10
+        while x < 10 + adv {
+            if uc_is_pal(uc_px(ctx, x, y), UI_C_FG, bg2) == 0 { bad = bad + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    ck_eq("H2.fill", bad, 0, "pixels of a text drawn on bg 0xFF102030 that are not in that palette")
+    // (b) the baseline row: an H has solid ink on row 20 + ascent - 1 and none on the row below
+    uint64 asc = font_ascent(16)
+    ui_fill(ctx, 0, 0, 200, 60, UI_C_BG)
+    uint64 hadv = ui_text(ctx, 20, 20, 16, "H", UI_C_FG, UI_C_BG)
+    uint64 inkrow = 0
+    uint64 below = 0
+    uint64 xx = 20
+    while xx < 20 + hadv {
+        if uc_px(ctx, xx, 20 + asc - 1) == UI_C_FG { inkrow = inkrow + 1 }
+        if uc_px(ctx, xx, 20 + asc) != UI_C_BG { below = below + 1 }
+        xx = xx + 1
+    }
+    ck("H2.fill", inkrow >= 2, "an H has solid ink on its baseline row (top + ascent - 1)")
+    ck_eq("H2.fill", below, 0, "an H has no ink on the row under its baseline")
+    ui_close(ctx)
+
+    // (c) a button's fill, and its pressed colour
+    fake_setup(1)
+    ctx = ui_open(0)
+    uint64 root = ui_root(ctx)
+    uint64 lab = ui_label(root, "H")
+    uint64 btn = ui_button(root, "Go")
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_flush(ctx)
+    ui_rect(btn, uc_r)
+    uint64 bx = load64(uc_r)
+    uint64 by = load64(uc_r + 8)
+    uint64 bh = load64(uc_r + 24)
+    ck("H2.fill", uc_px(ctx, bx + 1, by + 1) == UI_C_BUTTON, "a drawn button is UI_C_BUTTON at (x+1, y+1)")
+    ck_eq("H2.fill", uc_rect_not(ctx, bx, by, 6, 6, UI_C_BUTTON), 0, "the button's top-left corner is all UI_C_BUTTON")
+    fake_post(5, 0, bx + 2, by + 2, 1, 1, 0)
+    ui_next(ctx, 0)
+    ui_draw(ctx)
+    ck("H2.fill", uc_px(ctx, bx + 1, by + 1) == UI_C_SEL, "a pressed button is UI_C_SEL")
+    fake_post(5, 0, bx + 2, by + 2, 1, 0, 0)
+    ck("H2.fill", ui_next(ctx, 0) == btn, "the release activates it")
+    ui_draw(ctx)
+    ck("H2.fill", uc_px(ctx, bx + 1, by + 1) == UI_C_BUTTON, "and it is UI_C_BUTTON again")
+    ck("H2.fill", uc_px(ctx, bx + 1, by + bh / 2) == UI_C_BUTTON, "the button's left margin is bare fill")
+    // (d) a label is centred vertically: the same text via ui_text at (x, y + (h - line_h) / 2) on a clean ctx
+    ui_rect(lab, uc_r)
+    uint64 lx = load64(uc_r)
+    uint64 ly = load64(uc_r + 8)
+    uint64 lw = load64(uc_r + 16)
+    uint64 lh = load64(uc_r + 24)
+    uint64 refc = ui_open(0)
+    ui_text(refc, lx, ly + (lh - font_line_h(16)) / 2, 16, "H", UI_C_FG, UI_C_BG)
+    ck_eq("H2.fill", uc_rect_diff(ctx, refc, lx, ly, lw, lh), 0, "a label's pixels differ from ui_text at the centred line box")
+    ck("H2.fill", uc_count(refc, UI_C_FG) > 10, "the reference text has ink")
+    ui_close(refc)
+    ui_close(ctx)
+}
+
+// ---- H2.T: the fake trap itself ---------------------------------------------------------------
+
+fn uc_trap() {
+    fake_setup(1)
+    // 401 comes before everything, flag bits included
+    ck_eq("H2.T", ui_svc_present(0, 0, 2), 401, "present with no surface, bad flags and a null buffer: 401 first")
+    ck_eq("H2.T", ui_svc_event_wait(0, 0, 0), 0x8000000000000000 | 401, "event_wait with no surface: (1<<63) | 401 before the max check")
+    uint64 ctx = ui_open(0)
+    uint64 buf = load64(ctx + UC_BUF)
+    ck_eq("H2.T", ui_svc_present(buf + 1, 0, 2), 399, "unknown flag bits: 399 before the alignment check")
+    ck_eq("H2.T", ui_svc_present(buf + 1, 0, 0), 400, "a misaligned buffer: 400")
+    ck_eq("H2.T", ui_svc_present(17, 0, 0), 400, "a buffer both misaligned and outside the arena: 400 before 182")
+    ck_eq("H2.T", ui_svc_present(fake_arena_end() - 16, 0, 0), 182, "a buffer that starts inside the arena and runs past its end: 182 (the whole buffer is checked)")
+    ck_eq("H2.T", ui_svc_present(fake_screen(), 0, 0), 182, "a buffer pointing at the fake's own screen: 182")
+    ck_eq("H2.T", ui_svc_present(16, 0, 0), 182, "a buffer outside the arena: 182")
+    ck_eq("H2.T", ui_svc_present(16, 600 | (100 << 32) | (1 << 48), 0), 182, "a bad buffer and a bad rect: 182 before 398")
+    ck_eq("H2.T", ui_svc_present(buf, 600 | (100 << 32) | (1 << 48), 0), 398, "a rect past the surface: 398")
+    ck_eq("H2.T", ui_svc_present(buf, 600 | (40 << 32) | (1 << 48), 0), 1, "a rect ending exactly at the width: accepted")
+    ck_eq("H2.T", ui_svc_present(buf, 0xFFFF, 1), 1, "a flags-only present with a wild x: accepted")
+    ck_eq("H2.T", ui_svc_event_wait(load64(ctx + UC_EV), 65, 0), 0x8000000000000000 | 404, "event_wait with max 65: 404")
+    ck_eq("H2.T", ui_svc_event_wait(load64(ctx + UC_EV), 0, 0), 0x8000000000000000 | 404, "event_wait with max 0: 404")
+    ck_eq("H2.T", ui_svc_clock(load64(ctx + UC_EV), 23), 403, "clock with out_len 23: 403")
+    ck_eq("H2.T", ui_svc_surface_info(load64(ctx + UC_EV), 47, 0), 403, "surface_info with out_len 47: 403")
+    uint64 p = alloc(40)
+    ck_eq("H2.T", load8(p + 39), 165, "a fresh block is poisoned 0xA5")
+    dealloc(p)
+    ck_eq("H2.T", load8(p + 39), 90, "a freed block is poisoned 0x5A")
+    ui_close(ctx)
+}
+
+// ---- Task T2: field, list, focus order ----------------------------------------------------------
+//
+//   H2.3  the field (insert, the cursor keys, BS and DEL by codepoint, the selection, ENTER, a tap
+//         and a drag, growth by doubling, scrolling, the caret and the selection drawn), the field's
+//         width in a row, and the tab order
+//   H2.4  the list (wheel, drag, click, clamps, hit edges, what is drawn)
+//   RF3   an unmatched up and an EV_OVERFLOW in a batch; UI_PF_TEXT follows the focus
+//   RF4   invalid UTF-8 in a field
+//   RF5   an empty and an underfull list
+
+static u64[8] uc_h
+static u64[4] uc_sel
+static u8[80] uc_exp
+static u8[8] uc_hx
+
+fn uc_streq(uint64 a, uint64 b) -> uint64 {
+    uint64 i = 0
+    while load8(a + i) == load8(b + i) {
+        if load8(a + i) == 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn uc_hex(uint64 p) {
+    uint64 i = 0
+    while load8(p + i) != 0 && i < 24 {
+        uint64 c = load8(p + i)
+        uint64 hi = c >> 4
+        uint64 lo = c & 15
+        store8(uc_hx, 48 + hi + (hi / 10) * 39)
+        store8(uc_hx + 1, 48 + lo + (lo / 10) * 39)
+        store8(uc_hx + 2, 0)
+        uc_s(uc_hx)
+        i = i + 1
+    }
+}
+
+// a string assertion; the line shows both strings in hex (field text may be invalid UTF-8)
+fn ck_str(uint64 id, uint64 got, uint64 want, uint64 what) {
+    uint64 v = uc_streq(got, want)
+    uc_begin(id, v)
+    uc_s(what)
+    uc_s(" = 0x")
+    uc_hex(got)
+    if v == 0 {
+        uc_s(" (want 0x")
+        uc_hex(want)
+        uc_s(")")
+    }
+    uc_flush()
+}
+
+// one key, delivered; what ui_next returns
+fn uc_k(uint64 ctx, uint64 code, uint64 mods) -> uint64 {
+    fake_post(7, mods, 0, 0, code, 0, 0)
+    return ui_next(ctx, 0)
+}
+
+// one EV_TEXT with the NUL-terminated string s as its payload (at most 4 bytes), delivered
+fn uc_t(uint64 ctx, uint64 s) {
+    fake_post(8, 0, 0, 0, ui_strlen(s), 0, s)
+    ui_next(ctx, 0)
+}
+
+fn uc_wheel(uint64 ctx, uint64 x, uint64 y, uint64 n) {
+    fake_post(6, 0, x, y, n, 0, 0)
+    ui_next(ctx, 0)
+}
+
+// a pointer event with the left button state in a; delivered
+fn uc_ev(uint64 ctx, uint64 kind, uint64 x, uint64 y, uint64 a, uint64 b) -> uint64 {
+    fake_post(kind, 0, x, y, a, b, 0)
+    return ui_next(ctx, 0)
+}
+
+// a fresh world holding one field (10 em) in the root column; the field is uc_h[0]
+fn uc_new_field() -> uint64 {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    uint64 f = ui_field(ui_root(ctx), 10)
+    store64(uc_h, f)
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_flush(ctx)
+    return ctx
+}
+
+// focus the field by a click in its padding
+fn uc_focus_field(uint64 ctx, uint64 f) {
+    ui_rect(f, uc_r)
+    uc_click(ctx, load64(uc_r) + 3, load64(uc_r + 8) + 3)
+}
+
+// edge midpoints of a widget's rect that are the focus colour (4 when it is ringed)
+fn uc_ring(uint64 ctx, uint64 w) -> uint64 {
+    ui_rect(w, uc_r)
+    uint64 x = load64(uc_r)
+    uint64 y = load64(uc_r + 8)
+    uint64 wd = load64(uc_r + 16)
+    uint64 h = load64(uc_r + 24)
+    uint64 n = 0
+    if uc_px(ctx, x + wd / 2, y) == UI_C_FOCUS { n = n + 1 }
+    if uc_px(ctx, x + wd / 2, y + h - 1) == UI_C_FOCUS { n = n + 1 }
+    if uc_px(ctx, x, y + h / 2) == UI_C_FOCUS { n = n + 1 }
+    if uc_px(ctx, x + wd - 1, y + h / 2) == UI_C_FOCUS { n = n + 1 }
+    return n
+}
+
+// ---- H2.3: editing ------------------------------------------------------------------------------
+
+fn uc_field_edit() {
+    uint64 ctx = uc_new_field()
+    uint64 f = load64(uc_h)
+    ui_rect(f, uc_r)
+    ck_eq("H2.3", uc_click(ctx, load64(uc_r) + 3, load64(uc_r + 8) + 3), 0, "a click on a field activates nothing")
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), f, "a click focuses the field")
+    uc_t(ctx, "abc")
+    ck_str("H2.3", ui_field_text(f), "abc", "EV_TEXT inserts")
+    ck_eq("H2.3", ui_field_cursor(f), 3, "the cursor is after the inserted text")
+    uc_k(ctx, 0x102, 0)
+    ck_eq("H2.3", ui_field_cursor(f), 2, "LEFT moves the cursor before c")
+    uc_k(ctx, 8, 0)
+    ck_str("H2.3", ui_field_text(f), "ac", "BS deletes b")
+    ck_eq("H2.3", ui_field_cursor(f), 1, "and the cursor is where b was")
+    uc_k(ctx, 0x104, 0)
+    ck_eq("H2.3", ui_field_cursor(f), 0, "HOME")
+    uc_k(ctx, 0x105, 0)
+    ck_eq("H2.3", ui_field_cursor(f), 2, "END")
+    uc_k(ctx, 0x104, 0)
+    uc_k(ctx, 0x103, 1)
+    ck_eq("H2.3", ui_field_sel(f, uc_sel), 1, "shift+RIGHT selects one byte")
+    uc_k(ctx, 0x103, 1)
+    ck_eq("H2.3", ui_field_sel(f, uc_sel), 2, "and a second one two bytes")
+    ck("H2.3", load64(uc_sel) == 0 && load64(uc_sel + 8) == 2, "the selection is [0, 2]")
+    ck_eq("H2.3", ui_field_cursor(f), 2, "the cursor is at its end")
+    uc_t(ctx, "x")
+    ck_str("H2.3", ui_field_text(f), "x", "EV_TEXT replaces the selection")
+    ck_eq("H2.3", ui_field_cursor(f), 1, "the cursor follows the new text")
+    ck_eq("H2.3", ui_field_sel(f, uc_sel), 0, "and nothing is selected")
+    uc_k(ctx, 0x104, 0)
+    uc_k(ctx, 0x103, 0)
+    ck_eq("H2.3", ui_field_sel(f, uc_sel), 0, "RIGHT without shift selects nothing")
+    ck_eq("H2.3", uc_k(ctx, 13, 0), f, "ENTER makes ui_next return the field")
+    ck_eq("H2.3", uc_k(ctx, 0x103, 0), 0, "another key returns nothing")
+    // DEL
+    ui_field_set(f, "xyz")
+    ck_eq("H2.3", ui_field_cursor(f), 3, "ui_field_set puts the cursor at the end")
+    uc_k(ctx, 0x104, 0)
+    uc_k(ctx, 0x103, 0)
+    uc_k(ctx, 0x106, 0)
+    ck_str("H2.3", ui_field_text(f), "xz", "DEL deletes the codepoint after the cursor")
+    ck_eq("H2.3", ui_field_cursor(f), 1, "and the cursor stays")
+    uc_k(ctx, 0x105, 0)
+    uc_k(ctx, 0x106, 0)
+    ck_str("H2.3", ui_field_text(f), "xz", "DEL at the end deletes nothing")
+    // BS after a two-byte codepoint
+    ui_field_set(f, "a")
+    fake_post(8, 0, 0, 0, 2, 0, "\xCE\xAC")
+    ui_next(ctx, 0)
+    ck_eq("H2.3", ui_strlen(ui_field_text(f)), 3, "a two-byte EV_TEXT (alpha with tonos) is inserted whole")
+    uc_k(ctx, 8, 0)
+    ck_str("H2.3", ui_field_text(f), "a", "BS after it removes both of its bytes")
+    // a selection is deleted whole, not just the codepoint before it
+    ui_field_set(f, "abcd")
+    uc_k(ctx, 0x104, 0)
+    uc_k(ctx, 0x103, 0)
+    uc_k(ctx, 0x103, 1)
+    uc_k(ctx, 0x103, 1)
+    uc_k(ctx, 8, 0)
+    ck_str("H2.3", ui_field_text(f), "ad", "BS deletes the selection (b and c), not the codepoint before it")
+    ck_eq("H2.3", ui_field_cursor(f), 1, "and the cursor is at its start")
+    ui_field_set(f, "abcd")
+    uc_k(ctx, 0x104, 0)
+    uc_k(ctx, 0x103, 0)
+    uc_k(ctx, 0x103, 1)
+    uc_k(ctx, 0x103, 1)
+    uc_k(ctx, 0x106, 0)
+    ck_str("H2.3", ui_field_text(f), "ad", "DEL deletes the selection too")
+    // an insert in the middle shifts the tail up, and a delete shifts it down
+    ui_field_set(f, "adef")
+    uc_k(ctx, 0x104, 0)
+    uc_k(ctx, 0x103, 0)
+    uc_t(ctx, "b")
+    ck_str("H2.3", ui_field_text(f), "abdef", "an insert in the middle moves the three bytes after it up one")
+    ui_field_set(f, "abcde")
+    uc_k(ctx, 0x104, 0)
+    uc_k(ctx, 0x103, 0)
+    uc_k(ctx, 0x103, 0)
+    uc_k(ctx, 8, 0)
+    ck_str("H2.3", ui_field_text(f), "acde", "a BS in the middle moves the three bytes after it down one")
+    ui_field_set(f, ui_field_text(f) + 1)
+    ck_str("H2.3", ui_field_text(f), "cde", "ui_field_set with a tail of the field's own text (the copy overlaps the buffer) gives that tail")
+    uc_k(ctx, 0x104, 0)
+    uc_k(ctx, 0x103, 1)
+    fake_post(8, 0, 0, 0, 0, 0, "x")
+    fake_post(8, 0, 0, 0, 5, 0, "xxxxx")
+    ui_next(ctx, 0)
+    ck_str("H2.3", ui_field_text(f), "cde", "an EV_TEXT whose count is 0 or 5 inserts nothing")
+    ck_eq("H2.3", ui_field_sel(f, uc_sel), 1, "and does not replace the selection")
+    ui_close(ctx)
+    ck_eq("H2.3", fake_live(), 0, "closing the context after editing leaves no live block")
+}
+
+// the field in a row has its width in ems; the rest of the row is shared
+fn uc_field_row() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    uint64 row = ui_row(ui_root(ctx))
+    uint64 f = ui_field(row, 10)
+    uint64 b = ui_button(row, "Hn")
+    ui_layout(ctx)
+    ui_rect(f, uc_r)
+    ck_eq("H2.3", load64(uc_r + 16), 160, "a 10 em field in a row is 160 px wide (body 16)")
+    ck_eq("H2.3", load64(uc_r + 24), 32, "and body + 2 * unit high")
+    uint64 fx = load64(uc_r)
+    ui_rect(b, uc_r)
+    ck_eq("H2.3", load64(uc_r), fx + 160 + 8, "the button starts after the field and one gap")
+    ck_eq("H2.3", load64(uc_r + 16), 640 - 16 - 160 - 8, "and takes the rest of the row")
+    ui_close(ctx)
+}
+
+static u8[4] uc_one
+
+// growth by doubling, the grown text, a refused growth
+fn uc_field_grow() {
+    uint64 ctx = uc_new_field()
+    uint64 f = load64(uc_h)
+    uc_focus_field(ctx, f)
+    ck_eq("H2.3", load64(f + UW_FCAP), 16, "a new field holds 16 bytes")
+    uint64 i = 0
+    while i < 40 {
+        store8(uc_exp + i, 97 + i % 26)
+        store8(uc_one, 97 + i % 26)
+        store8(uc_one + 1, 0)
+        fake_post(8, 0, 0, 0, 1, 0, uc_one)
+        i = i + 1
+    }
+    store8(uc_exp + 40, 0)
+    ui_next(ctx, 0)
+    ck_str("H2.3", ui_field_text(f), uc_exp, "40 EV_TEXT events of one byte each: all of them are in the field, in order")
+    ck_eq("H2.3", load64(f + UW_FCAP), 64, "the buffer grew 16, 32, 64 (by doubling)")
+    ck_eq("H2.3", ui_field_cursor(f), 40, "the cursor is at the end")
+    ui_close(ctx)
+    ck_eq("H2.3", fake_live(), 0, "every buffer the growth replaced was freed")
+
+    ctx = uc_new_field()
+    f = load64(uc_h)
+    uc_focus_field(ctx, f)
+    ui_field_set(f, "ABCDEFGHIJKLMNO")
+    ck_eq("H2.3", load64(f + UW_FCAP), 16, "15 bytes and the NUL fit in 16")
+    uc_k(ctx, 0x104, 0)
+    uc_k(ctx, 0x103, 0)
+    uc_k(ctx, 0x103, 0)
+    uc_k(ctx, 0x103, 0)
+    uc_t(ctx, "xy")
+    ck_str("H2.3", ui_field_text(f), "ABCxyDEFGHIJKLMNO", "an insert that grows the buffer keeps the text before AND after it")
+    ck_eq("H2.3", load64(f + UW_FCAP), 32, "and doubles it once")
+    ui_close(ctx)
+
+    // a refused growth changes nothing
+    ctx = uc_new_field()
+    f = load64(uc_h)
+    uc_focus_field(ctx, f)
+    ui_field_set(f, "ABCDEFGHIJKLMNO")
+    fake_fail_alloc_nth(1)
+    uc_t(ctx, "x")
+    ck_str("H2.3", ui_field_text(f), "ABCDEFGHIJKLMNO", "a refused growth leaves the text as it was")
+    ck_eq("H2.3", ui_field_cursor(f), 15, "and the cursor")
+    uc_t(ctx, "x")
+    ck_str("H2.3", ui_field_text(f), "ABCDEFGHIJKLMNOx", "the next insert, with memory back, goes in")
+    ui_close(ctx)
+}
+
+// a tap places the cursor at the nearest codepoint boundary; a drag selects
+fn uc_field_tap() {
+    uint64 ctx = uc_new_field()
+    uint64 f = load64(uc_h)
+    ui_field_set(f, "HHHH")
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_rect(f, uc_r)
+    uint64 fx = load64(uc_r)
+    uint64 fy = load64(uc_r + 8)
+    uint64 fw = load64(uc_r + 16)
+    uint64 tx = fx + 8
+    uint64 w1 = font_text_width(16, "HHHH", 1)
+    uint64 w2 = font_text_width(16, "HHHH", 2)
+    uint64 w3 = font_text_width(16, "HHHH", 3)
+    uint64 w4 = font_text_width(16, "HHHH", 4)
+    uc_click(ctx, tx + w2 + 1, fy + 5)
+    ck_eq("H2.3", ui_field_cursor(f), 2, "a tap just right of the boundary after 2 codepoints puts the cursor at 2")
+    uc_click(ctx, tx + w3 - 1, fy + 5)
+    ck_eq("H2.3", ui_field_cursor(f), 3, "a tap just left of the boundary after 3 puts it at 3 (the nearer one)")
+    uc_click(ctx, fx + 1, fy + 5)
+    ck_eq("H2.3", ui_field_cursor(f), 0, "a tap before the text (in the padding) puts it at 0")
+    uc_click(ctx, fx + fw - 2, fy + 5)
+    ck_eq("H2.3", ui_field_cursor(f), 4, "a tap past the end puts it at the length")
+    // a drag selects from the press to the pointer
+    uc_ev(ctx, 5, tx + w1 + 1, fy + 5, 1, 1)
+    uc_ev(ctx, 4, tx + w3 + 1, fy + 5, 1, 0)
+    ck("H2.3", ui_field_sel(f, uc_sel) == 2 && load64(uc_sel) == 1 && load64(uc_sel + 8) == 3, "a drag from boundary 1 to boundary 3 selects [1, 3]")
+    uc_ev(ctx, 4, tx + w4 + 1, fy + 5, 0, 0)
+    ck("H2.3", ui_field_sel(f, uc_sel) == 2 && load64(uc_sel) == 1 && load64(uc_sel + 8) == 3, "a pointer move with no button held does not drag")
+    // left of the surface: x is negative
+    uc_ev(ctx, 4, 0 - 100, fy + 5, 1, 0)
+    ck("H2.3", ui_field_sel(f, uc_sel) == 1 && load64(uc_sel) == 0 && load64(uc_sel + 8) == 1, "dragged to x = -100 the selection reaches the start of the text: [0, 1]")
+    uc_ev(ctx, 5, 0 - 100, fy + 5, 1, 0)
+    uc_ev(ctx, 4, tx + w4 + 1, fy + 5, 1, 0)
+    ck("H2.3", ui_field_sel(f, uc_sel) == 1 && load64(uc_sel) == 0 && load64(uc_sel + 8) == 1, "after the release a move with the button state set does not drag")
+    ui_close(ctx)
+}
+
+// what a field looks like: its background, the caret while focused, the selection run,
+// the ring, and the scroll that keeps the caret in view
+fn uc_field_draw() {
+    uint64 ctx = uc_new_field()
+    uint64 f = load64(uc_h)
+    ui_field_set(f, "HHHH")
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_rect(f, uc_r)
+    uint64 fx = load64(uc_r)
+    uint64 fy = load64(uc_r + 8)
+    uint64 fw = load64(uc_r + 16)
+    uint64 fh = load64(uc_r + 24)
+    uint64 tx = fx + 8
+    uint64 ty = fy + (fh - font_line_h(16)) / 2
+    uint64 lh = ui_text_h(16)
+    uint64 w2 = font_text_width(16, "HHHH", 2)
+    uint64 w4 = font_text_width(16, "HHHH", 4)
+    ck("H2.3", uc_px(ctx, fx + 3, fy + 3) == UI_C_VIEW, "an unfocused field is drawn on UI_C_VIEW")
+    ck_eq("H2.3", uc_ring(ctx, f), 0, "an unfocused field has no ring")
+    ck("H2.3", uc_px(ctx, tx + w4, ty + 3) != UI_C_FG, "an unfocused field has no caret at the end of its text")
+    ck_eq("H2.3", uc_count_in(ctx, tx, ty, w4, lh, UI_C_SEL), 0, "and nothing is selected")
+    ck("H2.3", uc_count_in(ctx, tx, ty, w4, lh, UI_C_FG) > 20, "its text is drawn in UI_C_FG")
+    ui_flush(ctx)
+    ui_focus_set(ctx, f)
+    ui_draw(ctx)
+    ck_eq("H2.3", uc_ring(ctx, f), 4, "a focused field has the focus ring on all four edges")
+    ck("H2.3", uc_px(ctx, fx + fw / 2, fy + 1) == UI_C_VIEW, "class 1: the ring is 1 px deep")
+    ck("H2.3", uc_px(ctx, tx + w4, ty + 3) == UI_C_FG, "a focused field has its caret at the cursor (the end of the text)")
+    ck("H2.3", uc_px(ctx, tx + w4 + 1, ty + 3) != UI_C_FG, "and the caret is one pixel wide")
+    uc_k(ctx, 0x102, 1)
+    uc_k(ctx, 0x102, 1)
+    ui_draw(ctx)
+    ck("H2.3", uc_count_in(ctx, tx + w2, ty, w4 - w2, lh, UI_C_SEL) > 20, "the selected run [2, 4) is drawn on UI_C_SEL")
+    ck_eq("H2.3", uc_count_in(ctx, tx, ty, w2, lh, UI_C_SEL), 0, "and the run before it is not")
+    ck("H2.3", uc_px(ctx, tx + w2, ty + 3) == UI_C_FG, "the caret is at the cursor, the start of the selection")
+    // a selection in the middle: text before it, the run, and text after it, each in its place
+    uint64 w1 = font_text_width(16, "HHHH", 1)
+    uint64 w3 = font_text_width(16, "HHHH", 3)
+    uc_k(ctx, 0x104, 0)
+    uc_k(ctx, 0x103, 0)
+    uc_k(ctx, 0x103, 1)
+    uc_k(ctx, 0x103, 1)
+    ui_draw(ctx)
+    ck("H2.3", uc_count_in(ctx, tx + w1, ty, w3 - w1, lh, UI_C_SEL) > 20, "the selection [1, 3) is drawn on UI_C_SEL")
+    ck("H2.3", uc_count_in(ctx, tx, ty, w1, lh, UI_C_FG) > 5, "the text before it is drawn")
+    ck("H2.3", uc_count_in(ctx, tx + w3 + 2, ty, w4 - w3 - 2, lh, UI_C_FG) > 5, "and the text after it, at the right place (the caret column left out)")
+    ck_eq("H2.3", uc_count_in(ctx, tx + w3, ty, w4 - w3, lh, UI_C_SEL), 0, "which is not on the selection colour")
+    ui_flush(ctx)
+    ui_focus_set(ctx, 0)
+    ui_draw(ctx)
+    ck_eq("H2.3", uc_ring(ctx, f), 0, "taking the focus away repaints the ring away")
+    ui_close(ctx)
+
+    // a field three ems wide holds 32 px of text: the caret keeps in view
+    fake_setup(1)
+    ctx = ui_open(0)
+    uint64 row = ui_row(ui_root(ctx))
+    f = ui_field(row, 3)
+    ui_field_set(f, "HHHHHHHH")
+    ui_layout(ctx)
+    ui_focus_set(ctx, f)
+    ui_draw(ctx)
+    ui_rect(f, uc_r)
+    fx = load64(uc_r)
+    fy = load64(uc_r + 8)
+    fw = load64(uc_r + 16)
+    ty = fy + (load64(uc_r + 24) - font_line_h(16)) / 2
+    uint64 w8 = font_text_width(16, "HHHHHHHH", 8)
+    ck_eq("H2.3", fw, 48, "the field is 48 px wide")
+    ck_eq("H2.3", load64(f + UW_FSCR), w8 + 1 - 32, "text wider than the field scrolls so that the caret column is its last one")
+    ck("H2.3", uc_px(ctx, fx + 8 + w8 - load64(f + UW_FSCR), ty + 3) == UI_C_FG, "and the caret is drawn inside the field")
+    // the text is clipped to the field's content box: nothing of it in the pads or beyond the field
+    fh = load64(uc_r + 24)
+    ui_flush(ctx)
+    ui_mark(ctx, 0, 0, 640, 480)
+    ui_draw(ctx)
+    ck_eq("H2.3", uc_count_in(ctx, 0, fy, fx, fh, UI_C_FG), 0, "scrolled text does not reach left of the field (the dirty rect is the whole surface)")
+    ck_eq("H2.3", uc_count_in(ctx, fx, fy, 8, fh, UI_C_FG), 0, "nor into the field's own left pad")
+    ck_eq("H2.3", uc_count_in(ctx, fx + fw - 8, fy, 100, fh, UI_C_FG), 0, "nor into its right pad or beyond")
+    ck("H2.3", uc_count_in(ctx, fx + 8, fy, fw - 16, fh, UI_C_FG) > 20, "the content box holds the text")
+    uc_k(ctx, 0x104, 0)
+    uc_click(ctx, fx + 39, fy + 5)
+    ck_eq("H2.3", ui_field_cursor(f), 8, "a tap near the right edge of the scrolled field lands past the 8th codepoint (the scroll is added)")
+    uc_k(ctx, 0x104, 0)
+    ui_draw(ctx)
+    ck_eq("H2.3", load64(f + UW_FSCR), 0, "HOME scrolls back to 0")
+    ui_flush(ctx)
+    ui_mark(ctx, 0, 0, 640, 480)
+    ui_draw(ctx)
+    ck_eq("H2.3", uc_count_in(ctx, fx + fw - 8, fy, 100, fh, UI_C_FG), 0, "unscrolled long text does not reach the field's right pad or beyond")
+    ck("H2.3", uc_count_in(ctx, fx + 8, fy, fw - 16, fh, UI_C_FG) > 20, "and fills the content box")
+    uc_k(ctx, 0x105, 0)
+    ui_draw(ctx)
+    uc_k(ctx, 8, 0)
+    uc_k(ctx, 8, 0)
+    uc_k(ctx, 8, 0)
+    uc_k(ctx, 8, 0)
+    uc_k(ctx, 8, 0)
+    uc_k(ctx, 8, 0)
+    ui_draw(ctx)
+    ck_eq("H2.3", ui_field_cursor(f), 2, "six BS leave two codepoints")
+    ck_eq("H2.3", load64(f + UW_FSCR), 0, "and the text that now fits is scrolled back to the start")
+    ui_close(ctx)
+}
+
+// the hit edges of a field
+fn uc_field_edges() {
+    uint64 ctx = uc_new_field()
+    uint64 f = load64(uc_h)
+    uint64 root = ui_root(ctx)
+    ui_rect(f, uc_r)
+    uint64 x = load64(uc_r)
+    uint64 y = load64(uc_r + 8)
+    uint64 w = load64(uc_r + 16)
+    uint64 h = load64(uc_r + 24)
+    ck_eq("H2.3", ui_hit(root, x, y), f, "the field's top-left pixel hits it")
+    ck_eq("H2.3", ui_hit(root, x + w - 1, y + h - 1), f, "and its bottom-right pixel")
+    ck_eq("H2.3", ui_hit(root, x - 1, y), 0, "one left of it is a miss")
+    ck_eq("H2.3", ui_hit(root, x, y - 1), 0, "one above it is a miss")
+    ck_eq("H2.3", ui_hit(root, x + w, y), 0, "one right of it is a miss")
+    ck_eq("H2.3", ui_hit(root, x, y + h), 0, "one below it is a miss")
+    ui_close(ctx)
+}
+
+// the tab order over a button, a field, a button and a list, with a label that is skipped
+fn uc_tab_order() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    uint64 root = ui_root(ctx)
+    uint64 b1 = ui_button(root, "Hn")
+    ui_label(root, "Hn")
+    uint64 f = ui_field(root, 10)
+    uint64 b2 = ui_button(root, "Hn")
+    uint64 l = ui_list(root, 3)
+    ui_list_add(l, "H")
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_flush(ctx)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), 0, "nothing has focus at first")
+    uc_k(ctx, 9, 0)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), b1, "TAB from no focus: the first button")
+    ck_eq("H2.3", uc_k(ctx, 13, 0), b1, "ENTER with a button focused returns the button")
+    uc_t(ctx, "x")
+    uc_k(ctx, 8, 0)
+    ck_str("H2.3", load64(b1 + UW_TEXT), "Hn", "EV_TEXT and BS with a button focused leave its label alone")
+    ui_draw(ctx)
+    ui_flush(ctx)
+    ck_eq("H2.3", uc_ring(ctx, b1), 4, "the focused button is ringed")
+    uc_k(ctx, 9, 0)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), f, "TAB 2: the field (the label is skipped)")
+    ui_draw(ctx)
+    ui_flush(ctx)
+    ck_eq("H2.3", uc_ring(ctx, f), 4, "the focused field is ringed")
+    ck_eq("H2.3", uc_ring(ctx, b1), 0, "and the button it left is not")
+    uc_k(ctx, 9, 0)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), b2, "TAB 3: the second button")
+    uc_k(ctx, 9, 0)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), l, "TAB 4: the list")
+    ui_draw(ctx)
+    ui_flush(ctx)
+    ck_eq("H2.3", uc_ring(ctx, l), 4, "the focused list is ringed")
+    uc_k(ctx, 9, 0)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), b1, "TAB 5 wraps to the first button")
+    // a click focuses what it hits, and TAB goes on from there
+    ui_rect(f, uc_r)
+    uc_click(ctx, load64(uc_r) + 3, load64(uc_r + 8) + 3)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), f, "a click on the field focuses it")
+    uc_k(ctx, 9, 0)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), b2, "TAB after a click goes on from the clicked widget")
+    ui_rect(l, uc_r)
+    uc_click(ctx, load64(uc_r) + 3, load64(uc_r + 8) + 3)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), l, "a click on the list focuses it")
+    ui_rect(b1, uc_r)
+    ck_eq("H2.3", uc_click(ctx, load64(uc_r) + 3, load64(uc_r + 8) + 3), b1, "a click on a button focuses and activates it")
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), b1, "the button has the focus")
+    ui_close(ctx)
+}
+
+// ---- H2.4: the list -----------------------------------------------------------------------------
+
+// a world holding one list of 8 rows in the root column with n items ("H", "oo", "H", ...); uc_h[0]
+fn uc_list_new(uint64 n) -> uint64 {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    uint64 l = ui_list(ui_root(ctx), 8)
+    store64(uc_h, l)
+    uint64 i = 0
+    while i < n {
+        if i % 2 == 0 { ui_list_add(l, "H") } else { ui_list_add(l, "oo") }
+        i = i + 1
+    }
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_flush(ctx)
+    return ctx
+}
+
+fn uc_list_wheel() {
+    uint64 ctx = uc_list_new(30)
+    uint64 l = load64(uc_h)
+    ui_rect(l, uc_r)
+    uint64 lx = load64(uc_r)
+    uint64 ly = load64(uc_r + 8)
+    ck_eq("H2.4", ui_list_sel(l), UI_NONE, "a new list has nothing selected")
+    ck_eq("H2.4", ui_list_offset(l), 0, "and shows from row 0")
+    uc_wheel(ctx, lx + 5, ly + 5, 0 - 3)
+    ck_eq("H2.4", ui_list_offset(l), 0, "wheel -3 at the top stays at 0")
+    uc_wheel(ctx, lx + 5, ly + 5, 100)
+    ck_eq("H2.4", ui_list_offset(l), 22, "wheel +100 stops at items - rows = 22")
+    uc_wheel(ctx, lx + 5, ly + 5, 0 - 5)
+    ck_eq("H2.4", ui_list_offset(l), 17, "wheel -5 from 22 goes up to 17 (a negative count is negative)")
+    uc_wheel(ctx, lx + 5, ly + 5, 1)
+    ck_eq("H2.4", ui_list_offset(l), 18, "wheel +1 goes down one")
+    uc_wheel(ctx, lx + 5, ly + 5, 0 - 100)
+    ck_eq("H2.4", ui_list_offset(l), 0, "wheel -100 stops at 0")
+    ui_close(ctx)
+    ck_eq("H2.4", fake_live(), 0, "closing a list frees every item string and the item array")
+}
+
+fn uc_list_drag() {
+    uint64 ctx = uc_list_new(30)
+    uint64 l = load64(uc_h)
+    ui_rect(l, uc_r)
+    uint64 lx = load64(uc_r) + 5
+    uint64 ly = load64(uc_r + 8)
+    uint64 rh = 24
+    uint64 y0 = ly + 3 * rh + 3
+    uc_ev(ctx, 5, lx, y0, 1, 1)
+    uc_ev(ctx, 4, lx, y0 - 2 * rh, 1, 0)
+    ck_eq("H2.4", ui_list_offset(l), 2, "a drag up by 2 rows scrolls the list down by 2")
+    ck_eq("H2.4", uc_ev(ctx, 5, lx, y0 - 2 * rh, 1, 0), 0, "the release after a drag activates nothing")
+    ck_eq("H2.4", ui_list_sel(l), UI_NONE, "and selects nothing")
+    uc_ev(ctx, 4, lx, y0 - 4 * rh, 1, 0)
+    ck_eq("H2.4", ui_list_offset(l), 2, "a move after the release does not drag")
+    // no button held: not a drag
+    uc_ev(ctx, 5, lx, y0, 1, 1)
+    uc_ev(ctx, 4, lx, y0 - 2 * rh, 0, 0)
+    ck_eq("H2.4", ui_list_offset(l), 2, "a pointer move with no button held does not scroll")
+    uc_ev(ctx, 5, lx, y0 - 2 * rh, 1, 0)
+    // a part of a row does not scroll
+    uc_wheel(ctx, lx, ly + 5, 0 - 100)
+    uc_ev(ctx, 5, lx, y0, 1, 1)
+    uc_ev(ctx, 4, lx, y0 - 36, 1, 0)
+    ck_eq("H2.4", ui_list_offset(l), 1, "a drag of 1.5 rows scrolls 1 row")
+    uc_ev(ctx, 5, lx, y0 - 36, 1, 0)
+    // downward from a scrolled list: relative to where the press found it
+    uc_wheel(ctx, lx, ly + 5, 0 - 100)
+    uc_wheel(ctx, lx, ly + 5, 10)
+    uc_ev(ctx, 5, lx, y0, 1, 1)
+    uc_ev(ctx, 4, lx, y0 + rh, 1, 0)
+    ck_eq("H2.4", ui_list_offset(l), 9, "a drag down by 1 row from offset 10 gives 9")
+    uc_ev(ctx, 5, lx, y0 + rh, 1, 0)
+    // above the surface: y is negative
+    uc_wheel(ctx, lx, ly + 5, 0 - 100)
+    uc_ev(ctx, 5, lx, ly + 5, 1, 1)
+    uc_ev(ctx, 4, lx, 0 - rh, 1, 0)
+    ck_eq("H2.4", ui_list_offset(l), (ly + 5 + rh) / rh, "a drag to y = -24 scrolls by (press y + 24) / 24 rows")
+    uc_ev(ctx, 5, lx, 0 - rh, 1, 0)
+    // touch
+    uc_wheel(ctx, lx, ly + 5, 0 - 100)
+    uc_ev(ctx, 1, lx, y0, 0, 0)
+    uc_ev(ctx, 2, lx, y0 - 2 * rh, 0, 0)
+    ck_eq("H2.4", ui_list_offset(l), 2, "a touch drag up by 2 rows scrolls 2")
+    uc_ev(ctx, 3, lx, y0 - 2 * rh, 0, 0)
+    ui_close(ctx)
+}
+
+fn uc_list_click() {
+    uint64 ctx = uc_list_new(30)
+    uint64 l = load64(uc_h)
+    ui_rect(l, uc_r)
+    uint64 lx = load64(uc_r)
+    uint64 ly = load64(uc_r + 8)
+    uint64 lw = load64(uc_r + 16)
+    uint64 rh = 24
+    uc_wheel(ctx, lx + 5, ly + 5, 3)
+    ck_eq("H2.4", uc_click(ctx, lx + 5, ly + 2 * rh + 3), l, "a click on a row activates the list")
+    ck_eq("H2.4", ui_list_sel(l), 5, "and selects offset + 2 = 5")
+    ui_draw(ctx)
+    ui_flush(ctx)
+    uc_ev(ctx, 5, lx + 5, ly + 4 * rh + 3, 1, 1)
+    ck_eq("H2.4", uc_ev(ctx, 5, lx + 12, ly + 4 * rh + 3, 1, 0), l, "a click that moved 7 px sideways still selects")
+    ck_eq("H2.4", ui_list_sel(l), 7, "row 4 + offset 3 = 7")
+    uc_ev(ctx, 5, lx + 5, ly + rh + 3, 1, 1)
+    ck_eq("H2.4", uc_ev(ctx, 5, lx + 13, ly + rh + 3, 1, 0), 0, "a release 8 px (one unit) to the right is not a click")
+    ck_eq("H2.4", ui_list_sel(l), 7, "the selection stays")
+    uc_ev(ctx, 5, lx + 5, ly + rh + 3, 1, 1)
+    ck_eq("H2.4", uc_ev(ctx, 5, lx + 5, ly + rh + 11, 1, 0), 0, "a release 8 px (one unit) lower in the same row is not a click")
+    ck_eq("H2.4", ui_list_sel(l), 7, "the selection stays")
+    uc_ev(ctx, 5, lx + 5, ly + 2 * rh - 1, 1, 1)
+    ck_eq("H2.4", uc_ev(ctx, 5, lx + 5, ly + 2 * rh, 1, 0), 0, "a press and release 1 px apart on a row boundary are two rows: not a click")
+    ck_eq("H2.4", ui_list_sel(l), 7, "the selection stays")
+    uc_ev(ctx, 5, lx + 5, ly + 2, 1, 1)
+    ck_eq("H2.4", uc_ev(ctx, 5, lx + 5, ly - 3, 1, 0), 0, "a press on the first row released 5 px above the list is not a click")
+    ck_eq("H2.4", ui_list_sel(l), 7, "the selection stays")
+    // what is drawn
+    ui_draw(ctx)
+    ck_eq("H2.4", uc_ring(ctx, l), 4, "the clicked list is ringed")
+    ck("H2.4", uc_px(ctx, lx + lw - 4, ly + 4 * rh + 4) == UI_C_SEL, "the selected row (7, shown 4th) is UI_C_SEL")
+    ck("H2.4", uc_px(ctx, lx + lw - 4, ly + 3 * rh + 4) == UI_C_VIEW, "the row above it is UI_C_VIEW")
+    uint64 refc = ui_open(0)
+    ui_fill(refc, lx, ly, lw, rh, UI_C_VIEW)
+    ui_text(refc, lx + 8, ly + (rh - font_line_h(16)) / 2, 16, "oo", UI_C_FG, UI_C_VIEW)
+    ck_eq("H2.4", uc_rect_diff(ctx, refc, lx + 1, ly + 1, lw - 2, rh - 1), 0, "the first row shows item 3 (offset 3): the text of ui_text on UI_C_VIEW")
+    ck("H2.4", uc_count(refc, UI_C_FG) > 10, "the reference text has ink")
+    ui_close(refc)
+    ui_close(ctx)
+}
+
+// ---- RF3 ----------------------------------------------------------------------------------------
+
+fn uc_rf3() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    uint64 root = ui_root(ctx)
+    uint64 b = ui_button(root, "Hn")
+    uint64 f = ui_field(root, 10)
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_flush(ctx)
+    ui_rect(b, uc_r)
+    uint64 bx = load64(uc_r) + 3
+    uint64 by = load64(uc_r + 8) + 3
+    ui_rect(f, uc_r)
+    uint64 fx = load64(uc_r) + 3
+    uint64 fy = load64(uc_r + 8) + 3
+    fake_post(5, 0, bx, by, 1, 0, 0)
+    fake_post(12, 0, 0, 0, 3, 1, 0)
+    fake_post(5, 0, fx, fy, 1, 1, 0)
+    fake_post(5, 0, fx, fy, 1, 0, 0)
+    ck_eq("RF3", ui_next(ctx, 0), 0, "a lone up over the button, an EV_OVERFLOW and a click on the field activate nothing")
+    ck_eq("RF3", load64(ctx + UC_FOCUS), f, "the click after the EV_OVERFLOW still focuses the field")
+    ui_flush(ctx)
+    ck_eq("RF3", fake_last_flags() & 1, 1, "and carries UI_PF_TEXT while the field has focus")
+    ck_eq("RF3", uc_click(ctx, bx, by), b, "a full click on the button activates it")
+    ui_flush(ctx)
+    ck_eq("RF3", fake_last_flags() & 1, 0, "and carries no UI_PF_TEXT once a button has the focus")
+    ui_close(ctx)
+}
+
+// ---- RF4 ----------------------------------------------------------------------------------------
+
+fn uc_rf4() {
+    uint64 ctx = uc_new_field()
+    uint64 f = load64(uc_h)
+    uc_focus_field(ctx, f)
+    ui_field_set(f, "a\xFF\xCE\xACb")
+    ck_eq("RF4", ui_field_cursor(f), 5, "the cursor is at the end of 5 bytes")
+    uc_k(ctx, 0x102, 0)
+    ck_eq("RF4", ui_field_cursor(f), 4, "LEFT from the end: 4 (over b)")
+    uc_k(ctx, 0x102, 0)
+    ck_eq("RF4", ui_field_cursor(f), 2, "LEFT: 2 (over the whole valid two-byte codepoint)")
+    uc_k(ctx, 0x102, 0)
+    ck_eq("RF4", ui_field_cursor(f), 1, "LEFT: 1 (over the invalid byte)")
+    uc_k(ctx, 0x102, 0)
+    ck_eq("RF4", ui_field_cursor(f), 0, "LEFT: 0")
+    uc_k(ctx, 0x102, 0)
+    ck_eq("RF4", ui_field_cursor(f), 0, "LEFT at the start stays")
+    uc_k(ctx, 0x103, 0)
+    ck_eq("RF4", ui_field_cursor(f), 1, "RIGHT: 1")
+    uc_k(ctx, 0x103, 0)
+    ck_eq("RF4", ui_field_cursor(f), 2, "RIGHT: 2 (over the invalid byte)")
+    uc_k(ctx, 0x103, 0)
+    ck_eq("RF4", ui_field_cursor(f), 4, "RIGHT: 4 (over the valid pair)")
+    uc_k(ctx, 0x103, 0)
+    ck_eq("RF4", ui_field_cursor(f), 5, "RIGHT: 5")
+    uc_k(ctx, 0x103, 0)
+    ck_eq("RF4", ui_field_cursor(f), 5, "RIGHT at the end stays (it never steps past the length)")
+    uc_k(ctx, 0x102, 0)
+    uc_k(ctx, 0x102, 0)
+    ck_eq("RF4", ui_field_cursor(f), 2, "back at offset 2")
+    uc_k(ctx, 8, 0)
+    ck_str("RF4", ui_field_text(f), "a\xCE\xACb", "BS at offset 2 removes only the invalid byte before it")
+    ck_eq("RF4", ui_field_cursor(f), 1, "and the cursor is at 1")
+    ui_close(ctx)
+
+    // the byte after the buffer is untouched: the next block's header is intact
+    ctx = uc_new_field()
+    f = load64(uc_h)
+    ui_field_set(f, "a\xFF\xCE\xACbcdefghijkl")
+    uint64 p0 = ui_field_text(f)
+    ck_eq("RF4", ui_strlen(p0), 15, "a 15-byte text fills a 16-byte buffer to the NUL")
+    ck_eq("RF4", load64(p0 + 16), UW_SIZEOF, "the header of the block after it is intact")
+    ui_field_set(f, "a\xFF\xCE\xACbcdefghijklm")
+    ck_eq("RF4", ui_strlen(ui_field_text(f)), 16, "a 16-byte text is stored whole")
+    ck_eq("RF4", load64(p0 + 16), UW_SIZEOF, "and the NUL did not land on the block after the old buffer")
+    ck_eq("RF4", load64(f + UW_FCAP), 32, "it needed a bigger buffer: 32")
+    ui_close(ctx)
+}
+
+// ---- RF5 ----------------------------------------------------------------------------------------
+
+fn uc_rf5() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    uint64 root = ui_root(ctx)
+    uint64 l0 = ui_list(root, 8)
+    uint64 l3 = ui_list(root, 8)
+    ui_list_add(l3, "H")
+    ui_list_add(l3, "oo")
+    ui_list_add(l3, "H")
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_flush(ctx)
+    ui_rect(l0, uc_r)
+    uint64 x0 = load64(uc_r) + 5
+    uint64 y0 = load64(uc_r + 8)
+    ui_rect(l3, uc_r)
+    uint64 x3 = load64(uc_r) + 5
+    uint64 y3 = load64(uc_r + 8)
+    uint64 rh = 24
+    ck_eq("RF5", uc_rect_not(ctx, x3 - 5, y3 + 3 * rh, load64(uc_r + 16), 5 * rh, UI_C_VIEW), 0, "rows 3 to 7 of a 3-item list are bare UI_C_VIEW")
+    ck_eq("RF5", uc_rect_not(ctx, x0 - 5, y0, load64(uc_r + 16), 8 * rh, UI_C_VIEW), 0, "an empty list is bare UI_C_VIEW")
+    uc_wheel(ctx, x0, y0 + 5, 5)
+    ck_eq("RF5", ui_list_offset(l0), 0, "wheel +5 on an empty list leaves offset 0")
+    uc_wheel(ctx, x3, y3 + 5, 5)
+    ck_eq("RF5", ui_list_offset(l3), 0, "wheel +5 on a 3-item list of 8 rows leaves offset 0")
+    uc_ev(ctx, 5, x3, y3 + 3, 1, 1)
+    uc_ev(ctx, 4, x3, y3 + 3 - 3 * rh, 1, 0)
+    ck_eq("RF5", ui_list_offset(l3), 0, "a drag up by 3 rows leaves offset 0")
+    uc_ev(ctx, 5, x3, y3 + 3 - 3 * rh, 1, 0)
+    ck_eq("RF5", uc_click(ctx, x3, y3 + 5 * rh + 2), 0, "a click below the third item activates nothing")
+    ck_eq("RF5", ui_list_sel(l3), UI_NONE, "and selects nothing")
+    ck_eq("RF5", uc_click(ctx, x0, y0 + 2), 0, "a click on an empty list activates nothing")
+    ck_eq("RF5", ui_list_sel(l0), UI_NONE, "and selects nothing")
+    ck_eq("RF5", uc_click(ctx, x3, y3 + rh + 2), l3, "a click on the second item activates the list")
+    ck_eq("RF5", ui_list_sel(l3), 1, "and selects item 1")
+    ui_close(ctx)
+}
+
+// ---- H2.fill: a widget partly above or left of the surface ---------------------------------------
+
+fn uc_neg_draw() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    uint64 btn = ui_button(ui_root(ctx), "Hn")
+    ui_layout(ctx)
+    uint64 w0 = load64(ctx + UC_W)
+    uint64 h0 = load64(ctx + UC_H)
+    uint64 b0 = load64(ctx + UC_BODY)
+    uint64 buf0 = load64(ctx + UC_BUF)
+    // a wide button whose top 12 rows are above the surface: a fill that started at a wrapped
+    // row would land in the block before the pixel buffer, which is the context
+    ui_place(btn, 8, 0 - 12, 620, 32)
+    ui_mark(ctx, 0, 0, 640, 40)
+    ui_draw(ctx)
+    ck("H2.fill", uc_count_in(ctx, 8, 0, 620, 20, UI_C_BUTTON) > 620 * 20 - 400, "a button with y = -12 has its 20 visible rows drawn")
+    ck_eq("H2.fill", uc_rect_not(ctx, 8, 20, 620, 20, UI_C_BG), 0, "and nothing below its own rect")
+    ck("H2.fill", load64(ctx + UC_W) == w0 && load64(ctx + UC_H) == h0 && load64(ctx + UC_BODY) == b0 && load64(ctx + UC_BUF) == buf0, "the context, which sits in the block before the pixel buffer, is intact: nothing was written above row 0")
+    // a button whose left 15 px are left of the surface: a wrapped x would land at the end of the row above
+    ui_place(btn, 0 - 15, 100, 100, 32)
+    ui_mark(ctx, 0, 90, 640, 60)
+    ui_draw(ctx)
+    ck("H2.fill", uc_count_in(ctx, 0, 100, 85, 32, UI_C_BUTTON) > 85 * 32 - 300, "a button with x = -15 has its 85 visible columns drawn")
+    ck_eq("H2.fill", uc_rect_not(ctx, 625, 90, 15, 60, UI_C_BG), 0, "and nothing wrapped to the end of the rows above it")
+    ui_close(ctx)
+}
+
+// ---- fix round 1 ------------------------------------------------------------------------------
+
+// RF4 again: a stray continuation byte is ONE byte (utf8_next's rule), not a tail to skip back over
+fn uc_rf4_more() {
+    uint64 ctx = uc_new_field()
+    uint64 f = load64(uc_h)
+    uc_focus_field(ctx, f)
+    ui_field_set(f, "\xCE\xAC\xACb")
+    ck_eq("RF4", ui_field_cursor(f), 4, "four bytes: a pair, a stray continuation byte, b")
+    uc_k(ctx, 0x102, 0)
+    ck_eq("RF4", ui_field_cursor(f), 3, "LEFT from the end: 3")
+    uc_k(ctx, 0x102, 0)
+    ck_eq("RF4", ui_field_cursor(f), 2, "LEFT: 2 (over the stray byte alone)")
+    uc_k(ctx, 0x102, 0)
+    ck_eq("RF4", ui_field_cursor(f), 0, "LEFT: 0 (the pair stays whole)")
+    uc_k(ctx, 0x105, 0)
+    uc_k(ctx, 0x102, 0)
+    uc_k(ctx, 8, 0)
+    ck_str("RF4", ui_field_text(f), "\xCE\xACb", "BS at 3 removes only the stray byte")
+    ui_field_set(f, "a\xAC")
+    uc_k(ctx, 0x102, 0)
+    ck_eq("RF4", ui_field_cursor(f), 1, "a stray byte after ASCII: LEFT from 2 gives 1, not 0")
+    uc_k(ctx, 0x105, 0)
+    uc_k(ctx, 8, 0)
+    ck_str("RF4", ui_field_text(f), "a", "and BS removes only that byte")
+    ui_close(ctx)
+}
+
+// keyboard activation (T2 review I1) and Shift+TAB
+fn uc_keyboard() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    uint64 root = ui_root(ctx)
+    uint64 b = ui_button(root, "Hn")
+    uint64 l = ui_list(root, 3)
+    uint64 i = 0
+    while i < 5 {
+        ui_list_add(l, "H")
+        i = i + 1
+    }
+    uint64 l2 = ui_list(root, 3)
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_flush(ctx)
+    ui_focus_set(ctx, b)
+    ck_eq("H2.3", uc_k(ctx, 13, 0), b, "ENTER presses a focused button")
+    fake_post(8, 0, 0, 0, 1, 0, " ")
+    ck_eq("H2.3", ui_next(ctx, 0), b, "SPACE (an EV_TEXT) presses a focused button")
+    fake_post(8, 0, 0, 0, 1, 0, "x")
+    ck_eq("H2.3", ui_next(ctx, 0), 0, "any other text does not")
+    ck_eq("H2.3", uc_k(ctx, 8, 0), 0, "nor does BS")
+    ui_focus_set(ctx, l)
+    ui_flush(ctx)
+    uc_k(ctx, 0x100, 0)
+    ck_eq("H2.3", ui_list_sel(l), UI_NONE, "UP with nothing selected selects nothing")
+    ck_eq("H2.3", uc_k(ctx, 13, 0), 0, "ENTER on a list with nothing selected returns nothing")
+    uc_k(ctx, 0x101, 0)
+    ck_eq("H2.3", ui_list_sel(l), 0, "DOWN with nothing selected selects row 0")
+    ui_rect(l, uc_r)
+    ui_flush(ctx)
+    ck("H2.3", uc_px(ctx, load64(uc_r) + load64(uc_r + 16) - 4, load64(uc_r + 8) + 3) == UI_C_SEL, "and the flush paints it (without an explicit ui_draw)")
+    uc_k(ctx, 0x101, 0)
+    uc_k(ctx, 0x101, 0)
+    ck_eq("H2.3", ui_list_sel(l), 2, "DOWN twice more: 2")
+    ck_eq("H2.3", ui_list_offset(l), 0, "still in view: offset 0")
+    uc_k(ctx, 0x101, 0)
+    ck_eq("H2.3", ui_list_sel(l), 3, "DOWN: 3")
+    ck_eq("H2.3", ui_list_offset(l), 1, "row 3 of 3 visible rows scrolls the list to offset 1")
+    uc_k(ctx, 0x101, 0)
+    uc_k(ctx, 0x101, 0)
+    ck_eq("H2.3", ui_list_sel(l), 4, "DOWN stops at the last row")
+    ck_eq("H2.3", ui_list_offset(l), 2, "which is visible: offset 2")
+    ck_eq("H2.3", uc_k(ctx, 13, 0), l, "ENTER activates the list")
+    uc_k(ctx, 0x100, 0)
+    uc_k(ctx, 0x100, 0)
+    ck_eq("H2.3", ui_list_sel(l), 2, "UP twice: 2")
+    ck_eq("H2.3", ui_list_offset(l), 2, "still in view: offset 2")
+    uc_k(ctx, 0x100, 0)
+    ck_eq("H2.3", ui_list_offset(l), 1, "UP to row 1 scrolls up to offset 1")
+    uc_k(ctx, 0x100, 0)
+    uc_k(ctx, 0x100, 0)
+    ck_eq("H2.3", ui_list_sel(l), 0, "UP stops at row 0")
+    ck_eq("H2.3", ui_list_offset(l), 0, "which is visible: offset 0")
+    ui_focus_set(ctx, l2)
+    uc_k(ctx, 0x101, 0)
+    ck_eq("H2.3", ui_list_sel(l2), UI_NONE, "DOWN on an empty list selects nothing")
+    ck_eq("H2.3", uc_k(ctx, 13, 0), 0, "ENTER on an empty list returns nothing")
+    // Shift+TAB goes backwards, wrapping
+    ui_focus_set(ctx, b)
+    uc_k(ctx, 9, 1)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), l2, "Shift+TAB from the first focusable wraps to the last")
+    uc_k(ctx, 9, 1)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), l, "Shift+TAB again: the one before")
+    uc_k(ctx, 9, 1)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), b, "and again")
+    ui_focus_set(ctx, 0)
+    uc_k(ctx, 9, 1)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), l2, "Shift+TAB from no focus: the last")
+    uc_k(ctx, 9, 0)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), b, "TAB from the last wraps to the first")
+    ui_close(ctx)
+}
+
+// tree order, not creation order: root[ button, row[ field, button ], button ] with the row's
+// children created last
+fn uc_tab_nested() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    uint64 root = ui_root(ctx)
+    uint64 b0 = ui_button(root, "Hn")
+    uint64 r = ui_row(root)
+    uint64 b2 = ui_button(root, "Hn")
+    uint64 f = ui_field(r, 5)
+    uint64 bx = ui_button(r, "Hn")
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_flush(ctx)
+    uc_k(ctx, 9, 0)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), b0, "tree order: the first button")
+    uc_k(ctx, 9, 0)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), f, "then the field inside the row (created after the last button)")
+    uc_k(ctx, 9, 0)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), bx, "then the row's button")
+    uc_k(ctx, 9, 0)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), b2, "then the button after the row")
+    uc_k(ctx, 9, 0)
+    ck_eq("H2.3", load64(ctx + UC_FOCUS), b0, "and it wraps")
+    ui_close(ctx)
+}
+
+// Shift+HOME / Shift+END extend; a plain arrow over a selection collapses it to its edge
+fn uc_sel_keys() {
+    uint64 ctx = uc_new_field()
+    uint64 f = load64(uc_h)
+    uc_focus_field(ctx, f)
+    ui_field_set(f, "abcd")
+    uc_k(ctx, 0x104, 1)
+    ck("H2.3", ui_field_sel(f, uc_sel) == 4 && load64(uc_sel) == 0 && load64(uc_sel + 8) == 4 && ui_field_cursor(f) == 0, "Shift+HOME from the end selects [0, 4] with the cursor at 0")
+    uc_k(ctx, 0x104, 0)
+    uc_k(ctx, 0x105, 1)
+    ck("H2.3", ui_field_sel(f, uc_sel) == 4 && load64(uc_sel) == 0 && load64(uc_sel + 8) == 4 && ui_field_cursor(f) == 4, "Shift+END from the start selects [0, 4] with the cursor at 4")
+    uc_k(ctx, 0x104, 0)
+    uc_k(ctx, 0x103, 0)
+    uc_k(ctx, 0x103, 1)
+    uc_k(ctx, 0x103, 1)
+    uc_k(ctx, 0x102, 0)
+    ck_eq("H2.3", ui_field_cursor(f), 1, "a plain LEFT over the selection [1, 3] goes to its start, 1 (not 2)")
+    ck_eq("H2.3", ui_field_sel(f, uc_sel), 0, "and the selection is gone")
+    uc_k(ctx, 0x103, 1)
+    uc_k(ctx, 0x103, 1)
+    uc_k(ctx, 0x103, 0)
+    ck_eq("H2.3", ui_field_cursor(f), 3, "a plain RIGHT over the selection [1, 3] goes to its end, 3 (not 4)")
+    ck_eq("H2.3", ui_field_sel(f, uc_sel), 0, "and the selection is gone")
+    uc_k(ctx, 0x102, 1)
+    uc_k(ctx, 0x102, 1)
+    uc_k(ctx, 0x103, 0)
+    ck_eq("H2.3", ui_field_cursor(f), 3, "a backwards selection (cursor 1, anchor 3): RIGHT goes to 3, the larger end")
+    uc_k(ctx, 0x102, 1)
+    uc_k(ctx, 0x102, 1)
+    uc_k(ctx, 0x102, 0)
+    ck_eq("H2.3", ui_field_cursor(f), 1, "and LEFT goes to 1, the smaller end")
+    ui_close(ctx)
+}
+
+// the tap is exactly the nearer boundary (an odd advance has no integer midpoint)
+fn uc_tap_mid() {
+    uint64 ctx = uc_new_field()
+    uint64 f = load64(uc_h)
+    ui_rect(f, uc_r)
+    uint64 fx = load64(uc_r)
+    uint64 fy = load64(uc_r + 8)
+    uint64 tx = fx + 8
+    ui_field_set(f, "H")
+    ck_eq("H2.3", font_text_width(16, "H", 1), 11, "H advances 11 px at 16 (odd)")
+    uc_click(ctx, tx + 5, fy + 5)
+    ck_eq("H2.3", ui_field_cursor(f), 0, "a tap 5 px into an 11 px glyph is nearer the left edge")
+    uc_click(ctx, tx + 6, fy + 5)
+    ck_eq("H2.3", ui_field_cursor(f), 1, "6 px in is nearer the right edge")
+    ui_field_set(f, "xx")
+    ck_eq("H2.3", font_text_width(16, "x", 1), 8, "x advances 8 px at 16 (even)")
+    uc_click(ctx, tx + 3, fy + 5)
+    ck_eq("H2.3", ui_field_cursor(f), 0, "3 px into an 8 px glyph: left")
+    uc_click(ctx, tx + 4, fy + 5)
+    ck_eq("H2.3", ui_field_cursor(f), 1, "exactly halfway goes right")
+    ui_close(ctx)
+}
+
+// the focus ring and the caret are 2 px on the phone (body 32)
+fn uc_thick() {
+    fake_setup(2)
+    uint64 ctx = ui_open(0)
+    uint64 f = ui_field(ui_root(ctx), 10)
+    ui_layout(ctx)
+    ui_focus_set(ctx, f)
+    ui_draw(ctx)
+    ui_rect(f, uc_r)
+    uint64 fx = load64(uc_r)
+    uint64 fy = load64(uc_r + 8)
+    uint64 fw = load64(uc_r + 16)
+    uint64 fh = load64(uc_r + 24)
+    uint64 tx = fx + 16
+    uint64 ty = fy + (fh - font_line_h(32)) / 2
+    ck("H2.3", uc_px(ctx, fx + fw / 2, fy + 1) == UI_C_FOCUS && uc_px(ctx, fx + fw / 2, fy + 2) == UI_C_VIEW, "class 2: the ring's top edge is 2 px deep")
+    ck("H2.3", uc_px(ctx, fx + fw / 2, fy + fh - 2) == UI_C_FOCUS && uc_px(ctx, fx + fw / 2, fy + fh - 3) == UI_C_VIEW, "its bottom edge")
+    ck("H2.3", uc_px(ctx, fx + 1, fy + fh / 2) == UI_C_FOCUS && uc_px(ctx, fx + 2, fy + fh / 2) == UI_C_VIEW, "its left edge")
+    ck("H2.3", uc_px(ctx, fx + fw - 2, fy + fh / 2) == UI_C_FOCUS && uc_px(ctx, fx + fw - 3, fy + fh / 2) == UI_C_VIEW, "its right edge")
+    ck("H2.3", uc_px(ctx, tx, ty + 3) == UI_C_FG && uc_px(ctx, tx + 1, ty + 3) == UI_C_FG && uc_px(ctx, tx + 2, ty + 3) != UI_C_FG, "class 2: the caret is 2 px wide")
+    ui_close(ctx)
+}
+
+// class 2: the caret at the end of a scrolled field is 2 px wide, inside the content box
+fn uc_thick_scroll() {
+    fake_setup(2)
+    uint64 ctx = ui_open(0)
+    uint64 row = ui_row(ui_root(ctx))
+    uint64 f = ui_field(row, 3)
+    ui_field_set(f, "HHHHHHHH")
+    ui_layout(ctx)
+    ui_focus_set(ctx, f)
+    ui_draw(ctx)
+    ui_rect(f, uc_r)
+    uint64 fx = load64(uc_r)
+    uint64 fy = load64(uc_r + 8)
+    uint64 ty = fy + (load64(uc_r + 24) - font_line_h(32)) / 2
+    uint64 cx = fx + 16 + font_text_width(32, "HHHHHHHH", 8) - load64(f + UW_FSCR)
+    ck("H2.3", load64(f + UW_FSCR) > 0, "the text is wider than the 3 em field")
+    ck("H2.3", uc_px(ctx, cx, ty + 3) == UI_C_FG && uc_px(ctx, cx + 1, ty + 3) == UI_C_FG, "class 2: the caret at the end of a scrolled field is 2 px wide")
+    ck("H2.3", uc_px(ctx, cx + 2, ty + 3) != UI_C_FG, "and not wider")
+    ui_close(ctx)
+}
+
+// a label wider than its button stays inside it, though the dirty rect is the whole surface
+fn uc_btn_clip() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    uint64 row = ui_row(ui_root(ctx))
+    uint64 b1 = ui_button(row, "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH")
+    ui_button(row, "Hn")
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_flush(ctx)
+    ui_rect(b1, uc_r)
+    uint64 bx = load64(uc_r)
+    uint64 by = load64(uc_r + 8)
+    uint64 bw = load64(uc_r + 16)
+    uint64 bh = load64(uc_r + 24)
+    ui_mark(ctx, 0, 0, 640, 480)
+    ui_draw(ctx)
+    ck("H2.3", uc_count_in(ctx, bx, by, bw, bh, UI_C_FG) > 50, "the long label is drawn in its button")
+    ck_eq("H2.3", uc_count_in(ctx, bx + bw, by, 8, bh, UI_C_FG), 0, "and none of it is in the gap to the next button")
+    ui_close(ctx)
+}
+
+// a wheel over a field is not a list scroll (the slots are shared)
+fn uc_wheel_guard() {
+    uint64 ctx = uc_new_field()
+    uint64 f = load64(uc_h)
+    uc_focus_field(ctx, f)
+    ui_field_set(f, "abcd")
+    ui_rect(f, uc_r)
+    uc_wheel(ctx, load64(uc_r) + 20, load64(uc_r + 8) + 5, 0 - 3)
+    ck_eq("H2.4", ui_field_sel(f, uc_sel), 0, "a wheel over a field selects nothing")
+    ck_str("H2.4", ui_field_text(f), "abcd", "and leaves the text")
+    ck_eq("H2.4", ui_field_cursor(f), 4, "and the cursor")
+    ui_close(ctx)
+}
+
+// the public functions check the kind of widget they are given
+fn uc_guards() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    uint64 root = ui_root(ctx)
+    uint64 lab = ui_label(root, "Hn")
+    uint64 btn = ui_button(root, "Hn")
+    uint64 f = ui_field(root, 10)
+    uint64 l = ui_list(root, 3)
+    ui_list_add(l, "H")
+    ui_field_set(f, "abcd")
+    ui_label_set(f, "zz")
+    ck_str("H2.3", ui_field_text(f), "abcd", "ui_label_set on a field leaves the field alone")
+    ui_field_set(btn, "x")
+    ck_str("H2.3", load64(btn + UW_TEXT), "Hn", "ui_field_set on a button changes nothing (and does not hang)")
+    ui_field_set(lab, "x")
+    ck_str("H2.3", load64(lab + UW_TEXT), "Hn", "ui_field_set on a label changes nothing")
+    ck_eq("H2.3", ui_list_add(f, "q"), 0, "ui_list_add on a field refuses")
+    ck_str("H2.3", ui_field_text(f), "abcd", "and the field is as it was")
+    ck_eq("H2.4", ui_list_sel(f), UI_NONE, "ui_list_sel of a field is UI_NONE")
+    ck_eq("H2.4", ui_list_offset(f), 0, "ui_list_offset of a field is 0")
+    ck_eq("H2.3", ui_field_text(btn), 0, "ui_field_text of a button is 0")
+    ck_eq("H2.3", ui_field_cursor(l), 0, "ui_field_cursor of a list is 0")
+    uc_sel[0] = 7
+    uc_sel[1] = 7
+    ck_eq("H2.3", ui_field_sel(l, uc_sel), 0, "ui_field_sel of a list is 0 ...")
+    ck("H2.3", load64(uc_sel) == 0 && load64(uc_sel + 8) == 0, "... with [0, 0] written")
+    ui_field_set(l, "xyz")
+    ck_eq("H2.4", ui_list_sel(l), UI_NONE, "ui_field_set on a list leaves it alone (nothing selected)")
+    ui_focus_set(ctx, l)
+    fake_post(8, 0, 0, 0, 1, 0, "q")
+    ui_next(ctx, 0)
+    ck_eq("H2.4", ui_list_offset(l), 0, "text typed into a focused list does nothing (offset)")
+    ck_eq("H2.4", load64(l + UW_LN), 1, "and the list still holds its one item")
+    ui_close(ctx)
+    ck_eq("H2.3", fake_live(), 0, "the wrong calls leaked nothing")
+}
+
+// list: a release to the left of or above the press is a click too; an item added after the
+// first paint shows; a drag that comes back is not a click; a list is hit exactly on its rect
+fn uc_list_extra() {
+    uint64 ctx = uc_list_new(30)
+    uint64 l = load64(uc_h)
+    uint64 root = ui_root(ctx)
+    ui_rect(l, uc_r)
+    uint64 lx = load64(uc_r)
+    uint64 ly = load64(uc_r + 8)
+    uint64 lw = load64(uc_r + 16)
+    uint64 lh = load64(uc_r + 24)
+    uint64 rh = 24
+    ck_eq("H2.4", ui_hit(root, lx, ly), l, "the list's top-left pixel hits it")
+    ck_eq("H2.4", ui_hit(root, lx + lw - 1, ly + lh - 1), l, "and its bottom-right pixel")
+    ck_eq("H2.4", ui_hit(root, lx - 1, ly), 0, "one left of it misses")
+    ck_eq("H2.4", ui_hit(root, lx, ly - 1), 0, "one above it misses")
+    ck_eq("H2.4", ui_hit(root, lx + lw, ly), 0, "one right of it misses")
+    ck_eq("H2.4", ui_hit(root, lx, ly + lh), 0, "one below it misses")
+    uc_wheel(ctx, lx + 5, ly + 5, 3)
+    uc_ev(ctx, 5, lx + 20, ly + 2 * rh + 3, 1, 1)
+    ck_eq("H2.4", uc_ev(ctx, 5, lx + 13, ly + 2 * rh + 3, 1, 0), l, "a release 7 px LEFT of the press is a click")
+    ck_eq("H2.4", ui_list_sel(l), 5, "row 2 + offset 3")
+    uc_ev(ctx, 5, lx + 20, ly + 3 * rh + 10, 1, 1)
+    ck_eq("H2.4", uc_ev(ctx, 5, lx + 20, ly + 3 * rh + 3, 1, 0), l, "a release 7 px ABOVE the press (same row) is a click")
+    ck_eq("H2.4", ui_list_sel(l), 6, "row 3 + offset 3")
+    // a drag that returns to where it started is a scroll, not a click
+    uc_wheel(ctx, lx + 5, ly + 5, 5)
+    ck_eq("H2.4", ui_list_offset(l), 8, "offset 8")
+    uint64 y0 = ly + 3 * rh + 3
+    uc_ev(ctx, 5, lx + 20, y0, 1, 1)
+    uc_ev(ctx, 4, lx + 20, y0 + 3 * rh, 1, 0)
+    ck_eq("H2.4", ui_list_offset(l), 5, "dragged 3 rows down: offset 5")
+    uc_ev(ctx, 4, lx + 20, y0, 1, 0)
+    ck_eq("H2.4", ui_list_offset(l), 8, "dragged back: offset 8 again")
+    ck_eq("H2.4", uc_ev(ctx, 5, lx + 20, y0, 1, 0), 0, "released where it started: not a click")
+    ck_eq("H2.4", ui_list_sel(l), 6, "the selection did not change")
+    uc_ev(ctx, 5, lx + 20, y0, 1, 1)
+    uc_ev(ctx, 4, lx + 28, y0, 1, 0)
+    uc_ev(ctx, 4, lx + 20, y0, 1, 0)
+    ck_eq("H2.4", uc_ev(ctx, 5, lx + 20, y0, 1, 0), 0, "a slide of exactly one unit sideways and back is not a click")
+    uc_ev(ctx, 5, lx + 20, y0, 1, 1)
+    uc_ev(ctx, 4, lx + 20, y0 + 8, 1, 0)
+    uc_ev(ctx, 4, lx + 20, y0, 1, 0)
+    ck_eq("H2.4", uc_ev(ctx, 5, lx + 20, y0, 1, 0), 0, "and one unit vertically (less than a row: no scroll)")
+    ck_eq("H2.4", ui_list_sel(l), 6, "the selection did not change")
+    ck_eq("H2.4", uc_click(ctx, lx + 5, ly + rh + 3), l, "the next plain click is a click again")
+    ck_eq("H2.4", ui_list_sel(l), 9, "row 1 + offset 8")
+    ui_close(ctx)
+
+    // an item added after the first paint is painted
+    fake_setup(1)
+    ctx = ui_open(0)
+    l = ui_list(ui_root(ctx), 8)
+    ui_list_add(l, "H")
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_flush(ctx)
+    ui_rect(l, uc_r)
+    lx = load64(uc_r)
+    ly = load64(uc_r + 8)
+    lw = load64(uc_r + 16)
+    ui_list_add(l, "oo")
+    ui_flush(ctx)
+    uint64 refc = ui_open(0)
+    ui_fill(refc, lx, ly + rh, lw, rh, UI_C_VIEW)
+    ui_text(refc, lx + 8, ly + rh + (rh - font_line_h(16)) / 2, 16, "oo", UI_C_FG, UI_C_VIEW)
+    ck_eq("H2.4", uc_rect_diff(ctx, refc, lx + 1, ly + rh, lw - 2, rh), 0, "an item added after the first paint is drawn by the next draw")
+    ck("H2.4", uc_count(refc, UI_C_FG) > 10, "the reference text has ink")
+    ui_close(refc)
+    ui_close(ctx)
+    ck_eq("H2.4", fake_live(), 0, "the list's strings and array are freed")
+}
+
+fn uc_screen_diff(uint64 ref, uint64 x, uint64 y, uint64 w, uint64 h) -> uint64 {
+    uint64 n = 0
+    uint64 j = 0
+    while j < h {
+        uint64 i = 0
+        while i < w {
+            if load32(fake_screen() + ((y + j) * 640 + x + i) * 4) != uc_px(ref, x + i, y + j) { n = n + 1 }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    return n
+}
+
+// ui_flush paints what nobody painted, and keeps what the app drew after ui_draw
+fn uc_stale() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    uint64 lab = ui_label(ui_root(ctx), "HHH")
+    ui_layout(ctx)
+    ui_draw(ctx)
+    ui_flush(ctx)
+    ui_label_set(lab, "ooo")
+    ui_flush(ctx)
+    ui_rect(lab, uc_r)
+    uint64 lx = load64(uc_r)
+    uint64 ly = load64(uc_r + 8)
+    uint64 lw = load64(uc_r + 16)
+    uint64 lh = load64(uc_r + 24)
+    uint64 refc = ui_open(0)
+    ui_text(refc, lx, ly + (lh - font_line_h(16)) / 2, 16, "ooo", UI_C_FG, UI_C_BG)
+    ck("H2.fill", uc_count(refc, UI_C_FG) > 10, "the reference text has ink")
+    ck_eq("H2.fill", uc_screen_diff(refc, lx, ly, lw, lh), 0, "ui_label_set then ui_flush, with no ui_draw between, puts the new text on the screen")
+    ui_mark(ctx, 0, 0, 640, 480)
+    ui_draw(ctx)
+    ui_fill(ctx, 300, 300, 20, 20, 0xFF00FF00)
+    ui_flush(ctx)
+    ck_eq("H2.fill", load32(fake_screen() + (310 * 640 + 310) * 4), 0xFF00FF00, "an app's own drawing between ui_draw and ui_flush reaches the screen")
+    ui_close(refc)
+    ui_close(ctx)
+}
+
+// ---- apps/hello.kr: the console, captured ---------------------------------------------------
+// hello prints with write(1, ...). Here `write` is overridden to APPEND to a buffer instead, so
+// a row can compare exactly what the app printed. ui_check itself prints with file_write.
+
+static u8[4096] uc_cap
+static uint64 uc_capn = 0
+
+@builtin_override
+fn write(uint64 fd, uint64 buf, uint64 len) -> uint64 {
+    uint64 i = 0
+    while i < len {
+        if uc_capn < 4090 {
+            store8(uc_cap + uc_capn, load8(buf + i))
+            uc_capn = uc_capn + 1
+        }
+        i = i + 1
+    }
+    return len
+}
+
+fn uc_cap_reset() { uc_capn = 0 }
+
+// append a string with newlines shown as '|' (an assertion line stays one line)
+fn uc_s_esc(uint64 s, uint64 n) {
+    uint64 i = 0
+    while i < n {
+        uint64 c = load8(s + i)
+        if c == 10 { c = 124 }
+        if uc_ll < 500 {
+            store8(uc_line + uc_ll, c)
+            uc_ll = uc_ll + 1
+        }
+        i = i + 1
+    }
+}
+
+// the n bytes at got equal the NUL-terminated string want
+fn uc_bytes_eq(uint64 got, uint64 n, uint64 want) -> uint64 {
+    if ui_strlen(want) != n { return 0 }
+    uint64 i = 0
+    while i < n {
+        if load8(got + i) != load8(want + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// what hello printed since the last uc_cap_reset equals want
+fn ck_cap(uint64 id, uint64 want, uint64 what) {
+    uint64 v = uc_bytes_eq(uc_cap, uc_capn, want)
+    uc_begin(id, v)
+    uc_s(what)
+    uc_s(" = [")
+    uc_s_esc(uc_cap, uc_capn)
+    uc_s("]")
+    if v == 0 {
+        uc_s(" (want [")
+        uc_s_esc(want, ui_strlen(want))
+        uc_s("])")
+    }
+    uc_flush()
+}
+
+// run hello under a fresh world of class cls with the command line cmd, EV_QUIT queued; the
+// exit code
+fn uc_hello_run(uint64 cls, uint64 cmd) -> uint64 {
+    fake_setup(cls)
+    fake_set_cmdline(cmd)
+    fake_post(11, 0, 0, 0, 0, 0, 0)
+    uc_cap_reset()
+    return app_main()
+}
+
+// ---- H2.1: hello's rects ----------------------------------------------------------------------
+
+fn uc_hello_rects(uint64 cls) {
+    fake_setup(cls)
+    uint64 ctx = ui_open(0)
+    ck("H2.1", ctx != 0, "ui_open for hello")
+    if ctx == 0 { return }
+    ck("H2.1", hello_build(ctx) != 0, "hello_build")
+    ui_layout(ctx)
+    if cls == 1 {
+        uc_rect_is("H2.1", HELLO_TITLE, 8, 8, 624, 32, "class 1 title")
+        uc_rect_is("H2.1", HELLO_TAP, 8, 48, 624, 32, "class 1 tap button")
+        uc_rect_is("H2.1", HELLO_FIELD, 8, 88, 192, 32, "class 1 field (12 em of 16)")
+        uc_rect_is("H2.1", HELLO_ECHO, 208, 88, 424, 32, "class 1 echo button takes the rest of the row")
+        uc_rect_is("H2.1", HELLO_ECHOED, 8, 128, 624, 24, "class 1 echoed label")
+        uc_rect_is("H2.1", HELLO_CLOCK, 8, 160, 624, 24, "class 1 clock label")
+        uc_rect_is("H2.1", HELLO_LIST, 8, 192, 624, 192, "class 1 list (8 rows of 24)")
+    } else {
+        uc_rect_is("H2.1", HELLO_TITLE, 16, 16, 1048, 48, "class 2 title")
+        uc_rect_is("H2.1", HELLO_TAP, 16, 80, 1048, 64, "class 2 tap button")
+        uc_rect_is("H2.1", HELLO_FIELD, 16, 160, 384, 64, "class 2 field (12 em of 32)")
+        uc_rect_is("H2.1", HELLO_ECHO, 416, 160, 648, 64, "class 2 echo button takes the rest of the row")
+        uc_rect_is("H2.1", HELLO_ECHOED, 16, 240, 1048, 48, "class 2 echoed label")
+        uc_rect_is("H2.1", HELLO_CLOCK, 16, 304, 1048, 48, "class 2 clock label")
+        uc_rect_is("H2.1", HELLO_LIST, 16, 368, 1048, 384, "class 2 list (8 rows of 48)")
+    }
+    // the list: 30 items, alternating Latin (a byte < 0x80 first) and Greek (>= 0x80), 8 rows
+    ck_eq("H2.1", load64(HELLO_LIST + UW_LN), 30, "the list holds 30 items")
+    ck_eq("H2.1", load64(HELLO_LIST + UW_LROWS), 8, "the list shows 8 rows")
+    uint64 bad = 0
+    uint64 i = 0
+    while i < 30 {
+        uint64 c = load8(load64(load64(HELLO_LIST + UW_LITEMS) + i * 8))
+        if (i % 2 == 0 && c >= 128) || (i % 2 == 1 && c < 128) { bad = bad + 1 }
+        i = i + 1
+    }
+    ck_eq("H2.1", bad, 0, "the list alternates Latin and Greek words")
+    ck_str("H2.1", load64(HELLO_TITLE + UW_TEXT), "Hello, ApexRift \xE2\x80\x94 \xCE\x93\xCE\xB5\xCE\xB9\xCE\xAC \xCF\x83\xCE\xBF\xCF\x85", "the title text")
+    ui_close(ctx)
+}
+
+fn uc_hello_cmdline() {
+    // the kernel hands an app only the text AFTER its path: `run hello.arx --rects` is "--rects"
+    ck_eq("H2.1", uc_hello_run(1, "--rects"), 0, "the argument --rects exits 0")
+    ck_cap("H2.1", "hello: rect title 8 8 624 32\nhello: rect tap 8 48 624 32\nhello: rect field 8 88 192 32\nhello: rect echo 208 88 424 32\nhello: rect echoed 8 128 624 24\nhello: rect clock 8 160 624 24\nhello: rect list 8 192 624 192\nhello: clock 12:34 UTC+00:00 unix=1792499640\n", "--rects prints the seven rects, then the clock line")
+    uc_hello_run(1, "")
+    ck_cap("H2.1", "hello: clock 12:34 UTC+00:00 unix=1792499640\n", "with no argument only the clock line")
+    uc_hello_run(1, "hello --rects")
+    ck_cap("H2.1", "hello: clock 12:34 UTC+00:00 unix=1792499640\n", "a full line with the program name is not what the kernel sends, so not --rects")
+    uc_hello_run(1, "--rectsx")
+    ck_cap("H2.1", "hello: clock 12:34 UTC+00:00 unix=1792499640\n", "a longer argument is not --rects")
+    uc_hello_run(1, "--rect")
+    ck_cap("H2.1", "hello: clock 12:34 UTC+00:00 unix=1792499640\n", "a shorter argument is not --rects")
+    uc_hello_run(2, "--rects")
+    ck_cap("H2.1", "hello: rect title 16 16 1048 48\nhello: rect tap 16 80 1048 64\nhello: rect field 16 160 384 64\nhello: rect echo 416 160 648 64\nhello: rect echoed 16 240 1048 48\nhello: rect clock 16 304 1048 48\nhello: rect list 16 368 1048 384\nhello: clock 12:34 UTC+00:00 unix=1792499640\n", "class 2 --rects prints the class 2 rects")
+    // the kernel's command line is 0 when its allocation was refused: hello must not read it.
+    // (Without the guard this run faults and ui_check never reaches its summary line.)
+    ck_eq("H2.1", uc_hello_run(1, 0), 0, "a null command line exits 0")
+    ck_cap("H2.1", "hello: clock 12:34 UTC+00:00 unix=1792499640\n", "and prints only the clock line")
+}
+
+// ---- H2.6: hello's first frame ----------------------------------------------------------------
+
+fn uc_fnv(uint64 p, uint64 n) -> uint64 {
+    uint64 h = 0xCBF29CE484222325
+    uint64 i = 0
+    while i < n {
+        h = (h ^ load8(p + i)) * 0x100000001B3
+        i = i + 1
+    }
+    return h
+}
+
+fn uc_hex64(uint64 v) {
+    uint64 k = 16
+    while k > 0 {
+        k = k - 1
+        uint64 d = (v >> (k * 4)) & 15
+        if d < 10 { store8(uc_num, 48 + d) } else { store8(uc_num, 87 + d) }
+        store8(uc_num + 1, 0)
+        uc_s(uc_num)
+    }
+}
+
+static u8[3400] uc_ppm_row
+
+// the screen as a P6 file in <argv[1]>/h26_<cls>.ppm, when argv[1] is given
+fn uc_ppm(uint64 cls, uint64 w, uint64 h) {
+    if cli_argc < 2 { return }
+    uc_ll = 0
+    uc_s(load64(cli_argv + 8))
+    uc_s("/h26_")
+    uc_d(cls)
+    uc_s(".ppm")
+    store8(uc_line + uc_ll, 0)
+    uint64 fd = file_open(uc_line, 1)
+    if fd > 0xFFFFFFFFFFFFF000 { return }
+    uc_ll = 0
+    uc_s("P6\n")
+    uc_d(w)
+    uc_s(" ")
+    uc_d(h)
+    uc_s("\n255\n")
+    file_write(fd, uc_line, uc_ll)
+    uint64 y = 0
+    while y < h {
+        uint64 x = 0
+        while x < w {
+            uint64 px = load32(fake_screen() + (y * w + x) * 4)
+            store8(uc_ppm_row + x * 3, (px >> 16) & 255)
+            store8(uc_ppm_row + x * 3 + 1, (px >> 8) & 255)
+            store8(uc_ppm_row + x * 3 + 2, px & 255)
+            x = x + 1
+        }
+        file_write(fd, uc_ppm_row, w * 3)
+        y = y + 1
+    }
+    file_close(fd)
+    uc_ll = 0
+}
+
+fn uc_hello_frame(uint64 cls) {
+    uint64 rc = uc_hello_run(cls, "")
+    ck_eq("H2.6s", rc, 0, "hello runs to EV_QUIT")
+    uint64 w = 640
+    uint64 h = 480
+    if cls == 2 {
+        w = 1080
+        h = 2276
+    }
+    uint64 scr = fake_screen()
+    uint64 bg = 0
+    uint64 other = 0
+    uint64 noalpha = 0
+    uint64 i = 0
+    while i < w * h {
+        uint64 px = load32(scr + i * 4)
+        if px == UI_C_BG { bg = bg + 1 } else { other = other + 1 }
+        if (px >> 24) != 255 { noalpha = noalpha + 1 }
+        i = i + 1
+    }
+    ck("H2.6s", bg > w * h / 4, "the frame is mostly background")
+    ck("H2.6s", other > 1000, "the frame has widgets and text on it")
+    ck_eq("H2.6s", noalpha, 0, "every screen pixel has alpha 0xFF (the first present covered the whole surface)")
+    uc_ll = 0
+    uc_s("H2.6 frame ")
+    uc_d(cls)
+    uc_s(" fnv=")
+    uc_hex64(uc_fnv(scr, w * h * 4))
+    uc_flush()
+    uc_ppm(cls, w, h)
+}
+
+// ---- H2.7: the clock text, the console, the exit codes ----------------------------------------
+
+static u8[48] uc_ct
+
+fn uc_clk(uint64 unix, uint64 tz, uint64 flags, uint64 want, uint64 what) {
+    uint64 n = hello_clock_text(unix, tz, flags, uc_ct)
+    ck_eq("H2.7", n, ui_strlen(want), what)
+    ck_str("H2.7", uc_ct, want, what)
+}
+
+fn uc_hello_clock() {
+    uc_clk(1792499640, 0, 1, "12:34 UTC+00:00", "unix 1792499640, UTC")
+    uc_clk(86399, 0, 1, "23:59 UTC+00:00", "86399 is 23:59")
+    uc_clk(86399 + 60, 0, 1, "00:00 UTC+00:00", "86459 wraps to 00:00")
+    uc_clk(1800, 0 - 3600, 1, "23:30 UTC-01:00", "a negative offset wraps back past midnight")
+    uc_clk(0, 10800, 1, "03:00 UTC+03:00", "+03:00")
+    uc_clk(82800, 10800, 1, "02:00 UTC+03:00", "a positive offset wraps past midnight")
+    uc_clk(0, 19800, 1, "05:30 UTC+05:30", "+05:30 has minutes")
+    uc_clk(0, 0 - 1800, 1, "23:30 UTC-00:30", "-00:30 keeps its sign with a zero hour")
+    uc_clk(1792499640, 0, 0, "--:-- UTC+00:00", "flags bit 0 clear shows --:--")
+    uc_clk(1792499640, 0, 2, "--:-- UTC+00:00", "only bit 0 means wall time valid")
+    uc_clk(1792499640, 0, 3, "12:34 UTC+00:00", "bit 0 with bit 1 set")
+    // the console line carries the raw seconds, whatever the zone
+    fake_setup(1)
+    fake_set_clock(1792499640, 0 - 3600, 1)
+    fake_post(11, 0, 0, 0, 0, 0, 0)
+    uc_cap_reset()
+    ck_eq("H2.7", app_main(), 0, "hello with tz -01:00 exits 0")
+    ck_cap("H2.7", "hello: clock 11:34 UTC-01:00 unix=1792499640\n", "the console line shows the local time and the RAW unix seconds")
+    fake_setup(1)
+    fake_set_clock(0, 0, 0)
+    fake_post(11, 0, 0, 0, 0, 0, 0)
+    uc_cap_reset()
+    ck_eq("H2.7", app_main(), 0, "hello with no wall time exits 0")
+    ck_cap("H2.7", "hello: clock --:-- UTC+00:00 unix=0\n", "no wall time prints --:-- and unix=0")
+}
+
+fn uc_hello_exits() {
+    fake_setup(1)
+    fake_fail_info(397)
+    ck_eq("H2.7", app_main(), 3, "surface_info refused (397): exit 3")
+    fake_setup(1)
+    fake_fail_alloc()
+    ck_eq("H2.7", app_main(), 4, "the buffer allocation refused: exit 4")
+    fake_setup(1)
+    fake_fail_present(398)
+    fake_post(11, 0, 0, 0, 0, 0, 0)
+    uc_cap_reset()
+    ck_eq("H2.7", app_main(), 5, "present refused (398): exit 5")
+    ck_cap("H2.7", "hello: clock 12:34 UTC+00:00 unix=1792499640\nhello: present refused 398\n", "the code is printed before exiting")
+    ck_eq("H2.7", fake_live(), 0, "the first-present exit path closes its context: no block left")
+    // the refusal comes later, from inside the loop (the first present succeeded)
+    fake_setup(1)
+    fake_fail_present_after(398, 1)
+    fake_post(11, 0, 0, 0, 0, 0, 0)
+    uc_cap_reset()
+    ck_eq("H2.7", app_main(), 5, "present refused after one success: exit 5")
+    ck_cap("H2.7", "hello: clock 12:34 UTC+00:00 unix=1792499640\nhello: present refused 398\n", "the loop path prints the code too")
+    ck_eq("H2.7", fake_live(), 0, "the loop exit path closes its context: no block left")
+    ck_eq("H2.7", uc_hello_run(1, ""), 0, "a normal run exits 0")
+    ck_eq("H2.7", fake_live(), 0, "and leaves no block allocated")
+}
+
+fn uc_hello_echo() {
+    // typed: TAB TAB (tap button, then the field) a b c <- BS ENTER, then EV_QUIT
+    fake_setup(1)
+    fake_set_cmdline("")
+    fake_post(7, 0, 0, 0, 9, 0, 0)
+    fake_post(7, 0, 0, 0, 9, 0, 0)
+    fake_post(8, 0, 0, 0, 1, 0, "a")
+    fake_post(8, 0, 0, 0, 1, 0, "b")
+    fake_post(8, 0, 0, 0, 1, 0, "c")
+    fake_post(7, 0, 0, 0, 0x102, 0, 0)
+    fake_post(7, 0, 0, 0, 8, 0, 0)
+    fake_post(7, 0, 0, 0, 13, 0, 0)
+    fake_post(11, 0, 0, 0, 0, 0, 0)
+    uc_cap_reset()
+    ck_eq("H2.7", app_main(), 0, "hello exits 0 after typing")
+    ck_cap("H2.7", "hello: clock 12:34 UTC+00:00 unix=1792499640\nhello: echo 61 63 ac\n", "abc, left, BS, Enter echoes the bytes 61 63 and the text ac")
+    // the Echo button, a Greek letter (2 bytes), and the labels
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    hello_build(ctx)
+    ui_layout(ctx)
+    ui_field_set(HELLO_FIELD, "xy\xCE\xAC")
+    uc_cap_reset()
+    hello_on(ctx, uc_click(ctx, 300, 100))
+    ck_cap("H2.7", "hello: echo 78 79 ce ac xy\xCE\xAC\n", "the Echo button prints every byte in hex, then the text")
+    ck_str("H2.7", load64(HELLO_ECHOED + UW_TEXT), "xy\xCE\xAC", "and the echoed label shows the text")
+    ui_field_set(HELLO_FIELD, "")
+    uc_cap_reset()
+    hello_on(ctx, uc_click(ctx, 300, 100))
+    ck_cap("H2.7", "hello: echo  \n", "an empty field echoes an empty hex list")
+    // the tap button counts
+    hello_on(ctx, uc_click(ctx, 100, 60))
+    hello_on(ctx, uc_click(ctx, 100, 60))
+    hello_on(ctx, uc_click(ctx, 100, 60))
+    ck_str("H2.7", load64(HELLO_TAP + UW_TEXT), "Tap me (3)", "three taps make Tap me (3)")
+    ck_eq("H2.7", hello_on(ctx, 0), 0, "hello_on ignores a widget it does not own")
+    // a long field: the console line carries the first 160 bytes only, the label all 170
+    uint64 big = alloc(171)
+    memset(big, 97, 170)
+    store8(big + 170, 0)
+    ui_field_set(HELLO_FIELD, big)
+    uc_cap_reset()
+    hello_on(ctx, uc_click(ctx, 300, 100))
+    ck_eq("H2.7", uc_capn, 653, "a 170-byte field echoes 160 bytes: 12 + 479 hex + 1 + 160 text + newline")
+    ck_eq("H2.7", ui_strlen(load64(HELLO_ECHOED + UW_TEXT)), 170, "while the echoed label shows all 170")
+    dealloc(big)
+    ui_close(ctx)
+    // a fresh tree starts counting taps from 0 again
+    fake_setup(1)
+    ctx = ui_open(0)
+    hello_build(ctx)
+    ui_layout(ctx)
+    hello_on(ctx, uc_click(ctx, 100, 60))
+    ck_str("H2.7", load64(HELLO_TAP + UW_TEXT), "Tap me (1)", "a rebuilt tree counts from 0: one tap makes Tap me (1)")
+    ui_close(ctx)
+}
+
+fn uc_hello_clock_tick() {
+    fake_setup(1)
+    uint64 ctx = ui_open(0)
+    hello_build(ctx)
+    ui_layout(ctx)
+    ck_str("H2.7", load64(HELLO_CLOCK + UW_TEXT), "--:-- UTC+00:00", "before the first tick the clock label shows --:--")
+    uc_cap_reset()
+    hello_clock_tick(ctx)
+    ck_str("H2.7", load64(HELLO_CLOCK + UW_TEXT), "12:34 UTC+00:00", "the first tick sets the clock label")
+    ck_cap("H2.7", "hello: clock 12:34 UTC+00:00 unix=1792499640\n", "and prints the console line")
+    fake_set_clock(1792499640 + 59, 0, 1)
+    hello_clock_tick(ctx)
+    ck_str("H2.7", load64(HELLO_CLOCK + UW_TEXT), "12:34 UTC+00:00", "59 seconds later it is still 12:34")
+    fake_set_clock(1792499640 + 60, 0, 1)
+    hello_clock_tick(ctx)
+    ck_str("H2.7", load64(HELLO_CLOCK + UW_TEXT), "12:35 UTC+00:00", "a minute later the label reads 12:35")
+    ck_cap("H2.7", "hello: clock 12:34 UTC+00:00 unix=1792499640\n", "and the console line was printed once, for the first draw only")
+    ui_close(ctx)
+}
+
+fn main() -> uint64 {
+    if ui_selftest() != 0 {
+        ck("H2.5", 0, "ui_selftest reports failures")
+    }
+    uc_layout()
+    uc_hit()
+    uc_theme_one(1, 16, 16, 24, 8)
+    uc_theme_one(2, 32, 24, 32, 16)
+    uc_open_refused()
+    uc_resize()
+    uc_dirty_clip()
+    uc_refusals()
+    uc_clamps()
+    uc_allocs()
+    uc_fill_direct()
+    uc_fill_label()
+    uc_fill_signed()
+    uc_paint()
+    uc_trap()
+    uc_field_edit()
+    uc_field_row()
+    uc_field_grow()
+    uc_field_tap()
+    uc_field_draw()
+    uc_field_edges()
+    uc_tab_order()
+    uc_list_wheel()
+    uc_list_drag()
+    uc_list_click()
+    uc_rf3()
+    uc_rf4()
+    uc_rf5()
+    uc_neg_draw()
+    uc_rf4_more()
+    uc_keyboard()
+    uc_tab_nested()
+    uc_sel_keys()
+    uc_tap_mid()
+    uc_thick()
+    uc_thick_scroll()
+    uc_btn_clip()
+    uc_wheel_guard()
+    uc_guards()
+    uc_list_extra()
+    uc_stale()
+    uc_hello_rects(1)
+    uc_hello_rects(2)
+    uc_hello_cmdline()
+    uc_hello_frame(1)
+    uc_hello_frame(2)
+    uc_hello_clock()
+    uc_hello_exits()
+    uc_hello_echo()
+    uc_hello_clock_tick()
+    uc_summary()
+    if uc_bad != 0 { return 1 }
+    return 0
+}

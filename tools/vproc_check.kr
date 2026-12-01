@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// vproc_check.kr -- prove the CPU-rail arithmetic and the vendor tables on the
+// build host, where a wrong answer costs a build instead of a handset.
+//
+// WHY THIS EXISTS AS A HOST TOOL. boards/begonia/vproc.kr decides what voltage
+// a 7-bit code means and which operating point a clock needs, and the next step
+// after reading those rails is writing them. A mistake in this arithmetic is
+// not a wrong number on a console, it is a wrong voltage on a CPU. None of it
+// touches a register, so none of it needs a phone to check.
+//
+// THE 64 TABLE ENTRIES ARE HAND-TRANSCRIBED FROM mtk_cpufreq_opp_tbl.h AND THAT
+// IS THE LIKELIEST FAULT HERE, more likely than the formula. A single digit
+// slipped in a voltage would still look entirely plausible on a console. So the
+// tables are checked for two properties a typo breaks and a correct copy cannot:
+// every voltage lands exactly on the 6.25 mV ladder, and both tables descend
+// strictly in frequency AND in voltage. A transposed pair or a dropped digit
+// fails one or the other.
+//
+// THE ANCHORS ARE MEASUREMENTS, NOT MORE DOCUMENTATION. The two PLL words below
+// are the ones this handset's bootloader actually leaves, and the clocks they
+// must decode to -- 1085 and 1175 MHz -- were measured on the hardware by the
+// cores' own counters, recorded in docs/BENCHMARKS.md long before this file
+// existed. A decode that is right for the wrong reason does not hit both.
+
+import "hostsys.kr"
+import "../std/cstr.kr"
+import "../boards/begonia/vproc.kr"
+
+static u8[64] nbuf
+static uint64 checks = 0
+static uint64 bad = 0
+
+fn say(uint64 s) {
+    uint64 n = 0
+    while load8(s + n) != 0 { n = n + 1 }
+    h_write_all(1, s, n)
+}
+
+fn saydec(uint64 v) {
+    uint64 p = nbuf
+    cstr_u64_dec(p, 64, v)
+    say(p)
+}
+
+// EVERY ASSERTION PRINTS ITS OWN NUMBERS WHEN IT FAILS. A suite that says "12
+// failed" sends you back to read the source; one that says which code, what it
+// produced and what was wanted does not.
+fn want(uint64 got, uint64 expect, uint64 what, uint64 arg) {
+    checks = checks + 1
+    if got == expect { return }
+    bad = bad + 1
+    say("  BAD ")
+    say(what)
+    say(" arg=")
+    saydec(arg)
+    say(" got=")
+    saydec(got)
+    say(" want=")
+    saydec(expect)
+    say("\n")
+}
+
+fn main() -> uint64 {
+    // A. The ladder round-trips over its whole range. uv_code is the inverse of
+    //    code_uv for all 128 settable codes or it is not an inverse at all.
+    uint64 c = 0
+    while c < 128 {
+        want(vproc_uv_code(vproc_code_uv(c)), c, "roundtrip", c)
+        c = c + 1
+    }
+
+    // B/C. Every vendor operating-point voltage is exactly representable. This
+    //      is the claim that the base and the step are right: 32 voltages
+    //      chosen by MediaTek do not all land on a ladder that is off.
+    uint64 i = 0
+    while i < VPROC_OPP_COUNT {
+        want(vproc_code_uv(vproc_uv_code(vproc_opp_big_uv(i))),
+             vproc_opp_big_uv(i), "big-opp-exact", i)
+        i = i + 1
+    }
+    i = 0
+    while i < VPROC_OPP_COUNT {
+        want(vproc_code_uv(vproc_uv_code(vproc_opp_little_uv(i))),
+             vproc_opp_little_uv(i), "little-opp-exact", i)
+        i = i + 1
+    }
+    // The CCI (VPROC3) voltages land on the same ladder -- they run on VPROC2.
+    i = 0
+    while i < VPROC_OPP_COUNT {
+        want(vproc_code_uv(vproc_uv_code(vproc_opp_cci_uv(i))),
+             vproc_opp_cci_uv(i), "cci-opp-exact", i)
+        i = i + 1
+    }
+
+    // D. The endpoints mainline declares for this buck, and MediaTek's floor.
+    want(vproc_code_uv(0), 400000, "code0", 0)
+    want(vproc_code_uv(127), 1193750, "code127", 127)
+    want(vproc_uv_code(VPROC_UV_MIN_SPEC), 32, "min-spec-code", 600000)
+
+    // E. THE REFUSALS, WHICH ARE THE HALF A ROUNDING IMPLEMENTATION PASSES.
+    //    Each of these is a different reason to say no, and a version that
+    //    quietly snapped to the nearest code would return a plausible number
+    //    for all five.
+    want(vproc_uv_code(399999), VPROC_CODE_BAD, "below-base", 399999)
+    want(vproc_uv_code(400001), VPROC_CODE_BAD, "off-ladder", 400001)
+    want(vproc_uv_code(1193751), VPROC_CODE_BAD, "above-top", 1193751)
+    want(vproc_uv_code(1200000), VPROC_CODE_BAD, "past-code127", 1200000)
+    // MediaTek's MAX_VPROC_VOLT IS NOT ITSELF A SETTABLE VOLTAGE -- 1120000 is
+    // 115.2 steps above the base, between code 115 (1118.75 mV) and 116
+    // (1125.00). So the cap is a bound, and the highest setting under it is
+    // 1118.75 mV, which is exactly the vendor's own top operating point. That
+    // those two agree is a real cross-check on both numbers.
+    want(vproc_uv_code(VPROC_UV_MAX_SPEC), VPROC_CODE_BAD, "max-spec-off-ladder",
+         1120000)
+
+    // F. The bootloader's own PLL words, against clocks measured on hardware.
+    want(vproc_pll_mhz(0x0114dd89), 1085, "pll-big-as-lk-leaves-it", 0x0114dd89)
+    want(vproc_pll_mhz(0x8116989d), 1175, "pll-little-as-lk-leaves-it", 0x8116989d)
+    // The CCI word LK leaves, read live from CCIPLL_CON1. It is the only anchor
+    //    with posdiv 2 (both above are posdiv 1), so it is what catches a
+    //    posdiv-shift regression in the decode -- not just the table lookup.
+    want(vproc_pll_mhz(0x821789d8), 612, "pll-cci-as-lk-leaves-it", 0x821789d8)
+
+    // G. Picking an operating point for a clock, including the edges. 2050 is
+    //    the top the vendor ships and 2171 is the number this tree used as the
+    //    big cluster's ceiling until these tables were read -- it is off the
+    //    end, which is why the hardware refused every word asking for it.
+    want(vproc_opp_for_big_mhz(1085), 11, "opp-big-1085", 1085)
+    want(vproc_opp_for_little_mhz(1175), 10, "opp-little-1175", 1175)
+    want(vproc_opp_for_big_mhz(2050), 0, "opp-big-top", 2050)
+    want(vproc_opp_for_big_mhz(2051), VPROC_OPP_NONE, "opp-big-over", 2051)
+    want(vproc_opp_for_big_mhz(2171), VPROC_OPP_NONE, "opp-big-2171-not-real", 2171)
+    want(vproc_opp_for_big_mhz(2000), 0, "opp-big-2000", 2000)
+    want(vproc_opp_for_little_mhz(2000), 0, "opp-little-top", 2000)
+    want(vproc_opp_for_little_mhz(2001), VPROC_OPP_NONE, "opp-little-over", 2001)
+    want(vproc_opp_for_big_mhz(774), 15, "opp-big-bottom", 774)
+    want(vproc_opp_for_big_mhz(775), 14, "opp-big-just-over-bottom", 775)
+
+    // G2. THE SIX ENTRIES THE REST OF THE CODE ACTUALLY REASONS ABOUT, pinned
+    //     exactly. Without these the frequency columns are held only by
+    //     monotonicity, and a mutation changing entry 10 of the little table
+    //     from 1175 to 1176 survived the whole suite -- the lookups still
+    //     returned the same index, so nothing noticed. These are the entries
+    //     with an independent source: the two clocks measured on the handset,
+    //     and the four endpoints that bound both tables.
+    //
+    //     WHAT THIS STILL DOES NOT CATCH, said plainly rather than left to be
+    //     discovered: a last-digit slip in one of the other 26 frequencies, or
+    //     a one-step slip in a non-anchor voltage that happens to stay on the
+    //     ladder and in order. Catching those would mean transcribing the
+    //     vendor's table a second time and comparing it with itself, which
+    //     tests the typing and not the code. Both residual errors move an
+    //     operating-point boundary by less than the rounding this comparison
+    //     already does, so neither changes which voltage any real clock gets.
+    want(vproc_opp_big_mhz(11), 1085, "big-entry-11-is-the-measured-clock", 11)
+    want(vproc_opp_little_mhz(10), 1175, "little-entry-10-is-the-measured-clock", 10)
+    want(vproc_opp_big_mhz(0), 2050, "big-top", 0)
+    want(vproc_opp_little_mhz(0), 2000, "little-top", 0)
+    want(vproc_opp_big_mhz(15), 774, "big-bottom", 15)
+    want(vproc_opp_little_mhz(15), 500, "little-bottom", 15)
+    // And both tables stay inside the rail's own range at every point -- a
+    // voltage that is not even settable is a transcription error by itself.
+    i = 0
+    while i < VPROC_OPP_COUNT {
+        uint64 bi = 0
+        if vproc_opp_big_uv(i) >= VPROC_UV_MIN_SPEC {
+            if vproc_opp_big_uv(i) <= VPROC_UV_MAX_SPEC { bi = 1 }
+        }
+        want(bi, 1, "big-uv-in-spec-range", i)
+        uint64 li = 0
+        if vproc_opp_little_uv(i) >= VPROC_UV_MIN_SPEC {
+            if vproc_opp_little_uv(i) <= VPROC_UV_MAX_SPEC { li = 1 }
+        }
+        want(li, 1, "little-uv-in-spec-range", i)
+        i = i + 1
+    }
+
+    // H. BOTH TABLES DESCEND STRICTLY, IN FREQUENCY AND IN VOLTAGE. This is the
+    //    transcription check: 64 numbers copied by hand, and a swapped pair or
+    //    a lost digit breaks monotonicity where it would otherwise be invisible.
+    i = 1
+    while i < VPROC_OPP_COUNT {
+        uint64 dm = 0
+        if vproc_opp_big_mhz(i - 1) > vproc_opp_big_mhz(i) { dm = 1 }
+        want(dm, 1, "big-mhz-descends", i)
+        uint64 dv = 0
+        if vproc_opp_big_uv(i - 1) > vproc_opp_big_uv(i) { dv = 1 }
+        want(dv, 1, "big-uv-descends", i)
+        uint64 lm = 0
+        if vproc_opp_little_mhz(i - 1) > vproc_opp_little_mhz(i) { lm = 1 }
+        want(lm, 1, "little-mhz-descends", i)
+        uint64 lv = 0
+        if vproc_opp_little_uv(i - 1) > vproc_opp_little_uv(i) { lv = 1 }
+        want(lv, 1, "little-uv-descends", i)
+        uint64 cm = 0
+        if vproc_opp_cci_mhz(i - 1) > vproc_opp_cci_mhz(i) { cm = 1 }
+        want(cm, 1, "cci-mhz-descends", i)
+        uint64 cv = 0
+        if vproc_opp_cci_uv(i - 1) > vproc_opp_cci_uv(i) { cv = 1 }
+        want(cv, 1, "cci-uv-descends", i)
+        i = i + 1
+    }
+
+    // E. The write half's bounds and safe target. These are what pwrap.kr trusts
+    //    before it drives a rail, so a wrong number here is a wrong VOLTAGE, not
+    //    a wrong console line -- the reason this arithmetic is host-gated at all.
+    want(vproc_cluster_max_uv(1), 1118750, "big-max-uv", 0)
+    want(vproc_cluster_min_uv(1),  675000, "big-min-uv", 0)
+    want(vproc_cluster_max_uv(0), 1031250, "lil-max-uv", 0)
+    want(vproc_cluster_min_uv(0),  600000, "lil-min-uv", 0)
+    // The vendor pairing: 2050 is the top point, 1085 is entry 11 exactly, and
+    // anything above 2050 has no point -- the 2050 ceiling, expressed as uV.
+    want(vproc_target_uv_for(1, 2050), 1118750, "big-target-2050", 2050)
+    want(vproc_target_uv_for(1, 1085),  775000, "big-target-1085", 1085)
+    want(vproc_target_uv_for(1, 1000),  743750, "big-target-1000", 1000)
+    want(vproc_target_uv_for(1, 2051), VPROC_UV_NONE, "big-target-over", 2051)
+    want(vproc_target_uv_for(0, 1175),  775000, "lil-target-1175", 1175)
+    want(vproc_target_uv_for(0, 2001), VPROC_UV_NONE, "lil-target-over", 2001)
+    // The CCI's own demand (VPROC3 table), the number VPROC2 must also cover.
+    want(vproc_cci_uv_for(612),  693750, "cci-need-612",  612)   // where LK leaves it
+    want(vproc_cci_uv_for(1400), 1031250, "cci-need-1400", 1400)  // the CCI top point
+    want(vproc_cci_uv_for(500),  600000, "cci-need-500",  500)   // the CCI floor point
+    want(vproc_cci_uv_for(2000), 1031250, "cci-need-over", 2000)  // above all -> the max
+    // The floor, big (cci ignored): a clock with a point needs it; above every
+    //    point needs the cluster maximum. The 4th arg is the CCI clock.
+    want(vproc_floor_uv_for(1, 1085, 612),  775000, "big-floor-1085", 1085)
+    want(vproc_floor_uv_for(1, 2100, 612), 1118750, "big-floor-over", 2100)
+    want(vproc_floor_uv_for(1,  600, 612),  675000, "big-floor-600",  600)
+    // The floor, little: max(A55 demand, CCI demand). At 600 MHz the A55 wants
+    //    675000 but the CCI at 612 wants 693750, so the CCI governs; raise the
+    //    CCI's clock to 1400 and its 1031250 dominates; drop it to 500 and the
+    //    A55 governs again. This is the max(LL, CCI) rule, gated.
+    want(vproc_floor_uv_for(0,  600,  612),  693750, "lil-floor-cci",   600)
+    want(vproc_floor_uv_for(0, 1175,  612),  775000, "lil-floor-a55",  1175)
+    want(vproc_floor_uv_for(0,  600, 1400), 1031250, "lil-floor-ccihi", 600)
+    want(vproc_floor_uv_for(0,  600,  500),  675000, "lil-floor-a55lo", 600)
+    want(vproc_floor_uv_for(0, 2001,  612), 1031250, "lil-floor-over",  2001)
+    // The safety verdict itself, every branch, on BOTH clusters (4th arg = CCI):
+    want(vproc_check_request(1, 1118750, 1085, 612), VPROC_REQ_OK,        "req-ok",        0)
+    want(vproc_check_request(1, 1150000, 1085, 612), VPROC_REQ_ABOVE_MAX, "req-above-max", 0)
+    want(vproc_check_request(1,  600000, 1085, 612), VPROC_REQ_BELOW_MIN, "req-below-min", 0)
+    want(vproc_check_request(1, 1000000, 2050, 612), VPROC_REQ_STARVES,   "req-starves",   0)
+    // The BELOW_MIN boundary, both sides -- a `<`->`<=` slip would pass min itself.
+    want(vproc_check_request(1,  675000,  600, 612), VPROC_REQ_OK,        "req-min-ok",    0)
+    want(vproc_check_request(1,  668750,  600, 612), VPROC_REQ_BELOW_MIN, "req-min-under", 0)
+    // The console rail against the CCI: at little 600 / CCI 612 the floor is the
+    //    CCI's 693750, so 675000 STARVES (the CCI bites) and 693750 is OK; drop
+    //    the CCI to 500 and 675000 passes (the A55 governs); clock the CCI to
+    //    1400 and even 1000000 STARVES. This is the whole point of finding 2.
+    want(vproc_check_request(0,  675000,  600,  612), VPROC_REQ_STARVES, "req-cci-starves", 0)
+    want(vproc_check_request(0,  693750,  600,  612), VPROC_REQ_OK,      "req-cci-ok",      0)
+    want(vproc_check_request(0,  675000,  600,  500), VPROC_REQ_OK,      "req-a55-governs", 0)
+    want(vproc_check_request(0, 1000000, 1175, 1400), VPROC_REQ_STARVES, "req-ccihi-starves", 0)
+    // The rail-order decision, including the case a dead PMIC link makes: an
+    //    invalid current reading is UNSAFE, never a direction.
+    want(vproc_rail_first(1000000,  800000, 1), VPROC_RAIL_RAISE,  "rail-raise",  0)
+    want(vproc_rail_first( 800000, 1000000, 1), VPROC_RAIL_LOWER,  "rail-lower",  0)
+    want(vproc_rail_first( 800000,  800000, 1), VPROC_RAIL_LOWER,  "rail-equal",  0)
+    want(vproc_rail_first(1000000,  800000, 0), VPROC_RAIL_UNSAFE, "rail-unsafe", 0)
+    // VSRAM decodes on its OWN base (500000), or a tracking rail reads 100 mV low.
+    want(vproc_vsram_code_uv(0),  500000, "vsram-base", 0)
+    want(vproc_vsram_code_uv(64), 900000, "vsram-64",  64)
+
+    // G. THE GOVERNOR'S LEVEL DECISION. Rising is immediate, falling is held --
+    //    and the boundary is the whole point, so it is pinned at hold-1, hold and
+    //    hold+1. The idle counter resets to 0 the instant there is any load, and
+    //    counts up otherwise; a version that dropped on the first idle sample, or
+    //    that never reset, or that used > instead of >=, fails one of these.
+    want(vproc_gov_next_idle(1, 0),  0, "gov-idle-reset-fromzero", 0)
+    want(vproc_gov_next_idle(3, 5),  0, "gov-idle-reset-load",     0)
+    want(vproc_gov_next_idle(0, 0),  1, "gov-idle-inc0",           0)
+    want(vproc_gov_next_idle(0, 3),  4, "gov-idle-inc3",           0)
+    want(vproc_gov_level(1,  0, 4), VPROC_GOV_HI,   "gov-hi-load",         0)
+    want(vproc_gov_level(9, 99, 4), VPROC_GOV_HI,   "gov-hi-load-bignums", 0)
+    want(vproc_gov_level(0,  0, 4), VPROC_GOV_HOLD, "gov-hold-zero",       0)
+    want(vproc_gov_level(0,  3, 4), VPROC_GOV_HOLD, "gov-hold-below",      0)
+    want(vproc_gov_level(0,  4, 4), VPROC_GOV_LO,   "gov-lo-at-hold",      0)
+    want(vproc_gov_level(0,  5, 4), VPROC_GOV_LO,   "gov-lo-above-hold",   0)
+    want(vproc_gov_level(0,  1, 0), VPROC_GOV_LO,   "gov-lo-zerohold",     0)
+
+    say("vproc_check: ")
+    saydec(checks - bad)
+    say("/")
+    saydec(checks)
+    say(" ok, ")
+    saydec(bad)
+    say(" bad\n")
+    if bad != 0 { h_exit(1) }
+    h_exit(0)
+    return 0
+}

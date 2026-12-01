@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tests/usbtest.kr — prints the USB CDC-ACM descriptor set for the reference in
+// tools/gen_usbtest.py to check, byte for byte.
+//
+// WHY A HEX DUMP AND NOT ASSERTIONS IN THE GUEST. A descriptor is a table, and
+// the failure mode of a table is one wrong byte in a field nobody thought to
+// assert on. A guest-side check can only test what its author remembered to
+// test; dumping the whole thing and diffing against a reference derived
+// independently from USB 2.0 and CDC 1.1 tests every byte including the ones
+// nobody has thought about yet -- and test.sh's rowset_check additionally
+// refuses a run where the guest printed a row the reference does not cover, so
+// neither side can quietly drop a row.
+//
+// NOTHING HERE TOUCHES HARDWARE. These are the bytes a host would read during
+// enumeration, built the same way on x86 as on the handset, which is the whole
+// reason the descriptor layer is worth having as its own file: it is the half of
+// a USB device that can be finished and proven before any controller exists.
+
+fn usb_hexrow(uint64 label, uint64 p, uint64 n) {
+    puts("usb ")
+    puts(label)
+    puts(": ")
+    uint64 i = 0
+    while i < n { put_hex2(load8(p + i)); i = i + 1 }
+    nl()
+}
+
+fn cmd_usbtest() {
+    // Built here rather than at boot: this is the only caller today, and a table
+    // assembled at boot on every machine to serve one shell command is 96 bytes
+    // of BSS earning nothing. usb_desc_init returns the configuration length, or
+    // 0 if the two speed-specific layouts disagreed -- which is a build error in
+    // usb_desc.kr, not a runtime condition, so it is reported and nothing else
+    // runs.
+    uint64 n = usb_desc_init()
+    if n == 0 {
+        putsn("usb desc_init: FAILED (the two configuration layouts disagree)")
+        return
+    }
+
+    usb_hexrow("device", usb_desc_device(), usb_desc_device_len())
+    usb_hexrow("qualifier", usb_desc_qualifier(), usb_desc_qualifier_len())
+    usb_hexrow("config", usb_desc_config(), usb_desc_config_len())
+    usb_hexrow("otherspeed", usb_desc_other_speed(), usb_desc_config_len())
+
+    // Strings go through the same caller-supplied-buffer path the control
+    // endpoint will use, rather than a private one, so this exercises the
+    // capacity check as well as the contents. 64 bytes: the longest string here
+    // is 24 characters, which is 2 + 48 = 50.
+    u8[64] sbuf
+    uint64 sp = sbuf
+    uint64 idx = 0
+    while idx < 4 {
+        uint64 sn = usb_desc_string(idx, sp, 64)
+        if sn == 0 {
+            puts("usb string")
+            print(idx)
+            putsn(": MISSING")
+        } else {
+            u8[16] lbl
+            uint64 lp = lbl
+            // "string" + one digit; cstr_u64_dec writes the digit and the NUL.
+            store8(lp + 0, 115)  store8(lp + 1, 116)  store8(lp + 2, 114)
+            store8(lp + 3, 105)  store8(lp + 4, 110)  store8(lp + 5, 103)
+            cstr_u64_dec(lp + 6, 10, idx)
+            usb_hexrow(lp, sp, sn)
+        }
+        idx = idx + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 9: replaying a real enumeration
+// ---------------------------------------------------------------------------
+//
+// THE STEPS ARE WRITTEN OUT, NOT ENCODED IN A TABLE. A table of 31 rows by six
+// fields is denser and would have needed its own encoding, its own decoder and
+// its own bug; written out, each request carries the comment explaining why a
+// host sends it and what the answer proves. The reference in
+// tools/gen_usbtest.py replays the same list -- that is a shared INPUT, and
+// inputs must match -- but derives every expected answer from USB 2.0 s9.4 and
+// CDC 1.1 s6.2 independently of this file.
+//
+// The order is the order Linux uses rather than a tidy one: the opening
+// GET_DESCRIPTOR asks for 8 bytes because usbcore does not yet know how large
+// the control endpoint is, SET_ADDRESS comes before the full device descriptor,
+// and cdc-acm's line-coding requests arrive only when a program opens the tty.
+
+fn u9_hex(uint64 p, uint64 n) {
+    if n == 0 { puts("-"); return }
+    uint64 i = 0
+    while i < n { put_hex2(load8(p + i)); i = i + 1 }
+}
+
+// One row per request: the outcome, why it stalled if it did, and the bytes.
+// A DATA_OUT step has no reply to print, so it prints the line coding that the
+// OUT stage left behind -- which is the thing that request exists to change.
+fn u9_row(uint64 label, uint64 outcome) {
+    puts("ch9 ")
+    puts(label)
+    puts(": ")
+    print(outcome)
+    puts(" ")
+    print(usb_stall_reason())
+    puts(" ")
+    if outcome == 1 { u9_hex(usb_ctrl_ptr(), usb_ctrl_len()) }
+    else {
+        if outcome == 3 { u9_hex(usb_line_coding(), 7) }
+        else { puts("-") }
+    }
+    nl()
+}
+
+fn u9(uint64 label, uint64 bmrt, uint64 brq, uint64 wv, uint64 wi, uint64 wl) {
+    u9_row(label, usb_ctrl_setup(bmrt, brq, wv, wi, wl))
+}
+
+fn cmd_usbch9test() {
+    if usb_ch9_init() == 0 {
+        putsn("ch9 init: FAILED")
+        return
+    }
+
+    // 8 bytes, not 18: the host wants bMaxPacketSize0 and nothing else yet.
+    // Returning the whole descriptor here overruns what it allocated.
+    u9("dev8", 0x80, 6, 0x0100, 0, 8)
+
+    // The address must NOT take effect until the status stage completes, so
+    // usb_ctrl_address() still reads 0 immediately after this returns; the row
+    // below the status call is what proves it changed.
+    u9("setaddr", 0x00, 5, 5, 0, 0)
+    uint64 addr_before = usb_ctrl_address()
+    usb_ctrl_status_done()
+    puts("ch9 addrdefer: ")
+    print(addr_before)
+    puts(" ")
+    print(usb_ctrl_address())
+    nl()
+
+    u9("dev18", 0x80, 6, 0x0100, 0, 18)
+    // Nine bytes first: the host reads wTotalLength before asking for the rest.
+    u9("cfg9", 0x80, 6, 0x0200, 0, 9)
+    u9("cfgfull", 0x80, 6, 0x0200, 0, 255)
+    u9("qual", 0x80, 6, 0x0600, 0, 10)
+    u9("osc", 0x80, 6, 0x0700, 0, 255)
+    // Language ID 0, which is what usbcore probes with. It must get our one
+    // language rather than a stall.
+    u9("str0", 0x80, 6, 0x0300, 0, 255)
+    u9("str2", 0x80, 6, 0x0302, 0x409, 255)
+    // A string index we do not have: stalled, and stalled for that reason
+    // rather than for "unknown descriptor type".
+    u9("str9", 0x80, 6, 0x0309, 0x409, 255)
+
+    u9("setcfg", 0x00, 9, 1, 0, 0)
+    u9("getcfg", 0x80, 8, 0, 0, 1)
+    // Self-powered, which must agree with bmAttributes 0xC0 in the
+    // configuration descriptor -- a device that disagrees with itself here is
+    // one a host may power-manage wrongly.
+    u9("statdev", 0x80, 0, 0, 0, 2)
+    u9("statif", 0x81, 0, 0, 0, 2)
+    u9("statep", 0x82, 0, 0, 0x82, 2)
+    u9("getif", 0x81, 10, 0, 0, 1)
+    u9("setif0", 0x01, 11, 0, 0, 0)
+    // Alternate setting 3 does not exist. Accepting it would leave the host
+    // believing it had switched to an interface with different endpoints.
+    u9("setif3", 0x01, 11, 3, 0, 0)
+    // Clearing a halt that does not exist is a no-op, not a lie.
+    u9("clrhalt", 0x02, 1, 0, 0x82, 0)
+    // DEVICE_REMOTE_WAKEUP was never advertised, so accepting it would tell the
+    // host something false about this device.
+    u9("setwake", 0x00, 3, 1, 0, 0)
+
+    // cdc-acm on open(). GET before SET, so the default is visible; then a SET
+    // with different values, then a GET proving they were stored -- a device
+    // that echoes 115200 back after being set to 9600 is one some hosts refuse.
+    u9("getlc", 0xA1, 0x21, 0, 0, 7)
+    uint64 out = usb_ctrl_setup(0x21, 0x20, 0, 0, 7)
+    if out == 3 {
+        // 9600 8-N-1 becomes 9600 with 2 stop bits, odd parity, 7 data bits --
+        // every field different from the default, so a partial copy shows up.
+        u8[7] lcbuf
+        uint64 lp = lcbuf
+        store8(lp + 0, 0x80)  store8(lp + 1, 0x25)  store8(lp + 2, 0x00)
+        store8(lp + 3, 0x00)  store8(lp + 4, 2)     store8(lp + 5, 1)
+        store8(lp + 6, 7)
+        usb_ctrl_out(lp, 7)
+    }
+    u9_row("setlc", out)
+    u9("getlc2", 0xA1, 0x21, 0, 0, 7)
+
+    // DTR is how the console learns a program actually opened the port.
+    u9("dtr", 0x21, 0x22, 3, 0, 0)
+    puts("ch9 dtrbit: ")
+    print(usb_ctrl_dtr())
+    puts(" ")
+    print(usb_ctrl_rts())
+    nl()
+
+    // Each of these must be refused, and refused for its own reason: a test
+    // that only checks "stalled" passes on a device that stalls everything.
+    u9("setdesc", 0x00, 7, 0x0100, 0, 18)
+    u9("baddesc", 0x80, 6, 0x0F00, 0, 255)
+    u9("vendor", 0xC0, 0x01, 0, 0, 8)
+    u9("badcfg", 0x00, 9, 7, 0, 0)
+    u9("descif", 0x81, 6, 0x0100, 0, 18)
+    u9("lcdev", 0x20, 0x20, 0, 0, 7)
+    u9("badclass", 0xA1, 0x99, 0, 0, 8)
+}
+
+// ---------------------------------------------------------------------------
+// The byte pipes
+// ---------------------------------------------------------------------------
+//
+// ASSERTIONS RATHER THAN A REFERENCE DUMP, unlike the two blocks above, and the
+// difference is what is being tested. Descriptors and control replies are
+// TABLES -- the failure mode is one wrong byte in a field nobody thought to
+// check, so dumping everything and diffing beats asserting. A ring buffer's
+// failure modes are behavioural: wrapping, overflow, ordering, and which end
+// loses data when it does. Those are claims, and a claim is better stated than
+// hex-dumped.
+
+// STATIC, NOT A LOCAL, AND THE REASON IS A MEASURED COMPILER THRESHOLD. This
+// was `u8[8192] tbuf` inside cmd_usbcdctest, and the build failed with
+//
+//   error: --target=none: SYSCALL reached the emitter from 'alloc'
+//
+// which names neither the array nor the size. Measured with the pinned krc2: a
+// local array of 4096 bytes compiles, 4097 does not -- above 4096 a local
+// silently becomes a heap allocation, and in a freestanding image there is no
+// heap to allocate from. Filed against KernRift as a diagnostics gap; the fix
+// here is a static buffer, which is where 8 KB belonged anyway.
+static u8[16384] USB_DRAIN_BUF
+fn usbcdc_drainbuf() -> uint64 { return USB_DRAIN_BUF }
+
+static uint64 up_fail = 0
+fn up_ok(uint64 cond, uint64 label) {
+    if cond != 0 { puts("cdc ok   ") } else { puts("cdc FAIL ")  up_fail = 1 }
+    putsn(label)
+}
+
+fn up_eq(uint64 got, uint64 want, uint64 label) {
+    if got == want { puts("cdc ok   ") } else { puts("cdc FAIL ")  up_fail = 1 }
+    puts(label)
+    puts("  got ")
+    print(got)
+    puts(" want ")
+    print(want)
+    nl()
+}
+
+fn cmd_usbcdctest() {
+    up_fail = 0
+    usb_ch9_init()
+    usb_cdc_init()
+
+    uint64 tp = usbcdc_drainbuf()
+
+    // --- the empty ring says nothing rather than something ---------------------
+    up_eq(usb_cdc_tx_take(tp, 512), 0, "empty take is 0     ")
+    up_eq(usb_cdc_getc(), 0, "empty getc is 0     ")
+
+    // --- ordering, which is the thing a ring gets wrong first -------------------
+    usb_cdc_putc(65)  usb_cdc_putc(66)  usb_cdc_putc(67)
+    up_eq(usb_cdc_tx_count(), 3, "three buffered      ")
+    uint64 n = usb_cdc_tx_take(tp, 512)
+    up_eq(n, 3, "took three          ")
+    up_ok(load8(tp) == 65 && load8(tp + 1) == 66 && load8(tp + 2) == 67, "in order, not reversed")
+    up_eq(usb_cdc_tx_count(), 0, "drained to empty    ")
+
+    // --- cap is respected, and the remainder stays queued -----------------------
+    usb_cdc_write("0123456789", 10)
+    up_eq(usb_cdc_tx_take(tp, 4), 4, "take honours cap    ")
+    up_ok(load8(tp) == 48 && load8(tp + 3) == 51, "first four, in order  ")
+    up_eq(usb_cdc_tx_count(), 6, "six left queued     ")
+    up_eq(usb_cdc_tx_take(tp, 512), 6, "rest comes next     ")
+    up_ok(load8(tp) == 52 && load8(tp + 5) == 57, "rest resumes at '4'   ")
+
+    // --- WRAPPING. The one bug every ring buffer has, and it hides until the
+    //     write index passes the end of the array with a partial drain
+    //     outstanding -- which is exactly the state constructed here.
+    usb_cdc_init()
+    uint64 i = 0
+    while i < 4000 { usb_cdc_putc(88); i = i + 1 }        // 4000 'X'
+    up_eq(usb_cdc_tx_take(tp, 3900), 3900, "drain most of it    ")
+    // 100 left, head near the end of a 4096-byte array; these 200 must wrap.
+    i = 0
+    while i < 200 { usb_cdc_putc(89); i = i + 1 }         // 200 'Y'
+    up_eq(usb_cdc_tx_count(), 300, "300 across the seam ")
+    n = usb_cdc_tx_take(tp, 8192)
+    up_eq(n, 300, "all 300 come back   ")
+    uint64 xs = 0
+    uint64 ys = 0
+    i = 0
+    while i < 300 {
+        if load8(tp + i) == 88 { xs = xs + 1 }
+        if load8(tp + i) == 89 { ys = ys + 1 }
+        i = i + 1
+    }
+    up_eq(xs, 100, "100 X survived wrap ")
+    up_eq(ys, 200, "200 Y survived wrap ")
+    up_ok(load8(tp) == 88 && load8(tp + 99) == 88 && load8(tp + 100) == 89,
+          "and the seam is in the right place")
+
+    // --- TX OVERFLOW DISCARDS THE OLDEST, and says how much -------------------
+    //     A console that overflows keeps the most recent output, because that is
+    //     what you plugged in to read.
+    usb_cdc_init()
+    // AGAINST usb_cdc_tx_cap(), NOT A LITERAL. This block said 4096 in four
+    // places; when the ring was raised to 16384 three of them failed and the
+    // failures were about the test rather than the code, which is exactly the
+    // kind of noise that teaches people to edit assertions until they pass.
+    uint64 cap = usb_cdc_tx_cap()
+    i = 0
+    while i < cap { usb_cdc_putc(65); i = i + 1 }         // fill exactly
+    up_eq(usb_cdc_tx_dropped(), 0, "exactly full: no loss")
+    usb_cdc_putc(90)                                       // one more: 'Z'
+    up_eq(usb_cdc_tx_count(), cap, "still full          ")
+    up_eq(usb_cdc_tx_dropped(), 1, "and one was dropped ")
+    n = usb_cdc_tx_take(tp, 16384)
+    up_eq(n, cap, "drains a full ring  ")
+    up_ok(load8(tp + cap - 1) == 90, "the NEWEST byte survived")
+    up_ok(load8(tp) == 65, "the oldest is the one that went")
+
+    // --- RX DROPS THE NEWEST, which is the opposite, on purpose ---------------
+    //     Keystrokes already typed must not be reordered by discarding them to
+    //     make room for later ones.
+    usb_cdc_init()
+    up_eq(usb_cdc_rx_put("hello", 5), 5, "rx accepts a packet ")
+    up_eq(usb_cdc_rx_count(), 5, "five queued         ")
+    up_eq(usb_cdc_getc(), 104, "getc returns 'h'    ")
+    up_eq(usb_cdc_getc(), 101, "then 'e'            ")
+    up_eq(usb_cdc_rx_count(), 3, "three left          ")
+
+    usb_cdc_init()
+    u8[300] rbig
+    uint64 rp = rbig
+    i = 0
+    while i < 300 { store8(rp + i, 97); i = i + 1 }
+    up_eq(usb_cdc_rx_put(rp, 300), 256, "rx keeps what fits  ")
+    up_eq(usb_cdc_rx_dropped(), 44, "and counts the rest ")
+    up_eq(usb_cdc_getc(), 97, "the KEPT bytes are the early ones")
+
+    // OVERFLOW INTO A RING THAT IS ALREADY PART FULL, which is the only case
+    // that distinguishes "clamp to the room left" from "clamp to the capacity".
+    // The version above cannot: it fills an empty ring, where the two are the
+    // same number. A mutation swapping one for the other stayed green until
+    // this block existed -- a test that only ever exercises the empty case is
+    // testing an easier function than the one that shipped.
+    usb_cdc_init()
+    i = 0
+    while i < 200 { store8(rp + i, 66); i = i + 1 }        // 200 'B' arrive first
+    up_eq(usb_cdc_rx_put(rp, 200), 200, "200 into an empty rx")
+    i = 0
+    while i < 100 { store8(rp + i, 67); i = i + 1 }        // then 100 'C'
+    up_eq(usb_cdc_rx_put(rp, 100), 56, "only the room left  ")
+    up_eq(usb_cdc_rx_dropped(), 44, "44 of the C's refused")
+    up_eq(usb_cdc_rx_count(), 256, "and the ring is full")
+    // The B's typed first must still be first, and all 200 of them present:
+    // an implementation that clamped to capacity would have written 100 C's
+    // over the front of them.
+    up_eq(usb_cdc_getc(), 66, "the first B survived")
+    uint64 bs = 0
+    i = 0
+    while i < 255 {
+        if usb_cdc_getc() == 66 { bs = bs + 1 }
+        i = i + 1
+    }
+    up_eq(bs, 199, "all 200 B's intact  ")
+
+    // --- attachment is reported, not enforced ---------------------------------
+    //     Writing with nobody listening must still buffer: the boot output is
+    //     precisely what you attach in order to read.
+    usb_cdc_init()
+    usb_ch9_init()
+    up_eq(usb_cdc_attached(), 0, "detached after init ")
+    usb_cdc_putc(81)
+    up_eq(usb_cdc_tx_count(), 1, "buffers while detached")
+    usb_ctrl_setup(0x21, 0x22, 3, 0, 0)                    // SET_CONTROL_LINE_STATE
+    up_eq(usb_cdc_attached(), 1, "attached after DTR  ")
+    usb_ctrl_setup(0x21, 0x22, 0, 0, 0)                    // host closed the port
+    up_eq(usb_cdc_attached(), 0, "detached when DTR clears")
+    up_eq(usb_cdc_tx_count(), 1, "and the byte is still there")
+
+    if up_fail == 0 { putsn("CDC PIPES OK") } else { putsn("CDC PIPES FAILED") }
+}

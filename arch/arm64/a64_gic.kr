@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arch/arm64/a64_gic.kr — GICv3 and the generic timer, so arm64 can preempt.
+//
+// WHY THIS FILE EXISTS. Everything else about the program boundary landed on
+// both architectures; preemption landed only on x86_64, because x86_64 already
+// had a timer interrupt and arm64 had none at all. A program that loops forever
+// still hangs this handset, and boards/begonia/begonia.kr disables the watchdog
+// around every program launch precisely because it cannot tell a long compile
+// from a hang.
+//
+// GICv3 AND NOT GICv2, FOR BOTH MACHINES, WHICH IS WHY THERE IS ONE DRIVER.
+// begonia's MT6785 has a GICv3; QEMU's `-M virt` defaults to GICv2 and gives a
+// GICv3 on request. Writing to the default would have meant two drivers with
+// entirely different programming models -- GICv2's CPU interface is MMIO,
+// GICv3's is SYSTEM REGISTERS -- and the one exercised by the gate would not be
+// the one running on the phone. So the witness asks for gic-version=3.
+//
+// THE CPU INTERFACE REGISTERS DID NOT EXIST IN THE COMPILER. KernRift's arm64
+// assembler had no icc_* names, and an unknown system register is REFUSED rather
+// than silently encoded as register 0 (that guard is why this was a compile error
+// and not a mystery). They were added upstream with their encodings round-tripped
+// through llvm-mc; see the note beside them in src/codegen.kr.
+import "a64_svc.kr"
+import "fdt.kr"
+
+// --- the CPU interface, in system registers -----------------------------------
+fn a64_icc_sre_get() -> uint64 {
+    uint64 r = 0
+    asm { "mrs x0, icc_sre_el1" } out(x0 -> r)
+    return r
+}
+fn a64_icc_sre_set(uint64 v) { asm { "msr icc_sre_el1, x0" } in(v -> x0) }
+fn a64_icc_pmr_set(uint64 v) { asm { "msr icc_pmr_el1, x0" } in(v -> x0) }
+fn a64_icc_bpr1_set(uint64 v) { asm { "msr icc_bpr1_el1, x0" } in(v -> x0) }
+fn a64_icc_grp1_set(uint64 v) { asm { "msr icc_igrpen1_el1, x0" } in(v -> x0) }
+fn a64_icc_iar1() -> uint64 {
+    uint64 r = 0
+    asm { "mrs x0, icc_iar1_el1" } out(x0 -> r)
+    return r
+}
+fn a64_icc_eoir1(uint64 id) { asm { "msr icc_eoir1_el1, x0" } in(id -> x0) }
+
+// --- the generic timer --------------------------------------------------------
+//
+// THE PHYSICAL TIMER, not the virtual one, and the choice is the handset's. At
+// EL1 under a hypervisor-less EL2 the physical timer is reachable only because
+// arch/arm64/a64_el1.kr sets CNTHCTL_EL2's EL1PCTEN and EL1PCEN on the way down;
+// it sets CNTVOFF_EL2 to 0 in the same breath, so the virtual timer would work
+// too. cntp_* is what the compiler already had names for.
+fn a64_cntp_tval_set(uint64 v) { asm { "msr cntp_tval_el0, x0" } in(v -> x0) }
+fn a64_cntp_ctl_set(uint64 v)  { asm { "msr cntp_ctl_el0, x0" } in(v -> x0) }
+
+// Raw because the immediate form of msr is not in krc's assembler; the
+// register form `msr daif, x0` is (docs/KERNRIFT_GAPS.md G18).
+fn a64_irq_unmask() { asm { "msr daifclr, #2" } }
+fn a64_irq_mask()   { asm { "msr daifset, #2" } }
+fn a64_gic_isb()    { asm { "isb" } }
+fn a64_gic_dsb()    { asm { "dsb sy" } }
+
+// --- the distributor and this core's redistributor ----------------------------
+//
+// PPI 30 IS THE NON-SECURE EL1 PHYSICAL TIMER. 27 is the virtual timer, 26 the
+// EL2 physical one and 29 the secure EL1 one -- four adjacent numbers for four
+// different timers, and picking the wrong one produces a controller that is
+// configured correctly and never fires.
+static uint64 GIC_PPI_TIMER = 30
+
+static uint64 gicd_base = 0
+static uint64 gicr_base = 0
+static uint64 gic_ready = 0
+fn a64_gic_ready() -> uint64 { return gic_ready }
+
+// GICD_CTLR bit 4 is ARE and bit 1 is EnableGrp1 in the single-security-state
+// view both these machines present. ARE must be set BEFORE the group enable:
+// affinity routing changes what the group bits mean, and setting them together
+// is not guaranteed to be seen in that order.
+static uint64 GICD_CTLR_ARE  = 0x10
+static uint64 GICD_CTLR_GRP1 = 0x02
+// Bit 31, Register Write Pending. A write to CTLR or to an enable is not in
+// effect until it clears, and polling it is the difference between a controller
+// that is configured and one that is about to be.
+static uint64 GICD_CTLR_RWP  = 0x80000000
+
+fn a64_gic_wait_rwp(uint64 base) -> uint64 {
+    uint64 i = 0
+    while i < 100000 {
+        if (load32(base) & GICD_CTLR_RWP) == 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// The redistributor's second 64 KiB frame holds the SGI and PPI registers; the
+// first holds the control ones. A PPI is per-core, which is why none of this is
+// in the distributor at all -- the GICv2 habit of configuring PPIs through GICD
+// is the single easiest thing to carry over wrongly.
+static uint64 GICR_WAKER     = 0x0014
+static uint64 GICR_SGI_FRAME = 0x10000
+static uint64 GICR_IGROUPR0   = 0x0080
+static uint64 GICR_ISENABLER0 = 0x0100
+static uint64 GICR_IPRIORITYR = 0x0400
+
+fn a64_gic_init(uint64 gicd, uint64 gicr) -> uint64 {
+    if gicd == 0 { return 0 }
+    if gicr == 0 { return 0 }
+    gicd_base = gicd
+    gicr_base = gicr
+
+    store32(gicd, load32(gicd) | GICD_CTLR_ARE)
+    if a64_gic_wait_rwp(gicd) == 0 { return 0 }
+    store32(gicd, load32(gicd) | GICD_CTLR_GRP1)
+    if a64_gic_wait_rwp(gicd) == 0 { return 0 }
+
+    // WAKE THE REDISTRIBUTOR. It comes up asleep, and a sleeping redistributor
+    // forwards nothing while every register written to it reads back correctly.
+    // ProcessorSleep is bit 1; ChildrenAsleep, bit 2, is the acknowledgement and
+    // has to be waited for rather than assumed.
+    store32(gicr + GICR_WAKER, load32(gicr + GICR_WAKER) & 0xFFFFFFFD)
+    uint64 w = 0
+    uint64 woke = 0
+    while w < 100000 {
+        if (load32(gicr + GICR_WAKER) & 0x4) == 0 { woke = 1  w = 100000 }
+        else { w = w + 1 }
+    }
+    if woke == 0 { return 0 }
+
+    uint64 sgi = gicr + GICR_SGI_FRAME
+    // Group 1: a Group 0 interrupt would be delivered as an FIQ, which nothing
+    // here handles, and the symptom is an interrupt that never arrives.
+    store32(sgi + GICR_IGROUPR0, load32(sgi + GICR_IGROUPR0) | (1 << GIC_PPI_TIMER))
+    // Priority must be numerically BELOW the mask set into PMR or it is filtered
+    // out. 0xA0 against a 0xF0 mask.
+    store8(sgi + GICR_IPRIORITYR + GIC_PPI_TIMER, 0xA0)
+    store32(sgi + GICR_ISENABLER0, 1 << GIC_PPI_TIMER)
+
+    // SRE FIRST. Without it the icc_* system registers are trapped and the whole
+    // CPU interface below is inert.
+    a64_icc_sre_set(a64_icc_sre_get() | 1)
+    a64_gic_isb()
+    if (a64_icc_sre_get() & 1) == 0 { return 0 }
+    a64_icc_pmr_set(0xF0)
+    a64_icc_bpr1_set(0)
+    a64_icc_grp1_set(1)
+    a64_gic_isb()
+    gic_ready = 1
+    return 1
+}
+
+// --- the timer, and the tick it produces --------------------------------------
+static uint64 a64_timer_interval = 0
+static uint64 a64_ticks = 0
+static uint64 a64_spurious = 0
+fn a64_ticks_v() -> uint64 { return a64_ticks }
+fn a64_spurious_v() -> uint64 { return a64_spurious }
+
+fn a64_timer_rearm() {
+    a64_cntp_tval_set(a64_timer_interval)
+    a64_cntp_ctl_set(1)                  // ENABLE, IMASK clear
+}
+
+// hz ticks per second. Returns 0 if there is no time base to divide.
+fn a64_timer_start(uint64 hz) -> uint64 {
+    if hz == 0 { return 0 }
+    uint64 f = a64_cntfrq()
+    if f == 0 { return 0 }
+    a64_timer_interval = f / hz
+    if a64_timer_interval == 0 { return 0 }
+    a64_timer_rearm()
+    return 1
+}
+
+fn a64_timer_stop() { a64_cntp_ctl_set(0) }
+
+// --- the handler --------------------------------------------------------------
+//
+// EOI BEFORE THE KILL, for the reason kernel.kr's irq0_handle gives: the kill
+// does not return here, it unwinds to the launcher and abandons the stub's frame.
+// An un-EOI'd interrupt would leave this priority active forever and no later
+// timer would ever be delivered -- the machine would preempt exactly once.
+fn a64_irq_dispatch() {
+    uint64 id = a64_icc_iar1()
+    // 1023 is the spurious ID: the controller had nothing to give. It must NOT
+    // be EOI'd, and counting it separately is what distinguishes "the timer is
+    // not firing" from "it fires and we drop it".
+    if id == 1023 { a64_spurious = a64_spurious + 1  return }
+    uint64 was_timer = 0
+    if id == GIC_PPI_TIMER {
+        a64_ticks = a64_ticks + 1
+        a64_timer_rearm()
+        was_timer = 1
+    }
+    a64_icc_eoir1(id)
+    if was_timer != 0 {
+        if prog_tick(a64_ticks) != 0 { svc_proc_exit(PROG_EXIT_OVERRUN) }
+    }
+}
+
+// --- the vector entries -------------------------------------------------------
+//
+// TWO ENTRIES, AND BOTH ARE NEEDED. Entry 5 is an IRQ taken at the CURRENT
+// exception level on SPx -- the kernel itself interrupted -- and entry 9 is an
+// IRQ from a lower level, which is the program at EL0. Installing only 9 gives a
+// kernel that preempts programs and dies the moment a timer lands in its own
+// code; installing only 5, one that never preempts anything.
+static u8[256] A64_IRQ_STORE
+static uint64 a64_irq_installed = 0
+fn a64_irq_is_installed() -> uint64 { return a64_irq_installed }
+
+fn a64_irq_stub_addr() -> uint64 {
+    uint64 p = A64_IRQ_STORE
+    return (p + 3) & 0xFFFFFFFFFFFFFFFC
+}
+
+fn a64_irq_install() -> uint64 {
+    if a64_irq_installed != 0 { return 1 }
+    uint64 base = a64_vectors_init()
+    if base == 0 { return 0 }
+    // pass_args 0 and store_result 0: an IRQ has no arguments, and writing a
+    // return value into the interrupted code's x0 would corrupt whatever it was
+    // holding -- the difference between this stub and the SVC one.
+    uint64 stub = a64_stub_build(a64_irq_stub_addr(), fn_addr("a64_irq_dispatch"), 0, 0)
+    if stub == 0 { return 0 }
+    store32(base + 5 * 128, a64_enc_b(base + 5 * 128, stub))
+    store32(base + 9 * 128, a64_enc_b(base + 9 * 128, stub))
+    a64_vec_sync_icache(base, 2048)
+    a64_irq_installed = 1
+    return 1
+}
+
+// --- finding the controller instead of assuming where it is -------------------
+//
+// THE ADDRESSES ARE READ FROM THE DEVICE TREE, and on the handset that is not a
+// nicety. QEMU virt's GICv3 is at 0x8000000/0x80a0000 and MT6785's is somewhere
+// else; a hardcoded pair would be a number nobody in this project can check
+// against the silicon, written into an interrupt controller, on a phone whose
+// only recovery is a watchdog. The bootloader's own device tree is the one
+// source that describes the machine it is running on, and boards/begonia already
+// finds it.
+//
+// THE COMPATIBLE IS CHECKED, NOT THE NODE NAME. A GICv2 node is called
+// "interrupt-controller@..." too, and its `reg` is a distributor and a
+// memory-mapped CPU interface -- so this driver would take the CPU interface for
+// a redistributor and write GICv3 registers into it. Refusing on anything that
+// does not say arm,gic-v3 is the difference between no preemption and a machine
+// scribbling on a controller it has misidentified.
+fn a64_gic_init_fdt(uint64 blob) -> uint64 {
+    if blob == 0 { return 0 }
+    uint64 needle = "interrupt-controller@"
+    uint64 c = fdt_find_prop(blob, needle, "compatible")
+    if c == 0 {
+        needle = "intc@"
+        c = fdt_find_prop(blob, needle, "compatible")
+    }
+    if c == 0 { return 0 }
+    if fdt_contains(c, "arm,gic-v3") == 0 { return 0 }
+    uint64 reg = fdt_find_prop(blob, needle, "reg")
+    if reg == 0 { return 0 }
+    // Four 64-bit cells: distributor base and size, then redistributor base and
+    // size. Anything shorter is a tree this code does not understand, and a
+    // short read would take the size for a base.
+    if fdt_prop_len() < 32 { return 0 }
+    // The tree gives the START of the redistributor array, not this core's
+    // frame -- the same distinction that cost the handset a working controller.
+    return a64_gic_init_probe(fdt_be64(reg), fdt_be64(reg + 16))
+}
+
+// --- identifying a controller before writing to it ----------------------------
+//
+// THE HANDSET HAS NO USABLE DEVICE TREE. begonia's scan for one comes back
+// empty -- it has printed `dtb at 0` on every boot this project has taken -- so
+// a64_gic_init_fdt cannot help there, and the alternative is a hardcoded address
+// nobody here can check against the silicon, written into an interrupt
+// controller, on a machine whose only recovery is a watchdog.
+//
+// SO THE ADDRESS IS A CANDIDATE, AND THE HARDWARE CONFIRMS IT. Every GIC block
+// carries a PIDR2 at offset 0xFFE8 whose bits 7:4 are the architecture revision:
+// 3 for GICv3, 4 for GICv4. Reading it is the same move pwrap.kr makes with
+// DEW_READ_TEST's 0x5AA5 -- one register whose correct value is known in
+// advance, which tells "this is the controller" from "this is a plausible
+// number at the wrong address". A read cannot damage anything: mmu_arm64 maps
+// the whole peripheral gigabyte as Device-nGnRnE, so a wrong guess reads
+// garbage rather than faulting, and garbage fails the check.
+static uint64 GIC_PIDR2 = 0xFFE8
+
+fn a64_gic_arch_at(uint64 base) -> uint64 {
+    return (load32(base + GIC_PIDR2) >> 4) & 0xF
+}
+
+fn a64_gic_is_v3(uint64 base) -> uint64 {
+    uint64 a = a64_gic_arch_at(base)
+    if a == 3 { return 1 }
+    if a == 4 { return 1 }
+    return 0
+}
+
+// --- finding THIS CORE's redistributor ----------------------------------------
+//
+// A GICv3 HAS ONE REDISTRIBUTOR PER CORE, AND THEY ALL LOOK ALIKE. PIDR2 says
+// "this is a GIC frame"; it does not say whose. That distinction cost a working
+// configuration on the handset: 0x0c080000 passed the identity probe, every
+// register was written to it, and the PPI never fired -- because on begonia the
+// array starts at 0x0c040000 with a 0x20000 stride, so 0x0c080000 is CORE 2's,
+// and core 2 is powered down. A sleeping redistributor reads back zero and
+// ignores writes, so the symptom was a controller that reported itself ready and
+// forwarded nothing.
+//
+// GICR_TYPER's top word is the affinity the frame belongs to, and its Last bit
+// ends the array. Matching that against this core's MPIDR is the only thing that
+// makes an address MINE rather than merely valid.
+static uint64 GICR_TYPER = 0x0008
+static uint64 GICR_STRIDE = 0x20000
+
+fn a64_mpidr() -> uint64 {
+    uint64 r = 0
+    asm { "mrs x0, mpidr_el1" } out(x0 -> r)
+    return r
+}
+
+// MPIDR packs Aff3 at [39:32] and Aff2:Aff1:Aff0 at [23:0]; GICR_TYPER's
+// affinity word is Aff3:Aff2:Aff1:Aff0 contiguous. They are not the same layout.
+fn a64_my_affinity() -> uint64 {
+    uint64 m = a64_mpidr()
+    return (((m >> 32) & 0xFF) << 24) | (m & 0xFFFFFF)
+}
+
+fn a64_gic_find_redist(uint64 array, uint64 want) -> uint64 {
+    uint64 a = array
+    uint64 i = 0
+    while i < 64 {
+        if a64_gic_is_v3(a) == 0 { return 0 }
+        if load32(a + GICR_TYPER + 4) == want { return a }
+        // Bit 4 of the low word is Last: no further redistributors follow.
+        if (load32(a + GICR_TYPER) & 0x10) != 0 { return 0 }
+        a = a + GICR_STRIDE
+        i = i + 1
+    }
+    return 0
+}
+
+// The distributor, then MY redistributor out of the array that starts at `gicr`.
+// BOTH identified rather than assumed: a correct distributor with someone else's
+// redistributor is the configuration that looks like it worked and delivers
+// nothing, which is exactly what this handset did.
+fn a64_gic_init_probe(uint64 gicd, uint64 gicr) -> uint64 {
+    if a64_gic_is_v3(gicd) == 0 { return 0 }
+    uint64 mine = a64_gic_find_redist(gicr, a64_my_affinity())
+    if mine == 0 { return 0 }
+    return a64_gic_init(gicd, mine)
+}
+fn a64_gic_redist_base() -> uint64 { return gicr_base }
+
+// --- reading back what actually stuck -----------------------------------------
+//
+// EVERY LAYER HERE FAILS SILENTLY AND IDENTICALLY: a controller that is not
+// forwarding, a timer that is not counting, and a CPU that is masking all
+// produce exactly one symptom -- a tick count that stays at zero. These are the
+// registers that tell them apart, and they exist because the handset produced
+// that symptom with the GIC reporting itself ready.
+fn a64_daif_get() -> uint64 {
+    uint64 r = 0
+    asm { "mrs x0, daif" } out(x0 -> r)
+    return r
+}
+// ISR_EL1 bit 7 is I: an IRQ is pending AT THE CPU. Set with a zero tick count
+// means the controller is doing its job and DAIF is swallowing it; clear means
+// nothing ever reached the core. Raw hex because the name is not in the
+// assembler's table (docs/KERNRIFT_GAPS.md G18); 0xD538C100 is
+// `mrs x0, isr_el1`, from llvm-mc.
+fn a64_isr_get() -> uint64 {
+    uint64 r = 0
+    asm { "mrs x0, isr_el1" } out(x0 -> r)
+    return r
+}
+fn a64_cntp_ctl_get() -> uint64 {
+    uint64 r = 0
+    asm { "mrs x0, cntp_ctl_el0" } out(x0 -> r)
+    return r
+}
+fn a64_cntp_tval_get() -> uint64 {
+    uint64 r = 0
+    asm { "mrs x0, cntp_tval_el0" } out(x0 -> r)
+    return r
+}
+fn a64_icc_grp1_get() -> uint64 {
+    uint64 r = 0
+    asm { "mrs x0, icc_igrpen1_el1" } out(x0 -> r)
+    return r
+}
+fn a64_icc_pmr_get() -> uint64 {
+    uint64 r = 0
+    asm { "mrs x0, icc_pmr_el1" } out(x0 -> r)
+    return r
+}
+fn a64_gicd_ctlr() -> uint64 { if gicd_base == 0 { return 0 }  return load32(gicd_base) }
+fn a64_gicr_waker() -> uint64 { if gicr_base == 0 { return 0 }  return load32(gicr_base + GICR_WAKER) }
+fn a64_gicr_isenabler0() -> uint64 {
+    if gicr_base == 0 { return 0 }
+    return load32(gicr_base + GICR_SGI_FRAME + GICR_ISENABLER0)
+}
+fn a64_gicr_igroupr0() -> uint64 {
+    if gicr_base == 0 { return 0 }
+    return load32(gicr_base + GICR_SGI_FRAME + GICR_IGROUPR0)
+}

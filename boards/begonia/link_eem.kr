@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/link_eem.kr — CDC-EEM as net/link.kr's arm64 backend.
+//
+// THE FOUR NAMES IN net/link.kr AND NOTHING ELSE -- under an eem_ prefix, the
+// way net/e1000.kr wears e1k_. begonia is the first entry with TWO carriers, so
+// boards/begonia/link_begonia.kr holds the contract names and chooses between
+// this file and boards/begonia/link_wifi.kr. That file explains why.
+//
+// net/link.kr states the contract this one is measured against; the two that
+// are easy to get wrong are repeated where they are implemented rather than
+// left upstream:
+//
+//   * link_send MUST NOT modify the caller's buffer. Every byte goes into the
+//     DMA window instead, which is where it has to be anyway.
+//   * link_recv DROPS a frame longer than `cap` rather than truncating it. A
+//     truncated frame parses as a valid short one and is the worst answer
+//     available.
+//
+// --- the framing --------------------------------------------------------------
+//
+// EEM is the thinnest of the CDC ethernet models: one interface, two bulk
+// endpoints, no control protocol, and a two-byte little-endian header in front
+// of every packet. core/usb_desc.kr explains why it was picked over ECM and NCM.
+//
+//   bit 15      bmType.  0 = an ethernet frame, 1 = an EEM command.
+//   bit 14      bmCRC (data packets only). 0 = the four CRC bytes are the
+//               sentinel 0xdeadbeef; 1 = they are a real CRC32.
+//   bits 13:0   length, IN BYTES, OF THE FRAME PLUS ITS FOUR CRC BYTES.
+//
+// THE LENGTH INCLUDES THE CRC FIELD AND THAT IS THE TRAP. A reader that treats
+// it as the frame length delivers four bytes of trailer to the IP stack on
+// every packet, which checksums as corruption on receive and is invisible on
+// send. The frame is length - 4, always.
+//
+// THE SENTINEL IS PERMITTED, NOT A SHORTCUT. The EEM specification says a
+// sender that has not computed a CRC writes 0xdeadbeef and clears bmCRC, and
+// the receiver must then not check it. Linux's cdc_eem does exactly this in
+// both directions. Computing a real CRC32 here would cost a per-frame pass over
+// the payload and buy nothing the USB packet CRC does not already provide.
+//
+// A ZERO HEADER IS LEGAL AND MEANS NOTHING. EEM allows 0x0000 as filler; it is
+// skipped rather than treated as a malformed packet.
+//
+// SEVERAL EEM PACKETS CAN SHARE ONE USB TRANSFER, which is why this file keeps
+// an offset into the receive buffer instead of releasing it after one frame.
+// Releasing early would drop every frame after the first in a burst -- the
+// shape of bug that looks like packet loss on the wire and is entirely local.
+
+import "../../core/usb_desc.kr"
+
+// 1514: the largest ethernet frame excluding the FCS, which the seam's contract
+// says is what `len` counts.
+static uint64 EEM_MTU = 1514
+
+// A LOCALLY ADMINISTERED ADDRESS, and it has to be: this handset has no
+// assigned OUI and EEM, unlike ECM, carries no MAC descriptor for the host to
+// read. Bit 1 of the first byte set means locally administered; bit 0 clear
+// means unicast. 0x02 41 50 45 58 01 spells "APEX" in the middle four.
+//
+// THE HOST PICKS ITS OWN INDEPENDENTLY. Linux's cdc_eem assigns a random MAC to
+// its end of the link, so nothing here has to agree with it -- ARP resolves the
+// pair at runtime the way it does on any segment.
+static uint64 EEM_MAC0 = 0x02
+static uint64 EEM_MAC1 = 0x41
+static uint64 EEM_MAC2 = 0x50
+static uint64 EEM_MAC3 = 0x45
+static uint64 EEM_MAC4 = 0x58
+static uint64 EEM_MAC5 = 0x01
+
+// How much of the current receive buffer has been consumed, and how much of it
+// there is. Both zero means "nothing in hand, ask the controller".
+static uint64 eem_rx_off  = 0
+static uint64 eem_rx_have = 0
+
+// Counted rather than silently dropped, so `usbnet` can say whether the link is
+// seeing traffic it does not understand.
+static uint64 eem_cmds    = 0
+static uint64 eem_oversize = 0
+static uint64 eem_runts   = 0
+static uint64 eem_torn    = 0
+
+fn eem_cmds_v() -> uint64     { return eem_cmds }
+fn eem_oversize_v() -> uint64 { return eem_oversize }
+fn eem_runts_v() -> uint64    { return eem_runts }
+fn eem_torn_v() -> uint64     { return eem_torn }
+
+// A COPY OF THE LAST FRAME THIS END TRANSMITTED, so a link that is refused by
+// the peer can be diagnosed from the bytes rather than from inference. Sized to
+// cover an EEM header, an ethernet header, an IP header and a TCP header with
+// options, which is every part a peer would reject a SYN for.
+static u8[128] eem_txlast
+static uint64 eem_txlast_len = 0
+fn eem_txlast_len_v() -> uint64 { return eem_txlast_len }
+fn eem_txlast_byte(uint64 i) -> uint64 { return load8(eem_txlast + i) }
+
+fn eem_link_mac_byte(uint64 i) -> uint64 {
+    if i == 0 { return EEM_MAC0 }
+    if i == 1 { return EEM_MAC1 }
+    if i == 2 { return EEM_MAC2 }
+    if i == 3 { return EEM_MAC3 }
+    if i == 4 { return EEM_MAC4 }
+    if i == 5 { return EEM_MAC5 }
+    return 0
+}
+
+// READY MEANS THE ENDPOINTS EXIST, not that a host is listening. The queue is
+// started and a receive descriptor is armed once the host has selected our
+// configuration; whether anything is on the other end is not a question this
+// layer can answer, and pretending otherwise would make the stack wait forever
+// for a link that is up.
+fn eem_link_rx_ready() -> uint64 { return mtu3_eem_ready() }
+
+fn eem_link_send(uint64 buf, uint64 len) -> uint64 {
+    if mtu3_eem_ready() == 0 { return 0 }
+    if len == 0 { return 0 }
+    if len > EEM_MTU { return 0 }
+
+    // ONE TRANSFER OUTSTANDING, so wait for the previous one rather than
+    // overwriting the buffer it is still reading. Bounded, for the reason
+    // mtu3_bulk_drain is bounded: a host that has stopped reading must cost a
+    // finite spin and not a hang with the watchdog disabled.
+    uint64 spins = 0
+    while mtu3_eem_tx_busy() != 0 {
+        mtu3_eem_service()
+        spins = spins + 1
+        if spins > 200000 { return 0 }
+    }
+
+    uint64 p = mtu3_eem_tx_buf()
+    // The header's length field counts the frame AND the four CRC bytes.
+    uint64 n = len + 4
+    store8(p + 0, n & 0xFF)
+    // bmType 0 (data) and bmCRC 0 (sentinel) are both clear, so the high two
+    // bits contribute nothing and the field is just the length's top bits.
+    store8(p + 1, (n >> 8) & 0x3F)
+    memcpy(p + 2, buf, len)
+    // 0xdeadbeef, BIG-ENDIAN ON THE WIRE, and the mixed endianness is real
+    // rather than a slip. The length header two bytes up is little-endian, but
+    // Linux's eem_rx_fixup reads this field with get_unaligned_be32 when bmCRC
+    // is clear and compares it against the constant 0xdeadbeef -- so the bytes
+    // have to be DE AD BE EF in that order. (When bmCRC is SET it switches to
+    // get_unaligned_le32 for a real CRC32, which is what makes the asymmetry
+    // easy to miss.)
+    //
+    // WRITTEN LITTLE-ENDIAN FIRST, AND THE HOST SAID SO PRECISELY: usb0's
+    // rx_packets stayed 0 while rx_errors went to exactly 1, matching the one
+    // frame this end had transmitted. The frame arrived intact and was thrown
+    // away on the CRC compare -- 0xEFBEADDE against 0xdeadbeef.
+    store8(p + 2 + len + 0, 0xDE)
+    store8(p + 2 + len + 1, 0xAD)
+    store8(p + 2 + len + 2, 0xBE)
+    store8(p + 2 + len + 3, 0xEF)
+
+    // Keep a copy BEFORE handing the buffer to the engine: once the descriptor
+    // is armed the engine owns those bytes, and reading them back afterwards
+    // races a DMA that may already have moved on.
+    uint64 keep = len + 6
+    if keep > 128 { keep = 128 }
+    memcpy(eem_txlast, p, keep)
+    eem_txlast_len = keep
+
+    // Two header bytes, the frame, four sentinel bytes.
+    return mtu3_eem_tx_go(len + 6)
+}
+
+fn eem_link_recv(uint64 out, uint64 cap) -> uint64 {
+    if mtu3_eem_ready() == 0 { return 0 }
+
+    if eem_rx_have == 0 {
+        mtu3_eem_service()
+        eem_rx_have = mtu3_eem_rx_len()
+        eem_rx_off = 0
+        if eem_rx_have == 0 { return 0 }
+    }
+
+    uint64 p = mtu3_eem_rx_buf()
+    uint64 result = 0
+    uint64 done = 0
+    // Walks the transfer packet by packet and stops at the FIRST frame it can
+    // deliver, keeping the offset for the next call. Everything else in the
+    // transfer -- filler, commands, frames that do not fit -- is stepped over
+    // here rather than being left to be re-parsed.
+    while done == 0 {
+        if eem_rx_off + 2 > eem_rx_have {
+            eem_rx_have = 0
+            mtu3_eem_rx_release()
+            done = 1
+        } else {
+            uint64 h = load8(p + eem_rx_off) | (load8(p + eem_rx_off + 1) << 8)
+            eem_rx_off = eem_rx_off + 2
+            if h == 0 {
+                // Legal filler. Nothing to deliver, keep walking.
+                eem_rx_off = eem_rx_off + 0
+            } else {
+                if (h & 0x8000) != 0 {
+                    // AN EEM COMMAND, NOT A FRAME. bits 14:11 are the opcode
+                    // and bits 10:0 the parameter, which for the only two that
+                    // carry a payload (Echo and Echo Response) is that
+                    // payload's length. Counted and stepped over: Linux's
+                    // cdc_eem sends none of them in normal operation, so a
+                    // non-zero count here is itself the finding.
+                    eem_cmds = eem_cmds + 1
+                    eem_rx_off = eem_rx_off + (h & 0x7FF)
+                } else {
+                    uint64 n = h & 0x3FFF
+                    if n < 4 {
+                        // Shorter than its own CRC field: nothing coherent to
+                        // take, and stepping by n still makes progress.
+                        eem_runts = eem_runts + 1
+                        eem_rx_off = eem_rx_off + n
+                    } else {
+                        if eem_rx_off + n > eem_rx_have {
+                            // The packet claims more than the transfer holds.
+                            // The rest of the buffer cannot be trusted, so the
+                            // whole of it goes rather than half a frame.
+                            eem_torn = eem_torn + 1
+                            eem_rx_have = 0
+                            mtu3_eem_rx_release()
+                            done = 1
+                        } else {
+                            uint64 flen = n - 4
+                            if flen != 0 {
+                                if flen <= cap {
+                                    memcpy(out, p + eem_rx_off, flen)
+                                    result = flen
+                                } else {
+                                    // DROPPED, NOT TRUNCATED -- net/link.kr's
+                                    // contract, and the reason it gives.
+                                    eem_oversize = eem_oversize + 1
+                                }
+                            }
+                            eem_rx_off = eem_rx_off + n
+                            if result != 0 { done = 1 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return result
+}

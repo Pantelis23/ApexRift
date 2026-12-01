@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// net.kr — the seam between one card and several protocols.
+//
+// WHY THIS FILE EXISTS. With only ARP on the wire, a resolver could poll the
+// ring itself and throw away anything that was not its answer. That stops being
+// true the moment there are two protocols: the frames a resolver discards now
+// include ARP requests ApexRift is supposed to ANSWER and ICMP replies some
+// other caller is waiting for. A dropped frame is not recoverable -- the
+// descriptor is already handed back -- so "not mine, therefore gone" is a bug
+// that only shows up as the other protocol mysteriously timing out.
+//
+// So there is exactly one place that takes frames off the ring, and it hands
+// each one to whoever owns its ethertype. Callers wait on their own completion
+// flag and call net_poll() to turn the crank; nobody but net_poll touches
+// e1k_recv.
+
+static uint64 ETH_HDR_LEN    = 14
+static uint64 ETHERTYPE_ARP  = 0x0806
+static uint64 ETHERTYPE_IPV4 = 0x0800
+
+// 10.0.2.15 and 10.0.2.2, as the big-endian words the wire uses -- the defaults
+// QEMU's user-mode networking hands out. Settable at runtime because two
+// ApexRift machines on one link cannot both be 10.0.2.15, and because a
+// hardcoded address is a wart that the `ipaddr` command exists to remove.
+static uint64 NET_OUR_IP = 0x0A00020F
+static uint64 NET_GW_IP  = 0x0A000202
+
+fn net_ip() -> uint64 { return NET_OUR_IP }
+fn net_gw() -> uint64 { return NET_GW_IP }
+fn net_set_ip(uint64 v) {
+    NET_OUR_IP = v
+    // The cache is keyed by address and populated on behalf of the OLD identity;
+    // entries learned as 10.0.2.15 are not wrong about the peers, but anything
+    // that was suppressed by the "never learn a sender claiming to be us" rule
+    // was suppressed against the old address. Flushing is the cheap correct
+    // answer to a question that only arises when the identity changes.
+    arp_cache_flush()
+}
+fn net_set_gw(uint64 v) { NET_GW_IP = v }
+
+// Big-endian accessors. The wire is network byte order and the CPU is not, and
+// every protocol bug in this tree's future starts with forgetting that.
+fn net_put16(uint64 p, uint64 v) {
+    store8(p + 0, (v >> 8) & 0xFF)
+    store8(p + 1, v & 0xFF)
+}
+fn net_put32(uint64 p, uint64 v) {
+    store8(p + 0, (v >> 24) & 0xFF)
+    store8(p + 1, (v >> 16) & 0xFF)
+    store8(p + 2, (v >> 8) & 0xFF)
+    store8(p + 3, v & 0xFF)
+}
+fn net_get16(uint64 p) -> uint64 {
+    return (load8(p) << 8) | load8(p + 1)
+}
+fn net_get32(uint64 p) -> uint64 {
+    return (load8(p) << 24) | (load8(p + 1) << 16) | (load8(p + 2) << 8) | load8(p + 3)
+}
+
+// Fill an ethernet header. `dst` is a six-byte address; passing 0 means
+// broadcast, which is the only sensible default for a protocol that does not
+// know who it is talking to yet.
+fn net_eth_hdr(uint64 f, uint64 dst, uint64 ethertype) {
+    uint64 i = 0
+    while i < 6 {
+        if dst == 0 { store8(f + i, 0xFF) } else { store8(f + i, load8(dst + i)) }
+        i = i + 1
+    }
+    i = 0
+    while i < 6 { store8(f + 6 + i, link_mac_byte(i)); i = i + 1 }
+    net_put16(f + 12, ethertype)
+}
+
+// What net_poll() saw. Callers generally ignore this and watch their own flag;
+// it exists so the shell can say something honest about frames that arrived and
+// belonged to nobody.
+static uint64 NET_NOTHING = 0
+static uint64 NET_ARP     = 1
+static uint64 NET_IPV4    = 2
+static uint64 NET_UNKNOWN = 3
+
+static uint64 net_seen_unknown = 0
+fn net_unknown_count() -> uint64 { return net_seen_unknown }
+
+// Route one frame that is already in memory. Split out from net_poll so the
+// self-test can drive the protocol handlers with a synthesised frame -- the
+// responder paths (answering an ARP request, answering an echo) are otherwise
+// unreachable from a gate, because nothing on a slirp link ever asks us
+// anything, and untested responder code is worse than absent responder code.
+fn net_dispatch(uint64 buf, uint64 n) -> uint64 {
+    if n < ETH_HDR_LEN { return NET_UNKNOWN }
+    uint64 et = net_get16(buf + 12)
+    if et == ETHERTYPE_ARP {
+        arp_handle(buf, n)
+        return NET_ARP
+    }
+    if et == ETHERTYPE_IPV4 {
+        ip_handle(buf, n)
+        return NET_IPV4
+    }
+    // Counted rather than silent. A link carrying something this stack does not
+    // speak is a fact worth being able to see from the shell; it is also the
+    // first thing to check when a protocol seems to be losing frames.
+    net_seen_unknown = net_seen_unknown + 1
+    return NET_UNKNOWN
+}
+
+// One frame off the ring, dispatched. Non-blocking: returns NET_NOTHING when
+// the ring is empty, which is the normal state of a receiver and not an error.
+fn net_poll(uint64 buf, uint64 cap) -> uint64 {
+    uint64 n = link_recv(buf, cap)
+    if n == 0 { return NET_NOTHING }
+    return net_dispatch(buf, n)
+}
+
+// --- being reachable ---------------------------------------------------------------
+//
+// A RESPONDER THAT ONLY RUNS WHILE WE ARE WAITING FOR SOMETHING IS NOT A
+// RESPONDER. Every poll loop in this stack belongs to a caller waiting for its
+// own answer, so until this existed, ApexRift answered ARP and ICMP only during
+// the few milliseconds it happened to be running `arp` or `ping` -- and was
+// otherwise, from the link's point of view, a machine that does not exist.
+//
+// The shell's key-wait is the idle point, so that is where the crank turns. Its
+// buffer is static rather than allocated: this runs on every pass of the input
+// loop, and an alloc/dealloc pair there would churn the heap thousands of times
+// a second to hold a buffer whose lifetime is one frame.
+static u8[2048] net_idle_buf
+static uint64 net_idle_frames = 0
+fn net_idle_count() -> uint64 { return net_idle_frames }
+
+fn net_idle_poll() {
+    if link_rx_ready() == 0 { return }
+    if net_poll(net_idle_buf, 2048) != NET_NOTHING {
+        net_idle_frames = net_idle_frames + 1
+    }
+}

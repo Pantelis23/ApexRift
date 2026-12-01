@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// p384_check.kr -- run crypto/p384.kr against vectors a real implementation made.
+//
+// HOSTED, NOT IN THE KERNEL, for the reason tools/sha384_check.kr is: the thing
+// being checked is arithmetic, and booting a kernel to check arithmetic adds a
+// boot to the failure surface and tells you nothing the host cannot.
+//
+// VECTORS ON STDIN, one per line, so the generator and the checker can disagree
+// about nothing. Each line is six whitespace-separated hex fields:
+//
+//     qx qy digest r s want
+//
+// qx, qy and digest are exactly 96 hex characters (48 bytes). r and s are
+// whatever width the signature gave them, which is the point: they come out of
+// a DER INTEGER and a value with its top bit set carries a leading 0x00 that is
+// not part of the number. `want` is 1 for a signature that must verify and 0
+// for one that must not.
+//
+// tools/p384_vectors.py generates them from `cryptography` and judges the
+// output. Every line prints `ok` or `BAD`, so a refusal that should have been
+// an acceptance is as loud as the reverse -- a checker that only reported
+// acceptances would pass a verifier that rejects everything.
+
+import "hostsys.kr"
+import "../crypto/bignum.kr"
+import "../crypto/der.kr"
+import "../crypto/p384.kr"
+
+static u8[1048576] inbuf
+static u8[48] vqx
+static u8[48] vqy
+static u8[48] vdg
+static u8[64] vr
+static u8[64] vs
+static u8[64] outln
+
+fn nib(uint64 c) -> uint64 {
+    if c >= 48 { if c <= 57 { return c - 48 } }
+    if c >= 97 { if c <= 102 { return c - 87 } }
+    if c >= 65 { if c <= 70 { return c - 55 } }
+    return 255
+}
+
+fn is_space(uint64 c) -> uint64 {
+    if c == 32 { return 1 }
+    if c == 9 { return 1 }
+    if c == 10 { return 1 }
+    if c == 13 { return 1 }
+    return 0
+}
+
+// Read one hex field starting at `p`, write its bytes to `out`, return the
+// position just past it. The byte count goes to `lenout`.
+fn take_hex(uint64 p, uint64 end, uint64 out, uint64 lenout) -> uint64 {
+    while p < end { if is_space(load8(p)) == 0 { p = p + 1 - 1  break } else { p = p + 1 } }
+    uint64 start = p
+    while p < end { if is_space(load8(p)) != 0 { break } else { p = p + 1 } }
+    uint64 n = p - start
+    // An odd count is a malformed field rather than a short byte: hex arrives in
+    // pairs and half a byte has no meaning. Reported as zero length, which the
+    // caller treats as end of input.
+    if (n & 1) != 0 { store64(lenout, 0)  return p }
+    uint64 i = 0
+    while i < n {
+        uint64 hi = nib(load8(start + i))
+        uint64 lo = nib(load8(start + i + 1))
+        if hi == 255 { store64(lenout, 0)  return p }
+        if lo == 255 { store64(lenout, 0)  return p }
+        store8(out + (i / 2), (hi << 4) | lo)
+        i = i + 2
+    }
+    store64(lenout, n / 2)
+    return p
+}
+
+fn main() {
+    // READ TO EOF, NOT ONCE. A single h_read returns whatever one read gave,
+    // which for a pipe is one buffer at most -- the first version took that as
+    // the whole input and silently checked the first 138 of 360 vectors while
+    // reporting success. A truncating test is worse than no test: it reports on
+    // a subset nobody chose and calls it a pass.
+    uint64 total = 0
+    while total < 1048576 {
+        uint64 got = h_read(0, inbuf + total, 1048576 - total)
+        if h_is_err(got) != 0 { h_exit(2) }
+        if got == 0 { break }
+        total = total + got
+    }
+    // A full buffer means the input may have been cut off, and there is no way
+    // to tell from here. Refused rather than guessed.
+    if total >= 1048576 { h_exit(4) }
+    uint64 p = inbuf
+    uint64 end = inbuf + total
+    uint64 bad = 0
+    uint64 seen = 0
+
+    u8[8] l1
+    u8[8] l2
+    u8[8] l3
+    u8[8] l4
+    u8[8] l5
+    u8[8] l6
+    u8[8] vw
+
+    while p < end {
+        p = take_hex(p, end, vqx, l1)
+        if load64(l1) == 0 { break }
+        p = take_hex(p, end, vqy, l2)
+        p = take_hex(p, end, vdg, l3)
+        p = take_hex(p, end, vr, l4)
+        p = take_hex(p, end, vs, l5)
+        p = take_hex(p, end, vw, l6)
+        if load64(l6) == 0 { break }
+
+        uint64 want = load8(vw)
+        uint64 r = p384_ecdsa_verify(vqx, vqy, vdg, vr, load64(l4), vs, load64(l5))
+        seen = seen + 1
+        if r == want {
+            store8(outln + 0, 111)   // 'o'
+            store8(outln + 1, 107)   // 'k'
+            store8(outln + 2, 10)
+            h_write_all(1, outln, 3)
+        } else {
+            bad = bad + 1
+            store8(outln + 0, 66)    // 'B'
+            store8(outln + 1, 65)    // 'A'
+            store8(outln + 2, 68)    // 'D'
+            store8(outln + 3, 32)
+            store8(outln + 4, 48 + want)
+            store8(outln + 5, 47)    // '/'
+            store8(outln + 6, 48 + r)
+            store8(outln + 7, 10)
+            h_write_all(1, outln, 8)
+        }
+    }
+    // THE COUNT IS PRINTED, so the caller can check it against the number of
+    // vectors it generated. Without it a truncated read is invisible.
+    store8(outln + 0, 110)   // 'n'
+    store8(outln + 1, 61)    // '='
+    uint64 d = seen
+    uint64 nd = 0
+    u8[16] digs
+    if d == 0 { store8(digs, 48)  nd = 1 }
+    while d > 0 { store8(digs + nd, 48 + (d % 10))  d = d / 10  nd = nd + 1 }
+    uint64 w = 0
+    while w < nd { store8(outln + 2 + w, load8(digs + nd - 1 - w))  w = w + 1 }
+    store8(outln + 2 + nd, 10)
+    h_write_all(1, outln, 3 + nd)
+
+    // A run that read no vectors must not look like a run that passed them all.
+    if seen == 0 { h_exit(3) }
+    if bad != 0 { h_exit(1) }
+    h_exit(0)
+}

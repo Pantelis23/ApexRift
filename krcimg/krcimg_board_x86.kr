@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// krcimg_board_x86.kr — the x86_64 board facts for the compiler image.
+//
+// SEPARATE FROM krcimg_x86.kr FOR THE SAME SCOPING REASON arm64_heap.kr is
+// separate from arm64_selftest.kr: blockdev_ram.kr sizes its ramdisk from
+// `ar_heap_len`, which is a STATIC and not a function, and a static must be
+// declared before use. Imports must precede every declaration in a file, so
+// the statics cannot sit above `import "blockdev_ram.kr"` -- they have to
+// arrive through an EARLIER import. This file is that earlier import, and it
+// holds no imports of its own so that it can be first.
+//
+// THE MEMORY MAP, and every number in it is derived rather than picked:
+//
+//   0x000000..0x3F0000  stack, growing DOWN from --stack-top=0x3F0000 (3.92 MB)
+//   0x400000..~0x600000 the image itself, at --load-addr=0x400000
+//   0x4000000 +128 MiB  this heap
+//
+// The stack is 3.92 MB against krc's measured ~1 MB high-water for compiling a
+// 3 MB source and ~128 KB for a small one (docs/SELF_HOSTING.md). The same
+// figure ApexRift's kernel uses, for the same reason.
+//
+// The heap starts at 64 MiB, not immediately after the image, because the
+// image size moves every time the compiler changes and a heap that starts at
+// "wherever the image happens to end" is a silent corruption waiting for the
+// image to grow by one page. 64 MiB is ~30x the current image.
+//
+// 384 MiB IS MEASURED HERE, NOT TAKEN FROM docs/SELF_HOSTING.md, and the
+// difference between the two numbers is the most useful thing this image found.
+//
+// That document records krc's peak working set as ~42 MB. That is peak RSS on
+// Linux, and RSS is the wrong quantity for a machine with no MMU and no demand
+// paging: krc's `alloc` lowers to a bare mmap, so a 32 MiB reservation it never
+// fully touches costs 32 MiB of address space and almost no resident pages.
+// A bare-metal heap has to satisfy the RESERVATION.
+//
+// The first boot at 128 MiB therefore died with a refused 32 MiB request and
+// 107,886,288 bytes live -- compiling a TWO KILOBYTE input. Raised to 512 MiB
+// it completed and reported its own high-water mark: 176,528,848 bytes over 136
+// allocations. Nearly all of it is fixed-size reservation rather than anything
+// derived from the input: `strace -e mmap` on the host shows 32+32+16+8+4+4+2+1
+// MiB of single blocks on a compile of any size.
+//
+// So: 384 MiB, of which blockdev_ram.kr takes a quarter for the ramdisk -- clamped
+// by its own 64 MiB ceiling -- leaving 320 MiB of working memory against a
+// measured 176.5 MiB high-water. That is 1.8x headroom, which is the right
+// margin for a first-fit heap: the number that matters to a first-fit allocator
+// is the largest CONTIGUOUS free block, and fragmentation makes that smaller
+// than the free total by an amount nothing here measures.
+//
+// THREE INPUTS NOW, AND THE HIGH-WATER BARELY MOVES, which is the strongest
+// evidence for the "fixed reservation, not input-derived" reading above. All
+// three are the guest's own accounting, printed by kri_finish:
+//
+//     2 KB demo             176,528,944 B    138 allocs
+//     kernel.kr + 29 imports  179,367,840 B  4,204 allocs   563,360 B of source
+//     krc.kr self-compile   196,361,024 B  21,016 allocs   3,130,509 B of source
+//
+// A 275x range of input sizes moves the peak by 11%. Compiling the whole
+// operating system is therefore NOT the case that sizes this heap -- the
+// self-compile still is -- and 320 MiB against 179.4 MiB is 1.78x headroom for
+// the kernel build. No change was needed here, and that is a measurement rather
+// than a decision not to look.
+//
+// The x86_64 --emit=image stub identity-maps EXACTLY 1 GiB, so 0x4000000 +
+// 384 MiB = 448 MiB is addressable and nothing here needs the 4 GiB extension
+// kernel.kr builds. Boot QEMU with at least -m 512.
+static uint64 KRI_HEAP_BASE = 0x4000000        // 64 MiB
+static uint64 KRI_HEAP_LEN  = 402653184        // 384 MiB (384 * 1024 * 1024 folds too -- see docs/KERNRIFT_GAPS.md G7)
+static uint64 ar_heap_len   = 402653184        // must equal KRI_HEAP_LEN
+
+// Where an APPENDED SOURCE BLOB lands, if the build script appended one.
+//
+// The multiboot header this image carries has load_end_addr = 0, which the
+// spec defines as "load the whole file" -- verified by reading the emitted
+// header rather than assumed. So padding the image file out to this offset and
+// appending a blob puts the blob at this address in RAM, with no device, no
+// firmware interface and no bootloader cooperation beyond what the image
+// already requires. The same trick works unchanged on arm64.
+//
+// 8 MiB: far enough above the 1.21 MB image to survive it growing several
+// times over, and far below the heap at 64 MiB. tools/build-krc-image.sh
+// refuses to append if the image has grown past the offset, so an overlap is a
+// build failure and never a corrupted boot.
+static uint64 KRI_BLOB_ADDR = 0x800000         // 8 MiB
+
+// arfs.kr stamps mtimes from the kernel's timer tick. There is no timer here --
+// no IDT, no PIT, deliberately: this image runs one program to completion and
+// an interrupt controller would be machinery with no consumer. Every mtime is
+// therefore 0. Nothing this image asserts on depends on time, and the ARX
+// container krc emits carries no timestamp, which is what makes the
+// byte-identity comparison possible at all.
+static uint64 tick_count = 0
+
+fn kri_board_init() {
+    uart16550_init()
+}
+
+fn kri_arch_name() -> uint64 {
+    return "x86_64"
+}

@@ -1,0 +1,13 @@
+# neg_blank: an l and a hyphen that render NOTHING (empty glyphs). font_check must
+# refuse this font: a sampled line with no ink is a failure, never a vacuous pass
+# (row H5.4-neg). Valid only under --partial.
+font "Blank Face"
+em 1000
+metrics bottom -250 descender -210 xheight 500 cap 700 ascender 740 top 960
+pen 90 round round
+
+glyph U+006C adv 260
+end
+
+glyph U+002D adv 380
+end

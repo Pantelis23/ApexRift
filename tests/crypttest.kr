@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// crypttest.kr -- the volume encryption layer, end to end on the ramdisk.
+//
+// WHAT THIS HAS TO PROVE THAT xtstest DOES NOT. xtstest proves the CIPHER is
+// AES-128-XTS as everyone else implements it. This proves the LAYER: that the
+// header round-trips, that a wrong passphrase is refused rather than silently
+// installing a wrong key, that what lands on the device is not the plaintext,
+// that the filesystem block map is offset by the header, and that locking
+// actually stops the filesystem seeing anything.
+//
+// THE ROW THAT MATTERS MOST IS "the device does not contain the plaintext".
+// Every other row here would pass on a layer that encrypted nothing at all:
+// reads would return what writes put there, mounts would work, the offset would
+// be right. Only reading the RAW device and failing to find the plaintext
+// distinguishes an encrypting layer from a very well-tested identity function.
+
+static uint64 ct_pass = 0
+static uint64 ct_fail = 0
+fn ct_check(uint64 label, uint64 cond) {
+    if cond != 0 { ct_pass = ct_pass + 1  return }
+    ct_fail = ct_fail + 1
+    puts("CRYPTTEST FAIL: ")
+    putsn(label)
+}
+
+fn ct_pattern(uint64 b, uint64 seed) {
+    uint64 i = 0
+    while i < 4096 { store8(b + i, (i + seed) & 0xFF)  i = i + 1 }
+}
+fn ct_same(uint64 a, uint64 b, uint64 n) -> uint64 {
+    uint64 i = 0
+    while i < n {
+        if load8(a + i) != load8(b + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn cmd_crypttest() {
+    ct_pass = 0
+    ct_fail = 0
+    // A REAL VOLUME IS NEVER FORMATTED BY A TEST. fstest makes the same check
+    // for the same reason: on a ramdisk this costs a run, on the handset's own
+    // userdata it costs the volume.
+    if bd_is_scratch() == 0 {
+        putsn("crypttest: refusing to format a non-scratch volume")
+        putsn("CRYPTTEST FAILED")
+        return
+    }
+
+    uint64 raw_before = bd_raw_blocks()
+    u8[32] vkey
+    u8[16] salt
+    u8[4096] plain
+    u8[4096] got
+    u8[4096] devblk
+    uint64 pv = vkey
+    uint64 ps = salt
+    uint64 pp = plain
+    uint64 pg = got
+    uint64 pd = devblk
+
+    // A FIXED KEY AND SALT, because this is a test and reproducibility beats
+    // secrecy here. A real format takes them from an entropy source; see
+    // cmd_crypt, and see docs/CRYPTFS.md for why that source is the weakest
+    // part of this whole design today.
+    uint64 i = 0
+    while i < 32 { store8(pv + i, 0xA0 + i)  i = i + 1 }
+    i = 0
+    while i < 16 { store8(ps + i, 0x50 + i)  i = i + 1 }
+
+    ct_check("format", bdc_format("passphrase", 10, pv, ps))
+    ct_check("format leaves it unlocked", bdc_is_locked() == 0)
+    ct_check("format installs the hook", bd_crypt_installed() == 1)
+    // THE FILESYSTEM SEES ONE BLOCK FEWER: the header takes device block 0.
+    ct_check("the header costs one block", bd_block_count() == raw_before - 1)
+
+    // --- a block written through the layer comes back ------------------------
+    ct_pattern(pp, 7)
+    ct_check("write", bd_write_block(3, pp))
+    ct_check("read", bd_read_block(3, pg))
+    ct_check("what went in comes out", ct_same(pp, pg, 4096))
+
+    // --- AND THE DEVICE DOES NOT HOLD IT -------------------------------------
+    // Filesystem block 3 is device block 4. Read the device directly and it
+    // must not be the plaintext. This is the row the whole layer exists for.
+    ct_check("raw read of the device", bd_raw_read(4, pd))
+    ct_check("the device does NOT contain the plaintext", ct_same(pp, pd, 4096) == 0)
+    // ...and not because it is empty, either. A layer that wrote nothing at all
+    // would also fail to match the plaintext.
+    uint64 nz = 0
+    i = 0
+    while i < 4096 { if load8(pd + i) != 0 { nz = nz + 1 }  i = i + 1 }
+    ct_check("the device holds ciphertext, not zeroes", nz > 4000)
+
+    // --- the same plaintext at a DIFFERENT block encrypts differently --------
+    // If the data unit number were ignored, one keystream would cover the whole
+    // volume and two identical blocks would be identical on disk.
+    ct_check("write the same bytes elsewhere", bd_write_block(9, pp))
+    u8[4096] dev2
+    uint64 pd2 = dev2
+    ct_check("raw read of the second", bd_raw_read(10, pd2))
+    ct_check("identical plaintext, different ciphertext", ct_same(pd, pd2, 4096) == 0)
+
+    // --- zeroing is an ENCRYPTED zero ----------------------------------------
+    // A raw zero would leave a block that decrypts to noise, and a filesystem
+    // reading a "zeroed" bitmap block back as 4096 random bytes is a filesystem
+    // that is quietly wrong.
+    ct_check("zero", bd_zero_block(3))
+    ct_check("read back the zeroed block", bd_read_block(3, pg))
+    uint64 z = 0
+    i = 0
+    while i < 4096 { if load8(pg + i) != 0 { z = z + 1 }  i = i + 1 }
+    ct_check("a zeroed block reads back as zeroes", z == 0)
+
+    // --- lock, and the filesystem stops seeing anything ----------------------
+    bdc_lock()
+    ct_check("lock removes the hook", bd_crypt_installed() == 0)
+    ct_check("lock reports itself locked", bdc_is_locked() == 1)
+    // The key is gone, not merely unused.
+    ct_check("lock forgets the cipher key", xts_is_ready() == 0)
+
+    // --- unlock with the WRONG passphrase ------------------------------------
+    // RFC 3394's integrity check is what makes this a refusal instead of a
+    // volume of noise the filesystem then tries to parse.
+    ct_check("probe finds the header", bdc_probe() == 1)
+    ar_set_err(0xDEAD)
+    ct_check("a wrong passphrase is refused", bdc_unlock("passphrasf", 10) == 0)
+    ct_check("... with its own code", ar_errno() == E_CRYPT_PASSPHRASE)
+    ct_check("... and leaves it locked", bdc_is_locked() == 1)
+    ct_check("... having installed no key", xts_is_ready() == 0)
+    // A passphrase of the right length but shorter content, and a longer one.
+    ct_check("a short wrong passphrase is refused", bdc_unlock("pass", 4) == 0)
+    ct_check("an empty passphrase is refused", bdc_unlock("", 0) == 0)
+
+    // --- unlock with the right one, and the data is still there --------------
+    ct_check("the right passphrase unlocks", bdc_unlock("passphrase", 10))
+    ct_check("... and it is unlocked", bdc_is_locked() == 0)
+    ct_check("read after unlock", bd_read_block(9, pg))
+    ct_check("the data survived lock and unlock", ct_same(pp, pg, 4096))
+
+    // --- the layer refuses while locked --------------------------------------
+    bdc_lock()
+    // bdc_read is called directly: the dispatcher would route past the layer
+    // once the hook is removed, and what is under test here is the layer's own
+    // refusal rather than the dispatcher's fallback.
+    ar_set_err(0xDEAD)
+    ct_check("a locked read is refused", bdc_read(3, pg) == 0)
+    ct_check("... with its own code", ar_errno() == E_CRYPT_LOCKED)
+    // AND IT ZEROES THE BUFFER. A refused read that leaves the caller's buffer
+    // holding the last block is how stale plaintext gets parsed as this one.
+    uint64 leak = 0
+    i = 0
+    while i < 4096 { if load8(pg + i) != 0 { leak = leak + 1 }  i = i + 1 }
+    ct_check("a refused read leaves no stale plaintext", leak == 0)
+    ar_set_err(0xDEAD)
+    ct_check("a locked write is refused", bdc_write(3, pp) == 0)
+    ct_check("... with its own code", ar_errno() == E_CRYPT_LOCKED)
+
+    // --- put the ramdisk back the way fstest expects it ----------------------
+    // Every later test formats and mounts a PLAIN volume. Leaving the crypto
+    // header on block 0 and the hook installed would make all of them fail in
+    // ways that point nowhere near here.
+    bdc_probe()
+    bdc_unlock("passphrase", 10)
+    bdc_lock()
+    bdc_forget_volume()
+    ct_check("the volume is plain again", bdc_active() == 0)
+    ct_check("... and the hook is gone", bd_crypt_installed() == 0)
+    ct_check("... and the device is its full size again", bd_block_count() == raw_before)
+    // SAID OUT LOUD, not just asserted. The rows above print only when they
+    // FAIL, so a gate row grepping for one of their labels is asserting the
+    // opposite of what it reads -- it passes exactly when the check broke. The
+    // handback is what every later suite depends on, so it gets a line of its
+    // own that appears when it worked.
+    if bdc_active() == 0 {
+        if bd_crypt_installed() == 0 {
+            putsn("crypttest: the volume was handed back plain")
+        }
+    }
+
+    puts("crypttest passed "); print(ct_pass); nl()
+    puts("crypttest FAILED "); print(ct_fail); nl()
+    if ct_fail == 0 { putsn("CRYPTTEST OK") } else { putsn("CRYPTTEST FAILED") }
+}

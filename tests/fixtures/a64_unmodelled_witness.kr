@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_unmodelled_witness.kr — a guest that touches a device nobody modelled,
+// and must survive it under `--machine=begonia` and not under `virt`.
+//
+// WHY THIS IS A FIXTURE AND NOT A ROW AGAINST THE REAL IMAGE. The rule it
+// pins -- an unmodelled block answers zero, is named in the log, and the guest
+// carries on -- used to be checked by running build-phone/Image and asserting
+// that it met SOMETHING the model did not know. That assertion gets weaker
+// every time a block is modelled, and it goes red not because the rule broke
+// but because the boot stopped meeting an unmodelled block within the budget.
+// A row that fails for the right reason and reads as the wrong one is worse
+// than no row.
+//
+// 0x13000000 IS THE MALI GPU on this SoC, and nothing in tools/a64emu.kr
+// models it or ever will. It is inside no window the profile claims, which is
+// the whole point: the address has to be one that stays unmodelled.
+//
+// THE TWO SIDES ARE BOTH THE RULE. Under the phone profile this must read zero
+// and the guest must reach its last line. Under QEMU's virt board -- where
+// every address a fixture touches is one somebody meant to model -- the same
+// access must be a data abort, because halting there is the diagnosis and
+// answering zero would hide a real bug in a real fixture.
+//
+// TWO MORE PROBES LIVE HERE NOW, PAST THE POINT virt EVER REACHES. Both
+// depend on the same property this file already needed -- code after the
+// Mali touch runs under begonia and never under virt (virt aborts on it) --
+// so they cost nothing to add here and a new fixture would only duplicate
+// this file's own reasoning about ordering. Neither is really about
+// "unmodelled"; both are about begonia-only review fixes that needed some
+// guest, and this is the one guest already known to run only under begonia
+// past its first few lines:
+//   - the GICD gap (EMU_BEG_GICD_SIZE): see the comment at that probe.
+//   - TOPRGU's NONRST honouring a write within one run (rather than
+//     dropping it): see the comment at that probe.
+
+import "../../std/uart_pl011.kr"
+import "../../std/cstr.kr"
+
+static u8[32] NB
+static u8[8] ONEC
+fn putc(uint64 c) { store8(ONEC, c)  write(1, ONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+fn dec(uint64 v) { uint64 n = fmt_uint(NB, v)  write(1, NB, n) }
+@builtin_override
+fn print(uint64 v) -> uint64 { dec(v)  return 0 }
+
+fn main() -> uint64 {
+    putsn("UNMODELLED witness start")
+    // A write first, then a read, because the two take different paths through
+    // the model and a profile that answered reads and faulted on writes would
+    // pass a read-only check.
+    store32(0x13000000, 0xDEADBEEF)
+    putsn("UNMODELLED wrote 0x13000000")
+    uint64 v = load32(0x13000004)
+    puts("UNMODELLED read=")
+    dec(v)
+    nl()
+    putsn("UNMODELLED survived")
+
+    // NEVER REACHED UNDER virt -- the Mali write above already aborted that
+    // run. Under begonia it is the third probe: 0x0c010000 sits inside
+    // EMU_BEG_GICD_SIZE's 0x40000 span (board_begonia.kr: "the distributor
+    // occupies 0x0c000000 through 0x0c040000") but outside virt's 64 KiB
+    // GICD_SIZE and past CTLR/PIDR2, the only two offsets this model answers
+    // by name. It must be dispatched as GICD -- "register not modelled" --
+    // not fall through to "block not modelled by --machine=begonia", which is
+    // what it did before EMU_BEG_GICD_SIZE existed.
+    uint64 gv = load32(0x0c010000)
+    puts("UNMODELLED gicd-gap read=")
+    dec(gv)
+    nl()
+
+    // TOPRGU_NONRST (0x10007020), READ AFTER WRITE, WITHIN THIS ONE RUN. The
+    // register used to answer zero and drop every write -- "no cross-boot
+    // state", which is right about BETWEEN runs and was wrong about WITHIN
+    // one: begonia_boot_attempts_set(1) then begonia_boot_attempts() gave 1
+    // on the handset and 0 here, so the emulated machine disagreed with
+    // ITSELF. A plain store32/load32 (no 0x22 key, unlike MODE) is now
+    // honoured, so the value read back here must be exactly what was written.
+    store32(0x10007020, 0xA5000005)
+    uint64 nv = load32(0x10007020)
+    puts("UNMODELLED nonrst readback=")
+    dec(nv)
+    nl()
+    return 0
+}

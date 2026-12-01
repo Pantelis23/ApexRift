@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/consys.kr -- the CONSYS power-on sequence, as the vendor does it.
+//
+// WHAT THIS IS. begonia's WiFi and Bluetooth are one subsystem, CONNAC, and it
+// has no published power sequence: not in Xiaomi's open kernel, not in the boot
+// kernel, not in mainline. The sequence exists inside MediaTek's prebuilt
+// wmt_drv.ko on this handset's vendor partition, and docs/RADIO.md is the read
+// of it -- every ops slot mtk_wcn_consys_hw_reg_ctrl calls, in order, with the
+// values and the delays. This file is that read, written as code.
+//
+// IT IS NOT THE WHOLE SEQUENCE, AND THE MISSING PART IS NAMED RATHER THAN
+// GUESSED. Three of the vendor's steps are not register writes and cannot be
+// copied out of a disassembly:
+//
+//   * connectivity_export_clk_buf_ctrl, the 26 MHz TCXO buffer, which lives in
+//     the boot kernel and is conditional on the co-clock type;
+//   * clk_prepare_enable on two Linux clock handles, "conn" from scpsys and
+//     "ccif" from infracfg_ao -- the DTB names the providers and the indices,
+//     and the gate registers behind those indices are not in wmt_drv.ko;
+//   * mtk_wcn_soc_rom_patch_dwn, the firmware download.
+//
+// So this brings the subsystem as far as the register writes go and then ASKS
+// THE HARDWARE whether that was enough, through the two readbacks the vendor
+// sequence itself checks. If they answer, the missing steps were already done by
+// the bootloader. If they do not, that is a measurement of exactly which piece
+// is still missing -- which is worth more than a driver that writes the
+// registers and reports success either way.
+//
+// EVERY ADDRESS HERE CAME OUT OF THE VENDOR MODULE THROUGH conn_reg, the table
+// of twelve of_iomap results that turns an offset in the code into a physical
+// address. None of it is inferred from another SoC.
+
+import "../../arch/arm64/a64_el.kr"
+import "../../arch/arm64/a64_sysreg.kr"
+
+// --- the registers -----------------------------------------------------------
+
+// CONSYS control, conn_reg index 0. 0x18002600 is the register the vendor
+// sequence polls after releasing reset, and 0x1D1E is the value it waits for.
+static uint64 CONSYS_CTRL     = 0x18002000
+static uint64 CONSYS_FWVER    = 0x18002004
+static uint64 CONSYS_RDY      = 0x18002600
+static uint64 CONSYS_RDY_VAL  = 0x1D1E
+static uint64 CONSYS_DBG      = 0x1800216c
+
+// The A-die, conn_reg index 5. The vendor sequence polls 0x180b1010 for its ID
+// before it downloads the firmware patch.
+static uint64 CONN_ADIE_ID     = 0x180b1010
+// 0x10020600, NOT 0x600. The vendor builds this constant with a `mov` and a
+// `movk`, and a disassembly filtered to hide the movk noise shows only the low
+// half -- which is how this was briefly written as 0x600 here. The handset
+// settles it: with the connectivity power domain up, 0x180b1010 reads
+// 0x10020600, matching the vendor's full constant bit for bit.
+static uint64 CONN_ADIE_ID_VAL = 0x10020600
+static uint64 CONN_ADIE_CFG    = 0x180b101c
+
+// --- WPDMA, the WiFi data path's own window ------------------------------------
+//
+// The WLAN driver's register offsets are relative to the DT node `wifi@18000000`
+// -- axi.c takes its CSR base from `res.start` of that node -- so every offset
+// in the vendor's connac_reg.h / mt66xx_reg.h lands at 0x18000000 + offset. The
+// derivation checks itself: CONN_HIF_BASE is 0x7000 there and the WMT platform
+// header names 0x18007000 independently.
+//
+// PCIE_HIF_BASE is 0x4000 (mt66xx_reg.h:471) despite the name -- on an on-die
+// CONNAC the same block is reached over AXI, and the vendor kept the PCIe name.
+//
+// MEASURED ON THE HANDSET with the firmware patched and running, which is what
+// makes this more than a transcription: 0x18004208 reads 0x10001870 while
+// 0x18004200, 0x18004204 and 0x1800420C all read zero. One meaningful register
+// at exactly the predicted offset, surrounded by zeroes, is not what a wrong
+// base looks like. It decodes as burst size 3, write-back-DDONE on, multi_dma 2,
+// little-endian FIFO -- a plausible reset configuration -- and with BOTH
+// EnableTxDMA and EnableRxDMA clear.
+//
+// Ring 0's four control words at 0x18004300 are all zero: no ring base, no
+// count. Nothing has ever programmed them, which is the correct state for a
+// chip with no host driver and the state a bring-up has to leave behind.
+static uint64 CONN_WPDMA_BASE   = 0x18004000
+static uint64 WPDMA_GLO_CFG     = 0x18004208
+static uint64 WPDMA_TX_RING0    = 0x18004300   // CTRL0..3 at +0,4,8,C
+static uint64 WPDMA_RX_RING0    = 0x18004400
+static uint64 WPDMA_GLO_TX_EN   = 0x1          // EnableTxDMA, bit 0
+static uint64 WPDMA_GLO_RX_EN   = 0x4          // EnableRxDMA, bit 2
+
+// --- CONN_HIF_ON, conn_reg index 4 ---------------------------------------------
+//
+// 0x18007000 is CONN_HIF_ON_BASE_ADDR, named in this handset's own platform
+// header (connectivity/common/common_main/platform/include/mt6785.h:100). It is
+// the window the WiFi data path lives behind, so the names are here even though
+// only the PC is read today -- writing them down is the cheap part of the HIF
+// bring-up, and guessing them later is the expensive one.
+static uint64 CONN_HIF_ON_BASE = 0x18007000
+static uint64 CONN_HIF_LPCTL   = 0x18007000   // low-power / FW-own control
+static uint64 CONN_HIF_IRQ_STA = 0x18007004
+static uint64 CONN_HIF_IRQ_ENA = 0x18007008
+
+// 0x18007104 IS THE CONNSYS MCU PROGRAM COUNTER, and that is now a name rather
+// than an inference. mt6785.h:83 defines CONSYS_CPUPCR_OFFSET as 0x104 and
+// mt6785.c reads `mcu_conn_hif_on_base + CONSYS_CPUPCR_OFFSET` in exactly the
+// place this tree reads it -- the failure path of the reset-release poll. The
+// WLAN driver calls the same address CONN_HIF_ON_DBGCR01; same register, two
+// vendor names.
+//
+// Worth stating because this address has been wrong here before: it was once
+// written up as a free-running counter on the strength of a linear-looking
+// sweep, which was a PC walking uninitialised EMI. It reads 0xB04 with the MCU
+// spinning in ROM and 0x1E654 with the patch running.
+static uint64 CONSYS_CPUPCR = 0x18007104
+static uint64 CONSYS_7104 = 0x18007104
+
+// TOPRGU, conn_reg index 1. WDT_SWSYSRST takes a write key in the top byte and
+// bit 12 is the connectivity subsystem.
+static uint64 TOPRGU_SWSYSRST = 0x10007018
+static uint64 SWSYSRST_KEY    = 0x88000000
+static uint64 SWSYSRST_CONN   = 0x1000
+
+// GPIO mode registers, at the base the vendor's slot 33 ioremaps directly rather
+// than reaching through conn_reg. Nine pins to function 1: the top four of the
+// bank at 0x430 and the bottom five of the bank at 0x440.
+static uint64 GPIO_MODE_HI     = 0x10005430
+static uint64 GPIO_MODE_HI_VAL = 0x11110000
+static uint64 GPIO_MODE_LO     = 0x10005440
+static uint64 GPIO_MODE_LO_VAL = 0x11111
+static uint64 CONN_PINCTL      = 0x11ea0000
+static uint64 CONN_PINCTL_KEEP = 0xFF000007
+
+// conn_reg index 11, written alongside the two clock enables.
+static uint64 INFRA_CONN_BUS = 0x10003438
+
+// Error codes 267 and 268. See docs/ERRORS.md.
+static uint64 E_CONSYS_NO_ADIE   = 267
+static uint64 E_CONSYS_NOT_READY = 268
+
+// --- the steps ---------------------------------------------------------------
+
+// Read-modify-write throughout, for the reason pwrap.kr gives about CON0: the
+// bits this file has no map for belong to whoever set them, and a bare store
+// clears them.
+
+fn consys_gpio_setup() {
+    store32(GPIO_MODE_HI, (load32(GPIO_MODE_HI) & 0xFFFF) | GPIO_MODE_HI_VAL)
+    store32(GPIO_MODE_LO, (load32(GPIO_MODE_LO) & 0xFFF00000) | GPIO_MODE_LO_VAL)
+    store32(CONN_PINCTL, load32(CONN_PINCTL) & CONN_PINCTL_KEEP)
+}
+
+// THE KEY IS NOT OPTIONAL. WDT_SWSYSRST ignores a write whose top byte is not
+// 0x88, so a reset written without it is a no-op that leaves no trace -- the
+// register reads back unchanged and the subsystem never moves.
+fn consys_reset_assert() {
+    uint64 v = load32(TOPRGU_SWSYSRST)
+    store32(TOPRGU_SWSYSRST, v | SWSYSRST_KEY | SWSYSRST_CONN)
+}
+
+fn consys_reset_release() {
+    uint64 v = load32(TOPRGU_SWSYSRST)
+    store32(TOPRGU_SWSYSRST, (v & 0xFFFFEFFF) | SWSYSRST_KEY)
+}
+
+fn consys_bus_enable() {
+    store32(INFRA_CONN_BUS, (load32(INFRA_CONN_BUS) & 0xFFFFFFFC) | 1)
+}
+
+// Poll one register for one value, ten times, twenty milliseconds apart -- the
+// vendor's own patience, not a number chosen here. Returns the last value read
+// rather than a flag, because on failure what it read is the whole of the
+// information.
+fn consys_poll(uint64 addr, uint64 want) -> uint64 {
+    uint64 tries = 0
+    uint64 v = 0
+    while tries < 10 {
+        v = load32(addr)
+        if v == want { return v }
+        a64_delay_us(20000)
+        tries = tries + 1
+    }
+    return v
+}
+
+fn consys_adie_probe() -> uint64 {
+    if consys_poll(CONN_ADIE_ID, CONN_ADIE_ID_VAL) != CONN_ADIE_ID_VAL {
+        return ar_set_err(E_CONSYS_NO_ADIE)
+    }
+    return 1
+}
+
+fn consys_ready_probe() -> uint64 {
+    if consys_poll(CONSYS_RDY, CONSYS_RDY_VAL) != CONSYS_RDY_VAL {
+        return ar_set_err(E_CONSYS_NOT_READY)
+    }
+    return 1
+}
+
+// --- MTCMOS: powering a domain on ---------------------------------------------
+//
+// WHY THIS IS HERE AT ALL. The vendor module reaches the CONSYS power domain
+// through Linux's clock framework -- `clk_prepare_enable` on a handle the device
+// tree calls "conn", provided by `scpsys@10001000`, whose registers include the
+// SPM at 0x10006000. So the step wmt_drv.ko does not contain is an SPM power
+// domain switch, and no amount of reading that module will produce it.
+//
+// THE SEQUENCE IS THE STANDARD MEDIATEK ONE and the handset agrees with it. Every
+// PWR_CON register in 0x10006300..0x100063c0 reads either `...12` -- PWR_ISO and
+// PWR_CLK_DIS set, PWR_ON clear -- or `...0d`, which is PWR_RST_B, PWR_ON and
+// PWR_ON_2ND with ISO and CLK_DIS clear. Off and on. Four domains read 0x0d on
+// this handset with ApexRift running, which is what a phone with a display and
+// nothing else should look like, and is the reason to believe the bit
+// assignment rather than merely to have read it somewhere.
+//
+// WHICH OFFSET IT IS WAS FOUND BY MEASUREMENT, THEN NAMED BY SOURCE. The sweep
+// (0x18002000 as witness) originally produced three offsets and called all
+// three necessary; clk-mt6785-pg.c in Xiaomi's release then named them --
+// 0x304 is VEN_PWR_CON (video encoder), 0x320 is CONN_PWR_CON, 0x33c is
+// VPU_VCORE_PWR_CON -- and the handset confirmed the correction: from cold,
+// `spm 320` alone makes CONSYS answer and the MCU run. The A and C statics are
+// kept as a record of the sweep and are not used.
+static uint64 SPM_PWR_CONN_A = 0x304
+static uint64 SPM_PWR_CONN_B = 0x320
+static uint64 SPM_PWR_CONN_C = 0x33c
+
+static uint64 SPM_BASE     = 0x10006000
+static uint64 PWR_RST_B    = 1
+static uint64 PWR_ISO      = 2
+static uint64 PWR_ON       = 4
+static uint64 PWR_ON_2ND   = 8
+static uint64 PWR_CLK_DIS  = 16
+static uint64 PWR_SRAM_PDN = 0xFFFFFF00
+
+// Error code 269. See docs/ERRORS.md.
+static uint64 E_SPM_BAD_DOMAIN = 269
+
+// The PWR_CON array. Refuses anything outside it: this writes registers that
+// switch power to whole blocks of the SoC, and a mistyped offset lands in the
+// SPM's own control registers.
+fn spm_pwr_con_ok(uint64 off) -> uint64 {
+    if off < 0x300 { return 0 }
+    if off > 0x3fc { return 0 }
+    if (off & 3) != 0 { return 0 }
+    return 1
+}
+
+fn spm_domain_is_on(uint64 off) -> uint64 {
+    uint64 v = load32(SPM_BASE + off)
+    if (v & PWR_ON) == 0 { return 0 }
+    if (v & PWR_ISO) != 0 { return 0 }
+    return 1
+}
+
+// ONE BIT AT A TIME, IN THIS ORDER, AND THE ORDER IS THE WHOLE THING. Power
+// before de-isolation, de-isolation before release from reset, and the SRAM last.
+// Clearing the isolation of a block that is not yet powered drives its outputs
+// from an unpowered domain; releasing reset before the clock is running leaves
+// it in an undefined state. Each step is a read-modify-write of one field.
+fn spm_mtcmos_on(uint64 off) -> uint64 {
+    if spm_pwr_con_ok(off) == 0 { return ar_set_err(E_SPM_BAD_DOMAIN) }
+    uint64 a = SPM_BASE + off
+
+    store32(a, load32(a) | PWR_ON)
+    a64_delay_us(100)
+    store32(a, load32(a) | PWR_ON_2ND)
+    a64_delay_us(100)
+    store32(a, load32(a) & 0xFFFFFFEF)      // clear PWR_CLK_DIS
+    store32(a, load32(a) & 0xFFFFFFFD)      // clear PWR_ISO
+    store32(a, load32(a) | PWR_RST_B)
+    store32(a, load32(a) & 0x000000FF)      // clear every SRAM_PDN bit
+    a64_delay_us(1000)
+    return 1
+}
+
+fn spm_mtcmos_off(uint64 off) -> uint64 {
+    if spm_pwr_con_ok(off) == 0 { return ar_set_err(E_SPM_BAD_DOMAIN) }
+    uint64 a = SPM_BASE + off
+    store32(a, load32(a) | PWR_SRAM_PDN)
+    a64_delay_us(100)
+    store32(a, load32(a) | PWR_ISO)
+    store32(a, load32(a) & 0xFFFFFFFE)      // clear PWR_RST_B
+    store32(a, load32(a) | PWR_CLK_DIS)
+    store32(a, load32(a) & 0xFFFFFFF7)      // clear PWR_ON_2ND
+    store32(a, load32(a) & 0xFFFFFFFB)      // clear PWR_ON
+    a64_delay_us(100)
+    return 1
+}
+
+// POWER THE CONNECTIVITY SUBSYSTEM ALL THE WAY DOWN: reset asserted, the CONN
+// domain off, the PMIC rails off, and time for them to fall.
+//
+// WHY THE RAILS. A kexec does not power-cycle anything. The first swap out of a
+// kernel that had WiFi running left the connsys MCU running its firmware, and
+// `consys up` only turned the CONN power domain off and on again: the MCU came
+// back reading 0x18002600 = 0x4fd0 where a cold boot reads 0x1d1e, the Bluetooth
+// patch could not be sent (E270) and every firmware region went unacknowledged.
+// Switching the MTCMOS off with VCN18/VCN33 still up is not the state a cold
+// boot starts from; this is, and it is the order conninfra's power-off uses.
+fn consys_power_off() {
+    consys_reset_assert()
+    if spm_domain_is_on(SPM_PWR_CONN_B) != 0 { spm_mtcmos_off(SPM_PWR_CONN_B) }
+    pwrap_wifi_power(0)
+    // The rails' own discharge: 50 ms, watched by nobody else, so the watchdog
+    // is fed through it.
+    uint64 w = 0
+    while w < 50 {
+        a64_delay_us(1000)
+        begonia_wdt_pet()
+        w = w + 1
+    }
+}
+
+
+// CONN ALONE. The three-domain set was a sweep artifact: clk-mt6785-pg.c names
+// 0x304 VEN_PWR_CON and 0x33c VPU_VCORE_PWR_CON, and from a cold boot `spm 320`
+// by itself makes 0x18002000 answer and the MCU run. The other two statics are
+// kept above as a record of the sweep, not because anything here uses them.
+fn consys_power_domains() -> uint64 {
+    if spm_domain_is_on(SPM_PWR_CONN_B) == 0 {
+        if spm_mtcmos_on(SPM_PWR_CONN_B) == 0 { return 0 }
+    }
+    // THE SUBSYSTEM DOES NOT ANSWER THE INSTANT THE DOMAIN IS SWITCHED.
+    // With a one-millisecond settle, 0x18002000 still read zero here and then
+    // read 0x8a00 a few commands later -- which reported the power step as
+    // having failed when it had worked. Ten milliseconds, measured against that.
+    a64_delay_us(10000)
+    return 1
+}
+
+// --- the EMI window the connectivity MCU reads ---------------------------------
+//
+// THE BASE IS THE BOOTLOADER'S, NOT THIS TREE'S CHOICE.
+//
+// The device tree gives both connectivity regions a size and `alloc-ranges` and
+// no `reg`, so for a while it looked as though nothing on the handset placed them
+// and the address was ours to pick -- and 0x70000000 was picked, against real
+// constraints, and staged to, and it did not bring the subsystem up.
+//
+// But the hardware had already been told where to look. 0x10001380 read
+// 0x00008000 before this tree ever wrote to it: an EMI base of 0x80000000,
+// programmed by the bootloader. Overriding that was choosing an address for a
+// consumer that had already been given a different one, and the earlier note
+// calling it "ours to pick" was reading the device tree's silence as the whole
+// story.
+//
+// So this honours it. That costs a page-table entry -- 0x80000000 is a gigabyte
+// above anything mmu_arm64.kr used to map, and L1 entry 2 exists for this -- and
+// the cost is the right way round: the address the hardware expects is worth more
+// than the one that happened to be convenient.
+// 0xAB000000 -- MEASURED ON THE WORKING STACK, not chosen and not inherited.
+// MIUI's own driver logs `emiPhyBase: 0xab000000` while downloading firmware
+// sections. Linux allocates it at runtime, 16 MiB-aligned as the device tree's
+// `alignment` property demands, and it is inside the 1 GiB block mmu_arm64.kr's
+// L1 entry 2 already maps -- that entry was added for 0x80000000 and happens to
+// cover this too.
+//
+// TWO EARLIER VALUES WERE WRONG. 0x70000000 was picked against constraints when
+// the device tree appeared to leave the choice open; 0x80000000 replaced it on
+// the argument that the bootloader's own register beat a convenient address.
+// Neither was where the firmware goes, which is why a byte-perfect staging did
+// nothing.
+static uint64 CONN_EMI_BASE  = 0xAB000000
+static uint64 CONN_EMI_SIZE  = 0x400000
+static uint64 INFRA_CONN_EMI = 0x10001380
+
+// CLEAN IT OUT OF THIS CPU'S CACHES, WHICH IS WHAT `no-map` MEANS IN PRACTICE.
+// The MCU reads this region through EMI, not through us, so a firmware image
+// sitting in a dirty cache line is an image the MCU cannot see. Written a line
+// at a time with the same `dc cvac` encoding rec_persist already carries -- the
+// instruction is reused rather than the two words copied a third time.
+//
+// THE START IS ALIGNED DOWN, AND THAT IS A BUG FIX, NOT TIDINESS. The patch
+// lands at an odd address (the EmiOffset in the file is 0x1C011), so stepping 64
+// from `base` walks addresses congruent to base mod 64 -- and when the base's
+// offset within its line is greater than the last byte's offset within its own,
+// the final line is never flushed. The staged image happened to escape (0x11 <=
+// 0x2e), which is exactly the kind of luck that becomes a mystery later.
+fn conn_emi_flush(uint64 base, uint64 len) {
+    uint64 p = base & 0xFFFFFFFFFFFFFFC0
+    uint64 end = base + len
+    while p < end {
+        rec_persist(p)
+        p = p + 64
+    }
+}
+
+// Clean AND INVALIDATE one line, then read fresh from DRAM. `dc cvac` is the
+// wrong instruction for OBSERVING the far side: cleaning a valid line leaves it
+// valid, so a later load hits the stale cached copy and an MCU write to DRAM is
+// invisible forever. civac drops the line, and the next load goes to memory.
+// Encoding derived the same way as rec_persist's: dc civac, x0 is op1=3, C7,
+// c14, op2=1. Raw because krc's arm64 assembler has no DC mnemonics
+// (docs/KERNRIFT_GAPS.md G18).
+fn conn_dc_civac(uint64 addr) {
+    asm { "dc civac, x0" }
+    asm { "dsb sy" }
+}
+
+// Invalidate a range out of this CPU's caches so the next reads see what the
+// MCU (or nothing) actually wrote to DRAM. Aligned down for conn_emi_flush's
+// reason.
+fn conn_emi_invalidate(uint64 base, uint64 len) {
+    uint64 p = base & 0xFFFFFFFFFFFFFFC0
+    uint64 end = base + len
+    while p < end {
+        conn_dc_civac(p)
+        p = p + 64
+    }
+}
+
+// SLOT 39'S CLEARS ARE RELATIVE TO THE COREDUMP BLOCK, NOT TO EMI. The
+// disassembly's `memset_io(EMI, 0, 0x400); memset_io(EMI + 0x8400, 0x8000)`
+// was read against the wrong pointer: the descriptor field it dereferences is
+// the coredump/mailbox block at EMI + 0x68000, and the working stack says so
+// in as many words --
+//
+//     consys_reset_emi_coredump: Reset EMI(0xF0068000 ~ 0xF0068400)
+//                                and (0xF0070400 ~ 0xF0078400)
+//
+// (0xF0000000 is the EMI window in the MCU's own address map, measured
+// 2026-09-02 on MIUI's cold boot). So the regions are EMI+0x68000..+0x68400
+// and EMI+0x70400..+0x78400, both inside the slot-38 coredump area this
+// function already clears whole.
+//
+// THE OLD +0..0x400 CLEAR WAS WORSE THAN MISPLACED. EMI offset 0 is where the
+// MCU boot image (soc1_0_ram_mcu payload) lives, so running the old clear
+// after `fw ram` zeroed the first kilobyte of the firmware it was meant to
+// help boot. The mailbox area really was never-written DRAM (all-ones with
+// dropped bits) and clearing it stays; the address was the error.
+fn conn_emi_clear() {
+    uint64 i = 0
+    while i < 0x18000 {
+        store32(CONN_EMI_BASE + 0x68000 + i, 0)
+        i = i + 4
+    }
+    conn_emi_flush(CONN_EMI_BASE + 0x68000, 0x18000)
+}
+
+// Slot 19 writes `gConEmiPhyBase >> 16` into the low twenty bits of 0x10001380
+// and preserves the top twelve, which belong to whatever else shares the
+// register. Read-modify-write for that reason, not for symmetry.
+fn conn_emi_program(uint64 base) -> uint64 {
+    uint64 old = load32(INFRA_CONN_EMI)
+    store32(INFRA_CONN_EMI, (old & 0xFFF00000) | ((base >> 16) & 0xFFFFF))
+    return load32(INFRA_CONN_EMI)
+}
+
+// THE PATCH FILE IS NOT THE PAYLOAD. mtk_wcn_soc_rom_patch_dwn refuses any file
+// of 0x2f bytes or fewer, subtracts 0x30 from the length, and copies what is left
+// to `ioremap(emi_base + offset, len)` -- so the first 48 bytes are a header the
+// MCU never sees, and staging the file whole puts every byte of the image 48
+// places past where it belongs.
+static uint64 CONN_PATCH_HDR = 0x30
+
+// WHAT GOES INTO EMI BEFORE RESET RELEASE -- MEASURED ON THE WORKING STACK,
+// 2026-09-02, dmesg of MIUI's own cold boot (scratchpad/boot_dmesg_full.txt):
+//
+//   mtk_wcn_soc_rom_patch_dwn: Name=soc1_0_ram_mcu_2a_1_hdr.bin,  EmiOffset=0x0,      Size=0x1dff0
+//   mtk_wcn_soc_rom_patch_dwn: Name=soc1_0_ram_bt_2a_1_hdr.bin,   EmiOffset=0x80000,  Size=0x8b63d
+//   mtk_wcn_soc_rom_patch_dwn: Name=soc1_0_ram_wifi_2a_1_hdr.bin, EmiOffset=0x140000, Size=0x30064
+//   ... consys_hw_reset_bit_set: 0x18002600(0x0)      just before release
+//   ... consys_hw_reset_bit_set: 0x18002600(0x1d1e)   27 ms after release
+//
+// THE _ram_ IMAGES ARE THE EMI PAYLOAD, and the earlier ruling-out ("type 0xf0,
+// not ROM patches") had it exactly backwards: the vendor stages all three _ram_
+// files into EMI between the A-die probe and the reset release, and the
+// soc1_0_patch file -- the one this tree spent its staging effort on -- is the
+// NORMAL patch, downloaded over STP in fragments only AFTER 0x1d1e appears.
+// Each Size above is filesize minus the 48-byte header, so the payload rule is
+// the same one fw stage already applies.
+//
+// The offsets agree with each file's own u32 at 0x18 -- 0xf0000011, 0xf0080011,
+// 0xf0140011: the CONN-side address 0xF0000000 + EmiOffset, low bits dropped --
+// but they are written here as the literals the vendor logged rather than
+// re-derived through a mask this tree would be guessing at.
+static uint64 CONN_RAM_MCU_OFF  = 0x0
+static uint64 CONN_RAM_BT_OFF   = 0x80000
+static uint64 CONN_RAM_WIFI_OFF = 0x140000
+
+// The four patch-info bytes at file offset 0x18.
+static u8[16] CONN_HDRBUF
+
+// --- the A-die configuration slot 5 does after the probe -----------------------
+//
+// SLOT 5 IS 1248 BYTES AND THE PROBE IS THE FIRST THIRD OF IT. Past the A-die
+// identification and the ROM patch download, it configures four more registers,
+// and this tree was doing none of them -- which is the kind of gap that comes
+// from reading a function until it answers the question you arrived with.
+//
+// The first two are gated on wmt_plat_soc_co_clock_flag_get(); the other two are
+// reached from both sides of that branch. This build performs all four and
+// reports them, because it does not yet know this handset's co-clock flag and a
+// register printed before and after is how that gets settled.
+static uint64 CONN_ADIE_CFG0 = 0x180c1200
+static uint64 CONN_ADIE_CFG1 = 0x180c1204
+static uint64 CONN_ADIE_CFG2 = 0x180c1600
+static uint64 CONSYS_4160    = 0x18004160
+
+fn consys_adie_config() {
+    // bfxil of 0x0708 into the low sixteen bits -- the top half is not ours.
+    store32(CONN_ADIE_CFG0, (load32(CONN_ADIE_CFG0) & 0xFFFF0000) | 0x0708)
+    store32(CONN_ADIE_CFG1, (load32(CONN_ADIE_CFG1) & 0xFFFF00FE) | 0x600)
+    store32(CONSYS_4160, load32(CONSYS_4160) | 0x10)
+    store32(CONN_ADIE_CFG2, load32(CONN_ADIE_CFG2) | 0x800000)
+}
+
+// --- the other two EMI registers slot 19 writes --------------------------------
+//
+// Slot 19 writes three registers, and this tree was programming one. The second
+// is a literal the vendor writes regardless of where the region is:
+//
+//     0x10001388 = (v & 0xFFF00000) | 0x1000
+//
+// so it is not an end address derived from the base -- it would have to change
+// with the base if it were. What it is, is not established here, and it is
+// written because the vendor writes it, which is a weaker reason than usual and
+// is recorded as such.
+//
+// THE THIRD IS NOT WRITTEN AND CANNOT HONESTLY BE. 0x1000139c takes
+// get_smem_phy_start_addr(0, 0x16) >> 16 -- a shared-memory base from a service
+// this tree does not have. Writing a guess there would be worse than leaving it:
+// it points hardware at an address, and a wrong one is not an omission but a
+// misdirection.
+static uint64 INFRA_CONN_EMI2 = 0x10001388
+
+fn conn_emi_program2() -> uint64 {
+    uint64 old = load32(INFRA_CONN_EMI2)
+    store32(INFRA_CONN_EMI2, (old & 0xFFF00000) | 0x1000)
+    return load32(INFRA_CONN_EMI2)
+}
+
+// --- the vendor's own debug probe ----------------------------------------------
+//
+// mtk_wcn_consys_clock_fail_dump exists to answer exactly the question this
+// bring-up is stuck on, and it answers it through a probe rather than through
+// ordinary registers: a selector is written to 0x18002400 and the result read
+// back from 0x1800240c. The selectors are constants in that function, and the
+// format strings beside them are what name the results.
+//
+// 0x003e3d00 selects CONN_MCU_DEBUG_STATUS -- the connectivity MCU's own view of
+// what it is doing, which is the one thing no register read so far has been able
+// to say.
+static uint64 CONSYS_DBG_SEL = 0x18002400
+static uint64 CONSYS_DBG_OUT = 0x1800240c
+static uint64 DBG_MCU_STATUS = 0x003e3d00
+static uint64 DBG_BC010      = 0x00444300
+
+fn consys_probe(uint64 sel) -> uint64 {
+    store32(CONSYS_DBG_SEL, sel)
+    a64_delay_us(100)
+    return load32(CONSYS_DBG_OUT)
+}

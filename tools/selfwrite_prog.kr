@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// selfwrite_prog.kr — a ring-3 program that tries to modify its own code.
+//
+// The other half of W^X. `ring3fault nx` shows that a page a program can WRITE
+// cannot be EXECUTED; this shows that a page it can execute cannot be written.
+// Both are needed: a kernel that enforced only one would let a program either
+// run what it just wrote, or rewrite what it is running.
+//
+// This has to be a LOADED ARX rather than bytes poked into the arena, because
+// the property under test belongs to the container: the code lives in a segment
+// the producer marked R-X, and the loader applied that. Nothing hand-assembled
+// into a heap allocation has a code segment at all.
+//
+// IT IS EXPECTED TO DIE. The store faults, the kernel kills the program, and
+// the launcher reports 0xF00E. The exit below must therefore NEVER run -- 4242
+// appearing anywhere in the output means the write landed, which is the whole
+// failure this program exists to detect. That is why it exits with a value at
+// all rather than returning: a program that merely returned would be
+// indistinguishable from one that was killed.
+
+fn sys1(uint64 n, uint64 a1) -> uint64 {
+    uint64 r = 0
+    asm { "int 0x80" } in(n -> rax, a1 -> rdi) out(rax -> r) clobbers(rcx)
+    return r
+}
+fn sys2(uint64 n, uint64 a1, uint64 a2) -> uint64 {
+    uint64 r = 0
+    asm { "int 0x80" } in(n -> rax, a1 -> rdi, a2 -> rsi) out(rax -> r) clobbers(rcx)
+    return r
+}
+
+static uint64 SYS_CON_WRITE = 1
+static uint64 SYS_PROC_EXIT = 9
+
+// The target. Its body does not matter; its ADDRESS does, and it must be a real
+// function so the compiler places it in the code segment rather than folding it
+// away.
+fn selfwrite_target() -> uint64 { return 1 }
+
+fn _start(uint64 services) -> uint64 {
+    // The control, and it is not decoration: it proves the program reached
+    // ring 3 and can reach the kernel. Without it, a launch that failed before
+    // the first instruction would look exactly like a refused write.
+    sys2(SYS_CON_WRITE, "SELFWRITE\n", 10)
+
+    // 0x90 is `nop`, so even if this landed the program would still work --
+    // which is the point. The refusal has to come from the page tables, not
+    // from the program tripping over its own damage.
+    store8(fn_addr("selfwrite_target"), 0x90)
+
+    sys1(SYS_PROC_EXIT, 4242)
+    return 0
+}

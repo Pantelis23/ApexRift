@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tls_client.kr — the TLS 1.3 client handshake: the key schedule, the transcript, and the
+// two Finished MACs. RFC 8446 s4.4 and s7.1.
+//
+// This is the part of TLS where a mistake is silent. The record layer either authenticates
+// or it does not; the hello messages either parse or they do not. But a key schedule fed
+// the wrong transcript hash produces keys that are perfectly self-consistent, and a client
+// built on them talks fluently to nobody. There is no error to see -- only a peer that
+// closes the connection somewhere later.
+//
+// FOUR THINGS THAT SILENTLY PRODUCE WRONG-BUT-CONSISTENT KEYS:
+//
+//   1. THE TRANSCRIPT IS THE HANDSHAKE MESSAGES, NOT THE RECORDS. Every message goes in
+//      exactly once, with its 4-byte header, and NOTHING ELSE does: not record headers,
+//      not the change_cipher_spec a middlebox-compatible server sends, not the padding.
+//      A transcript with one extra byte hashes to something no peer will ever compute.
+//
+//   2. EACH SECRET IS DERIVED AT ITS OWN POINT IN THE TRANSCRIPT. c_hs_traffic uses the
+//      hash after the ServerHello; c_ap_traffic uses the hash after the SERVER's Finished;
+//      the resumption secret uses the hash after the CLIENT's. Deriving them all at the
+//      end is the natural mistake, and every one of them still comes out 32 bytes long.
+//
+//   3. THE FINISHED MAC IS NOT A HASH OF THE TRANSCRIPT. It is
+//      HMAC(HKDF-Expand-Label(traffic_secret, "finished", "", 32), transcript_hash) --
+//      two steps, and skipping the first yields a MAC that is stable and wrong.
+//
+//   4. THE SERVER'S FINISHED IS VERIFIED WITH THE SERVER'S SECRET AND THE CLIENT'S WITH
+//      THE CLIENT'S. They are computed over the same transcript at different points with
+//      different keys; using one secret for both produces two MACs that match each other.
+//
+// Anchored on RFC 8448's s3 trace, which publishes EVERY intermediate: the ECDHE shared
+// secret, both derived secrets, the handshake and master secrets, all four traffic
+// secrets, the exporter and resumption secrets, all three transcript hashes, and both
+// Finished MACs. Extracted from the RFC text by machine in tools/rfc8448_extract.py. That
+// makes the entire schedule testable with no peer and no packets -- and there is no way
+// for a self-consistent mistake to survive it, because every step is checked against a
+// value this tree did not compute.
+
+static uint64 TLS_HASH_LEN = 32
+
+// --- the transcript ---------------------------------------------------------------
+//
+// A running SHA-256 over the handshake messages. Running, rather than a buffer that is
+// hashed at the end, because the hash is needed at three different points and a client
+// that kept every message would have to keep the certificate chain too.
+//
+// The caller feeds each message ONCE, with its handshake header, in the order it went on
+// the wire. Nothing else belongs here.
+static uint64 TLS_TR_SIZE = 112             // one sha256 context
+
+fn tls_tr_init(uint64 ctx) {
+    sha256_init(ctx)
+}
+
+fn tls_tr_update(uint64 ctx, uint64 msg, uint64 len) {
+    sha256_update(ctx, msg, len)
+}
+
+// The hash SO FAR, without ending the transcript: sha256_final would consume the context,
+// and the transcript has to keep growing after each of the three points it is read at. So
+// this copies the context and finalises the copy.
+fn tls_tr_hash(uint64 ctx, uint64 out32) {
+    u8[112] tmp
+    uint64 pt = tmp
+    uint64 i = 0
+    while i < TLS_TR_SIZE { store8(pt + i, load8(ctx + i)); i = i + 1 }
+    sha256_final(pt, out32)
+}
+
+// --- the key schedule, RFC 8446 s7.1 ----------------------------------------------
+
+// handshake_secret = HKDF-Extract(Derive-Secret(early_secret, "derived", ""), ECDHE)
+//
+// The empty-transcript Derive-Secret in the middle is the step that looks skippable. It is
+// not: extracting straight from the early secret gives a different handshake secret and
+// every key below it.
+fn tls_hs_secret(uint64 shared32, uint64 out32) -> uint64 {
+    u8[32] early
+    uint64 pe = early
+    tls13_early_secret(pe)
+    return tls13_handshake_secret(pe, shared32, out32)
+}
+
+// The two handshake traffic secrets, derived at the transcript's ServerHello point.
+fn tls_hs_traffic(uint64 hs_secret32, uint64 th32, uint64 c_out32, uint64 s_out32) -> uint64 {
+    uint64 CL = "c hs traffic"
+    uint64 SL = "s hs traffic"
+    if tls13_derive_secret(hs_secret32, CL, 12, th32, c_out32) == 0 { return 0 }
+    return tls13_derive_secret(hs_secret32, SL, 12, th32, s_out32)
+}
+
+// master_secret = HKDF-Extract(Derive-Secret(handshake_secret, "derived", ""), 0)
+//
+// The IKM is 32 ZERO BYTES, not the shared secret again and not absent. RFC 5869 says an
+// omitted IKM is a zero-length string, which is NOT the same as 32 zeros -- HMAC pads them
+// differently, and the resulting master secret is wrong in a way nothing local reveals.
+fn tls_master_secret(uint64 hs_secret32, uint64 out32) -> uint64 {
+    u8[32] eh
+    u8[32] derived
+    u8[32] zeros
+    uint64 peh = eh
+    uint64 pd = derived
+    uint64 pz = zeros
+    tls13_empty_hash(peh)
+    uint64 DERIVED = "derived"
+    if tls13_derive_secret(hs_secret32, DERIVED, 7, peh, pd) == 0 { return 0 }
+    uint64 i = 0
+    while i < 32 { store8(pz + i, 0); i = i + 1 }
+    hkdf_extract(pd, 32, pz, 32, out32)
+    return 1
+}
+
+// The application traffic secrets, derived at the transcript's SERVER-FINISHED point --
+// not at the end of the handshake. The client's own Finished comes after, and including it
+// would give secrets the server never computes.
+fn tls_ap_traffic(uint64 master32, uint64 th32, uint64 c_out32, uint64 s_out32) -> uint64 {
+    uint64 CL = "c ap traffic"
+    uint64 SL = "s ap traffic"
+    if tls13_derive_secret(master32, CL, 12, th32, c_out32) == 0 { return 0 }
+    return tls13_derive_secret(master32, SL, 12, th32, s_out32)
+}
+
+fn tls_exporter_master(uint64 master32, uint64 th32, uint64 out32) -> uint64 {
+    uint64 L = "exp master"
+    return tls13_derive_secret(master32, L, 10, th32, out32)
+}
+
+// Derived at the CLIENT-FINISHED point: the only secret in the schedule that is.
+fn tls_resumption_master(uint64 master32, uint64 th32, uint64 out32) -> uint64 {
+    uint64 L = "res master"
+    return tls13_derive_secret(master32, L, 10, th32, out32)
+}
+
+// --- Finished, RFC 8446 s4.4.4 ----------------------------------------------------
+
+// finished_key = HKDF-Expand-Label(traffic_secret, "finished", "", Hash.length)
+//
+// EMPTY CONTEXT. Passing the transcript here instead is the mistake that produces a MAC
+// which is stable, verifies against itself, and matches nothing.
+fn tls_finished_key(uint64 traffic32, uint64 out32) -> uint64 {
+    uint64 L = "finished"
+    u8[1] empty
+    uint64 pe = empty
+    return tls13_expand_label(traffic32, L, 8, pe, 0, out32, TLS_HASH_LEN)
+}
+
+// verify_data = HMAC(finished_key, transcript_hash)
+fn tls_finished_mac(uint64 traffic32, uint64 th32, uint64 out32) -> uint64 {
+    u8[32] fk
+    uint64 pfk = fk
+    if tls_finished_key(traffic32, pfk) == 0 { return 0 }
+    hmac_sha256(pfk, TLS_HASH_LEN, th32, TLS_HASH_LEN, out32)
+    return 1
+}
+
+// Constant-time comparison of two 32-byte MACs.
+//
+// CONSTANT TIME MATTERS HERE and not in most of the parsing above: a MAC comparison that
+// returns early tells an attacker how many leading bytes were right, which is enough to
+// forge one byte at a time. The accumulate-then-test shape is the whole point, so it must
+// not be "simplified" into a loop with a break.
+fn tls_mac_equal(uint64 a, uint64 b) -> uint64 {
+    uint64 diff = 0
+    uint64 i = 0
+    while i < TLS_HASH_LEN {
+        diff = diff | (load8(a + i) ^ load8(b + i))
+        i = i + 1
+    }
+    if diff == 0 { return 1 }
+    return 0
+}
+
+// Verify the server's Finished: recompute the MAC from the SERVER's handshake traffic
+// secret and the transcript up to (not including) the Finished message itself.
+//
+// `msg` is the whole handshake message, header and all. Its body must be exactly one hash
+// length -- a Finished whose verify_data is a different size is not a Finished, and
+// truncating the comparison to whatever arrived is how a one-byte MAC gets accepted.
+fn tls_verify_finished(uint64 s_hs_traffic32, uint64 th32, uint64 msg, uint64 mlen) -> uint64 {
+    if tls_hs_ok(msg, mlen) == 0 { return 0 }
+    if tls_hs_type(msg) != TLS_HS_FINISHED { return 0 }
+    if tls_hs_body_len(msg) != TLS_HASH_LEN { return 0 }
+    u8[32] want
+    uint64 pw = want
+    if tls_finished_mac(s_hs_traffic32, th32, pw) == 0 { return 0 }
+    return tls_mac_equal(pw, msg + 4)
+}
+
+// Build the client's Finished message into `out`: header, then the MAC over the transcript
+// as it stands after the server's Finished.
+fn tls_build_finished(uint64 c_hs_traffic32, uint64 th32, uint64 out, uint64 outcap) -> uint64 {
+    if outcap < (4 + TLS_HASH_LEN) { return 0 }
+    tls_hs_write_header(out, TLS_HS_FINISHED, TLS_HASH_LEN)
+    if tls_finished_mac(c_hs_traffic32, th32, out + 4) == 0 { return 0 }
+    return 4 + TLS_HASH_LEN
+}
+
+// --- CertificateVerify, RFC 8446 s4.4.3 -------------------------------------------
+
+// The bytes the server signed. Not the transcript hash: a fixed prefix and a context
+// string come first, and they are what stop a signature made for one purpose being
+// replayed as another.
+//
+//   64 octets of 0x20  -- so that a verifier which mistakes this for a TLS 1.2 structure
+//                         sees only padding
+//   "TLS 1.3, server CertificateVerify"   (33 octets)
+//   one 0x00 separator
+//   the transcript hash                   (32 octets)
+//
+// 130 bytes total. The 0x00 is a separator, NOT a C string terminator, and the length is
+// fixed rather than derived from the string -- an off-by-one here produces a signature
+// that verifies against nothing and a failure that looks like a bad certificate.
+static uint64 TLS_CV_CONTENT_LEN = 130
+
+fn tls_cv_content(uint64 out, uint64 outcap, uint64 th32) -> uint64 {
+    if outcap < TLS_CV_CONTENT_LEN { return 0 }
+    uint64 i = 0
+    while i < 64 { store8(out + i, 0x20); i = i + 1 }
+    uint64 CTX = "TLS 1.3, server CertificateVerify"
+    i = 0
+    while i < 33 { store8(out + 64 + i, load8(CTX + i)); i = i + 1 }
+    store8(out + 97, 0)
+    i = 0
+    while i < TLS_HASH_LEN { store8(out + 98 + i, load8(th32 + i)); i = i + 1 }
+    return TLS_CV_CONTENT_LEN
+}
+
+// Parse a CertificateVerify: the signature scheme, then the signature itself.
+// Returns the signature length and writes a pointer to it, or 0.
+fn tls_cv_parse(uint64 msg, uint64 mlen, uint64 out_scheme, uint64 out_sig) -> uint64 {
+    if tls_hs_ok(msg, mlen) == 0 { return 0 }
+    if tls_hs_type(msg) != TLS_HS_CERTIFICATE_VERIFY { return 0 }
+    uint64 b = msg + 4
+    uint64 blen = mlen - 4
+    if blen < 4 { return 0 }
+    uint64 scheme = tls_get16(b)
+    uint64 slen = tls_get16(b + 2)
+    if (4 + slen) != blen { return 0 }
+    store64(out_scheme, scheme)
+    store64(out_sig, b + 4)
+    return slen
+}
+
+// --- the Certificate message, RFC 8446 s4.4.2 -------------------------------------
+
+// Parse a Certificate message far enough to reach the leaf. Returns the leaf's DER length
+// and writes a pointer to it, or 0.
+//
+//   opaque certificate_request_context<0..255>   -- empty in a server's Certificate
+//   CertificateEntry certificate_list<0..2^24-1>
+//     opaque cert_data<1..2^24-1>
+//     Extension extensions<0..2^16-1>            -- present on EVERY entry, and forgetting
+//                                                   it is why chains after the first entry
+//                                                   parse as garbage
+//
+// Only the leaf is returned. The chain above it is what stage 2 needs, and pretending to
+// walk it now would be a parser nothing tests.
+fn tls_cert_leaf(uint64 msg, uint64 mlen, uint64 out_ptr) -> uint64 {
+    if tls_hs_ok(msg, mlen) == 0 { return 0 }
+    if tls_hs_type(msg) != TLS_HS_CERTIFICATE { return 0 }
+    uint64 b = msg + 4
+    uint64 blen = mlen - 4
+    if blen < 1 { return 0 }
+    uint64 ctxlen = load8(b)
+    // RFC 8446 s4.4.2: "In the case of server authentication, this field SHALL be zero
+    // length." A server that sends a context is either confused or trying something, and
+    // this is a client -- it has no CertificateRequest outstanding to match one against.
+    // The check was missing until mutation testing showed that nothing in the file could
+    // tell a context-aware parser from one that ignored the field.
+    if ctxlen != 0 { return 0 }
+    uint64 i = 1 + ctxlen
+    if (i + 3) > blen { return 0 }
+    uint64 listlen = (load8(b + i) << 16) | (load8(b + i + 1) << 8) | load8(b + i + 2)
+    i = i + 3
+    if (i + listlen) != blen { return 0 }
+    if listlen < 3 { return 0 }
+    uint64 certlen = (load8(b + i) << 16) | (load8(b + i + 1) << 8) | load8(b + i + 2)
+    i = i + 3
+    if certlen == 0 { return 0 }
+    if (i + certlen) > blen { return 0 }
+    store64(out_ptr, b + i)
+    return certlen
+}
+
+// The Ed25519 SubjectPublicKeyInfo prefix search that used to live here is GONE, replaced
+// by std/der.kr. It was stage 1's stopgap and said so: it found a key, it did not read a
+// certificate, and it could not be extended to RSA or ECDSA because neither has a
+// fixed-length shape to search for. What made it safe -- that the key it found had to equal
+// a pinned value -- is now done better, by hashing the whole SubjectPublicKeyInfo:
+//
+//   * one pin format for every algorithm, so the store does not change shape when the
+//     next key type arrives, and
+//   * the hash covers the ALGORITHM IDENTIFIER too, so the same key bytes under a different
+//     algorithm are a different pin. A search for raw key bytes cannot tell those apart.
+
+// Verify a server's CertificateVerify with a PINNED Ed25519 key.
+//
+// The pin is what carries the trust: no chain is walked, no name is matched, no date is
+// checked, because none of those is what this decision rests on. A pinned key either
+// signed this handshake's transcript or it did not.
+fn tls_verify_cv_ed25519(uint64 pinned_key32, uint64 th32,
+                         uint64 msg, uint64 mlen) -> uint64 {
+    u64[1] scheme
+    u64[1] sigp
+    uint64 ps = scheme
+    uint64 pp = sigp
+    uint64 slen = tls_cv_parse(msg, mlen, ps, pp)
+    if slen != 64 { return 0 }
+    // ed25519(0x0807). A signature of the right length under a different scheme is a
+    // different algorithm's signature, and feeding it to Ed25519 would be asking the wrong
+    // question of the right bytes.
+    if load64(ps) != TLS_SIG_ED25519 { return 0 }
+
+    u8[130] content
+    uint64 pc = content
+    if tls_cv_content(pc, 130, th32) == 0 { return 0 }
+    return ed_verify(pinned_key32, pc, TLS_CV_CONTENT_LEN, load64(pp))
+}
+
+// The same, for an RSA key. RFC 8446 s4.2.3 forbids PKCS#1 v1.5 in TLS 1.3, so a server
+// with an RSA certificate signs with rsa_pss_rsae_sha256 and the scheme byte is checked
+// rather than inferred from the key -- a v1.5 signature under an RSA key would otherwise
+// be a second thing this function appeared to accept.
+fn tls_verify_cv_rsa(uint64 n, uint64 nlen, uint64 e, uint64 elen, uint64 th32,
+                     uint64 msg, uint64 mlen) -> uint64 {
+    u64[1] scheme
+    u64[1] sigp
+    uint64 ps = scheme
+    uint64 pp = sigp
+    uint64 slen = tls_cv_parse(msg, mlen, ps, pp)
+    if slen == 0 { return 0 }
+    if load64(ps) != TLS_SIG_RSA_PSS_RSAE_SHA256 { return 0 }
+
+    u8[130] content
+    uint64 pc = content
+    if tls_cv_content(pc, 130, th32) == 0 { return 0 }
+    return rsa_pss_verify_sha256(n, nlen, e, elen, pc, TLS_CV_CONTENT_LEN,
+                                 load64(pp), slen)
+}
+
+// And for an ECDSA P-256 key, whose signature is a DER SEQUENCE of two INTEGERs.
+//
+// LENGTH IS NOT A CHECK HERE, unlike Ed25519's 64 bytes: r and s are signed INTEGERs of
+// whatever width they need, so the same signature legitimately encodes to 70, 71 or 72
+// bytes. p256_sig_parse does the work instead, and refuses anything that is not exactly one
+// minimal encoding -- which matters more for ECDSA than it would elsewhere, because a
+// signature with two valid encodings is a signature that can be reshaped without the key.
+//
+// The hash is taken HERE rather than inside the verifier, which is where this differs from
+// the other two: RSA-PSS and Ed25519 both consume the message, and ECDSA consumes e, the
+// hash as an integer. Passing the 130-byte content to p256_ecdsa_verify would hash nothing
+// and treat the first 32 bytes of the RFC 8446 padding as the digest -- a value identical
+// for every handshake in the world.
+fn tls_verify_cv_ecdsa(uint64 qx, uint64 qy, uint64 th32,
+                       uint64 msg, uint64 mlen) -> uint64 {
+    u64[1] scheme
+    u64[1] sigp
+    uint64 ps = scheme
+    uint64 pp = sigp
+    uint64 slen = tls_cv_parse(msg, mlen, ps, pp)
+    if slen == 0 { return 0 }
+    if load64(ps) != TLS_SIG_ECDSA_P256_SHA256 { return 0 }
+
+    u8[130] content
+    uint64 pc = content
+    if tls_cv_content(pc, 130, th32) == 0 { return 0 }
+    u8[32] h
+    uint64 ph = h
+    sha256_hash(pc, TLS_CV_CONTENT_LEN, ph)
+
+    u64[1] rp
+    u64[1] rl
+    u64[1] sp
+    u64[1] sl
+    if p256_sig_parse(load64(pp), slen, rp, rl, sp, sl) == 0 { return 0 }
+    return p256_ecdsa_verify(qx, qy, ph, load64(rp), load64(rl), load64(sp), load64(sl))
+}
+
+// Every certificate in the message, not just the leaf.
+//
+// The header above says only the leaf is returned and that walking the chain without a use
+// for it would be a parser nothing tests. Stage 3 is that use: path validation needs the
+// intermediates, and it needs them as a table it can search rather than a list it must
+// trust the order of.
+//
+// EVERY ENTRY HAS AN extensions FIELD, including the last one. RFC 8446 s4.4.2 puts it on
+// each CertificateEntry, and skipping it on any entry makes the following one parse as
+// garbage -- which is the mistake the leaf-only reader above was careful to avoid and which
+// only shows up once there IS a following one.
+//
+// Fills `tbl` with {pointer, length} pairs, at most `cap` of them. Returns the count, or 0.
+fn tls_cert_chain(uint64 msg, uint64 mlen, uint64 tbl, uint64 cap) -> uint64 {
+    if tls_hs_ok(msg, mlen) == 0 { return 0 }
+    if tls_hs_type(msg) != TLS_HS_CERTIFICATE { return 0 }
+    uint64 b = msg + 4
+    uint64 blen = mlen - 4
+    if blen < 1 { return 0 }
+    uint64 ctxlen = load8(b)
+    if ctxlen != 0 { return 0 }
+    uint64 i = 1
+    if (i + 3) > blen { return 0 }
+    uint64 listlen = (load8(b + i) << 16) | (load8(b + i + 1) << 8) | load8(b + i + 2)
+    i = i + 3
+    if (i + listlen) != blen { return 0 }
+
+    uint64 n = 0
+    uint64 stop = i + listlen
+    while i < stop {
+        if (i + 3) > stop { return 0 }
+        uint64 clen = (load8(b + i) << 16) | (load8(b + i + 1) << 8) | load8(b + i + 2)
+        i = i + 3
+        if clen == 0 { return 0 }
+        if (i + clen) > stop { return 0 }
+        if n < cap {
+            store64(tbl + n * 16, b + i)
+            store64(tbl + n * 16 + 8, clen)
+        }
+        n = n + 1
+        i = i + clen
+        // The per-entry extensions, which is where a chain reader goes wrong.
+        if (i + 2) > stop { return 0 }
+        uint64 elen = (load8(b + i) << 8) | load8(b + i + 1)
+        i = i + 2
+        if (i + elen) > stop { return 0 }
+        i = i + elen
+    }
+    if i != stop { return 0 }
+    // MORE CERTIFICATES THAN THE TABLE HOLDS IS A REFUSAL, not a truncation. Validating the
+    // first `cap` of a longer chain would be validating a chain the peer did not send.
+    if n > cap { return 0 }
+    return n
+}

@@ -1,0 +1,58 @@
+# neg_metrics: advances that break H5.7. The digit 5 is wider than the other nine, the space
+# is 0.6 em, W is 1.7 em and A is 1 unit (under a pixel at every size), so `metrics` reports
+# four H5.7 failures a size and H5.8 stays ok (row H5.7-neg: 3/15 ok, 12 bad).
+# Valid only under --partial.
+font "Metrics Face"
+em 1000
+metrics bottom -250 descender -205 xheight 500 cap 700 ascender 740 top 960
+pen 90 round round
+
+glyph U+0030 adv 560
+  stroke M 105 0 L 105 560
+end
+
+glyph U+0031 adv 560
+  stroke M 105 0 L 105 560
+end
+
+glyph U+0032 adv 560
+  stroke M 105 0 L 105 560
+end
+
+glyph U+0033 adv 560
+  stroke M 105 0 L 105 560
+end
+
+glyph U+0034 adv 560
+  stroke M 105 0 L 105 560
+end
+
+glyph U+0035 adv 600
+  stroke M 105 0 L 105 560
+end
+
+glyph U+0036 adv 560
+  stroke M 105 0 L 105 560
+end
+
+glyph U+0037 adv 560
+  stroke M 105 0 L 105 560
+end
+
+glyph U+0038 adv 560
+  stroke M 105 0 L 105 560
+end
+
+glyph U+0039 adv 560
+  stroke M 105 0 L 105 560
+end
+
+glyph U+0020 adv 600
+end
+
+glyph U+0057 adv 1700
+  stroke M 105 0 L 105 700
+end
+
+glyph U+0041 adv 1
+end

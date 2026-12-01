@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/sched.kr -- the run queue the cores pull from.
+//
+// WHAT WAS HERE BEFORE, AND WHY IT WAS NOT A SCHEDULER. All eight of begonia's
+// cores take work (arch/arm64/a64_smp.kr), but the CALLER picked the core and
+// handed it one job: `runon 600` means "run this on slot 6", and the slot's
+// block holds exactly one (FN, ARG) pair. More jobs than cores had nowhere to
+// wait, and a core that finished was idle until somebody noticed. That is
+// dispatch, not scheduling.
+//
+// This file is the missing half: a queue that holds work, and cores that TAKE
+// from it. The caller stops naming cores.
+//
+// IT NEEDS core/spin.kr AND THAT IS THE WHOLE REASON THE LOCK CAME FIRST. Two
+// cores claiming from one queue is the canonical read-modify-write race: both
+// read the same job as QUEUED, both mark it RUNNING, both run it. The job runs
+// twice, its result is written twice, and nothing anywhere reports an error --
+// the second write simply lands on top of the first. Every mutation of this
+// file's locking in tools/sched_check.kr produces exactly that, and it is why
+// the check counts claims rather than inspecting the final state.
+//
+// ARCH-FREE ON PURPOSE. Nothing here posts to a core, waits on one, or knows
+// what an MPIDR is. The queue is a data structure; the board drives it, calling
+// sched_claim() for an idle core and sched_complete() when its block says the
+// job finished. That split is what lets tools/sched_check.kr run the whole
+// thing on the host with no SMP at all -- including the contended paths, by
+// calling claim from a loop the way two cores would.
+//
+// POLICY IS NOT HERE EITHER. The queue is strictly FIFO by submission. Which
+// core is offered a job first is the board's business, and on begonia it is a
+// real question -- two of the eight cores are A76s and the rest A55s, and an
+// A76 is worth several A55s. A queue that also chose cores would make that
+// policy untestable without a handset.
+
+// --- the job table ---------------------------------------------------------
+//
+// SIXTY-FOUR SLOTS, AND THE BOUND IS ON JOBS IN FLIGHT, NOT JOBS EVER. A slot
+// returns to the pool when its result has been collected (sched_release), so a
+// caller that harvests as it goes can run any number of jobs through 64 slots.
+// Submitting a 65th unreleased job is refused with 0 rather than overwriting
+// one, because the alternative -- a ring that laps itself -- loses a result
+// that somebody is still holding an id for.
+static uint64 SCHED_CAP = 64
+
+// Per-job record. The seven fields occupy 0..55, so SJ_REC could be 56 and pack
+// them contiguously -- a mutation to 56 is an EQUIVALENT program and escaped the
+// campaign for that reason, not because an assertion was weak. 64 is chosen so
+// the stride is a power of two and sched_rec's multiply is a shift; the eight
+// spare bytes are the price, and they leave room for a field this table will
+// want (a priority, or a submitter id) without moving anything. A stride of 48
+// is the one that really breaks it: record i's CORE would land on record i+1's
+// STATE.
+static uint64 SJ_STATE = 0    // 0 free, 1 queued, 2 running, 3 done
+static uint64 SJ_SEQ   = 8    // submission order; the FIFO key
+static uint64 SJ_FN    = 16   // the function, by address
+static uint64 SJ_ARG   = 24   // its one argument
+static uint64 SJ_RES   = 32   // what it returned
+static uint64 SJ_TICKS = 40   // how long it took, in the caller's units
+static uint64 SJ_CORE  = 48   // which core claimed it
+static uint64 SJ_REC   = 64
+
+static uint64 SCHED_FREE    = 0
+static uint64 SCHED_QUEUED  = 1
+static uint64 SCHED_RUNNING = 2
+static uint64 SCHED_DONE    = 3
+
+static uint64[64 * 8] SCHED_JOBS
+
+// THE LOCK GETS ITS OWN CACHE LINE, AND ITS OWN ALIGNMENT, and on arm64 neither is
+// a micro-optimisation. SCHED_LOCK_AREA is a u8 array, so the mask below is what
+// guarantees the lock word is 8-byte aligned at all -- and LDAXR/STLXR FAULT on an
+// unaligned address whatever SCTLR.A says. Measured: replace the mask with
+// `SCHED_LOCK_AREA + 1` and tools/sched_check.kr still reports 69/69 ok and exits
+// 0, because x86 does not care, while tests/fixtures/a64_sched_witness.kr under
+// QEMU prints its banner and then nothing at all. That one mutation is the whole
+// argument for the arm64 witness existing.
+//
+// It guards the job table, and every holder writes that table WHILE HOLDING IT.
+// A store to a word in the same exclusive-monitor granule as the lock clears
+// other cores' monitors, so seven waiters would have their LDAXR/STLXR pairs
+// cancelled by the holder's ordinary work and retry far more often than
+// contention alone requires -- slow, and hard to tell from a broken lock.
+// `locktest` spells out the same rule for its counter, which is why its lock and
+// counter sit a whole line apart. 192 bytes: up to 63 for the alignment slack,
+// 64 for the line itself, and the rest keeps SCHED_JOBS off the end of it.
+static u8[192] SCHED_LOCK_AREA
+static uint64 sched_seq = 0
+static uint64 sched_submitted = 0
+static uint64 sched_completed = 0
+static uint64 sched_claims = 0
+static uint64 sched_refused = 0
+static uint64 sched_released = 0
+
+fn sched_rec(uint64 i) -> uint64 { return SCHED_JOBS + i * SJ_REC }
+
+fn sched_lock_addr() -> uint64 { return (SCHED_LOCK_AREA + 63) & 0xFFFFFFFFFFFFFFC0 }
+
+fn sched_init() {
+    spin_init(sched_lock_addr())
+    uint64 i = 0
+    while i < SCHED_CAP {
+        uint64 r = sched_rec(i)
+        store64(r + SJ_STATE, SCHED_FREE)
+        store64(r + SJ_SEQ, 0)
+        store64(r + SJ_FN, 0)
+        store64(r + SJ_ARG, 0)
+        store64(r + SJ_RES, 0)
+        store64(r + SJ_TICKS, 0)
+        store64(r + SJ_CORE, 0)
+        i = i + 1
+    }
+    sched_seq = 0
+    sched_submitted = 0
+    sched_completed = 0
+    sched_claims = 0
+    sched_refused = 0
+    sched_released = 0
+}
+
+// --- submit ----------------------------------------------------------------
+//
+// Returns the job id (1..SCHED_CAP), or 0 when every slot is occupied.
+//
+// UNDER THE LOCK INCLUDING THE SCAN. Finding a free slot and taking it must be
+// one step: two submitters that both see slot 3 free both write it, and the
+// second silently replaces a job the first already has an id for.
+fn sched_submit(uint64 f, uint64 arg, uint64 who) -> uint64 {
+    spin_lock(sched_lock_addr(), who)
+    uint64 i = 0
+    uint64 got = 0
+    while i < SCHED_CAP {
+        uint64 r = sched_rec(i)
+        if load64(r + SJ_STATE) == SCHED_FREE {
+            sched_seq = sched_seq + 1
+            store64(r + SJ_SEQ, sched_seq)
+            store64(r + SJ_FN, f)
+            store64(r + SJ_ARG, arg)
+            store64(r + SJ_RES, 0)
+            store64(r + SJ_TICKS, 0)
+            store64(r + SJ_CORE, 0)
+            store64(r + SJ_STATE, SCHED_QUEUED)
+            sched_submitted = sched_submitted + 1
+            got = i + 1
+            i = SCHED_CAP
+        } else {
+            i = i + 1
+        }
+    }
+    if got == 0 { sched_refused = sched_refused + 1 }
+    spin_unlock(sched_lock_addr())
+    return got
+}
+
+// --- claim -----------------------------------------------------------------
+//
+// A core takes the oldest queued job. Returns its id, or 0 if nothing is
+// queued. The job is RUNNING when this returns, so no second caller can take it.
+//
+// FIFO BY SEQ RATHER THAN BY SLOT INDEX, because slots are reused: after a few
+// releases the lowest index is not the oldest job, and "scan for the first
+// QUEUED slot" would run a job submitted late before one submitted early and
+// starve it for as long as the queue stays full. The scan is O(64) and runs
+// once per job, not once per iteration of anything.
+fn sched_claim(uint64 core, uint64 who) -> uint64 {
+    spin_lock(sched_lock_addr(), who)
+    uint64 best = 0
+    uint64 bestseq = 0
+    uint64 i = 0
+    while i < SCHED_CAP {
+        uint64 r = sched_rec(i)
+        if load64(r + SJ_STATE) == SCHED_QUEUED {
+            uint64 sq = load64(r + SJ_SEQ)
+            if best == 0 || sq < bestseq {
+                best = i + 1
+                bestseq = sq
+            }
+        }
+        i = i + 1
+    }
+    if best != 0 {
+        uint64 br = sched_rec(best - 1)
+        store64(br + SJ_STATE, SCHED_RUNNING)
+        store64(br + SJ_CORE, core)
+        sched_claims = sched_claims + 1
+    }
+    spin_unlock(sched_lock_addr())
+    return best
+}
+
+// --- complete --------------------------------------------------------------
+//
+// Only a RUNNING job may complete, and that check is not defensive noise: a
+// board that harvests a core's block twice -- which is easy, because FIN
+// catching up to SEQ stays true after the first read -- would otherwise count
+// the same job done twice and make sched_all_done() true while work was still
+// queued.
+fn sched_complete(uint64 id, uint64 res, uint64 ticks, uint64 who) -> uint64 {
+    if id == 0 || id > SCHED_CAP { return 0 }
+    spin_lock(sched_lock_addr(), who)
+    uint64 r = sched_rec(id - 1)
+    uint64 ok = 0
+    if load64(r + SJ_STATE) == SCHED_RUNNING {
+        store64(r + SJ_RES, res)
+        store64(r + SJ_TICKS, ticks)
+        store64(r + SJ_STATE, SCHED_DONE)
+        sched_completed = sched_completed + 1
+        ok = 1
+    }
+    spin_unlock(sched_lock_addr())
+    return ok
+}
+
+// Give the slot back. Only a DONE job may be released, so a caller cannot free
+// a slot out from under the core still running it.
+fn sched_release(uint64 id, uint64 who) -> uint64 {
+    if id == 0 || id > SCHED_CAP { return 0 }
+    spin_lock(sched_lock_addr(), who)
+    uint64 r = sched_rec(id - 1)
+    uint64 ok = 0
+    if load64(r + SJ_STATE) == SCHED_DONE {
+        store64(r + SJ_STATE, SCHED_FREE)
+        sched_released = sched_released + 1
+        ok = 1
+    }
+    spin_unlock(sched_lock_addr())
+    return ok
+}
+
+// --- reading -----------------------------------------------------------------
+//
+// Plain loads, no lock. Each is a single aligned 64-bit read of a field only one
+// core writes, and a torn read is not possible; taking the lock here would let a
+// caller polling for completion block the core trying to report it.
+fn sched_state(uint64 id) -> uint64 {
+    if id == 0 || id > SCHED_CAP { return 0 }
+    return load64(sched_rec(id - 1) + SJ_STATE)
+}
+fn sched_result(uint64 id) -> uint64 {
+    if id == 0 || id > SCHED_CAP { return 0 }
+    return load64(sched_rec(id - 1) + SJ_RES)
+}
+fn sched_ticks(uint64 id) -> uint64 {
+    if id == 0 || id > SCHED_CAP { return 0 }
+    return load64(sched_rec(id - 1) + SJ_TICKS)
+}
+fn sched_core(uint64 id) -> uint64 {
+    if id == 0 || id > SCHED_CAP { return 0 }
+    return load64(sched_rec(id - 1) + SJ_CORE)
+}
+fn sched_fn(uint64 id) -> uint64 {
+    if id == 0 || id > SCHED_CAP { return 0 }
+    return load64(sched_rec(id - 1) + SJ_FN)
+}
+fn sched_arg(uint64 id) -> uint64 {
+    if id == 0 || id > SCHED_CAP { return 0 }
+    return load64(sched_rec(id - 1) + SJ_ARG)
+}
+fn sched_seq_of(uint64 id) -> uint64 {
+    if id == 0 || id > SCHED_CAP { return 0 }
+    return load64(sched_rec(id - 1) + SJ_SEQ)
+}
+
+fn sched_cap() -> uint64 { return SCHED_CAP }
+fn sched_submitted_n() -> uint64 { return sched_submitted }
+fn sched_completed_n() -> uint64 { return sched_completed }
+fn sched_claims_n() -> uint64 { return sched_claims }
+fn sched_refused_n() -> uint64 { return sched_refused }
+fn sched_released_n() -> uint64 { return sched_released }
+
+fn sched_count_state(uint64 st) -> uint64 {
+    uint64 n = 0
+    uint64 i = 0
+    while i < SCHED_CAP {
+        if load64(sched_rec(i) + SJ_STATE) == st { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+fn sched_queued_n() -> uint64 { return sched_count_state(SCHED_QUEUED) }
+fn sched_running_n() -> uint64 { return sched_count_state(SCHED_RUNNING) }
+fn sched_done_n() -> uint64 { return sched_count_state(SCHED_DONE) }
+
+// Nothing queued and nothing running. NOT "completed == submitted": a caller
+// that releases as it harvests keeps submitting, so the two counters chase each
+// other and are equal at moments when work is still queued.
+//
+// NOT ATOMIC, AND THAT IS A REAL EDGE RATHER THAN A CAVEAT. This is two separate
+// unlocked scans. A job moving QUEUED -> RUNNING between them is harmless (the
+// first scan already counted it), but a job submitted between them is not: the
+// queued scan can read 0, a submit can land, and the running scan can read 0, so
+// this answers "idle" with work waiting. **Do not use it as a termination
+// condition while another core may submit.** It is safe where it is used -- the
+// host check drives it single-threaded, and the board's wait loop watches
+// a64_smp_busy rather than this -- and sched_claim, which takes the lock, is the
+// authority a worker actually stops on. A locked version would have to hold the
+// lock across both scans and would let a poller block the core trying to report
+// a completion, which is the trade the readers below are documented against.
+fn sched_idle() -> uint64 {
+    if sched_queued_n() != 0 { return 0 }
+    if sched_running_n() != 0 { return 0 }
+    return 1
+}
+
+// --- the property the whole file exists to hold ----------------------------
+//
+// Every claim handed out a DIFFERENT job. A scheduler that hands one job to two
+// cores is the failure mode of a missing lock, and it does not show up as a
+// crash or a wrong total -- the job simply runs twice and the second result
+// overwrites the first. So the number of claims must equal the number of jobs
+// that ever left the QUEUED state, which is countable from outside.
+//
+// THE RELEASED ONES HAVE TO BE IN THE SUM. The first version of this compared
+// claims against (running + done) alone, and it was wrong the moment a caller
+// harvested anything: sched_release puts a DONE slot back to FREE, so the right
+// side shrank while claims kept climbing and the invariant reported a
+// double-claim on a perfectly correct run. A counter that goes down cannot be
+// compared against one that only goes up.
+fn sched_claims_are_unique() -> uint64 {
+    if sched_claims == sched_running_n() + sched_done_n() + sched_released { return 1 }
+    return 0
+}

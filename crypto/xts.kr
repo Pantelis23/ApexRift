@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// xts.kr -- AES-128-XTS, the block-storage mode.
+//
+// WHY XTS AND NOT CBC OR CTR, stated because the choice is the security
+// property and not a preference:
+//
+//   * CTR reuses a keystream the moment a block is rewritten at the same
+//     address, and a filesystem rewrites the same block constantly. Two
+//     versions of one block XOR to the plaintext difference. Disqualifying.
+//   * CBC needs a fresh unpredictable IV per write, which means storing one per
+//     block somewhere -- and a plain sector-number IV is what made CBC-ESSIV
+//     necessary. It also leaks equality of the first block between sectors.
+//   * XTS is the mode designed for this: the ciphertext depends on WHERE the
+//     block is, rewriting a block in place is safe, and there is no per-block
+//     state to store.
+//
+// WHAT XTS DOES NOT DO, and this is the part that must be said next to the part
+// it does. It is not authenticated. An attacker who can write the device can
+// flip ciphertext bits and the plaintext changes in a way this layer cannot
+// detect -- randomised within a 16-byte unit, but undetected. XTS protects
+// CONFIDENTIALITY AT REST and nothing else. Integrity needs a MAC per block and
+// somewhere to keep it, which is a second design; see docs/CRYPTFS.md.
+//
+// NO CIPHERTEXT STEALING. XTS needs CTS only for a data unit whose length is
+// not a multiple of 16, and every data unit here is one 4096-byte block. The
+// code refuses a length that is not a multiple of 16 rather than silently
+// handling the last partial unit wrongly -- which is the classic way a hand
+// written XTS is subtly incompatible with every other implementation.
+
+static uint64 XTS_UNIT = 16
+
+// Error codes 300-301.
+static uint64 E_XTS_LEN  = 300
+static uint64 E_XTS_INIT = 301
+
+// Two independent 176-byte schedules: K1 encrypts the data, K2 encrypts the
+// tweak. THEY MUST NOT BE THE SAME KEY -- XTS with K1 == K2 has a known
+// distinguishing weakness, and IEEE 1619 requires them distinct. The caller
+// derives both from one master key; see xts_set_key.
+static u8[176] XTS_EK1
+static u8[176] XTS_EK2
+static uint64 xts_ready = 0
+
+// The running tweak, and one unit of scratch.
+static u8[16] XTS_T
+static u8[16] XTS_U
+
+// key32 is 32 bytes: the first 16 become K1, the second 16 become K2.
+fn xts_set_key(uint64 key32) -> uint64 {
+    if aes128_expand(key32, XTS_EK1) == 0 { return ar_set_err(E_XTS_INIT) }
+    if aes128_expand(key32 + 16, XTS_EK2) == 0 { return ar_set_err(E_XTS_INIT) }
+    if aes_inv_init() == 0 { return ar_set_err(E_XTS_INIT) }
+    xts_ready = 1
+    return 1
+}
+
+fn xts_forget() {
+    uint64 i = 0
+    while i < 176 { store8(XTS_EK1 + i, 0)  store8(XTS_EK2 + i, 0)  i = i + 1 }
+    i = 0
+    while i < 16 { store8(XTS_T + i, 0)  store8(XTS_U + i, 0)  i = i + 1 }
+    xts_ready = 0
+}
+
+fn xts_is_ready() -> uint64 { return xts_ready }
+
+// Multiply the tweak by the primitive element alpha = x in GF(2^128), modulo
+// x^128 + x^7 + x^2 + x + 1.
+//
+// LITTLE-ENDIAN, which is the one thing about XTS that is easy to get backwards
+// and produces a cipher that round-trips perfectly against itself while
+// matching no published vector. IEEE 1619 numbers the tweak's bits with byte 0
+// least significant, so "multiply by x" is a LEFT shift of the whole 128-bit
+// value with the carry propagating from byte 0 upwards, and the reduction
+// polynomial's low term is 0x87 folded back into byte 0.
+fn xts_mul_alpha(uint64 t) {
+    uint64 carry = 0
+    uint64 i = 0
+    while i < 16 {
+        uint64 b = load8(t + i)
+        uint64 nb = ((b << 1) & 0xFF) | carry
+        carry = (b >> 7) & 1
+        store8(t + i, nb)
+        i = i + 1
+    }
+    // The bit that fell off the top comes back as the reduction polynomial.
+    if carry != 0 { store8(t, load8(t) ^ 0x87) }
+}
+
+// Build the initial tweak for `unit` (the data-unit / sector number) and
+// encrypt it under K2. IEEE 1619's tweak is a 128-bit little-endian integer.
+fn xts_tweak(uint64 unit) {
+    uint64 i = 0
+    while i < 16 { store8(XTS_T + i, 0)  i = i + 1 }
+    uint64 v = unit
+    i = 0
+    while i < 8 {
+        store8(XTS_T + i, v & 0xFF)
+        v = v >> 8
+        i = i + 1
+    }
+    aes128_encrypt_block(XTS_EK2, XTS_T, XTS_T)
+}
+
+// Encrypt `len` bytes at `src` into `dst` as data unit `unit`. In-place is
+// allowed (dst may equal src). Returns 1, or 0 with ar_errno set.
+fn xts_encrypt(uint64 unit, uint64 src, uint64 dst, uint64 len) -> uint64 {
+    if xts_ready == 0 { return ar_set_err(E_XTS_INIT) }
+    if len == 0 { return ar_set_err(E_XTS_LEN) }
+    if (len % XTS_UNIT) != 0 { return ar_set_err(E_XTS_LEN) }
+    xts_tweak(unit)
+    uint64 off = 0
+    while off < len {
+        uint64 i = 0
+        while i < 16 { store8(XTS_U + i, load8(src + off + i) ^ load8(XTS_T + i))  i = i + 1 }
+        aes128_encrypt_block(XTS_EK1, XTS_U, XTS_U)
+        i = 0
+        while i < 16 { store8(dst + off + i, load8(XTS_U + i) ^ load8(XTS_T + i))  i = i + 1 }
+        xts_mul_alpha(XTS_T)
+        off = off + 16
+    }
+    return 1
+}
+
+fn xts_decrypt(uint64 unit, uint64 src, uint64 dst, uint64 len) -> uint64 {
+    if xts_ready == 0 { return ar_set_err(E_XTS_INIT) }
+    if len == 0 { return ar_set_err(E_XTS_LEN) }
+    if (len % XTS_UNIT) != 0 { return ar_set_err(E_XTS_LEN) }
+    xts_tweak(unit)
+    uint64 off = 0
+    while off < len {
+        uint64 i = 0
+        while i < 16 { store8(XTS_U + i, load8(src + off + i) ^ load8(XTS_T + i))  i = i + 1 }
+        aes128_decrypt_block(XTS_EK1, XTS_U, XTS_U)
+        i = 0
+        while i < 16 { store8(dst + off + i, load8(XTS_U + i) ^ load8(XTS_T + i))  i = i + 1 }
+        xts_mul_alpha(XTS_T)
+        off = off + 16
+    }
+    return 1
+}

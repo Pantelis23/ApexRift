@@ -1,0 +1,4319 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/arshcli.kr — ARSH for a hosted OS, built from the kernel's own protocol
+// source.
+//
+// WHY THIS FILE EXISTS. net/arsh.kr is the transport ApexRift will accept shells
+// over, and until this file there was no way to speak it from anywhere else. A
+// protocol with exactly one implementation is not a protocol, it is a private
+// convention: nothing tells you whether the wire format is what the source says
+// it is, or whether one side merely agrees with itself. Two independent
+// endpoints do -- and the cheapest second endpoint is the SAME source compiled
+// for Linux, which is what `--emit=elfexe` is for.
+//
+// It is not a second implementation of the crypto, and deliberately so. It
+// imports net/arsh.kr and the same crypto/ files the kernel imports, so a change
+// to the protocol changes BOTH ends at once and cannot drift. What this file
+// supplies instead is the part a kernel and a userspace program genuinely do not
+// share: sockets, argv, stdout, and an entropy source. `rng_bytes` here is the
+// host OS's own pool (sys_random: getrandom(2) on Linux, BCryptGenRandom on
+// Windows) rather than core/rng.kr's RDRAND-and-jitter construction, because on
+// a hosted target the kernel's pool IS the right source and reimplementing one
+// beside it would be a downgrade.
+//
+// ONE SOURCE, LINUX AND WINDOWS. The client core -- sockets, the record pump,
+// stdio, entropy, argv, exit -- goes through KernRift's portable std/sys.kr and
+// std/args.kr, so `--target=windows --emit=pe` builds a native arsh.exe, and
+// so does the saved-profile store (arshcfg.kr, on std since Stage 1b). What
+// stays Linux-only (the servers, the pty server, the interactive prompt and
+// its raw tty calls in hostsys.kr) is reached only from
+// `if get_target_os() != 2 { ... }` arms -- in main(), and for the prompt in
+// ac_connect_saved: the compiler prunes those arms from a Windows build, and the
+// `else` says the mode is not supported on Windows yet (E393). A syscall_raw left
+// reachable on Windows is a compile error naming its line, so nothing Linux-only
+// can slip into the Windows slice silently.
+//
+// WHAT THE LOOPBACK TEST PROVES, and it is more than "it connected": both ends
+// print their session id, which is the exchange hash binding the version string,
+// both ephemerals, the host key and the shared secret. If those two hex strings
+// match, the two processes independently derived the same handshake transcript.
+// If the client then reads back a record the server sealed, both directional
+// keys work over a real socket in the real byte order.
+//
+// SCOPE. One connection, one client, plaintext framed with a one-byte channel
+// opcode (see docs/ARSH.md). No pty, no multiplexing, no agent forwarding. The
+// shell channel is the next layer up and this is the floor it stands on.
+
+import "../ci/.krc/kernrift/std/cstr.kr"
+import "../ci/.krc/kernrift/std/net.kr"
+import "../ci/.krc/kernrift/std/sys.kr"
+import "../ci/.krc/kernrift/std/args.kr"
+import "../core/errno.kr"
+import "../crypto/chacha20.kr"
+import "../crypto/poly1305.kr"
+import "../crypto/sha512.kr"
+import "../crypto/field25519.kr"
+import "../crypto/x25519.kr"
+import "../ci/.krc/kernrift/std/sha256.kr"
+import "../crypto/hkdf.kr"
+import "../crypto/ed25519.kr"
+import "../crypto/aead.kr"
+import "../net/arsh.kr"
+import "../net/arsh_disc.kr"
+import "arshcfg.kr"
+// DIRECTLY, NOT THROUGH arshcfg.kr ANY MORE: arshcfg.kr is on KernRift std now,
+// and this file's Linux-only prompt (h_tty_*) is what still needs hostsys.kr.
+import "hostsys.kr"
+
+// argv COMES FROM std/args.kr. sys_argc()/sys_arg(i) read the cli_argc/cli_argv
+// statics krc's entry stub fills -- from the loader on Linux, from a UCRT-rules
+// parse of GetCommandLineA() on Windows -- so the same command line reads the
+// same on both. args.kr declares those statics (@shared); this file must not
+// declare its own again, or the build refuses the duplicate.
+//
+// WHERE THE MODE ARGUMENT STARTS. 8 normally -- argv[0] is the program -- and
+// 16 when a leading option has been consumed. Every argument index below is
+// written against this rather than against argv[1], so adding an option does
+// not silently shift one mode's arguments and leave the rest reading the wrong
+// slot. (A byte offset into the pointer array, for history's sake: ac_arg
+// divides it back into an index.) sys_arg answers 0 past the end of argv, where
+// the raw load this replaced read whatever followed the array.
+static uint64 ac_base = 8
+fn ac_arg(uint64 i) -> uint64 { return sys_arg(ac_base / 8 + i) }
+fn ac_nargs() -> uint64 { return sys_argc() - (ac_base / 8) }
+
+// --- raw syscalls: the LINUX-ONLY part of this file ---------------------------
+//
+// The client core no longer makes a raw syscall: write, exit, entropy, the wire
+// and the readiness wait all go through std/sys.kr. What is left here serves
+// the servers, the pty and the file modes, which are reached only from
+// `get_target_os() != 2` arms (see main), so a Windows build never lowers them.
+//
+// Selected by get_arch_id() the same way std/sys.kr selects its own, so this
+// builds for an arm64 desktop as well as an x86_64 one. 1 = x86_64 Linux;
+// everything else here is the arm64/Android ABI, which shares its numbers.
+fn ac_nr_read() -> uint64 {
+    if get_arch_id() == 1 { return 0 }
+    return 63
+}
+
+// --- the syscalls a shell server needs -----------------------------------------
+//
+// `clone` RATHER THAN `fork`, on both architectures, because arm64 has no fork
+// at all -- glibc's fork is clone(SIGCHLD) there and this has no glibc to hide
+// that. With every argument but the flags zero, clone(SIGCHLD) IS fork: the
+// child continues on the same (copy-on-write) stack and returns 0. The last two
+// arguments are swapped between the two ABIs and it does not matter, because
+// both are zero.
+//
+// `dup3` and `pipe2` rather than dup2 and pipe, for the same reason: arm64
+// carries only the newer forms.
+fn ac_nr_close() -> uint64  { if get_arch_id() == 1 { return 3 }   return 57 }
+fn ac_nr_clone() -> uint64  { if get_arch_id() == 1 { return 56 }  return 220 }
+fn ac_nr_execve() -> uint64 { if get_arch_id() == 1 { return 59 }  return 221 }
+fn ac_nr_wait4() -> uint64  { if get_arch_id() == 1 { return 61 }  return 260 }
+fn ac_nr_pipe2() -> uint64  { if get_arch_id() == 1 { return 293 } return 59 }
+fn ac_nr_dup3() -> uint64   { if get_arch_id() == 1 { return 292 } return 24 }
+fn ac_nr_ppoll() -> uint64  { if get_arch_id() == 1 { return 271 } return 73 }
+fn ac_nr_sigprocmask() -> uint64 { if get_arch_id() == 1 { return 14 } return 135 }
+fn ac_nr_ioctl() -> uint64  { if get_arch_id() == 1 { return 16 }  return 29 }
+fn ac_nr_openat() -> uint64 { if get_arch_id() == 1 { return 257 } return 56 }
+fn ac_nr_setsid() -> uint64 { if get_arch_id() == 1 { return 112 } return 157 }
+fn ac_nr_shutdown() -> uint64 { if get_arch_id() == 1 { return 48 } return 210 }
+// `collect` writes a file and commits it by rename. renameat rather than
+// rename, and fsync before it, for the same two reasons: arm64 has no `rename`
+// syscall at all, and a rename that lands before the data does leaves a file
+// that exists, is named as complete, and is empty.
+fn ac_nr_renameat() -> uint64 { if get_arch_id() == 1 { return 264 } return 38 }
+fn ac_nr_fsync() -> uint64    { if get_arch_id() == 1 { return 74 }  return 82 }
+
+// `openat(AT_FDCWD, path, flags, 0)` rather than `open`, because arm64 has no
+// open at all -- the same reason clone stands in for fork above.
+static uint64 AC_AT_FDCWD  = 18446744073709551516      // -100
+static uint64 AC_O_RDWR    = 2
+static uint64 AC_O_NOCTTY  = 256
+static uint64 AC_O_WRONLY  = 1
+static uint64 AC_O_CREAT   = 64
+static uint64 AC_O_TRUNC   = 512
+// The four terminal ioctls this needs. Their numbers are the same on x86_64 and
+// arm64: they are asm-generic, not architecture-specific.
+static uint64 AC_TIOCSPTLCK = 1074025521               // 0x40045431, unlock
+static uint64 AC_TIOCGPTN   = 2147767344               // 0x80045430, which pts
+static uint64 AC_TIOCSCTTY  = 21518                    // 0x540E
+static uint64 AC_TIOCSWINSZ = 21524                    // 0x5414
+
+static uint64 AC_SIGCHLD = 17
+static uint64 AC_POLLIN  = 1
+static uint64 AC_NOFD    = 4294967295          // -1 as an unsigned int: ignore me
+
+// Linux returns -errno in the top page of the address space. Not a range any
+// valid pointer or count occupies, which is why the convention works at all.
+fn ac_is_err(uint64 r) -> uint64 {
+    if r > 0xFFFFFFFFFFFFF000 { return 1 }
+    return 0
+}
+
+fn ac_exit(uint64 code) {
+    sys_exit(code)
+}
+
+// WHERE DIAGNOSTICS GO IS A MODE DECISION, not a constant. `serve` and
+// `connect` own their stdout and print to it. `stdio` does NOT: its stdout IS
+// the encrypted wire, so a status line written there would be injected into the
+// record stream as raw bytes and the peer would fail to authenticate a record it
+// never sent. Everything human-readable moves to fd 2 in that mode.
+static uint64 ac_diag = 1
+
+// A short write is not an error and must be resumed. Ignoring that is the
+// classic way a pipe-to-a-slow-reader loses the end of its output.
+fn ac_write_all(uint64 fd, uint64 buf, uint64 n) -> uint64 {
+    uint64 off = 0
+    while off < n {
+        uint64 r = sys_write(fd, buf + off, n - off)
+        if ac_is_err(r) != 0 { return 0 }
+        if r == 0 { return 0 }
+        off = off + r
+    }
+    return 1
+}
+fn ac_write(uint64 buf, uint64 n) { ac_write_all(ac_diag, buf, n) }
+fn ac_puts(uint64 s) { ac_write(s, str_len(s)) }
+static u8[2] AC_NLBUF
+fn ac_nl() {
+    store8(AC_NLBUF, 10)
+    ac_write(AC_NLBUF, 1)
+}
+fn ac_line(uint64 s) { ac_puts(s)  ac_nl() }
+
+// --- hex, in both directions --------------------------------------------------
+fn ac_hex_digit(uint64 v) -> uint64 {
+    if v < 10 { return 48 + v }
+    return 87 + v                        // 87 + 10 == 'a'
+}
+static u8[2] AC_HEXBUF
+fn ac_put_hex(uint64 buf, uint64 n) {
+    uint64 i = 0
+    while i < n {
+        uint64 b = load8(buf + i)
+        store8(AC_HEXBUF + 0, ac_hex_digit((b >> 4) & 15))
+        store8(AC_HEXBUF + 1, ac_hex_digit(b & 15))
+        ac_write(AC_HEXBUF, 2)
+        i = i + 1
+    }
+}
+// 256 for "not a hex digit", so a caller can tell it apart from every value a
+// digit can legitimately have.
+static u8[24] AC_DECBUF
+fn ac_put_u64(uint64 v) {
+    uint64 i = 24
+    if v == 0 { i = i - 1  store8(AC_DECBUF + i, 48) }
+    while v != 0 {
+        i = i - 1
+        store8(AC_DECBUF + i, 48 + (v % 10))
+        v = v / 10
+    }
+    ac_write(AC_DECBUF + i, 24 - i)
+}
+
+fn ac_hex_val(uint64 c) -> uint64 {
+    if c >= 48 { if c <= 57  { return c - 48 } }
+    if c >= 97 { if c <= 102 { return c - 87 } }
+    if c >= 65 { if c <= 70  { return c - 55 } }
+    return 256
+}
+// Demands EXACTLY n*2 digits. A short key silently zero-padded is a key of the
+// wrong strength that still handshakes with itself.
+fn ac_parse_hex(uint64 s, uint64 out, uint64 n) -> uint64 {
+    if str_len(s) != n * 2 { return 0 }
+    uint64 i = 0
+    while i < n {
+        uint64 hi = ac_hex_val(load8(s + i * 2))
+        uint64 lo = ac_hex_val(load8(s + i * 2 + 1))
+        if hi > 15 { return 0 }
+        if lo > 15 { return 0 }
+        store8(out + i, (hi << 4) | lo)
+        i = i + 1
+    }
+    return 1
+}
+
+// ac_parse_hex for a buffer that is NOT NUL-terminated -- a line inside a file
+// read in one go. Separate rather than a flag, because the terminated form's
+// length check is what makes a short key a refusal instead of a read past the
+// end, and threading a length through it would weaken that for every caller.
+fn ac_parse_hex_n(uint64 s, uint64 out, uint64 n) -> uint64 {
+    uint64 i = 0
+    while i < n {
+        uint64 hi = ac_hex_val(load8(s + i * 2))
+        uint64 lo = ac_hex_val(load8(s + i * 2 + 1))
+        if hi > 15 { return 0 }
+        if lo > 15 { return 0 }
+        store8(out + i, (hi << 4) | lo)
+        i = i + 1
+    }
+    return 1
+}
+
+// 0xFFFFFFFFFFFFFFFF on anything that is not all digits, including empty.
+fn ac_parse_u64(uint64 s) -> uint64 {
+    uint64 n = str_len(s)
+    if n == 0 { return 0xFFFFFFFFFFFFFFFF }
+    uint64 v = 0
+    uint64 i = 0
+    while i < n {
+        uint64 c = load8(s + i)
+        if c < 48 { return 0xFFFFFFFFFFFFFFFF }
+        if c > 57 { return 0xFFFFFFFFFFFFFFFF }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+// Dotted quad to a host-order u32, which is what ac_sockaddr documents taking.
+fn ac_parse_ip(uint64 s) -> uint64 {
+    uint64 n = str_len(s)
+    uint64 ip = 0
+    uint64 octets = 0
+    uint64 cur = 0
+    uint64 digits = 0
+    uint64 i = 0
+    while i < n {
+        uint64 c = load8(s + i)
+        if c == 46 {
+            if digits == 0 { return 0xFFFFFFFFFFFFFFFF }
+            if cur > 255 { return 0xFFFFFFFFFFFFFFFF }
+            ip = (ip << 8) | cur
+            octets = octets + 1
+            cur = 0
+            digits = 0
+        }
+        if c != 46 {
+            if c < 48 { return 0xFFFFFFFFFFFFFFFF }
+            if c > 57 { return 0xFFFFFFFFFFFFFFFF }
+            cur = cur * 10 + (c - 48)
+            digits = digits + 1
+        }
+        i = i + 1
+    }
+    if digits == 0 { return 0xFFFFFFFFFFFFFFFF }
+    if cur > 255 { return 0xFFFFFFFFFFFFFFFF }
+    ip = (ip << 8) | cur
+    octets = octets + 1
+    if octets != 4 { return 0xFFFFFFFFFFFFFFFF }
+    return ip
+}
+
+// --- entropy ------------------------------------------------------------------
+//
+// The name is what net/arsh.kr calls, and supplying it here is the whole reason
+// core/rng.kr is NOT imported: that file is the kernel's own pool, built for a
+// machine with no OS under it.
+//
+// 1 filled, 0 failed -- sys_random's own contract, which is the one net/arsh.kr
+// expects, so this is a rename and not an adapter. It loops to fill on Linux
+// (getrandom may return short) and is one BCryptGenRandom call on Windows.
+fn rng_bytes(uint64 out, uint64 len) -> uint64 {
+    return sys_random(out, len)
+}
+
+// --- sockets ------------------------------------------------------------------
+//
+// The sockaddr is built by hand rather than with std/net.kr's net_addr_ipv4,
+// which allocates: this program has no allocator and needs none.
+static u8[16] AC_SA
+fn ac_sockaddr(uint64 ip, uint64 port) -> uint64 {
+    uint64 i = 0
+    while i < 16 { store8(AC_SA + i, 0)  i = i + 1 }
+    store8(AC_SA + 0, 2)                        // sin_family = AF_INET, LE u16
+    store8(AC_SA + 2, (port >> 8) & 255)        // sin_port, network order
+    store8(AC_SA + 3, port & 255)
+    store8(AC_SA + 4, (ip >> 24) & 255)         // sin_addr, network order
+    store8(AC_SA + 5, (ip >> 16) & 255)
+    store8(AC_SA + 6, (ip >> 8) & 255)
+    store8(AC_SA + 7, ip & 255)
+    return AC_SA
+}
+
+// sys_send / sys_recv, AND THEY STILL WORK ON A PIPE, which `stdio` mode needs.
+// QEMU's `guestfwd=...-cmd:` hands a connection to a command on fd 0 and fd 1,
+// and those may be a pipe rather than a socket. On Linux sys_recv is read(2),
+// and sys_send is sendto(MSG_NOSIGNAL) that falls back to write(2) when the fd
+// is not a socket -- so a pipe still works, and a socket whose peer has gone
+// answers -EPIPE instead of raising SIGPIPE. On Windows they are Winsock
+// send/recv; only the client modes, which always hold a real socket, reach them.
+//
+// A short send is not an error and must be resumed, as for ac_write_all.
+fn ac_send_all(uint64 fd, uint64 buf, uint64 n) -> uint64 {
+    uint64 off = 0
+    while off < n {
+        uint64 r = sys_send(fd, buf + off, n - off)
+        if ac_is_err(r) != 0 { return 0 }
+        if r == 0 { return 0 }
+        off = off + r
+    }
+    return 1
+}
+// EVERY WIRE READ HAS A DEADLINE, and this is where the stall this file used to
+// document gets closed. ppoll says the socket is readable and the record header
+// says how much more is coming; a peer that sends four length bytes and then
+// nothing left the reader blocked for as long as it cared to hold the
+// connection. One idle peer, one server process, forever -- and the same shape
+// at handshake time, where a peer that connects and says nothing occupied a
+// slot indefinitely.
+//
+// THE BOUND IS ON IDLENESS, NOT ON THE TRANSFER. It restarts whenever bytes
+// arrive, so a large record trickling in over a slow link is not cut off by a
+// deadline set before its size was known -- the same distinction net/tcp.kr's
+// tcp_wait draws, and for the same reason.
+//
+// Thirty seconds because this is not a latency budget: it is the line between
+// "slow" and "gone", and every legitimate peer beats it by four orders of
+// magnitude.
+static uint64 AC_READ_IDLE_SECS = 30
+static u8[16] AC_TS
+
+// Wait for readability with a bound. 1 readable, 0 timed out or failed.
+// sys_wait_readable is ppoll on Linux and select on Windows, in milliseconds.
+//
+// THE CONVERSION IS CLAMPED, because `secs` is the operator's --idle and the
+// multiply can wrap: 18446744073709552 s times 1000 is 384 ms modulo 2^64, a
+// "long" deadline that cuts every read. Anything from 4294967 s up becomes
+// 0xFFFFFFFE ms (49.7 days) -- still a deadline, and still below 0xFFFFFFFF,
+// the one value sys_wait_readable reads as "block for ever".
+fn ac_wait_readable(uint64 fd, uint64 secs) -> uint64 {
+    uint64 ms = 0xFFFFFFFE
+    if secs < 4294967 { ms = secs * 1000 }
+    uint64 r = sys_wait_readable(fd, ms)
+    if r == 1 { return 1 }
+    return 0
+}
+
+// 0 on EOF, error or the deadline, and the caller MUST treat that as truncation
+// rather than as a short message: a TCP read boundary is not a message
+// boundary, so accepting whatever arrived is how a length field becomes an
+// attacker's.
+fn ac_recv_all(uint64 fd, uint64 buf, uint64 n) -> uint64 {
+    uint64 off = 0
+    while off < n {
+        if ac_wait_readable(fd, AC_READ_IDLE_SECS) == 0 { return 0 }
+        uint64 r = sys_recv(fd, buf + off, n - off)
+        if ac_is_err(r) != 0 { return 0 }
+        if r == 0 { return 0 }
+        off = off + r
+    }
+    return 1
+}
+
+// --- records ------------------------------------------------------------------
+//
+// Static, not stack: a full record is 65556 bytes and this program has a fixed
+// stack. Three buffers, because sealing a reply reads one plaintext while
+// writing another wire record and aliasing those would corrupt the send.
+static u8[65560] AC_WIRE        // ARSH_MAX_RECORD + overhead, rounded
+static u8[65540] AC_PT          // plaintext in
+static u8[65540] AC_TX          // plaintext out
+
+// Reads the 4-byte length, then exactly what it declares. Returns the record
+// length, or 0 for a clean EOF or a length past the maximum.
+fn ac_read_record(uint64 fd) -> uint64 {
+    if ac_recv_all(fd, AC_WIRE, 4) == 0 { return 0 }
+    uint64 ptlen = (load8(AC_WIRE + 0) << 24) | (load8(AC_WIRE + 1) << 16)
+                 | (load8(AC_WIRE + 2) << 8)  |  load8(AC_WIRE + 3)
+    if ptlen > arsh_max_record() { return 0 }
+    if ac_recv_all(fd, AC_WIRE + 4, ptlen + 16) == 0 { return 0 }
+    return ptlen + 20
+}
+
+// --- running a program ---------------------------------------------------------
+//
+// SIGPIPE IS BLOCKED, NOT IGNORED, and the difference is what makes this
+// possible without asm. Installing SIG_IGN needs a `struct sigaction` whose
+// x86_64 form requires SA_RESTORER pointing at real trampoline code. BLOCKING
+// the signal instead needs one word: a synchronously generated SIGPIPE stays
+// pending while blocked, and `write` returns -EPIPE rather than killing the
+// process. Without this, a child that exits while the client is still sending
+// stdin takes the whole server down mid-record.
+//
+// WINDOWS HAS NO SIGPIPE: a send to a closed peer fails with an error and never
+// kills the process, so there is nothing to block and the call is pruned.
+static u8[16] AC_SIGSET
+fn ac_block_sigpipe() {
+    if get_target_os() != 2 {
+        uint64 i = 0
+        while i < 16 { store8(AC_SIGSET + i, 0)  i = i + 1 }
+        store8(AC_SIGSET + 1, 16)                 // bit 12 -> SIGPIPE (13), 1-based
+        syscall_raw(ac_nr_sigprocmask(), 0, AC_SIGSET, 0, 8, 0, 0)
+    }
+}
+
+// Three pollfds: the wire, the child's stdout, the child's stderr.
+static u8[32] AC_POLLFD
+fn ac_pollfd_set(uint64 i, uint64 fd, uint64 events) {
+    u32 fdw = fd
+    u16 evw = events
+    u16 zero = 0
+    uint64 slot = AC_POLLFD + i * 8
+    store32(slot, fdw)
+    store16(slot + 4, evw)
+    store16(slot + 6, zero)
+}
+fn ac_pollfd_rev(uint64 i) -> uint64 { return load16(AC_POLLFD + i * 8 + 6) }
+// Blocks until something happens: a NULL timeout, because every caller has at
+// least one descriptor it cannot proceed without.
+fn ac_ppoll(uint64 n) -> uint64 {
+    return syscall_raw(ac_nr_ppoll(), AC_POLLFD, n, 0, 0, 8, 0)
+}
+
+// The same, with a deadline. The timeout argument is a `struct timespec`, so a
+// NULL there -- which is what the call above passes -- means "block for ever".
+static u8[16] AC_TIMEOUT
+fn ac_ppoll_ms(uint64 n, uint64 ms) -> uint64 {
+    store64(AC_TIMEOUT, ms / 1000)
+    store64(AC_TIMEOUT + 8, (ms % 1000) * 1000000)
+    return syscall_raw(ac_nr_ppoll(), AC_POLLFD, n, AC_TIMEOUT, 0, 8, 0)
+}
+
+static u8[8]    AC_PIPE                        // two ints
+static u8[8]    AC_WSTATUS
+static u8[64]   AC_ARGV                        // argv, then envp, as pointers
+static u8[64]   AC_ENVP
+static u8[8192] AC_CMD                         // the command, NUL-terminated
+
+static uint64 ac_in_w  = 0
+static uint64 ac_out_r = 0
+static uint64 ac_err_r = 0
+static uint64 ac_child = 0
+static uint64 ac_is_pty = 0
+// The size to give a pty at spawn, and what a WINCH record replaces. 24x80
+// because a pty starts at 0x0 and a terminal that claims no size is not a
+// minimal terminal, it is a broken one: `ls` will not columnate on it.
+static uint64 ac_rows = 24
+static uint64 ac_cols = 80
+
+fn ac_close(uint64 fd) { syscall_raw(ac_nr_close(), fd, 0, 0, 0, 0, 0) }
+
+static u8[8]  AC_IOARG
+static u8[16] AC_WINSZ
+static u8[64] AC_PTSPATH
+
+fn ac_set_winsize(uint64 fd, uint64 rows, uint64 cols) {
+    u16 r16 = rows
+    u16 c16 = cols
+    u16 z16 = 0
+    store16(AC_WINSZ + 0, r16)
+    store16(AC_WINSZ + 2, c16)
+    store16(AC_WINSZ + 4, z16)                 // pixel width, unused
+    store16(AC_WINSZ + 6, z16)                 // pixel height, unused
+    syscall_raw(ac_nr_ioctl(), fd, AC_TIOCSWINSZ, AC_WINSZ, 0, 0, 0)
+}
+
+// Open a pty pair. Returns the master, or 0.
+//
+// THE UNLOCK IS NOT OPTIONAL AND IT IS NOT A FORMALITY. A freshly opened
+// /dev/ptmx has its slave LOCKED, and opening /dev/pts/N before TIOCSPTLCK
+// fails with EIO -- which reads exactly like a missing device and sends you
+// hunting for devpts in the wrong place. glibc's grantpt/unlockpt hide this;
+// there is no glibc here.
+static u8[8] AC_MASTER
+fn ac_open_pty() -> uint64 {
+    uint64 m = syscall_raw(ac_nr_openat(), AC_AT_FDCWD, "/dev/ptmx",
+                           AC_O_RDWR | AC_O_NOCTTY, 0, 0, 0)
+    if ac_is_err(m) != 0 { return 0 }
+    store64(AC_IOARG, 0)
+    if ac_is_err(syscall_raw(ac_nr_ioctl(), m, AC_TIOCSPTLCK, AC_IOARG, 0, 0, 0)) != 0 {
+        ac_close(m)
+        return 0
+    }
+    store64(AC_IOARG, 0)
+    if ac_is_err(syscall_raw(ac_nr_ioctl(), m, AC_TIOCGPTN, AC_IOARG, 0, 0, 0)) != 0 {
+        ac_close(m)
+        return 0
+    }
+    uint64 n = load32(AC_IOARG)
+    uint64 pl = str_len("/dev/pts/")
+    uint64 i = 0
+    while i < pl { store8(AC_PTSPATH + i, load8("/dev/pts/" + i))  i = i + 1 }
+    // The number, decimal, straight into the path. No printf here.
+    uint64 digits = 1
+    uint64 scale = 10
+    while n >= scale { digits = digits + 1  scale = scale * 10 }
+    uint64 d = digits
+    while d > 0 {
+        d = d - 1
+        store8(AC_PTSPATH + pl + d, 48 + (n % 10))
+        n = n / 10
+    }
+    store8(AC_PTSPATH + pl + digits, 0)
+    store64(AC_MASTER, m)
+    return m
+}
+
+fn ac_pipe2(uint64 out_pair) -> uint64 {
+    uint64 r = syscall_raw(ac_nr_pipe2(), AC_PIPE, 0, 0, 0, 0, 0)
+    if ac_is_err(r) != 0 { return 0 }
+    store64(out_pair, load32(AC_PIPE))                 // read end
+    store64(out_pair + 8, load32(AC_PIPE + 4))         // write end
+    return 1
+}
+
+// Spawn `/bin/sh` on the command, with three pipes.
+//
+// AN EMPTY COMMAND IS NOT AN ERROR, it is the interactive form: `sh` with no
+// arguments reads its commands from stdin, which is exactly what a shell
+// channel carrying stdin should produce. `sh -i` is deliberately NOT used --
+// there is no pty here, and an interactive shell without one prints no prompt
+// and disables line editing, which looks broken rather than minimal.
+static u8[16] AC_P_IN
+static u8[16] AC_P_OUT
+static u8[16] AC_P_ERR
+fn ac_spawn(uint64 cmd, uint64 cmdlen) -> uint64 {
+    uint64 n = cmdlen
+    if n > 8190 { n = 8190 }
+    uint64 i = 0
+    while i < n { store8(AC_CMD + i, load8(cmd + i))  i = i + 1 }
+    store8(AC_CMD + n, 0)
+
+    if ac_pipe2(AC_P_IN) == 0  { return 0 }
+    if ac_pipe2(AC_P_OUT) == 0 { return 0 }
+    if ac_pipe2(AC_P_ERR) == 0 { return 0 }
+
+    store64(AC_ARGV + 0, "/bin/sh")
+    if n == 0 {
+        store64(AC_ARGV + 8, 0)
+    }
+    if n != 0 {
+        store64(AC_ARGV + 8, "-c")
+        store64(AC_ARGV + 16, AC_CMD)
+        store64(AC_ARGV + 24, 0)
+    }
+    // A DELIBERATELY SMALL ENVIRONMENT. The server's own environment is not
+    // inherited: it may hold anything the launcher had, and a remote peer has
+    // no business reading it. PATH because a shell without one finds nothing,
+    // TERM=dumb because there is no pty and a program that believes otherwise
+    // will emit escape sequences into the record stream.
+    store64(AC_ENVP + 0, "PATH=/usr/local/bin:/usr/bin:/bin")
+    store64(AC_ENVP + 8, "TERM=dumb")
+    store64(AC_ENVP + 16, 0)
+
+    ac_is_pty = 0
+    uint64 pid = syscall_raw(ac_nr_clone(), AC_SIGCHLD, 0, 0, 0, 0, 0)
+    if ac_is_err(pid) != 0 { return 0 }
+    if pid == 0 {
+        // The child. Nothing but syscalls from here: the address space is a
+        // copy, so anything else would be operating on state the parent still
+        // owns a view of.
+        syscall_raw(ac_nr_dup3(), load64(AC_P_IN), 0, 0, 0, 0, 0)
+        syscall_raw(ac_nr_dup3(), load64(AC_P_OUT + 8), 1, 0, 0, 0, 0)
+        syscall_raw(ac_nr_dup3(), load64(AC_P_ERR + 8), 2, 0, 0, 0, 0)
+        ac_close(load64(AC_P_IN))
+        ac_close(load64(AC_P_IN + 8))
+        ac_close(load64(AC_P_OUT))
+        ac_close(load64(AC_P_OUT + 8))
+        ac_close(load64(AC_P_ERR))
+        ac_close(load64(AC_P_ERR + 8))
+        syscall_raw(ac_nr_execve(), "/bin/sh", AC_ARGV, AC_ENVP, 0, 0, 0)
+        // 127 is what a shell reports for a command it could not run, and this
+        // is the same condition one level down.
+        ac_exit(127)
+    }
+    ac_child = pid
+    ac_in_w  = load64(AC_P_IN + 8)
+    ac_out_r = load64(AC_P_OUT)
+    ac_err_r = load64(AC_P_ERR)
+    // THE PARENT MUST DROP THE ENDS IT DOES NOT USE, or the read ends never see
+    // EOF: a pipe reports end-of-file when the LAST write descriptor closes,
+    // and the parent is still holding one. The symptom is a session that
+    // completes the command and then hangs forever.
+    ac_close(load64(AC_P_IN))
+    ac_close(load64(AC_P_OUT + 8))
+    ac_close(load64(AC_P_ERR + 8))
+    return 1
+}
+
+// The same thing on a terminal.
+//
+// ONE STREAM, NOT THREE, and that is the pty rather than a simplification: the
+// line discipline merges the program's stderr into the terminal exactly as it
+// does at a real console, and echoes what is typed back to the reader. So the
+// master is both `ac_in_w` and `ac_out_r`, there is no stderr descriptor, and
+// the client must NOT echo locally or every keystroke appears twice.
+//
+// setsid() THEN TIOCSCTTY, IN THAT ORDER. A process that already belongs to a
+// session cannot claim a controlling terminal, so setsid comes first -- and
+// without a controlling terminal the shell gets no job control, ^C reaches
+// nothing, and `sh -i` refuses to be interactive.
+fn ac_spawn_pty(uint64 cmd, uint64 cmdlen) -> uint64 {
+    uint64 n = cmdlen
+    if n > 8190 { n = 8190 }
+    uint64 i = 0
+    while i < n { store8(AC_CMD + i, load8(cmd + i))  i = i + 1 }
+    store8(AC_CMD + n, 0)
+
+    uint64 m = ac_open_pty()
+    if m == 0 { return 0 }
+    uint64 sl = syscall_raw(ac_nr_openat(), AC_AT_FDCWD, AC_PTSPATH,
+                            AC_O_RDWR | AC_O_NOCTTY, 0, 0, 0)
+    if ac_is_err(sl) != 0 { ac_close(m)  return 0 }
+    ac_set_winsize(m, ac_rows, ac_cols)
+
+    store64(AC_ARGV + 0, "/bin/sh")
+    if n == 0 {
+        // ON A PTY, `-i` IS RIGHT -- which is exactly what it is not off one.
+        // With a controlling terminal a shell prompts, echoes and takes job
+        // control; without one it prints nothing and looks broken, which is why
+        // the pipe path deliberately runs a plain `sh` reading a script.
+        store64(AC_ARGV + 8, "-i")
+        store64(AC_ARGV + 16, 0)
+    }
+    if n != 0 {
+        store64(AC_ARGV + 8, "-c")
+        store64(AC_ARGV + 16, AC_CMD)
+        store64(AC_ARGV + 24, 0)
+    }
+    // TERM=xterm here where the pipe path says `dumb`: on a terminal the far
+    // end may reasonably move a cursor, and a shell told `dumb` disables its
+    // line editing.
+    store64(AC_ENVP + 0, "PATH=/usr/local/bin:/usr/bin:/bin")
+    store64(AC_ENVP + 8, "TERM=xterm")
+    store64(AC_ENVP + 16, "PS1=arsh$ ")
+    store64(AC_ENVP + 24, 0)
+
+    ac_is_pty = 1
+    uint64 pid = syscall_raw(ac_nr_clone(), AC_SIGCHLD, 0, 0, 0, 0, 0)
+    if ac_is_err(pid) != 0 { ac_close(m)  ac_close(sl)  return 0 }
+    if pid == 0 {
+        syscall_raw(ac_nr_setsid(), 0, 0, 0, 0, 0, 0)
+        syscall_raw(ac_nr_ioctl(), sl, AC_TIOCSCTTY, 0, 0, 0, 0)
+        syscall_raw(ac_nr_dup3(), sl, 0, 0, 0, 0, 0)
+        syscall_raw(ac_nr_dup3(), sl, 1, 0, 0, 0, 0)
+        syscall_raw(ac_nr_dup3(), sl, 2, 0, 0, 0, 0)
+        ac_close(sl)
+        ac_close(m)
+        syscall_raw(ac_nr_execve(), "/bin/sh", AC_ARGV, AC_ENVP, 0, 0, 0)
+        ac_exit(127)
+    }
+    ac_child = pid
+    ac_in_w  = m
+    ac_out_r = m
+    ac_err_r = 0
+    // THE PARENT MUST DROP THE SLAVE. While it holds one, reading the master
+    // never reports the child's exit -- there is still a writer -- and the
+    // session hangs after the shell is gone.
+    ac_close(sl)
+    return 1
+}
+
+// --- modes --------------------------------------------------------------------
+
+fn ac_keygen() -> uint64 {
+    u8[32] sk_arr
+    u8[32] pk_arr
+    uint64 sk = sk_arr
+    uint64 pk = pk_arr
+    if rng_bytes(sk, 32) == 0 { ac_line("arshcli: no entropy")  return 2 }
+    ed_publickey(pk, sk)
+    ac_puts("sk ")  ac_put_hex(sk, 32)  ac_nl()
+    ac_puts("pk ")  ac_put_hex(pk, 32)  ac_nl()
+    return 0
+}
+
+// The server half of the handshake, on a pair of file descriptors. Shared by
+// every server mode: a socket passes the same fd twice, an inetd-style launch
+// passes 0 and 1.
+fn ac_server_handshake(uint64 rfd, uint64 wfd, uint64 host_sk, uint64 ctx) -> uint64 {
+    u8[32] cepk_arr
+    uint64 cepk = cepk_arr
+    if ac_recv_all(rfd, cepk, 32) == 0 { ac_line("arshcli: no client key")  return 3 }
+    u8[128] reply_arr
+    uint64 reply = reply_arr
+    if arsh_server_accept(ctx, host_sk, cepk, reply) == 0 {
+        ac_line("handshake-refused")
+        return 9
+    }
+    if ac_send_all(wfd, reply, arsh_reply_len()) == 0 {
+        ac_line("arshcli: reply lost")
+        return 3
+    }
+    ac_puts("session ")  ac_put_hex(arsh_session_id(ctx), 32)  ac_nl()
+    return 0
+}
+
+// --- the auth step, between the handshake and anything being honoured --------
+//
+// REQUIRED OR NOT AT ALL, decided by the caller and never by what arrives. A
+// server that accepted an unauthenticated client "because none was offered"
+// would be authenticated only against clients that chose to be.
+//
+// EXACTLY ONE RECORD IS READ, and it must be the AUTH. Not "read until an AUTH
+// turns up": a client that sends an EXEC first and an AUTH second is refused,
+// because honouring the ordering is what makes "before anything else" true
+// rather than aspirational.
+fn ac_server_auth(uint64 rfd, uint64 wfd, uint64 ctx) -> uint64 {
+    uint64 rl = ac_read_record(rfd)
+    if rl == 0 { ac_line("auth-truncated")  return 5 }
+    uint64 n = arsh_open(ctx, 1, AC_WIRE, rl, AC_PT, 65540)
+    if n == 0 { ac_line("refused")  return 6 }
+    if load8(AC_PT) != arsh_ch_auth() {
+        ac_line("arshcli: the first record was not an auth")
+        return 9
+    }
+    // THE SAME REFUSAL FOR A BAD SIGNATURE AND AN UNLISTED KEY. Distinguishing
+    // them tells whoever is trying which half they got right, and the remedy
+    // for both is identical: present a key this machine was told to accept.
+    if arsh_auth_check(AC_PT + 1, n - 1, ctx) == 0 { ac_line("auth-refused")  return 9 }
+    if ac_trust_has(arsh_auth_key(AC_PT + 1)) == 0 { ac_line("auth-refused")  return 9 }
+    ac_puts("auth ")  ac_put_hex(arsh_auth_key(AC_PT + 1), 32)  ac_nl()
+    return 0
+}
+
+// The client half: sign this session and send it.
+fn ac_client_auth(uint64 wfd, uint64 ctx, uint64 sk32) -> uint64 {
+    u8[32] pk_arr
+    uint64 pk = pk_arr
+    ed_publickey(pk, sk32)
+    store8(AC_TX, arsh_ch_auth())
+    uint64 alen = arsh_auth_make(AC_TX + 1, sk32, pk, ctx)
+    return ac_send_framed(wfd, ctx, 1, alen + 1)
+}
+
+// THE ECHO SERVER, KEPT NOW THAT THERE IS A REAL ONE. It is the transport's own
+// witness: no fork, no exec, no pipes anywhere near it, so a failure here is a
+// failure of the record layer and cannot be anything else. The shell server
+// below shares every line of the handshake and none of this.
+fn ac_echo_loop(uint64 rfd, uint64 wfd, uint64 ctx) -> uint64 {
+    uint64 rc = 0
+    uint64 running = 1
+    while running != 0 {
+        uint64 rl = ac_read_record(rfd)
+        if rl == 0 {
+            // Not a clean shutdown: the peer owed us a CLOSE record and did not
+            // send one, so we cannot tell a finished session from a cut cable.
+            ac_line("truncated")
+            rc = 5
+            running = 0
+        }
+        if rl != 0 {
+            uint64 n = arsh_open(ctx, 1, AC_WIRE, rl, AC_PT, 65540)
+            if n == 0 {
+                ac_line("refused")
+                rc = 6
+                running = 0
+            }
+            if n != 0 {
+                uint64 op = load8(AC_PT)
+                if arsh_ch_allowed(op, 1) == 0 {
+                    ac_line("arshcli: opcode not allowed from a client")
+                    rc = 8
+                    running = 0
+                }
+                if op == arsh_ch_close() {
+                    ac_line("closed")
+                    running = 0
+                }
+                if op == arsh_ch_exec() {
+                    // An EXEC to the ECHO server. Refused rather than treated
+                    // as data: this server runs nothing, and answering a
+                    // request to run something with an echo of the command
+                    // would look exactly like success.
+                    ac_line("arshcli: this is the echo server, it runs nothing")
+                    rc = 8
+                    running = 0
+                }
+                if op == arsh_ch_data() {
+                    ac_puts("recv ")  ac_write(AC_PT + 1, n - 1)  ac_nl()
+                    // Echo with a prefix, so the client's witness cannot be
+                    // satisfied by its own bytes arriving back off a loopback
+                    // buffer.
+                    store8(AC_TX, arsh_ch_data())
+                    uint64 pl = str_len("echo: ")
+                    uint64 i = 0
+                    while i < pl { store8(AC_TX + 1 + i, load8("echo: " + i))  i = i + 1 }
+                    uint64 body = n - 1
+                    if body + pl + 1 > arsh_max_record() { body = arsh_max_record() - pl - 1 }
+                    i = 0
+                    while i < body { store8(AC_TX + 1 + pl + i, load8(AC_PT + 1 + i))  i = i + 1 }
+                    uint64 out = arsh_seal(ctx, 0, AC_TX, 1 + pl + body, AC_WIRE, 65560)
+                    if out == 0 { ac_line("arshcli: seal failed")  rc = 7  running = 0 }
+                    if out != 0 {
+                        if ac_send_all(wfd, AC_WIRE, out) == 0 {
+                            ac_line("arshcli: send failed")
+                            rc = 3
+                            running = 0
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return rc
+}
+
+// --- the trust set: which clients may be here --------------------------------
+//
+// A FLAT ARRAY OF 32-BYTE KEYS, loaded from a file of hex lines. Small on
+// purpose: this is an allow-list of the handful of machines that may open a
+// shell, not a PKI. Anything bigger wants a different structure and a different
+// argument for having it.
+//
+// EMPTY MEANS REFUSE EVERYONE, NOT ALLOW EVERYONE. The direction is the whole
+// safety of the thing: a missing or unreadable authorised-keys file must not be
+// the configuration that lets anybody in, because "the file was not there" is
+// exactly what happens when a path is wrong, a volume is not mounted, or a
+// deployment step was skipped. ARX signing takes the same position for the same
+// reason -- an empty trust set refuses every module.
+static uint64 ac_auth_required = 0
+// The client's own signing key, when one was given. A SECRET IN A PROCESS'S
+// ARGV is visible in /proc to anyone on the machine, so this is read from a
+// FILE and the path is what goes on the command line -- the same reason ssh
+// takes -i and not the key itself.
+static u8[32] AC_CLIENT_SK
+static uint64 ac_client_key_set = 0
+static uint64 AC_TRUST_MAX = 16
+static u8[512] AC_TRUST
+static uint64 ac_trust_n = 0
+fn ac_trust_count() -> uint64 { return ac_trust_n }
+
+// 64 hex digits in a file, with whatever trailing whitespace an editor added.
+//
+// THE file_* BUILTINS, NOT RAW SYSCALLS, because `--key=` is how a Windows
+// client authenticates too: open(O_RDONLY)/read/close on Linux, CreateFileA/
+// ReadFile/CloseHandle on Windows. A failed open is -errno on Linux and
+// INVALID_HANDLE_VALUE (all ones) on Windows; ac_is_err reads both as failure.
+fn ac_read_key_file(uint64 path, uint64 out32) -> uint64 {
+    uint64 fd = file_open(path, 0)
+    if ac_is_err(fd) != 0 { return 0 }
+    u8[128] kb_arr
+    uint64 kb = kb_arr
+    uint64 got = file_read(fd, kb, 127)
+    file_close(fd)
+    if ac_is_err(got) != 0 { return 0 }
+    if got < 64 { return 0 }
+    return ac_parse_hex_n(kb, out32, 32)
+}
+
+fn ac_trust_add(uint64 pk32) -> uint64 {
+    if ac_trust_n >= AC_TRUST_MAX { return 0 }
+    uint64 i = 0
+    while i < 32 { store8(AC_TRUST + ac_trust_n * 32 + i, load8(pk32 + i))  i = i + 1 }
+    ac_trust_n = ac_trust_n + 1
+    return 1
+}
+
+// CONSTANT-TIME IS NOT THE POINT HERE and pretending otherwise would be worse
+// than saying so. What leaks from an early exit is which authorised key
+// matched, to someone who already holds a key that matches. arsh_eq is the
+// comparison the rest of this protocol uses for secrets; this one is over
+// public keys.
+fn ac_trust_has(uint64 pk32) -> uint64 {
+    uint64 i = 0
+    while i < ac_trust_n {
+        if arsh_eq(AC_TRUST + i * 32, pk32, 32) != 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// One 64-hex key per line. Blank lines and `#` comments are skipped so the file
+// can say whose key each one is -- an allow-list nobody can read is an
+// allow-list nobody prunes.
+fn ac_trust_load(uint64 path) -> uint64 {
+    uint64 fd = syscall_raw(ac_nr_openat(), AC_AT_FDCWD, path, 0, 0, 0, 0)
+    if ac_is_err(fd) != 0 { return 0 }
+    u8[4096] fb_arr
+    uint64 fb = fb_arr
+    uint64 got = syscall_raw(ac_nr_read(), fd, fb, 4095, 0, 0, 0)
+    syscall_raw(ac_nr_close(), fd, 0, 0, 0, 0, 0)
+    if ac_is_err(got) != 0 { return 0 }
+    store8(fb + got, 0)
+    u8[32] k_arr
+    uint64 k = k_arr
+    uint64 i = 0
+    while i < got {
+        uint64 e = i
+        while e < got && load8(fb + e) != 10 { e = e + 1 }
+        // A line is a key only if it is exactly 64 hex digits. Anything else --
+        // a comment, a blank, a truncated paste -- is skipped rather than
+        // guessed at, and a file of nothing but mistakes therefore loads zero
+        // keys and refuses everyone.
+        if e - i == 64 {
+            if ac_parse_hex_n(fb + i, k, 32) != 0 { ac_trust_add(k) }
+        }
+        i = e + 1
+    }
+    return 1
+}
+
+// THE COLLECTOR. A server that runs nothing and only writes down what it is
+// told, which is the whole point of it.
+//
+// WHY NOT `shell-serve` AND `cat > file`. The handset could say EXEC
+// `cat > /tmp/report.txt` to the shell server and stream the same bytes, with
+// no new code here at all. That was rejected: it puts the destination path in
+// the HANDSET's message. The device asking to be rescued would be choosing
+// where on this machine bytes land, and a confused or compromised one would be
+// choosing it with a shell in the loop. The server owns the path; the client
+// owns the bytes. Nothing the phone sends is interpreted.
+//
+// THE FILE IS COMMITTED BY RENAME, and this is the same argument the CLOSE
+// record itself makes one layer up. Bytes go to `<path>.part`; only a session
+// that ends with a proper CLOSE gets the rename. A cut cable therefore leaves
+// `.part` on disk and NOT a file named like a complete report -- because a
+// truncated diagnosis that looks whole is worse than no diagnosis, which is the
+// failure this whole feature exists to avoid in the first place.
+//
+// fsync BEFORE the rename, not after. The rename is the commit, and a commit
+// that overtakes its own data leaves a file that exists, is named as complete
+// and is empty.
+//
+// EXEC IS REFUSED BY NAME rather than ignored, exactly as the echo server
+// refuses it: a server that silently accepted a request to run something, and
+// then did not run it, would be indistinguishable from one that ran it and the
+// command printed nothing.
+fn ac_collect_loop(uint64 rfd, uint64 wfd, uint64 ctx, uint64 path, uint64 part) -> uint64 {
+    uint64 fd = syscall_raw(ac_nr_openat(), AC_AT_FDCWD, part,
+                            AC_O_WRONLY | AC_O_CREAT | AC_O_TRUNC, 420, 0, 0)
+    if ac_is_err(fd) != 0 { ac_line("arshcli: cannot open the output file")  return 2 }
+    uint64 got = 0
+    uint64 rc = 0
+    uint64 clean = 0
+    uint64 running = 1
+    while running != 0 {
+        uint64 rl = ac_read_record(rfd)
+        if rl == 0 {
+            ac_line("truncated")
+            rc = 5
+            running = 0
+        }
+        if rl != 0 {
+            uint64 n = arsh_open(ctx, 1, AC_WIRE, rl, AC_PT, 65540)
+            if n == 0 {
+                ac_line("refused")
+                rc = 6
+                running = 0
+            }
+            if n != 0 {
+                uint64 op = load8(AC_PT)
+                if arsh_ch_allowed(op, 1) == 0 {
+                    ac_line("arshcli: opcode not allowed from a client")
+                    rc = 8
+                    running = 0
+                }
+                if op == arsh_ch_exec() || op == arsh_ch_exec_pty() {
+                    ac_line("arshcli: this is the collector, it runs nothing")
+                    rc = 8
+                    running = 0
+                }
+                if op == arsh_ch_data() {
+                    if ac_write_all(fd, AC_PT + 1, n - 1) == 0 {
+                        ac_line("arshcli: write failed")
+                        rc = 3
+                        running = 0
+                    }
+                    got = got + (n - 1)
+                }
+                if op == arsh_ch_close() {
+                    clean = 1
+                    running = 0
+                }
+            }
+        }
+    }
+    if clean != 0 {
+        if ac_is_err(syscall_raw(ac_nr_fsync(), fd, 0, 0, 0, 0, 0)) != 0 {
+            ac_line("arshcli: fsync failed")
+            rc = 3
+            clean = 0
+        }
+    }
+    syscall_raw(ac_nr_close(), fd, 0, 0, 0, 0, 0)
+    if clean != 0 {
+        if ac_is_err(syscall_raw(ac_nr_renameat(), AC_AT_FDCWD, part,
+                                 AC_AT_FDCWD, path, 0, 0)) != 0 {
+            ac_line("arshcli: rename failed")
+            rc = 3
+            clean = 0
+        }
+    }
+    // THE ACK IS SENT AFTER THE COMMIT, which is what makes it an ack. EXIT 0
+    // tells the handset the bytes are on this machine's disk under their final
+    // name; sending it before the rename would promise something not yet true,
+    // and the one thing the sender can do about a failure is try again.
+    if clean != 0 {
+        store8(AC_TX, arsh_ch_exit())
+        store8(AC_TX + 1, 0)
+        if ac_send_framed(wfd, ctx, 0, 2) == 0 { ac_line("arshcli: ack lost")  rc = 3 }
+        ac_send_op(wfd, ctx, 0, arsh_ch_close())
+    }
+    // THE SUMMARY NAMES THE FILE THAT EXISTS, which the first version did not:
+    // it printed the committed path on a truncated session too, so a cut
+    // transfer reported a path with nothing at it. A line that names a file
+    // which is not there is worse than no line, because the next step is
+    // someone opening it.
+    if clean != 0 {
+        ac_puts("collected ")  ac_put_u64(got)  ac_puts(" bytes -> ")
+        ac_puts(path)  ac_nl()
+    } else {
+        ac_puts("INCOMPLETE: ")  ac_put_u64(got)
+        ac_puts(" bytes left in ")  ac_puts(part)  ac_nl()
+    }
+    if clean == 0 && rc == 0 { rc = 5 }
+    return rc
+}
+
+// THE PUT RECEIVER, AND WHY IT IS HERE RATHER THAN ONLY ON THE HANDSET. The
+// real receiver of a file push is net/arsh_srv.kr, wired to the kernel's TCP
+// stack -- it cannot run as a Linux process. But the PUT wire format (a 16-byte
+// [u64 len][u64 fnv] header behind opcode 9, then the bytes as more opcode-9
+// records) is a contract between two programs, and a contract checked only
+// against the sender agrees with the sender's own mistakes: a byte order wrong
+// in both the sender's write and the handset's read would pass every unit test
+// and fail silently on the phone. So this mirrors arsh_srv's PUT logic in the
+// same source the sender uses, and arsh-loopback.sh runs the two over a real
+// socket -- the header is decoded here exactly as the handset decodes it, and
+// the FNV is recomputed with the SAME constants ac_put_file seals in, so a
+// mismatch anywhere in the format is a diff between the sent and received file.
+//
+// LIKE THE COLLECTOR, IT COMMITS BY RENAME and answers only after the commit:
+// EXIT 0 once the whole push has arrived and its checksum matched, EXIT 1 on a
+// mismatch. It runs nothing, and the destination path is this program's, never
+// the peer's -- the same boundary the collector draws.
+fn ac_put_recv_loop(uint64 rfd, uint64 wfd, uint64 ctx, uint64 path, uint64 part) -> uint64 {
+    // EXIT+CLOSE go out even when the peer has already closed and exited, so a
+    // dead peer must return -EPIPE from write rather than kill this process.
+    ac_block_sigpipe()
+    uint64 fd = syscall_raw(ac_nr_openat(), AC_AT_FDCWD, part,
+                            AC_O_WRONLY | AC_O_CREAT | AC_O_TRUNC, 420, 0, 0)
+    if ac_is_err(fd) != 0 { ac_line("arshcli: cannot open the output file")  return 2 }
+    uint64 want = 0            // declared length, from the header
+    uint64 want_fnv = 0        // declared checksum, from the header
+    uint64 got = 0             // bytes written so far
+    uint64 fnv = 0xcbf29ce484222325
+    uint64 have_hdr = 0
+    uint64 rc = 0
+    uint64 done = 0            // the whole declared length arrived
+    uint64 running = 1
+    while running != 0 {
+        uint64 rl = ac_read_record(rfd)
+        if rl == 0 { ac_line("truncated")  rc = 5  running = 0 } else {
+            uint64 n = arsh_open(ctx, 1, AC_WIRE, rl, AC_PT, 65540)
+            if n == 0 { ac_line("refused")  rc = 6  running = 0 } else {
+                uint64 op = load8(AC_PT)
+                if arsh_ch_allowed(op, 1) == 0 { ac_line("arshcli: opcode not allowed from a client")  rc = 8  running = 0 } else {
+                if op == arsh_ch_exec() || op == arsh_ch_exec_pty() { ac_line("arshcli: this is the put receiver, it runs nothing")  rc = 8  running = 0 } else {
+                if op == arsh_ch_close() { running = 0 } else {
+                if op != arsh_ch_put() { ac_line("arshcli: a non-PUT record in a push")  rc = 6  running = 0 } else {
+                    uint64 pl = n - 1
+                    if have_hdr == 0 {
+                        // THE 16-BYTE HEADER, DECODED EXACTLY AS THE HANDSET DOES:
+                        // [u64 len][u64 fnv], little-endian.
+                        if pl != arsh_ch_put_hdr_len() { ac_line("arshcli: a PUT header of the wrong size")  rc = 6  running = 0 } else {
+                            uint64 k = 0
+                            while k < 8 {
+                                want = want | (load8(AC_PT + 1 + k) << (k * 8))
+                                want_fnv = want_fnv | (load8(AC_PT + 9 + k) << (k * 8))
+                                k = k + 1
+                            }
+                            have_hdr = 1
+                            if want == 0 { ac_line("arshcli: empty push")  rc = 6  running = 0 }
+                        }
+                    } else {
+                        // A DATA CHUNK. Overrun is refused rather than clamped,
+                        // the same rule the handset enforces.
+                        if got + pl > want { ac_line("arshcli: a push overran its declared length")  rc = 6  running = 0 } else {
+                            if ac_write_all(fd, AC_PT + 1, pl) == 0 { ac_line("arshcli: write failed")  rc = 3  running = 0 } else {
+                                uint64 j = 0
+                                while j < pl { fnv = (fnv ^ load8(AC_PT + 1 + j)) * 0x100000001b3  j = j + 1 }
+                                got = got + pl
+                                if got >= want { done = 1  running = 0 }
+                            }
+                        }
+                    }
+                } } } }
+            }
+        }
+    }
+    // THE CHECKSUM DECIDES THE COMMIT. A push that arrived whole but hashed
+    // differently is exactly the wire-format bug this receiver exists to catch,
+    // so it is NOT committed and the client is told 1.
+    uint64 ok = 0
+    if done != 0 { if fnv == want_fnv { ok = 1 } }
+    if ok != 0 {
+        if ac_is_err(syscall_raw(ac_nr_fsync(), fd, 0, 0, 0, 0, 0)) != 0 { ac_line("arshcli: fsync failed")  rc = 3  ok = 0 }
+    }
+    syscall_raw(ac_nr_close(), fd, 0, 0, 0, 0, 0)
+    if ok != 0 {
+        if ac_is_err(syscall_raw(ac_nr_renameat(), AC_AT_FDCWD, part, AC_AT_FDCWD, path, 0, 0)) != 0 { ac_line("arshcli: rename failed")  rc = 3  ok = 0 }
+    }
+    // THE ANSWER: EXIT after the commit, then CLOSE, the same shape the sender
+    // waits for. 0 means "on disk under its final name and the checksum
+    // matched"; anything else is a refusal the sender reports.
+    store8(AC_TX, arsh_ch_exit())
+    if ok != 0 { store8(AC_TX + 1, 0) } else { store8(AC_TX + 1, 1) }
+    if ac_send_framed(wfd, ctx, 0, 2) == 0 { ac_line("arshcli: ack lost")  rc = 3 }
+    ac_send_op(wfd, ctx, 0, arsh_ch_close())
+    if ok != 0 {
+        ac_puts("received ")  ac_put_u64(got)  ac_puts(" bytes, checksum matched -> ")  ac_puts(path)  ac_nl()
+    } else {
+        // THE BYTES ARE STILL IN `.part` -- rename only happens on success, so
+        // name the file that actually exists (the collector's rule), never
+        // claim they were "discarded" when they are on disk. A checksum
+        // mismatch gets its OWN exit code so it cannot be read as a truncation:
+        // one means the wire disagreed about content, the other that it stopped.
+        if done != 0 {
+            ac_puts("checksum MISMATCH: ")  ac_put_u64(got)  ac_puts(" bytes left in ")  ac_puts(part)  ac_nl()
+            rc = 7
+        }
+        if done == 0 {
+            ac_puts("INCOMPLETE: ")  ac_put_u64(got)  ac_puts(" of ")  ac_put_u64(want)  ac_puts(" bytes left in ")  ac_puts(part)  ac_nl()
+            if rc == 0 { rc = 5 }
+        }
+    }
+    return rc
+}
+
+// ac_collect's shape with the PUT receiver in place of the collector loop.
+fn ac_put_serve(uint64 port, uint64 host_sk, uint64 path, uint64 part) -> uint64 {
+    uint64 lfd = net_socket(2, 1, 0)
+    if ac_is_err(lfd) != 0 { ac_line("arshcli: socket failed")  return 2 }
+    store8(AC_NLBUF, 1)
+    net_setsockopt(lfd, 1, 2, AC_NLBUF, 4)
+    store8(AC_NLBUF, 0)
+    if ac_is_err(net_bind(lfd, ac_sockaddr(0, port), 16)) != 0 { ac_line("arshcli: bind failed")  return 2 }
+    if ac_is_err(net_listen(lfd, 1)) != 0 { ac_line("arshcli: listen failed")  return 2 }
+    u8[32] pk_arr
+    uint64 pk = pk_arr
+    ed_publickey(pk, host_sk)
+    ac_puts("pk ")  ac_put_hex(pk, 32)  ac_nl()
+    ac_line("listening")
+    uint64 fd = net_accept(lfd)
+    if ac_is_err(fd) != 0 { ac_line("arshcli: accept failed")  return 2 }
+    u8[112] ctx_arr
+    uint64 ctx = ctx_arr
+    uint64 rc = ac_server_handshake(fd, fd, host_sk, ctx)
+    if rc == 0 && ac_auth_required != 0 { rc = ac_server_auth(fd, fd, ctx) }
+    if rc == 0 {
+        rc = ac_put_recv_loop(fd, fd, ctx, path, part)
+        ac_linger(fd, fd)
+    }
+    sys_sock_close(fd)
+    sys_sock_close(lfd)
+    return rc
+}
+
+// One sealed record out of a buffer already holding [opcode][payload].
+fn ac_send_framed(uint64 wfd, uint64 ctx, uint64 from_client, uint64 len) -> uint64 {
+    uint64 out = arsh_seal(ctx, from_client, AC_TX, len, AC_WIRE, 65560)
+    if out == 0 { return 0 }
+    return ac_send_all(wfd, AC_WIRE, out)
+}
+fn ac_send_op(uint64 wfd, uint64 ctx, uint64 from_client, uint64 op) -> uint64 {
+    store8(AC_TX, op)
+    return ac_send_framed(wfd, ctx, from_client, 1)
+}
+
+// THE REQUEST IN AC_TX (len bytes) AND A CLOSE, SEALED BACK TO BACK AND SENT IN
+// ONE WRITE. The Windows client says "no more input" the moment it asks for a
+// command (see ac_exec). Two writes would make that two TCP segments whenever
+// Nagle is off -- TCP_NODELAY, say, for an interactive shell -- and the
+// handset runs a command without servicing TCP: a CLOSE that arrives after
+// the EXEC was taken sits unacknowledged for the whole command, and Windows
+// gives up on a connection after ~19 s of retransmitting it. One write makes
+// "both records are in before the command starts" this file's property, not
+// the peer's. The bytes and the nonce order are exactly those of
+// ac_send_framed then ac_send_op: the EXEC is sealed first (counter n), the
+// CLOSE second (n+1). Both go into AC_WIRE, one after the other; the caller
+// keeps a request small enough that the pair fits (len + 20 + 21 <= 65560).
+fn ac_send_exec_close(uint64 wfd, uint64 ctx, uint64 len) -> uint64 {
+    uint64 n1 = arsh_seal(ctx, 1, AC_TX, len, AC_WIRE, 65560)
+    if n1 == 0 { return 0 }
+    store8(AC_TX, arsh_ch_close())
+    uint64 n2 = arsh_seal(ctx, 1, AC_TX, 1, AC_WIRE + n1, 65560 - n1)
+    if n2 == 0 { return 0 }
+    return ac_send_all(wfd, AC_WIRE, n1 + n2)
+}
+
+// THE SHELL SERVER. Waits for an EXEC, spawns it, then shuttles three streams
+// until the child's output ends.
+//
+// KNOWN LIMITATION, STATED RATHER THAN HIDDEN: ppoll says the wire is readable
+// and `ac_read_record` then blocks for the REST of that record. A peer that
+// sends four length bytes and stops leaves this server waiting. It is a
+// per-connection process so a stuck one dies with its connection, and the fix
+// is a deadline on the record read rather than a restructure -- but it is a
+// real hole and nothing here pretends otherwise.
+fn ac_shell_loop(uint64 rfd, uint64 wfd, uint64 ctx) -> uint64 {
+    ac_block_sigpipe()
+
+    // ONE CONNECTION, MANY COMMANDS -- the same shape arsh_srv.kr took when the
+    // prompt stopped being a sequence of one-shots. This served exactly one
+    // EXEC and then sent CLOSE, so a client that asked for a second command was
+    // talking to a socket nobody was listening on.
+    //
+    // THE CLIENT ENDS IT, not this: the wait below answers a CLOSE record by
+    // returning, which is the only way out other than an error. Everything the
+    // shuttle needs is declared inside the loop, so each command starts from
+    // the same state the first one did.
+    while 1 != 0 {
+
+    // --- wait for the EXEC ---------------------------------------------------
+    uint64 started = 0
+    while started == 0 {
+        uint64 rl = ac_read_record(rfd)
+        if rl == 0 { ac_line("truncated")  return 5 }
+        uint64 n = arsh_open(ctx, 1, AC_WIRE, rl, AC_PT, 65540)
+        if n == 0 { ac_line("refused")  return 6 }
+        uint64 op = load8(AC_PT)
+        if arsh_ch_allowed(op, 1) == 0 {
+            ac_line("arshcli: opcode not allowed from a client")
+            return 8
+        }
+        // A CLOSE IS ANSWERED WITH A CLOSE. The client's "was this session
+        // finished or cut?" check turns on receiving one, and it used to get
+        // one because every command ended with EXIT-then-CLOSE. Now that the
+        // session survives a command, a peer whose CLOSE is only noticed HERE
+        // -- which is what happens when the command produced no output, so the
+        // shuttle ended before it ever read the wire -- would otherwise be
+        // answered with a bare disconnect.
+        //
+        // MEASURED: `uname -sm` and `ls` of a missing path both passed while
+        // `exit 7` reported E323, "cut, not closed". The difference was not the
+        // status, it was that the other two printed something.
+        if op == arsh_ch_close() {
+            ac_send_op(wfd, ctx, 0, arsh_ch_close())
+            ac_line("closed")
+            return 0
+        }
+        if op == arsh_ch_data() {
+            // Stdin before there is anything to feed it. Refused rather than
+            // buffered: a client that sends input to a program that was never
+            // requested has lost track of the session, and quietly holding the
+            // bytes would hand them to whatever it asks for next.
+            ac_line("arshcli: stdin before exec")
+            return 8
+        }
+        if op == arsh_ch_winch() {
+            // A size may arrive BEFORE the request, and usually does: a client
+            // knows how big its console is before it knows what to run. Held
+            // until the pty exists rather than refused.
+            if n != 5 { ac_line("arshcli: a malformed winch record")  return 8 }
+            ac_rows = arsh_winch_rows(AC_PT + 1)
+            ac_cols = arsh_winch_cols(AC_PT + 1)
+        }
+        if op == arsh_ch_exec() {
+            ac_puts("exec ")  ac_write(AC_PT + 1, n - 1)  ac_nl()
+            if ac_spawn(AC_PT + 1, n - 1) == 0 { ac_line("arshcli: spawn failed")  return 10 }
+            started = 1
+        }
+        if op == arsh_ch_exec_pty() {
+            ac_puts("exec-pty ")  ac_write(AC_PT + 1, n - 1)  ac_nl()
+            if ac_spawn_pty(AC_PT + 1, n - 1) == 0 { ac_line("arshcli: pty spawn failed")  return 10 }
+            started = 1
+        }
+    }
+
+    // --- shuttle -------------------------------------------------------------
+    uint64 out_open = 1
+    // NO STDERR DESCRIPTOR ON A PTY, and that is the terminal rather than a
+    // simplification: the line discipline merges the program's diagnostics into
+    // the terminal exactly as it does at a real console.
+    uint64 err_open = 1
+    if ac_is_pty != 0 { err_open = 0 }
+    uint64 wire_open = 1
+    uint64 in_open = 1
+    // DID THE CLIENT ALREADY SAY IT WAS FINISHED? A peer that sends CLOSE with
+    // its EXEC -- which the handset's `net arsh` does, because it has no stdin
+    // to forward -- is not going to ask for a second command, and holding the
+    // session open for it leaves both ends waiting on each other.
+    uint64 saw_close = 0
+    uint64 rc = 0
+    while 1 == 1 {
+        if out_open == 0 { if err_open == 0 { break } }
+        if wire_open != 0 { ac_pollfd_set(0, rfd, AC_POLLIN) }
+        if wire_open == 0 { ac_pollfd_set(0, AC_NOFD, 0) }
+        if out_open != 0 { ac_pollfd_set(1, ac_out_r, AC_POLLIN) }
+        if out_open == 0 { ac_pollfd_set(1, AC_NOFD, 0) }
+        if err_open != 0 { ac_pollfd_set(2, ac_err_r, AC_POLLIN) }
+        if err_open == 0 { ac_pollfd_set(2, AC_NOFD, 0) }
+        if ac_is_err(ac_ppoll(3)) != 0 { rc = 11  break }
+
+        // The child's output first, so a chatty program is not starved by a
+        // client that keeps talking.
+        if out_open != 0 { if ac_pollfd_rev(1) != 0 {
+            uint64 got = syscall_raw(ac_nr_read(), ac_out_r, AC_TX + 1, 4096, 0, 0, 0)
+            // A PTY MASTER REPORTS EOF AS -EIO, NOT 0. When the last process
+            // holding the slave exits there is nothing left to read from, and
+            // Linux says so with an error rather than an empty read. Treating
+            // only 0 as the end would leave this spinning on a dead terminal.
+            if ac_is_err(got) != 0 { got = 0 }
+            if got == 0 { out_open = 0  ac_close(ac_out_r) }
+            if got != 0 {
+                store8(AC_TX, arsh_ch_data())
+                if ac_send_framed(wfd, ctx, 0, got + 1) == 0 { rc = 3  break }
+            }
+        } }
+        if err_open != 0 { if ac_pollfd_rev(2) != 0 {
+            uint64 got = syscall_raw(ac_nr_read(), ac_err_r, AC_TX + 1, 4096, 0, 0, 0)
+            if ac_is_err(got) != 0 { got = 0 }
+            if got == 0 { err_open = 0  ac_close(ac_err_r) }
+            if got != 0 {
+                store8(AC_TX, arsh_ch_stderr())
+                if ac_send_framed(wfd, ctx, 0, got + 1) == 0 { rc = 3  break }
+            }
+        } }
+        if wire_open != 0 { if ac_pollfd_rev(0) != 0 {
+            uint64 rl = ac_read_record(rfd)
+            if rl == 0 {
+                // The peer went away mid-session. Not fatal for the child --
+                // it may still have work to finish and output worth nothing to
+                // anybody, but killing it here would be a policy this has no
+                // grounds for. Its stdin ends, and the loop runs down.
+                wire_open = 0
+                if ac_is_pty != 0 {
+                    store8(AC_CMD, 4)
+                    ac_write_all(ac_in_w, AC_CMD, 1)
+                }
+                if ac_is_pty == 0 {
+                    if in_open != 0 { ac_close(ac_in_w)  in_open = 0 }
+                }
+                if rc == 0 { rc = 5 }
+                ac_line("truncated")
+            }
+            if rl != 0 {
+                uint64 n = arsh_open(ctx, 1, AC_WIRE, rl, AC_PT, 65540)
+                if n == 0 { ac_line("refused")  rc = 6  break }
+                uint64 op = load8(AC_PT)
+                if arsh_ch_allowed(op, 1) == 0 {
+                    ac_line("arshcli: opcode not allowed from a client")
+                    rc = 8
+                    break
+                }
+                if op == arsh_ch_exec() {
+                    ac_line("arshcli: a second exec on one session")
+                    rc = 8
+                    break
+                }
+                if op == arsh_ch_exec_pty() {
+                    ac_line("arshcli: a second exec on one session")
+                    rc = 8
+                    break
+                }
+                if op == arsh_ch_winch() {
+                    if n != 5 { ac_line("arshcli: a malformed winch record")  rc = 8  break }
+                    ac_rows = arsh_winch_rows(AC_PT + 1)
+                    ac_cols = arsh_winch_cols(AC_PT + 1)
+                    if ac_is_pty != 0 { ac_set_winsize(ac_in_w, ac_rows, ac_cols) }
+                }
+                if op == arsh_ch_close() {
+                    wire_open = 0
+                    saw_close = 1
+                    // ON A PTY, "no more input" IS NOT A CLOSE. The master is
+                    // also where the output comes from, so closing it would
+                    // throw away everything the program has yet to print.
+                    // End-of-input on a terminal is a byte -- ^D -- which the
+                    // line discipline turns into EOF for the reader, exactly as
+                    // pressing it at a real console does.
+                    if ac_is_pty != 0 {
+                        store8(AC_CMD, 4)
+                        ac_write_all(ac_in_w, AC_CMD, 1)
+                    }
+                    if ac_is_pty == 0 {
+                        if in_open != 0 { ac_close(ac_in_w)  in_open = 0 }
+                    }
+                }
+                if op == arsh_ch_data() {
+                    if in_open != 0 {
+                        uint64 wrote = ac_write_all(ac_in_w, AC_PT + 1, n - 1)
+                        // -EPIPE, because the child stopped reading. Not an
+                        // error in the session: the program decided it had
+                        // enough input, which `head` does every time.
+                        if wrote == 0 { ac_close(ac_in_w)  in_open = 0 }
+                    }
+                }
+            }
+        } }
+    }
+
+    // On a pty in_w IS out_r and was closed with it above; a second close is a
+    // harmless EBADF and cheaper than tracking which of the two names it.
+    if in_open != 0 { ac_close(ac_in_w)  in_open = 0 }
+    uint64 w = syscall_raw(ac_nr_wait4(), ac_child, AC_WSTATUS, 0, 0, 0, 0)
+    uint64 st = 0
+    if ac_is_err(w) == 0 { st = arsh_exit_byte(load32(AC_WSTATUS)) }
+    store8(AC_TX, arsh_ch_exit())
+    store8(AC_TX + 1, st)
+    ac_send_framed(wfd, ctx, 0, 2)
+    ac_puts("exit ")  ac_put_u64(st)  ac_nl()
+    if rc != 0 { return rc }
+    // NO CLOSE AFTER THE EXIT -- UNLESS THE CLIENT ALREADY SENT ONE. That
+    // record used to end the connection unconditionally, which is what made
+    // one command cost one connection and one handshake. But a client that has
+    // already closed its own side is finished, and looping to wait for a
+    // second EXEC from it deadlocks the pair: it waits for a CLOSE that is no
+    // longer coming, this waits for a command that was never going to.
+    //
+    // THE HANDSET IS EXACTLY THAT CLIENT. `net arsh` sends EXEC and CLOSE back
+    // to back because it has no stdin to forward, and answering it with a
+    // session left it reporting E323, "cut, not closed", on a command whose
+    // output had already arrived.
+    if saw_close != 0 {
+        ac_send_op(wfd, ctx, 0, arsh_ch_close())
+        return rc
+    }
+    }
+    return 0
+}
+
+// A SERVER THAT BREAKS THE DIRECTION RULE, on purpose.
+//
+// WHY THIS EXISTS. `arsh_ch_allowed` refuses three opcodes from the wrong side,
+// and the most important of them is EXEC from a server: a client that honoured
+// one would run whatever the far end asked it to, which inverts the entire
+// point of a remote shell. No CORRECT peer ever sends it, so the check was
+// unreachable from every test in the tree -- deleting it changed no result,
+// which a mutation duly demonstrated. This peer reaches it.
+//
+// It is a test instrument and says so in its own output. It handshakes
+// honestly, because the point is what a client does with an AUTHENTICATED
+// record it should not have been sent -- an unauthenticated one is already
+// refused by the tag, one layer down, and proves nothing about this.
+fn ac_hostile(uint64 host_sk) -> uint64 {
+    ac_diag = 2
+    u8[112] ctx_arr
+    uint64 ctx = ctx_arr
+    uint64 hs = ac_server_handshake(0, 1, host_sk, ctx)
+    if hs != 0 { return hs }
+    uint64 rl = ac_read_record(0)
+    if rl == 0 { ac_line("truncated")  return 5 }
+    store8(AC_TX, arsh_ch_exec())
+    store8(AC_TX + 1, 105)
+    store8(AC_TX + 2, 100)
+    if ac_send_framed(1, ctx, 0, 3) == 0 { ac_line("arshcli: send failed")  return 3 }
+    ac_line("sent an EXEC as the server")
+    return 0
+}
+
+// A PEER THAT STOPS MID-RECORD, on purpose.
+//
+// The second test instrument, and it exists for the same reason the first does:
+// no correct peer ever does this, so the read deadline was unreachable from
+// every row in the tree. It handshakes honestly, waits for the client's
+// request, answers with four length bytes promising a record -- and then holds
+// the connection open saying nothing, which is the exact shape that used to
+// pin a server process forever.
+fn ac_hostile_truncate(uint64 host_sk) -> uint64 {
+    ac_diag = 2
+    u8[112] ctx_arr
+    uint64 ctx = ctx_arr
+    uint64 hs = ac_server_handshake(0, 1, host_sk, ctx)
+    if hs != 0 { return hs }
+    uint64 rl = ac_read_record(0)
+    if rl == 0 { ac_line("truncated")  return 5 }
+    // A length prefix for a record that will never arrive.
+    store8(AC_WIRE + 0, 0)
+    store8(AC_WIRE + 1, 0)
+    store8(AC_WIRE + 2, 0)
+    store8(AC_WIRE + 3, 64)
+    if ac_send_all(1, AC_WIRE, 4) == 0 { ac_line("arshcli: send failed")  return 3 }
+    ac_line("sent a header and stopped")
+    // Hold the connection. The client's deadline is what has to end this; if it
+    // has none, both sides sit here until something outside kills them.
+    uint64 spin = 0
+    while spin < 600 {
+        store64(AC_TS + 0, 1)
+        store64(AC_TS + 8, 0)
+        syscall_raw(ac_nr_ppoll(), AC_POLLFD + 24, 0, AC_TS, 0, 8, 0)
+        spin = spin + 1
+    }
+    return 0
+}
+
+// THE LAST RECORDS HAVE TO ARRIVE, AND EXITING WITH INPUT UNREAD DESTROYS THEM.
+//
+// A socket closed while the peer's bytes are still unread is not closed with a
+// FIN: the kernel sends a RESET, and a reset discards whatever this side sent
+// that the other end has not acknowledged yet. A client that types ahead --
+// `exit`, and something after it -- leaves exactly that unread input behind
+// when the shell exits. MEASURED in the gate's interactive session, 1 run in 6:
+// the peer sent its last output, EXIT and CLOSE, then a reset at the byte after
+// CLOSE; the guest had acknowledged only up to 876 bytes short of that, so the
+// tail was never retransmitted, and the client reported E323 (cut, not closed)
+// with the output of its last command missing.
+//
+// So the session ends the way RFC 1122 4.2.2.13 lets it: half-close with the
+// FIN, then read and discard until the client closes too, bounded so a client
+// that never does cannot keep this process. Nothing read here is acted on --
+// the session is over; this only keeps the kernel from resetting it.
+static uint64 AC_LINGER_SECS = 5
+static u8[4096] AC_LINGER_BUF
+fn ac_linger(uint64 rfd, uint64 wfd) {
+    // SHUT_WR. On pipes this is ENOTSOCK and harmless: a pipe has no reset.
+    syscall_raw(ac_nr_shutdown(), wfd, 1, 0, 0, 0, 0)
+    loop {
+        if ac_wait_readable(rfd, AC_LINGER_SECS) == 0 { return }
+        uint64 r = syscall_raw(ac_nr_read(), rfd, AC_LINGER_BUF, 4096, 0, 0, 0)
+        if ac_is_err(r) != 0 { return }
+        if r == 0 { return }
+    }
+}
+
+fn ac_session(uint64 rfd, uint64 wfd, uint64 host_sk, uint64 shell) -> uint64 {
+    u8[112] ctx_arr
+    uint64 ctx = ctx_arr
+    uint64 hs = ac_server_handshake(rfd, wfd, host_sk, ctx)
+    if hs != 0 { return hs }
+    // AUTH IS REQUIRED EXACTLY WHEN A TRUST SET WAS LOADED, and the asymmetry
+    // is deliberate. `serve`/`shell` with no --auth file keep the behaviour
+    // every existing test depends on, which is a Linux server isolated by
+    // Linux. Pass --auth and the file becomes the policy -- including an empty
+    // or unreadable one, which refuses everybody. What is NOT possible is
+    // asking for auth and getting none: there is no path that skips this.
+    if ac_auth_required != 0 {
+        uint64 ar = ac_server_auth(rfd, wfd, ctx)
+        if ar != 0 { return ar }
+    }
+    uint64 rc = 0
+    if shell != 0 { rc = ac_shell_loop(rfd, wfd, ctx) } else { rc = ac_echo_loop(rfd, wfd, ctx) }
+    ac_linger(rfd, wfd)
+    return rc
+}
+
+// Serves exactly one connection and exits, which is what a test wants and what
+// a shell server will not be. The server proper waits on isolation.
+fn ac_serve(uint64 port, uint64 host_sk, uint64 shell) -> uint64 {
+    uint64 lfd = net_socket(2, 1, 0)
+    if ac_is_err(lfd) != 0 { ac_line("arshcli: socket failed")  return 2 }
+    // SO_REUSEADDR (level 1, opt 2): without it a rerun inside the TIME_WAIT
+    // window fails to bind, which makes the test flaky for a reason that has
+    // nothing to do with the protocol.
+    store8(AC_NLBUF, 1)
+    net_setsockopt(lfd, 1, 2, AC_NLBUF, 4)
+    store8(AC_NLBUF, 0)
+    if ac_is_err(net_bind(lfd, ac_sockaddr(0, port), 16)) != 0 {
+        ac_line("arshcli: bind failed")
+        return 2
+    }
+    if ac_is_err(net_listen(lfd, 1)) != 0 { ac_line("arshcli: listen failed")  return 2 }
+
+    u8[32] pk_arr
+    uint64 pk = pk_arr
+    ed_publickey(pk, host_sk)
+    ac_puts("pk ")  ac_put_hex(pk, 32)  ac_nl()
+    ac_line("listening")
+
+    uint64 fd = net_accept(lfd)
+    if ac_is_err(fd) != 0 { ac_line("arshcli: accept failed")  return 2 }
+    uint64 rc = ac_session(fd, fd, host_sk, shell)
+    sys_sock_close(fd)
+    sys_sock_close(lfd)
+    return rc
+}
+
+// ac_serve's shape with the collector in place of the session. Not a flag on
+// ac_serve: that function's `shell` argument selects between two loops that
+// take the same arguments, and this one needs two more.
+fn ac_collect(uint64 port, uint64 host_sk, uint64 path, uint64 part) -> uint64 {
+    uint64 lfd = net_socket(2, 1, 0)
+    if ac_is_err(lfd) != 0 { ac_line("arshcli: socket failed")  return 2 }
+    store8(AC_NLBUF, 1)
+    net_setsockopt(lfd, 1, 2, AC_NLBUF, 4)
+    store8(AC_NLBUF, 0)
+    if ac_is_err(net_bind(lfd, ac_sockaddr(0, port), 16)) != 0 {
+        ac_line("arshcli: bind failed")
+        return 2
+    }
+    if ac_is_err(net_listen(lfd, 1)) != 0 { ac_line("arshcli: listen failed")  return 2 }
+    u8[32] pk_arr
+    uint64 pk = pk_arr
+    ed_publickey(pk, host_sk)
+    ac_puts("pk ")  ac_put_hex(pk, 32)  ac_nl()
+    ac_line("listening")
+    uint64 fd = net_accept(lfd)
+    if ac_is_err(fd) != 0 { ac_line("arshcli: accept failed")  return 2 }
+    u8[112] ctx_arr
+    uint64 ctx = ctx_arr
+    uint64 rc = ac_server_handshake(fd, fd, host_sk, ctx)
+    if rc == 0 && ac_auth_required != 0 { rc = ac_server_auth(fd, fd, ctx) }
+    if rc == 0 {
+        rc = ac_collect_loop(fd, fd, ctx, path, part)
+        ac_linger(fd, fd)
+    }
+    sys_sock_close(fd)
+    sys_sock_close(lfd)
+    return rc
+}
+
+// The same server, launched per connection with the stream already on fd 0 and
+// fd 1 -- inetd's arrangement, and the one QEMU's `guestfwd=...-cmd:` uses. This
+// is how the gate puts a Linux ARSH peer in front of ApexRift's own TCP stack
+// without either side needing a listening socket in the guest's world.
+fn ac_stdio(uint64 host_sk, uint64 shell) -> uint64 {
+    ac_diag = 2
+    u8[32] pk_arr
+    uint64 pk = pk_arr
+    ed_publickey(pk, host_sk)
+    ac_puts("pk ")  ac_put_hex(pk, 32)  ac_nl()
+    return ac_session(0, 1, host_sk, shell)
+}
+
+// --- what a Windows build runs, and what it says about the rest ---------------
+//
+// Exit codes of their own, so a script can tell "this build cannot do that"
+// and "the network stack would not start" from every refusal above (1..12).
+static uint64 AC_EXIT_UNSUPPORTED = 13
+static uint64 AC_EXIT_WSA = 14
+// The registry codes (docs/ERRORS.md), printed with the message.
+static uint64 E_ARSH_WIN_UNSUPPORTED = 393
+static uint64 E_ARSH_WSA_INIT = 394
+
+// A mode -- or a flag -- this build reaches only on Linux. Called from the
+// `else` of every `if get_target_os() != 2` in main(), and of the one in
+// ac_connect_saved that prunes the interactive prompt (a saved profile with no
+// command), which is the arm a Windows build keeps. Says what was asked for and what DOES run, and returns
+// the exit code for the caller to die with.
+fn ac_unsupported(uint64 what) -> uint64 {
+    ac_puts("arsh: '")  ac_puts(what)
+    ac_puts("' is not supported on Windows yet (E")  ac_put_u64(E_ARSH_WIN_UNSUPPORTED)  ac_line(")")
+    ac_line("  this build runs: exec, pty, send, connect, find, keygen, version, help, setup, save, list, default, forget, and commands on a saved profile")
+    return AC_EXIT_UNSUPPORTED
+}
+
+// THE NETWORK STACK STARTS EXPLICITLY ON WINDOWS, before the first socket, so
+// that a failure to start it is reported as what it is. sys_socket would start
+// Winsock itself, but it returns one -errno for "Winsock did not start" and
+// "socket() failed", and those send an operator to different places: the first
+// is the machine (no usable ws2_32, a broken network stack), the second this
+// connection. sys_net_init is std/sys.kr's public start call -- the same
+// start-once routine sys_socket runs, so this never starts it twice. 1 ready,
+// 0 refused (and explained). On Linux there is nothing to start (sys_net_init
+// is a no-op there), so only the Windows build asks.
+fn ac_net_ready() -> uint64 {
+    if get_target_os() == 2 {
+        uint64 e = sys_net_init()
+        if ac_is_err(e) != 0 {
+            ac_puts("arshcli: the Windows network stack (Winsock 2.2) would not start, errno ")
+            ac_put_u64(0 - e)
+            ac_puts(" (E")  ac_put_u64(E_ARSH_WSA_INIT)  ac_line(")")
+            return 0
+        }
+    }
+    return 1
+}
+
+// --- discovery: finding the phone by its host key (discovery spec D3) ------------
+//
+// ONE UDP SOCKET, SO_BROADCAST, bound 0.0.0.0:0, one nonce for the run. Every
+// destination gets the probe three times, at 0, 300 and 600 ms, and replies are
+// read until 1500 ms. THE WINDOW STAYS SHORT ON PURPOSE: Windows Defender
+// Firewall admits a unicast reply to a broadcast only within ~3 s of the send,
+// so a longer wait gains nothing on Windows -- nobody should "fix" discovery by
+// lengthening it. The first reply that parses, echoes the nonce, names the
+// pinned key and comes FROM port 2222 wins; its SOURCE is the phone's address.
+// Everything else -- and -ECONNRESET, the Windows report of an earlier probe's
+// ICMP port-unreachable (std/sys.kr) -- is ignored and the wait goes on.
+//
+// Destinations, in this order, no repeats, at most 8: 255.255.255.255:2222
+// always; then, when a saved profile gives a hint, the directed broadcast
+// a.b.c.255:2222 of the hint's /24 (second, so the cap can never drop it); then
+// the directed broadcast of every interface the host reports as UP and
+// BROADCAST-capable and not loopback (sys_net_ifaces, asked ONCE per discovery,
+// in the order it answers). WHY SO MANY: the
+// limited broadcast leaves ONLY by the default-route interface -- on a
+// multi-homed host (a docked Ethernet port to the desktop beside WiFi to the
+// phone, a VPN tun, a Hyper-V vEthernet, a Docker bridge) that is routinely not
+// the interface the phone is on, and a bare `arsh find <key>` has no saved
+// address to hint with. A directed broadcast is routed by the OS out the
+// interface that owns its subnet, so one per interface reaches the phone
+// wherever it is attached. The limited one stays because the phone knows only a
+// /24: on a /23 or /16 LAN it does not recognise its real subnet's directed
+// broadcast (so an interface on such a LAN reaches it only by the limited
+// broadcast, which leaves on the default route alone). The hint's /24 stays for a profile
+// whose phone sits on a subnet the host has no address in (a routed one: the
+// router forwards the directed broadcast). An interface with no usable
+// broadcast (down, loopback, no BROADCAST flag, a /32 whose "broadcast" is its
+// own address or its peer -- any /31 or /32 --, 255.255.255.255) contributes nothing. A failing enumeration
+// (-ENOSYS, or Windows with more than 64 addresses) means "no interfaces": the
+// list is today's, and nothing is reported. The cap keeps a Docker-heavy host
+// from sending dozens of probes (three rounds each) in the short window.
+//
+// THE HIDDEN TEST KNOB --to <ip>:<port> replaces the destination list of EVERY
+// discovery with that one address, and the reply source port the client
+// requires becomes that port (a slirp hostfwd reply arrives from the forwarded
+// host port, not from 2222) -- and NO enumeration happens. Not in `help`, like
+// the other test hooks.
+//
+// THE HIDDEN TEST KNOB --ifaces <spec> replaces the enumeration with a fixed
+// list, so the gate does not depend on the machine it runs on. spec is "none"
+// or comma-separated "<ip>/<prefix>[:<flags>]", flags a subset of the letters
+// u (up) b (broadcast-capable) l (loopback), default "ub"; an empty flag list
+// ("10.0.0.1/16:") is a record with no flags; the broadcast is always computed
+// from address and prefix, so the filters (not the knob) must drop a record. The records are built in the
+// byte layout sys_net_ifaces writes, so the same filter code reads both.
+static uint64 E_ARSH_DISC_NONE = 396
+static uint64 AC_DISC_WAIT_MS = 1500
+static uint64 ac_disc_to_ip = 0
+static uint64 ac_disc_to_port = 0
+static u8[16] AC_DSA
+static u8[16] AC_DFROM
+static u8[16] AC_DTO
+static u8[8]  AC_DFROMLEN
+static u8[64] AC_DRX
+static u8[48] AC_DTX
+static u8[4]  AC_DNONCE
+static u8[4]  AC_DGOTN
+static u8[32] AC_DGOTK
+static u8[8]  AC_DONE
+// The interface records (sys_net_ifaces' layout: 16 bytes each, network-order
+// addr/mask/broadcast then native flags; the most it reads is 64), whether
+// --ifaces forced them, and how many it forced. AC_DL is the destination list
+// built once per discovery: up to 8 host-order u32 addresses.
+static u8[1024] AC_IFR
+static uint64 ac_ifaces_forced = 0
+static uint64 ac_ifaces_n = 0
+static u8[32] AC_DL
+static uint64 AC_DN = 0
+
+// ac_sockaddr's layout, in its own buffer (a send and a bind may interleave).
+fn ac_dsa(uint64 ip, uint64 port) -> uint64 {
+    uint64 i = 0
+    while i < 16 { store8(AC_DSA + i, 0)  i = i + 1 }
+    store8(AC_DSA + 0, 2)
+    store8(AC_DSA + 2, (port >> 8) & 255)
+    store8(AC_DSA + 3, port & 255)
+    store8(AC_DSA + 4, (ip >> 24) & 255)
+    store8(AC_DSA + 5, (ip >> 16) & 255)
+    store8(AC_DSA + 6, (ip >> 8) & 255)
+    store8(AC_DSA + 7, ip & 255)
+    return AC_DSA
+}
+
+// "<a.b.c.d>:<port>" -> ac_disc_to_ip / ac_disc_to_port. 1 ok, 0 malformed.
+fn ac_parse_to(uint64 s) -> uint64 {
+    u8[24] ipb
+    uint64 ib = ipb
+    uint64 i = 0
+    while load8(s + i) != 0 {
+        if load8(s + i) == 58 { break }
+        if i >= 15 { return 0 }
+        store8(ib + i, load8(s + i))
+        i = i + 1
+    }
+    if load8(s + i) != 58 { return 0 }
+    store8(ib + i, 0)
+    uint64 ip = ac_parse_ip(ib)
+    if ip == 0xFFFFFFFFFFFFFFFF { return 0 }
+    uint64 port = ac_parse_u64(s + i + 1)
+    if port == 0xFFFFFFFFFFFFFFFF { return 0 }
+    if port == 0 { return 0 }
+    if port > 65535 { return 0 }
+    // 0.0.0.0 is how ac_dl_add says "no destination": accepting it would
+    // send nothing and report E396.
+    if ip == 0 { return 0 }
+    ac_disc_to_ip = ip
+    ac_disc_to_port = port
+    return 1
+}
+
+fn ac_put_ip(uint64 ip) {
+    ac_put_u64((ip >> 24) & 255)  ac_puts(".")
+    ac_put_u64((ip >> 16) & 255)  ac_puts(".")
+    ac_put_u64((ip >> 8) & 255)   ac_puts(".")
+    ac_put_u64(ip & 255)
+}
+
+// network-order bytes of a u32 at rec+off, as a host integer / the reverse.
+fn ac_if_get(uint64 rec, uint64 off) -> uint64 {
+    return (load8(rec + off) << 24) | (load8(rec + off + 1) << 16) | (load8(rec + off + 2) << 8) | load8(rec + off + 3)
+}
+fn ac_if_put(uint64 rec, uint64 off, uint64 v) {
+    store8(rec + off, (v >> 24) & 255)
+    store8(rec + off + 1, (v >> 16) & 255)
+    store8(rec + off + 2, (v >> 8) & 255)
+    store8(rec + off + 3, v & 255)
+}
+
+// One --ifaces item "<ip>/<prefix>[:<flags>]" -> a record at rec. 1 ok, 0 bad.
+fn ac_if_item(uint64 item, uint64 rec) -> uint64 {
+    u8[24] ipb
+    uint64 ib = ipb
+    uint64 i = 0
+    while load8(item + i) != 0 {
+        if load8(item + i) == 47 { break }
+        if i >= 15 { return 0 }
+        store8(ib + i, load8(item + i))
+        i = i + 1
+    }
+    if load8(item + i) != 47 { return 0 }
+    store8(ib + i, 0)
+    uint64 ip = ac_parse_ip(ib)
+    if ip == 0xFFFFFFFFFFFFFFFF { return 0 }
+    i = i + 1
+    uint64 pre = 0
+    uint64 digs = 0
+    while load8(item + i) >= 48 {
+        if load8(item + i) > 57 { break }
+        if digs >= 2 { return 0 }
+        pre = pre * 10 + (load8(item + i) - 48)
+        digs = digs + 1
+        i = i + 1
+    }
+    if digs == 0 { return 0 }
+    if pre > 32 { return 0 }
+    uint64 flags = 3
+    if load8(item + i) == 58 {
+        flags = 0
+        i = i + 1
+        while load8(item + i) != 0 {
+            uint64 c = load8(item + i)
+            if c == 117 { flags = flags | 1 }
+            else { if c == 98 { flags = flags | 2 }
+            else { if c == 108 { flags = flags | 4 }
+            else { return 0 } } }
+            i = i + 1
+        }
+    } else {
+        if load8(item + i) != 0 { return 0 }
+    }
+    uint64 mask = 0
+    if pre > 0 { mask = (0xFFFFFFFF << (32 - pre)) & 0xFFFFFFFF }
+    // The broadcast is computed whatever the flags say (sys_net_ifaces gives 0
+    // without the b flag, but the filter must not lean on that).
+    uint64 bc = ip | (mask ^ 0xFFFFFFFF)
+    ac_if_put(rec, 0, ip)
+    ac_if_put(rec, 4, mask)
+    ac_if_put(rec, 8, bc)
+    store32(rec + 12, flags)
+    return 1
+}
+
+// --ifaces <spec>: 1 ok (the records are in AC_IFR), 0 malformed.
+fn ac_parse_ifaces(uint64 s) -> uint64 {
+    ac_ifaces_n = 0
+    if str_eq(s, "none") != 0 { ac_ifaces_forced = 1  return 1 }
+    u8[48] itb
+    uint64 item = itb
+    uint64 i = 0
+    uint64 n = 0
+    uint64 more = 1
+    while more != 0 {
+        uint64 j = 0
+        while load8(s + i) != 0 {
+            if load8(s + i) == 44 { break }
+            if j >= 40 { return 0 }
+            store8(item + j, load8(s + i))
+            i = i + 1
+            j = j + 1
+        }
+        store8(item + j, 0)
+        if n >= 64 { return 0 }
+        if ac_if_item(item, AC_IFR + n * 16) == 0 { return 0 }
+        n = n + 1
+        if load8(s + i) == 44 { i = i + 1 } else { more = 0 }
+    }
+    ac_ifaces_n = n
+    ac_ifaces_forced = 1
+    return 1
+}
+
+// Append ip to the destination list: not 0, not already there, not past 8.
+fn ac_dl_add(uint64 ip) {
+    if ip == 0 { return }
+    if AC_DN >= 8 { return }
+    uint64 i = 0
+    while i < AC_DN {
+        if load32(AC_DL + i * 4) == ip { return }
+        i = i + 1
+    }
+    store32(AC_DL + AC_DN * 4, ip)
+    AC_DN = AC_DN + 1
+}
+
+// THE DESTINATION LIST, built ONCE per discovery (see the comment above for
+// the order and why) into AC_DL. --to's address replaces the whole list.
+fn ac_disc_build(uint64 hint_ip) {
+    AC_DN = 0
+    if ac_disc_to_port != 0 {
+        ac_dl_add(ac_disc_to_ip)
+        return
+    }
+    ac_dl_add(0xFFFFFFFF)
+    // THE HINT IS SECOND, before the interfaces: all destinations go out back
+    // to back, so the order only decides what survives the cap, and the hint
+    // is the one address known to have reached this phone (a host with many
+    // interfaces must not drop it). When it is a local interface's own /24 the
+    // interface's entry is absorbed by the de-duplication.
+    if hint_ip != 0 { ac_dl_add((hint_ip & 0xFFFFFF00) | 0xFF) }
+    uint64 n = 0
+    if ac_ifaces_forced != 0 {
+        n = ac_ifaces_n
+    } else {
+        uint64 r = sys_net_ifaces(AC_IFR, 64)
+        if ac_is_err(r) == 0 { n = r }
+    }
+    if n > 64 { n = 64 }
+    uint64 k = 0
+    while k < n {
+        uint64 rec = AC_IFR + k * 16
+        uint64 fl = load32(rec + 12)
+        uint64 ok = 1
+        if (fl & 1) == 0 { ok = 0 }
+        if (fl & 2) == 0 { ok = 0 }
+        if (fl & 4) != 0 { ok = 0 }
+        // A /31 or /32 has no broadcast domain: its "broadcast" is the address
+        // itself or its peer (Tailscale's 100.x/32). KernRift reports 0 there on
+        // some OSes; this check does not depend on it. 255.255.255.255 needs no
+        // check of its own: the limited broadcast is already in the list.
+        uint64 mk = ac_if_get(rec, 4)
+        if (mk & 0xFFFFFFFE) == 0xFFFFFFFE { ok = 0 }
+        uint64 bc = ac_if_get(rec, 8)
+        if ok != 0 { ac_dl_add(bc) }
+        k = k + 1
+    }
+}
+fn ac_disc_dest(uint64 k) -> uint64 {
+    if k < AC_DN { return load32(AC_DL + k * 4) }
+    return 0
+}
+fn ac_disc_dport() -> uint64 {
+    if ac_disc_to_port != 0 { return ac_disc_to_port }
+    return DISC_PORT
+}
+
+// One round: the probe to every destination in AC_DL (ac_disc_build first).
+// Send errors are ignored (a routeless host says -ENETUNREACH to the broadcast;
+// the others may still go).
+//
+// s == AC_DISC_DRY makes it a DRY RUN: the same loop PRINTS each destination
+// (space separated, no newline) instead of sending -- `disc-dests` runs the
+// real loop, so a mutant on its bound or its send shows in the gate.
+static uint64 AC_DISC_DRY = 0xFFFFFFFFFFFFFFFF
+static uint64 ac_dry_first = 1
+fn ac_disc_send_round(uint64 s) {
+    uint64 k = 0
+    while k < AC_DN {
+        uint64 d = ac_disc_dest(k)
+        if d != 0 {
+            if s == AC_DISC_DRY {
+                if ac_dry_first == 0 { ac_puts(" ") }
+                ac_dry_first = 0
+                ac_put_ip(d)  ac_puts(":")  ac_put_u64(ac_disc_dport())
+            } else {
+                sys_sendto(s, AC_DTX, DISC_LEN, ac_dsa(d, ac_disc_dport()), 16)
+            }
+        }
+        k = k + 1
+    }
+}
+
+// 1 when the n bytes in AC_DRX, from AC_DFROM, are OUR reply: it parses, echoes
+// this run's nonce, names pk32, and comes from want_port. The address goes to
+// *out_ip.
+fn ac_disc_match(uint64 n, uint64 pk32, uint64 want_port, uint64 out_ip) -> uint64 {
+    if disc_parse_reply(AC_DRX, n, AC_DGOTN, AC_DGOTK) == 0 { return 0 }
+    if arsh_eq(AC_DGOTN, AC_DNONCE, 4) == 0 { return 0 }
+    if arsh_eq(AC_DGOTK, pk32, 32) == 0 { return 0 }
+    uint64 sport = (load8(AC_DFROM + 2) << 8) | load8(AC_DFROM + 3)
+    if sport != want_port { return 0 }
+    uint64 ip = (load8(AC_DFROM + 4) << 24) | (load8(AC_DFROM + 5) << 16) | (load8(AC_DFROM + 6) << 8) | load8(AC_DFROM + 7)
+    store64(out_ip, ip)
+    return 1
+}
+
+// 1 found, 0 nobody answered, 2 the SETUP failed (already explained; the exit
+// code to die with is in ac_disc_rc) -- a broken socket is not "no phone".
+static uint64 ac_disc_rc = 2
+fn ac_discover(uint64 pk32, uint64 hint_ip, uint64 out_ip) -> uint64 {
+    if ac_net_ready() == 0 { ac_disc_rc = AC_EXIT_WSA  return 2 }
+    uint64 s = sys_socket(2, 2, 0)
+    if ac_is_err(s) != 0 { ac_line("arshcli: socket failed")  return 2 }
+    store32(AC_DONE, 1)
+    // SO_BROADCAST is needed only for the broadcast destinations, not --to.
+    if ac_is_err(sys_setsockopt(s, 1, 6, AC_DONE, 4)) != 0 {
+        if ac_disc_to_port == 0 { ac_line("arshcli: could not enable broadcast on the socket")  sys_sock_close(s)  return 2 }
+    }
+    if ac_is_err(sys_bind(s, ac_dsa(0, 0), 16)) != 0 { ac_line("arshcli: bind failed")  sys_sock_close(s)  return 2 }
+    if sys_random(AC_DNONCE, 4) == 0 { ac_line("arshcli: no entropy for the discovery nonce")  sys_sock_close(s)  return 2 }
+    disc_build_probe(AC_DTX, AC_DNONCE, pk32)
+    uint64 want_port = ac_disc_dport()
+    ac_disc_build(hint_ip)
+    uint64 t0 = sys_time_ns()
+    uint64 rounds = 0
+    uint64 found = 0
+    while found == 0 {
+        uint64 el = (sys_time_ns() - t0) / 1000000
+        if el >= AC_DISC_WAIT_MS { break }
+        if rounds < 3 {
+            if el >= rounds * 300 {
+                ac_disc_send_round(s)
+                rounds = rounds + 1
+            }
+        }
+        // Wait until the next round is due, or the window ends.
+        uint64 next = AC_DISC_WAIT_MS
+        if rounds < 3 { next = rounds * 300 }
+        uint64 w = 0
+        if next > el { w = next - el }
+        if sys_wait_readable(s, w) == 1 {
+            store32(AC_DFROMLEN, 16)
+            uint64 n = sys_recvfrom(s, AC_DRX, 64, AC_DFROM, AC_DFROMLEN)
+            // -ECONNRESET (and any other error) is "nothing yet": the window decides.
+            if ac_is_err(n) == 0 {
+                if n > 0 { found = ac_disc_match(n, pk32, want_port, out_ip) }
+            }
+        }
+    }
+    sys_sock_close(s)
+    return found
+}
+
+fn ac_disc_none() -> uint64 {
+    ac_puts("arsh: no phone answered discovery for that host key (E")
+    ac_put_u64(E_ARSH_DISC_NONE)
+    ac_line(")")
+    return 2
+}
+
+// `arsh find <host-key> [--to <ip>:<port>]`, or `arsh -p <name> find` (that
+// profile's key, and its /24 as the directed-broadcast hint). Prints the
+// address, exit 0; or E396, exit 2 -- exit 2 because it already means "could
+// not reach it" (a connect failure), and E396 on the line tells the two apart.
+fn ac_cmd_find() -> uint64 {
+    u8[32] pk_arr
+    uint64 pk = pk_arr
+    uint64 hint = 0
+    // EXACTLY `find`, `find <key>` or `find <key> --to <ip>:<port>`: anything
+    // else is a usage error BEFORE a socket exists, so a typo never broadcasts
+    // onto the LAN. A profile is only the no-key form (`-p` with an explicit
+    // key would silently ignore the profile).
+    uint64 n = ac_nargs()
+    uint64 shape = 0
+    if n == 1 { shape = 1 }
+    if n == 2 { if AC_PROFILE_NAME == 0 { shape = 2 } }
+    if n == 4 { if AC_PROFILE_NAME == 0 { if str_eq(ac_arg(2), "--to") != 0 { shape = 2 } } }
+    if shape == 0 {
+        ac_line("usage: arsh find <host-key-64-hex> [--to <ip>:<port>]    or    arsh -p <profile> find")
+        return 1
+    }
+    if n >= 2 {
+        if ac_parse_hex(ac_arg(1), pk, 32) == 0 { ac_line("arshcli: bad pinned key")  return 1 }
+        if n == 4 {
+            if ac_parse_to(ac_arg(3)) == 0 { ac_line("arshcli: bad --to (want <ip>:<port>)")  return 1 }
+        }
+    } else {
+        if AC_PROFILE_NAME == 0 {
+            ac_line("usage: arsh find <host-key-64-hex>    or    arsh -p <profile> find")
+            return 1
+        }
+        uint64 idx = ac_profile_pick()
+        if idx == ACFG_NONE { return 1 }
+        if ac_parse_hex(acfg_pk(idx), pk, 32) == 0 { ac_line("arsh: the saved host key does not parse")  return 1 }
+        hint = ac_parse_ip(acfg_ip(idx))
+        if hint == 0xFFFFFFFFFFFFFFFF { hint = 0 }
+    }
+    u8[8] ip_arr
+    uint64 ipp = ip_arr
+    uint64 dr = ac_discover(pk, hint, ipp)
+    if dr == 2 { return ac_disc_rc }
+    if dr == 0 { return ac_disc_none() }
+    ac_put_ip(load64(ipp))
+    ac_nl()
+    return 0
+}
+
+// `arshcli disc-dests [<hint-ip>]`: print the destination list a discovery with
+// that saved-address hint would send to, one line, and SEND NOTHING. The gate's
+// way to see the directed broadcasts without putting a packet on the LAN.
+fn ac_cmd_disc_dests() -> uint64 {
+    uint64 hint = 0
+    if ac_nargs() > 2 { ac_usage()  return 1 }
+    if ac_nargs() == 2 {
+        hint = ac_parse_ip(ac_arg(1))
+        if hint == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad address")  return 1 }
+    }
+    ac_disc_build(hint)
+    ac_disc_send_round(AC_DISC_DRY)
+    ac_nl()
+    return 0
+}
+
+// --- disc-respond: a FAKE PHONE, for testing the client (Linux only) -------------
+//
+// The `hostile-*` family: it answers ONE probe on 127.0.0.1:<port> the way
+// <variant> says, prints "disc-respond answered", and exits.
+//   plain       the right reply                    wrongkey  another key
+//   wrongnonce  the nonce changed                  otherport from a second socket
+//   junkfirst   wrong key, wrong nonce, 47 bytes, THEN the right reply
+//   reopen      take the first probe and CLOSE the socket (the next probe draws
+//               an ICMP port-unreachable), re-bind after 450 ms, answer a later one
+//               (450 ms is the midpoint between the client's probe rounds at
+//               300 and 600 ms: 150 ms of margin to each side, the most there is)
+fn ac_disc_variant(uint64 w) -> uint64 {
+    if str_eq(w, "plain") != 0 { return 1 }
+    if str_eq(w, "wrongkey") != 0 { return 2 }
+    if str_eq(w, "wrongnonce") != 0 { return 3 }
+    if str_eq(w, "otherport") != 0 { return 4 }
+    if str_eq(w, "junkfirst") != 0 { return 5 }
+    if str_eq(w, "reopen") != 0 { return 6 }
+    return 0
+}
+
+// Wait up to `secs` for one PROBE on s; its nonce lands in AC_DGOTN and its
+// source in AC_DTO. 1 got one, 0 none.
+fn ac_disc_take(uint64 s, uint64 secs) -> uint64 {
+    uint64 t0 = sys_time_ns()
+    while (sys_time_ns() - t0) / 1000000000 < secs {
+        if sys_wait_readable(s, 1000) == 1 {
+            store32(AC_DFROMLEN, 16)
+            uint64 n = sys_recvfrom(s, AC_DRX, 64, AC_DFROM, AC_DFROMLEN)
+            if ac_is_err(n) == 0 {
+                if disc_parse_probe(AC_DRX, n, AC_DGOTN, AC_DGOTK) != 0 {
+                    uint64 i = 0
+                    while i < 16 { store8(AC_DTO + i, load8(AC_DFROM + i))  i = i + 1 }
+                    return 1
+                }
+            }
+        }
+    }
+    return 0
+}
+
+fn ac_disc_reply_to(uint64 s, uint64 pk32, uint64 badkey, uint64 badnonce, uint64 len) {
+    u8[4] nb
+    u8[32] kb
+    uint64 np = nb
+    uint64 kp = kb
+    uint64 i = 0
+    while i < 4 { store8(np + i, load8(AC_DGOTN + i))  i = i + 1 }
+    i = 0
+    while i < 32 { store8(kp + i, load8(pk32 + i))  i = i + 1 }
+    if badnonce != 0 { store8(np, load8(np) ^ 0xFF) }
+    if badkey != 0 { store8(kp, load8(kp) ^ 0xFF) }
+    disc_build_reply(AC_DTX, np, kp)
+    sys_sendto(s, AC_DTX, len, AC_DTO, 16)
+}
+
+fn ac_disc_respond(uint64 pk32, uint64 port, uint64 variant, uint64 secs) -> uint64 {
+    uint64 s = sys_socket(2, 2, 0)
+    if ac_is_err(s) != 0 { ac_line("disc-respond: socket failed")  return 2 }
+    if ac_is_err(sys_bind(s, ac_dsa(0x7F000001, port), 16)) != 0 { ac_line("disc-respond: bind failed")  return 2 }
+    ac_line("disc-respond listening")
+    if ac_disc_take(s, secs) == 0 { ac_line("disc-respond: no probe")  return 3 }
+    if variant == 6 {
+        sys_sock_close(s)
+        h_sleep_ms(450)
+        s = sys_socket(2, 2, 0)
+        if ac_is_err(s) != 0 { ac_line("disc-respond: re-socket failed")  return 2 }
+        if ac_is_err(sys_bind(s, ac_dsa(0x7F000001, port), 16)) != 0 { ac_line("disc-respond: re-bind failed")  return 2 }
+        if ac_disc_take(s, secs) == 0 { ac_line("disc-respond: no second probe")  return 3 }
+    }
+    uint64 o = s
+    if variant == 4 {
+        o = sys_socket(2, 2, 0)
+        if ac_is_err(o) != 0 { ac_line("disc-respond: second socket failed")  return 2 }
+        if ac_is_err(sys_bind(o, ac_dsa(0x7F000001, 0), 16)) != 0 { ac_line("disc-respond: second bind failed")  return 2 }
+    }
+    if variant == 2 { ac_disc_reply_to(o, pk32, 1, 0, DISC_LEN) }
+    if variant == 3 { ac_disc_reply_to(o, pk32, 0, 1, DISC_LEN) }
+    if variant == 5 {
+        ac_disc_reply_to(o, pk32, 1, 0, DISC_LEN)
+        ac_disc_reply_to(o, pk32, 0, 1, DISC_LEN)
+        ac_disc_reply_to(o, pk32, 0, 0, 47)
+    }
+    if variant != 2 { if variant != 3 { ac_disc_reply_to(o, pk32, 0, 0, DISC_LEN) } }
+    ac_line("disc-respond answered")
+    return 0
+}
+
+// THE SAVED-PROFILE CONNECTION, when ac_saved_idx names one (set by
+// ac_connect_saved and ac_put_saved). Explicit `exec <ip> ...` never sets it:
+// the user named an address, so it keeps plain sys_connect and never discovers.
+static uint64 ac_saved_idx = 0xFFFF
+static uint64 AC_SAVED_CONNECT_MS = 2000
+// Set by ac_handshake_on: 1 when the CONNECT itself failed (not the socket, not
+// the entropy, not the handshake).
+static uint64 ac_hs_connect_failed = 0
+
+// Connect and complete the client half. Returns 0, or the exit code to die
+// with -- which is why the two refusals below are separate numbers as well as
+// separate words.
+fn ac_client_handshake(uint64 ip, uint64 port, uint64 pinned_pk,
+                       uint64 ctx, uint64 out_fd) -> uint64 {
+    if ac_net_ready() == 0 { return AC_EXIT_WSA }
+    if ac_saved_idx != 0xFFFF { return ac_handshake_saved(ip, port, pinned_pk, ctx, out_fd) }
+    uint64 fd = sys_socket(2, 1, 0)
+    if ac_is_err(fd) != 0 { ac_line("arshcli: socket failed")  return 2 }
+    return ac_handshake_on(fd, ip, port, pinned_pk, ctx, out_fd, 0)
+}
+
+// The handshake on an open socket `fd`. timed != 0: sys_connect_timeout with
+// AC_SAVED_CONNECT_MS (the saved-profile path); 0: plain sys_connect.
+fn ac_handshake_on(uint64 fd, uint64 ip, uint64 port, uint64 pinned_pk,
+                   uint64 ctx, uint64 out_fd, uint64 timed) -> uint64 {
+    ac_hs_connect_failed = 0
+    uint64 c = 0
+    if timed != 0 {
+        c = sys_connect_timeout(fd, ac_sockaddr(ip, port), 16, AC_SAVED_CONNECT_MS)
+    } else {
+        c = sys_connect(fd, ac_sockaddr(ip, port), 16)
+    }
+    if ac_is_err(c) != 0 {
+        ac_hs_connect_failed = 1
+        ac_line("arshcli: connect failed")
+        return 2
+    }
+    store64(out_fd, fd)
+
+    u8[32] esk_arr
+    u8[32] cepk_arr
+    uint64 esk = esk_arr
+    uint64 cepk = cepk_arr
+    if arsh_client_init(esk, cepk) == 0 { ac_line("arshcli: no entropy")  return 2 }
+    if ac_send_all(fd, cepk, 32) == 0 { ac_line("arshcli: send failed")  return 3 }
+
+    u8[128] reply_arr
+    uint64 reply = reply_arr
+    if ac_recv_all(fd, reply, arsh_reply_len()) == 0 {
+        ac_line("arshcli: no server reply")
+        return 3
+    }
+    // THE PIN IS CHECKED HERE AS WELL AS INSIDE arsh_client_finish, and the
+    // duplication is the point: the two failures need different words. A host
+    // key that is not the pinned one is the message a person must act on -- the
+    // peer is not who it claims, exactly as ssh's changed-host-key warning. A
+    // signature or a degenerate shared secret is a broken or hostile peer that
+    // holds the right key, which is a different problem with a different fix.
+    //
+    // The first version of this file collapsed both into "host-key-refused",
+    // and a mutation that made the client sign over a DIFFERENT ephemeral than
+    // it put on the wire was duly reported as a host-key mismatch. The check it
+    // actually tripped was the signature. A diagnostic that names the wrong
+    // cause is worse than none: it sends you to look at the key store.
+    //
+    // AND SINCE DISCOVERY, DIFFERENT ACTIONS: exit 4 (the address holds a
+    // different key) re-discovers on a saved profile; exit 9 (the right key's
+    // holder signing wrong) never does.
+    if arsh_eq(reply + 32, pinned_pk, 32) == 0 { ac_line("host-key-refused")  return 4 }
+    if arsh_client_finish(ctx, esk, cepk, reply, pinned_pk) == 0 {
+        ac_line("handshake-refused")
+        return 9
+    }
+    if ac_quiet_session == 0 { ac_puts("session ")  ac_put_hex(arsh_session_id(ctx), 32)  ac_nl() }
+    return 0
+}
+
+// The saved address first, with a 2 s deadline. DISCOVER on a connect failure
+// of any kind -- refused and timed out can be one outcome on Windows (a refused
+// connect takes ~2 s there), so nothing here claims which -- or on exit 4.
+// NEVER on 9, on an auth failure, or on anything else: those mean the right
+// key's holder is misbehaving, and re-pointing the profile would hide it.
+// THE FAILED SOCKET IS CLOSED and a NEW one opened for the new address:
+// Winsock will not retry a connect on a handle whose connect failed. Found at
+// the SAME address: no retry, the original failure stands. Not found: the
+// original failure line has been printed; E396 follows, exit 2.
+fn ac_handshake_saved(uint64 ip, uint64 port, uint64 pinned_pk,
+                      uint64 ctx, uint64 out_fd) -> uint64 {
+    uint64 fd = sys_socket(2, 1, 0)
+    if ac_is_err(fd) != 0 { ac_line("arshcli: socket failed")  return 2 }
+    uint64 hs = ac_handshake_on(fd, ip, port, pinned_pk, ctx, out_fd, 1)
+    if hs == 0 { return 0 }
+    uint64 again = 0
+    if ac_hs_connect_failed != 0 { again = 1 }
+    if hs == 4 { again = 1 }
+    if again == 0 { return hs }
+    sys_sock_close(fd)
+    // The fd in *out_fd is closed now: never leave a caller holding it.
+    store64(out_fd, 0)
+    u8[8] nip_arr
+    uint64 nipp = nip_arr
+    uint64 dr = ac_discover(pinned_pk, ip, nipp)
+    // A discovery whose SETUP failed has explained itself; its exit code wins.
+    if dr == 2 { return ac_disc_rc }
+    if dr == 0 { return ac_disc_none() }
+    uint64 nip = load64(nipp)
+    if nip == ip { return hs }
+    // Said BEFORE the attempt, so a refusal that follows is placed at the new
+    // address, not read as the saved one's.
+    u8[20] nab
+    uint64 na = nab
+    ac_ip_str(na, 20, nip)
+    ac_puts("arsh: ")  ac_puts(acfg_name(ac_saved_idx))  ac_puts(" answered discovery from ")  ac_puts(na)  ac_line(", trying it")
+    fd = sys_socket(2, 1, 0)
+    if ac_is_err(fd) != 0 { ac_line("arshcli: socket failed")  return 2 }
+    hs = ac_handshake_on(fd, nip, port, pinned_pk, ctx, out_fd, 1)
+    if hs != 0 {
+        // The retry failed: its socket is closed here, and the caller must not
+        // be left holding it.
+        sys_sock_close(fd)
+        store64(out_fd, 0)
+        return hs
+    }
+    // PIN AND SIGNATURE VERIFIED at the new address: only now is it written.
+    ac_profile_moved(nip)
+    return 0
+}
+
+// Dotted quad into `out`, a buffer of `cap` bytes (16 holds any address:
+// "255.255.255.255" and its NUL). A smaller cap truncates, never overruns.
+fn ac_ip_str(uint64 out, uint64 cap, uint64 ip) {
+    store8(out, 0)
+    u8[8] db
+    uint64 dp = db
+    uint64 k = 0
+    while k < 4 {
+        cstr_u64_dec(dp, 8, (ip >> (24 - k * 8)) & 255)
+        cstr_append(out, dp, cap)
+        if k < 3 { cstr_append(out, ".", cap) }
+        k = k + 1
+    }
+}
+
+// The profile's address becomes `nip` through the store's atomic save. The
+// line is SEPARATE from the command's own exit status: the command then runs
+// and its status is the process's, so a remote failure does not undo or
+// contradict this.
+fn ac_profile_moved(uint64 nip) {
+    u8[20] ipb
+    uint64 ib = ipb
+    ac_ip_str(ib, 20, nip)
+    uint64 idx = ac_saved_idx
+    u8[40] nmb
+    uint64 nm = nmb
+    cstr_copy(nm, acfg_name(idx), 40)
+    u8[80] pkb
+    uint64 pkh = pkb
+    cstr_copy(pkh, acfg_pk(idx), 80)
+    ac_puts("arsh: ")  ac_puts(nm)  ac_puts(" moved to ")  ac_puts(ib)
+    // ONLY THE ADDRESS CHANGES (spec D3 step 5). acfg_set promotes the profile
+    // it touches to the default when the store has none -- right for `save`,
+    // wrong here: a store with no default must keep none.
+    acfg_auto_default = 0
+    uint64 ok = acfg_set(nm, ib, acfg_port(idx), pkh)
+    acfg_auto_default = 1
+    if ok != 0 {
+        if acfg_save() != 0 { ac_line(", profile updated")  return }
+    }
+    ac_puts("; profile NOT updated (E")  ac_put_u64(ar_errno())  ac_line(")")
+}
+
+// A SERVER THAT HOLDS THE RIGHT KEY AND SIGNS WRONG -- the third test
+// instrument, for the one client exit no other peer produces: 9. It handshakes
+// honestly, flips one bit of the signature in its reply, sends it and closes.
+// Linux-only, like the other harnesses.
+fn ac_hostile_sig(uint64 port, uint64 host_sk) -> uint64 {
+    ac_diag = 2
+    uint64 lfd = net_socket(2, 1, 0)
+    if ac_is_err(lfd) != 0 { ac_line("arshcli: socket failed")  return 2 }
+    store8(AC_NLBUF, 1)
+    net_setsockopt(lfd, 1, 2, AC_NLBUF, 4)
+    store8(AC_NLBUF, 0)
+    if ac_is_err(net_bind(lfd, ac_sockaddr(0, port), 16)) != 0 { ac_line("arshcli: bind failed")  return 2 }
+    if ac_is_err(net_listen(lfd, 1)) != 0 { ac_line("arshcli: listen failed")  return 2 }
+    ac_line("listening")
+    uint64 fd = net_accept(lfd)
+    if ac_is_err(fd) != 0 { ac_line("arshcli: accept failed")  return 2 }
+    u8[32] cepk_arr
+    uint64 cepk = cepk_arr
+    u8[112] ctx_arr
+    uint64 ctx = ctx_arr
+    u8[128] reply_arr
+    uint64 reply = reply_arr
+    if ac_recv_all(fd, cepk, 32) == 0 { ac_line("arshcli: no client key")  return 3 }
+    if arsh_server_accept(ctx, host_sk, cepk, reply) == 0 { ac_line("handshake-refused")  return 9 }
+    store8(reply + 64, load8(reply + 64) ^ 1)
+    if ac_send_all(fd, reply, arsh_reply_len()) == 0 { ac_line("arshcli: reply lost")  return 3 }
+    ac_line("sent a reply with a broken signature")
+    sys_sock_close(fd)
+    sys_sock_close(lfd)
+    return 0
+}
+
+// The echo client: one DATA record out, one back.
+fn ac_connect(uint64 ip, uint64 port, uint64 pinned_pk, uint64 msg) -> uint64 {
+    u8[112] ctx_arr
+    u8[8]   fd_arr
+    uint64 ctx = ctx_arr
+    uint64 fdp = fd_arr
+    store64(fdp, 0)
+    uint64 hs = ac_client_handshake(ip, port, pinned_pk, ctx, fdp)
+    if hs != 0 { return hs }
+    uint64 fd = load64(fdp)
+    // SIGN BEFORE ANYTHING ELSE IS SENT, because that is the order the server
+    // enforces: exactly one record is read and it must be the auth.
+    if ac_client_key_set != 0 {
+        if ac_client_auth(fd, ctx, AC_CLIENT_SK) == 0 {
+            ac_line("arshcli: auth send failed")
+            sys_sock_close(fd)
+            return 3
+        }
+    }
+
+    uint64 mlen = str_len(msg)
+    if mlen + 1 > arsh_max_record() { ac_line("arshcli: message too long")  return 2 }
+    store8(AC_TX, arsh_ch_data())
+    uint64 i = 0
+    while i < mlen { store8(AC_TX + 1 + i, load8(msg + i))  i = i + 1 }
+    if ac_send_framed(fd, ctx, 1, mlen + 1) == 0 { ac_line("arshcli: send failed")  return 3 }
+
+    uint64 rl = ac_read_record(fd)
+    if rl == 0 { ac_line("truncated")  return 5 }
+    uint64 n = arsh_open(ctx, 0, AC_WIRE, rl, AC_PT, 65540)
+    if n == 0 { ac_line("refused")  return 6 }
+    if load8(AC_PT) != arsh_ch_data() { ac_line("arshcli: not a data record")  return 8 }
+    ac_puts("reply ")  ac_write(AC_PT + 1, n - 1)  ac_nl()
+
+    // An authenticated close. The peer can then distinguish a session that
+    // ended from one that was cut, which a bare TCP FIN cannot express.
+    ac_send_op(fd, ctx, 1, arsh_ch_close())
+    sys_sock_close(fd)
+    ac_line("done")
+    return 0
+}
+
+// PUSH A FILE over the authenticated session, into the handset's upload staging
+// buffer -- the wireless twin of USB `upload`, so `runup`/`kstage` consume it the
+// same way and the USB TX wedge stops being able to block a swap.
+//
+// TWO PASSES, AND ON PURPOSE. The header the server reads first carries the
+// length AND the fnv1a of the whole file, so the checksum has to be known before
+// the first byte is sent. Rather than hold 13 MB in memory, the first pass reads
+// the file to compute length + fnv (folding beg_fnv1a's exact offset and prime,
+// 64-bit wrap), and the second reopens and streams it. Two local reads of a file
+// on disk are cheap; a megabytes-wide buffer in a client that has static ones is
+// not. The far side checks the fnv before anything trusts the bytes, so a push
+// corrupted in flight is refused, not run.
+// THE PUT DATA CHUNK, AND ITS CEILING IS THE SERVER'S RECORD CAP. A data record
+// on the wire is [op:1][payload] plus 20 bytes of seal; the server refuses any
+// record whose ptlen+20 exceeds AS_CAP (8192, net/arsh_srv.kr), so the payload
+// may not exceed AS_CAP-21 = 8171. 8000 leaves headroom and matches the collector.
+// Raise this past 8171 and every data record is refused with a protocol fault --
+// which arsh-loopback.sh's push round-trip would turn red at once.
+static uint64 AC_PUT_CHUNK = 8000
+
+// TEST HOOKS, in the same spirit as the `attack` and `hostile-*` modes.
+// --lie-fnv seals a checksum that does not describe the bytes, so the receiver's
+// mismatch branch -- refuse the commit, keep the .part, answer 1 -- can be
+// proven at runtime. --lie-len declares a length larger than the file, so the
+// stream ends short of what was promised and the receiver's incomplete branch
+// -- never rename, exit non-zero -- can be proven too. Both off by default.
+static uint64 ac_put_lie_fnv = 0
+static uint64 ac_put_lie_len = 0   // 0 = honest; else the length to DECLARE
+
+fn ac_put_file(uint64 ip, uint64 port, uint64 pinned_pk, uint64 path) -> uint64 {
+    ac_diag = 2
+    // A peer that closed while we are still sending must return -EPIPE from
+    // write, not kill this process with SIGPIPE mid-push.
+    ac_block_sigpipe()
+    uint64 fd0 = syscall_raw(ac_nr_openat(), AC_AT_FDCWD, path, 0, 0, 0, 0)
+    if ac_is_err(fd0) != 0 { ac_line("arshcli: cannot open the file")  return 2 }
+    uint64 flen = 0
+    uint64 fnv = 0xcbf29ce484222325
+    uint64 running = 1
+    while running != 0 {
+        uint64 r = syscall_raw(ac_nr_read(), fd0, AC_TX + 1, AC_PUT_CHUNK, 0, 0, 0)
+        if ac_is_err(r) != 0 { syscall_raw(ac_nr_close(), fd0, 0, 0, 0, 0, 0)  ac_line("arshcli: read failed")  return 2 }
+        if r == 0 { running = 0 } else {
+            uint64 k = 0
+            while k < r { fnv = (fnv ^ load8(AC_TX + 1 + k)) * 0x100000001b3  k = k + 1 }
+            flen = flen + r
+        }
+    }
+    syscall_raw(ac_nr_close(), fd0, 0, 0, 0, 0, 0)
+    if flen == 0 { ac_line("arshcli: the file is empty")  return 2 }
+
+    u8[112] ctx_arr
+    u8[8]   fd_arr
+    uint64 ctx = ctx_arr
+    uint64 fdp = fd_arr
+    store64(fdp, 0)
+    uint64 hs = ac_client_handshake(ip, port, pinned_pk, ctx, fdp)
+    if hs != 0 { return hs }
+    uint64 fd = load64(fdp)
+    if ac_client_key_set != 0 {
+        if ac_client_auth(fd, ctx, AC_CLIENT_SK) == 0 { ac_line("arshcli: auth send failed")  sys_sock_close(fd)  return 3 }
+    }
+    // The 16-byte header: [u64 len][u64 fnv], little-endian, behind the PUT op.
+    uint64 hdr_fnv = fnv
+    if ac_put_lie_fnv != 0 { hdr_fnv = fnv ^ 1 }
+    uint64 hdr_len = flen
+    if ac_put_lie_len != 0 { hdr_len = ac_put_lie_len }
+    store8(AC_TX, arsh_ch_put())
+    uint64 i = 0
+    while i < 8 {
+        store8(AC_TX + 1 + i, (hdr_len >> (i * 8)) & 255)
+        store8(AC_TX + 9 + i, (hdr_fnv >> (i * 8)) & 255)
+        i = i + 1
+    }
+    if ac_send_framed(fd, ctx, 1, 1 + 16) == 0 { ac_line("arshcli: header send failed")  sys_sock_close(fd)  return 3 }
+
+    uint64 fd1 = syscall_raw(ac_nr_openat(), AC_AT_FDCWD, path, 0, 0, 0, 0)
+    if ac_is_err(fd1) != 0 { ac_line("arshcli: cannot reopen the file")  sys_sock_close(fd)  return 2 }
+    uint64 sent = 0
+    uint64 refused_early = 0
+    uint64 more = 1
+    while more != 0 {
+        // CATCH AN EARLY REFUSAL BEFORE STREAMING THE WHOLE FILE INTO IT. The
+        // server refuses an unacceptable header -- no sink wired, or a length
+        // past its buffer -- and replies at once. A non-blocking poll here spots
+        // that reply within a round trip instead of pushing megabytes at a
+        // server that has already said no; for a correct client a mid-push
+        // readable socket can only be that refusal. The reply-reading tail below
+        // prints the server's own reason.
+        if ac_wait_readable(fd, 0) != 0 { refused_early = 1  more = 0 } else {
+            // BOUNDED BY THE LENGTH PASS 1 DECLARED, never by the file's current
+            // size. If the file GREW between the two passes we send exactly the
+            // declared bytes and ignore the rest -- the checksum still describes
+            // them; if it SHRANK we hit EOF early and catch it below rather than
+            // sending fewer bytes than declared and hanging both ends on a
+            // length that will never arrive.
+            uint64 want_r = AC_PUT_CHUNK
+            if flen - sent < want_r { want_r = flen - sent }
+            uint64 r = syscall_raw(ac_nr_read(), fd1, AC_TX + 1, want_r, 0, 0, 0)
+            if ac_is_err(r) != 0 { syscall_raw(ac_nr_close(), fd1, 0, 0, 0, 0, 0)  sys_sock_close(fd)  ac_line("arshcli: read failed")  return 2 }
+            if r == 0 { more = 0 } else {
+                store8(AC_TX, arsh_ch_put())
+                if ac_send_framed(fd, ctx, 1, 1 + r) == 0 { syscall_raw(ac_nr_close(), fd1, 0, 0, 0, 0, 0)  sys_sock_close(fd)  ac_line("arshcli: data send failed")  return 3 }
+                sent = sent + r
+                if sent >= flen { more = 0 }
+            }
+        }
+    }
+    syscall_raw(ac_nr_close(), fd1, 0, 0, 0, 0, 0)
+    // A SHORT SEND THAT WAS NOT A REFUSAL means the file shrank under us. Say so
+    // rather than leaving the server waiting out its idle deadline for bytes
+    // that no longer exist.
+    if refused_early == 0 {
+        if sent != flen { sys_sock_close(fd)  ac_line("arshcli: the file changed while it was being pushed")  return 2 }
+    }
+
+    // The server answers with an EXIT (0 = checksum matched), preceded by a
+    // STDERR line when it refuses. Read one record; if it is the stderr, print
+    // it and read the exit that follows.
+    uint64 rl = ac_read_record(fd)
+    if rl == 0 { ac_line("arshcli: no reply")  sys_sock_close(fd)  return 5 }
+    uint64 n = arsh_open(ctx, 0, AC_WIRE, rl, AC_PT, 65540)
+    if n == 0 { ac_line("arshcli: reply would not open")  sys_sock_close(fd)  return 6 }
+    if load8(AC_PT) == arsh_ch_stderr() {
+        ac_puts("arshcli: ")  ac_write(AC_PT + 1, n - 1)  ac_nl()
+        rl = ac_read_record(fd)
+        if rl == 0 { ac_line("arshcli: no exit after stderr")  sys_sock_close(fd)  return 5 }
+        n = arsh_open(ctx, 0, AC_WIRE, rl, AC_PT, 65540)
+        if n == 0 { ac_line("arshcli: exit would not open")  sys_sock_close(fd)  return 6 }
+    }
+    if load8(AC_PT) != arsh_ch_exit() { ac_line("arshcli: not an exit record")  sys_sock_close(fd)  return 8 }
+    uint64 st = load8(AC_PT + 1)
+    ac_send_op(fd, ctx, 1, arsh_ch_close())
+    sys_sock_close(fd)
+    if st == 0 { ac_puts("pushed ")  ac_put_u64(flen)  ac_puts(" bytes, checksum matched")  ac_nl()  return 0 }
+    ac_line("arshcli: the push was rejected by the handset")
+    return 1
+}
+
+// Resolve a saved profile and push `path` to it, the `put` mode's back end.
+fn ac_put_saved(uint64 path) -> uint64 {
+    uint64 idx = ac_profile_pick()
+    if idx == ACFG_NONE { return 1 }
+    if ac_identity_required() == 0 { return 1 }
+    uint64 ip = ac_parse_ip(acfg_ip(idx))
+    if ip == 0xFFFFFFFFFFFFFFFF { ac_line("arsh: the saved address does not parse")  return 1 }
+    u8[32] pk_arr
+    uint64 pk = pk_arr
+    if ac_parse_hex(acfg_pk(idx), pk, 32) == 0 { ac_line("arsh: the saved host key does not parse")  return 1 }
+    ac_saved_idx = idx
+    return ac_put_file(ip, acfg_port(idx), pk, path)
+}
+
+// THE SENDER, which is `collect`'s mirror: stdin in, DATA records out, one
+// CLOSE, then wait to be told it landed.
+//
+// IT EXISTS FOR TWO REASONS, and only one of them is testing. It is what the
+// handset's reporter does, written in the same source the handset compiles, so
+// the collector can be exercised without a phone and a radio in the loop -- and
+// a protocol checked only against itself agrees with its own mistakes. The
+// other is that it is genuinely the tool you want on either end of this pipe.
+//
+// IT WAITS FOR THE EXIT RECORD, AND FAILS WITHOUT IT. The collector sends EXIT
+// only after the file is fsynced and renamed, so that record is the one piece
+// of evidence that the bytes are on the far side's disk under their final name.
+// Exiting on the CLOSE alone would report success for a send whose last write
+// failed, which is exactly the report this tool must not make.
+fn ac_send_stream(uint64 ip, uint64 port, uint64 pinned_pk) -> uint64 {
+    ac_diag = 2
+    u8[112] ctx_arr
+    u8[8]   fd_arr
+    uint64 ctx = ctx_arr
+    uint64 fdp = fd_arr
+    store64(fdp, 0)
+    uint64 hs = ac_client_handshake(ip, port, pinned_pk, ctx, fdp)
+    if hs != 0 { return hs }
+    uint64 fd = load64(fdp)
+    // SIGN BEFORE ANYTHING ELSE IS SENT, because that is the order the server
+    // enforces: exactly one record is read and it must be the auth.
+    if ac_client_key_set != 0 {
+        if ac_client_auth(fd, ctx, AC_CLIENT_SK) == 0 {
+            ac_line("arshcli: auth send failed")
+            sys_sock_close(fd)
+            return 3
+        }
+    }
+    if ac_client_key_set != 0 {
+        if ac_client_auth(fd, ctx, AC_CLIENT_SK) == 0 {
+            ac_line("arshcli: auth send failed")
+            sys_sock_close(fd)
+            return 3
+        }
+    }
+
+    // Chunked to the record maximum less the opcode byte. A read that returns
+    // short is not EOF -- only a zero is -- which is why this loops on the
+    // syscall rather than trusting one call to fill the buffer.
+    uint64 chunk = arsh_max_record() - 1
+    if chunk > 32768 { chunk = 32768 }
+    uint64 sent = 0
+    uint64 running = 1
+    while running != 0 {
+        uint64 r = sys_read(0, AC_TX + 1, chunk)
+        if ac_is_err(r) != 0 { ac_line("arshcli: stdin read failed")  sys_sock_close(fd)  return 3 }
+        if r == 0 { running = 0 }
+        if r != 0 {
+            store8(AC_TX, arsh_ch_data())
+            if ac_send_framed(fd, ctx, 1, r + 1) == 0 {
+                ac_line("arshcli: send failed")
+                sys_sock_close(fd)
+                return 3
+            }
+            sent = sent + r
+        }
+    }
+    if ac_send_op(fd, ctx, 1, arsh_ch_close()) == 0 {
+        ac_line("arshcli: close lost")
+        sys_sock_close(fd)
+        return 3
+    }
+
+    uint64 status = 0
+    uint64 saw = 0
+    uint64 rc = 0
+    uint64 waiting = 1
+    while waiting != 0 {
+        uint64 rl = ac_read_record(fd)
+        if rl == 0 {
+            ac_line("truncated")
+            rc = 5
+            waiting = 0
+        }
+        if rl != 0 {
+            uint64 n = arsh_open(ctx, 0, AC_WIRE, rl, AC_PT, 65540)
+            if n == 0 { ac_line("refused")  rc = 6  waiting = 0 }
+            if n != 0 {
+                uint64 op = load8(AC_PT)
+                if arsh_ch_allowed(op, 0) == 0 {
+                    ac_line("arshcli: opcode not allowed from a server")
+                    rc = 8
+                    waiting = 0
+                }
+                if op == arsh_ch_exit() {
+                    if n != 2 { ac_line("arshcli: malformed exit record")  rc = 8  waiting = 0 }
+                    if n == 2 { status = load8(AC_PT + 1)  saw = 1 }
+                }
+                if op == arsh_ch_close() { waiting = 0 }
+            }
+        }
+    }
+    sys_sock_close(fd)
+    ac_puts("sent ")  ac_put_u64(sent)  ac_line(" bytes")
+    if rc != 0 { return rc }
+    // No EXIT means the far end never said it committed the file. Reporting
+    // success here would be reporting that a diagnosis arrived when all that is
+    // known is that a connection ended.
+    if saw == 0 { ac_line("arshcli: no exit status")  return 5 }
+    if status != 0 { ac_puts("remote exit ")  ac_put_u64(status)  ac_nl()  return 4 }
+    ac_line("delivered")
+    return 0
+}
+
+// --- a hostile CLIENT, for attacking a server -------------------------------
+//
+// THE EXISTING hostile-* MODES ARE SERVERS, and they exist because ApexRift is
+// the client in that direction. Now that ApexRift SERVES, the attacks have to
+// run the other way: everything below is something a peer may legitimately put
+// on the wire, and every one of them must be refused by a server whose only
+// client-facing parser is arsh_srv_try_recv.
+//
+// WHY THIS IS NOT COVERED BY THE LOOPBACK HARNESS. That runs arshcli against
+// arshcli -- two Linux processes sharing one source file -- so it proves the
+// protocol agrees with itself. The handset's server is a DIFFERENT
+// implementation of the same parser, written for a kernel with no allocator in
+// the path and one TCP control block, and nothing had ever sent it a record it
+// was supposed to refuse.
+//
+// EVERY ATTACK IS SENT AFTER A REAL HANDSHAKE, and most after a real auth. An
+// attack that fails at the handshake proves nothing about the parser: the
+// interesting question is what a peer who IS allowed in can do to it.
+//
+//   len-zero        a record declaring a zero-length plaintext
+//   len-huge        a length past any buffer, which must be refused BEFORE the
+//                   copy -- the length is authenticated, but authentication
+//                   happens after the bytes are in the buffer
+//   len-lie         a length longer than what follows, then silence
+//   opcode-exit     an EXIT, which only a server may send
+//   opcode-stderr   a STDERR, likewise
+//   opcode-bogus    an opcode in no table at all
+//   exec-first      an EXEC before the AUTH, which must be refused on ORDER
+//   auth-twice      a second AUTH after a good one
+//   tag-flip        a valid record with one ciphertext bit changed
+//   half-record     four length bytes and then nothing, for ever
+fn ac_hostile_client(uint64 ip, uint64 port, uint64 pinned_pk, uint64 what) -> uint64 {
+    ac_diag = 2
+    u8[112] ctx_arr
+    u8[8]   fd_arr
+    uint64 ctx = ctx_arr
+    uint64 fdp = fd_arr
+    store64(fdp, 0)
+    uint64 hs = ac_client_handshake(ip, port, pinned_pk, ctx, fdp)
+    if hs != 0 { return hs }
+    uint64 fd = load64(fdp)
+
+    // EXEC-FIRST IS THE ONE ATTACK THAT MUST NOT AUTHENTICATE, since what it
+    // tests is the ordering rule.
+    if str_eq(what, "exec-first") == 0 {
+        if ac_client_key_set != 0 {
+            if ac_client_auth(fd, ctx, AC_CLIENT_SK) == 0 {
+                ac_line("hostile: auth send failed")
+                sys_sock_close(fd)
+                return 3
+            }
+        }
+    }
+
+    if str_eq(what, "exec-first") != 0 {
+        store8(AC_TX, arsh_ch_exec())
+        uint64 el = str_len("version")
+        uint64 i = 0
+        while i < el { store8(AC_TX + 1 + i, load8("version" + i))  i = i + 1 }
+        ac_send_framed(fd, ctx, 1, el + 1)
+    }
+    if str_eq(what, "auth-twice") != 0 {
+        ac_client_auth(fd, ctx, AC_CLIENT_SK)
+    }
+    if str_eq(what, "opcode-exit") != 0 {
+        store8(AC_TX, arsh_ch_exit())
+        store8(AC_TX + 1, 0)
+        ac_send_framed(fd, ctx, 1, 2)
+    }
+    if str_eq(what, "opcode-stderr") != 0 {
+        store8(AC_TX, arsh_ch_stderr())
+        store8(AC_TX + 1, 65)
+        ac_send_framed(fd, ctx, 1, 2)
+    }
+    if str_eq(what, "opcode-bogus") != 0 {
+        store8(AC_TX, 200)
+        store8(AC_TX + 1, 65)
+        ac_send_framed(fd, ctx, 1, 2)
+    }
+    if str_eq(what, "len-zero") != 0 {
+        // HAND-BUILT, because arsh_seal will not make one: a zero-length
+        // plaintext is not a record the sealing side can produce, which is
+        // exactly why the receiving side has to say what it does with one.
+        store8(AC_WIRE + 0, 0)  store8(AC_WIRE + 1, 0)
+        store8(AC_WIRE + 2, 0)  store8(AC_WIRE + 3, 0)
+        uint64 z = 0
+        while z < 16 { store8(AC_WIRE + 4 + z, 0)  z = z + 1 }
+        ac_send_all(fd, AC_WIRE, 20)
+    }
+    if str_eq(what, "len-huge") != 0 {
+        store8(AC_WIRE + 0, 0x00)  store8(AC_WIRE + 1, 0xFF)
+        store8(AC_WIRE + 2, 0xFF)  store8(AC_WIRE + 3, 0xF0)
+        uint64 z2 = 0
+        while z2 < 16 { store8(AC_WIRE + 4 + z2, 0)  z2 = z2 + 1 }
+        ac_send_all(fd, AC_WIRE, 20)
+    }
+    if str_eq(what, "len-lie") != 0 {
+        store8(AC_WIRE + 0, 0)  store8(AC_WIRE + 1, 0)
+        store8(AC_WIRE + 2, 0x10)  store8(AC_WIRE + 3, 0x00)   // claims 4096
+        uint64 z3 = 0
+        while z3 < 40 { store8(AC_WIRE + 4 + z3, 0x41)  z3 = z3 + 1 }
+        ac_send_all(fd, AC_WIRE, 44)                            // sends 40
+    }
+    if str_eq(what, "half-record") != 0 {
+        store8(AC_WIRE + 0, 0)  store8(AC_WIRE + 1, 0)
+        store8(AC_WIRE + 2, 0)  store8(AC_WIRE + 3, 32)
+        ac_send_all(fd, AC_WIRE, 4)
+    }
+    if str_eq(what, "tag-flip") != 0 {
+        store8(AC_TX, arsh_ch_exec())
+        uint64 tl = str_len("version")
+        uint64 j = 0
+        while j < tl { store8(AC_TX + 1 + j, load8("version" + j))  j = j + 1 }
+        uint64 outn = arsh_seal(ctx, 1, AC_TX, tl + 1, AC_WIRE, 65560)
+        if outn != 0 {
+            store8(AC_WIRE + 6, load8(AC_WIRE + 6) ^ 1)
+            ac_send_all(fd, AC_WIRE, outn)
+        }
+    }
+
+    // WHAT THE SERVER DOES NEXT IS THE ANSWER. A refusal closes the
+    // connection, so the read returns nothing; anything else means the attack
+    // was accepted, and the bytes say what it produced.
+    uint64 rl = ac_read_record(fd)
+    if rl == 0 {
+        ac_line("hostile: the server refused and closed")
+        sys_sock_close(fd)
+        return 0
+    }
+    uint64 n = arsh_open(ctx, 0, AC_WIRE, rl, AC_PT, 65540)
+    if n == 0 { ac_line("hostile: a reply that does not open")  sys_sock_close(fd)  return 0 }
+    ac_puts("hostile: THE SERVER ANSWERED opcode ")  ac_put_u64(load8(AC_PT))
+    ac_puts(" bytes ")  ac_put_u64(n - 1)  ac_nl()
+    if n > 1 { ac_write(AC_PT + 1, n - 1)  ac_nl() }
+    sys_sock_close(fd)
+    return 9
+}
+
+// THE SHELL CLIENT. Sends an EXEC, forwards this process's stdin, and puts the
+// remote program's stdout on fd 1 and its stderr on fd 2 -- then exits with the
+// remote program's own status.
+//
+// DIAGNOSTICS MOVE TO fd 2 HERE, as in `stdio` mode and for a related reason:
+// fd 1 belongs to the remote program. A session line printed there would land
+// in the middle of its output and turn a pipeline into nonsense.
+//
+// STDIN IS POLLED, NOT READ BLINDLY. Run from a terminal with nothing typed,
+// ppoll simply never reports it readable and the command runs to completion. Run
+// with stdin from a file or a pipe, its contents are forwarded and EOF becomes a
+// CLOSE record, which the far end turns into EOF on the child's stdin.
+// --- the record pump, shared by the one-shot path and the session ------------
+//
+// Reads until the command is finished -- an EXIT record -- or the peer closes.
+//
+// IT STOPS ON EXIT AND NOT ONLY ON CLOSE, WHICH IS WHAT MAKES A SESSION
+// POSSIBLE. The server used to answer every command with EXIT and then CLOSE,
+// tearing the connection down, so one command meant one TCP connection and one
+// handshake. `arsh`'s prompt inherited that: it reconnected per line, which is
+// a prompt bolted onto a one-shot rather than a session. Now the server sends
+// EXIT and waits for the next request, and a client that still waited for CLOSE
+// would sit there until its idle deadline.
+//
+// BOTH SHAPES ARE STILL ACCEPTED. A peer that sends EXIT then CLOSE ends the
+// pump at the EXIT and its CLOSE is simply never read, which costs nothing; a
+// peer that closes without an EXIT is the truncation case the opcode exists to
+// expose, and is still reported as one.
+static uint64 ac_pump_status  = 0
+static uint64 ac_pump_sawexit = 0
+static uint64 ac_pump_closed  = 0
+static uint64 ac_pump_rc      = 0
+
+// ONE RECORD off the wire, acted on. Shared by both pumps below, so the
+// protocol rules -- the direction table, the EXIT shape, truncation -- exist
+// once and the Linux and Windows clients cannot drift into reading the same
+// stream differently. 1 = keep reading; 0 = the pump is over: an EXIT or a
+// CLOSE (ac_pump_rc stays 0), or a failure whose code is now in ac_pump_rc.
+fn ac_pump_record(uint64 fd, uint64 ctx) -> uint64 {
+    uint64 rl = ac_read_record(fd)
+    if rl == 0 {
+        // No CLOSE record: the session was cut, not finished. Reported
+        // rather than silently treated as the end of the output, which
+        // is exactly the truncation the opcode exists to expose.
+        ac_line("truncated")
+        if ac_pump_rc == 0 { ac_pump_rc = 5 }
+        return 0
+    }
+    uint64 n = arsh_open(ctx, 0, AC_WIRE, rl, AC_PT, 65540)
+    if n == 0 { ac_line("refused")  ac_pump_rc = 6  return 0 }
+    uint64 op = load8(AC_PT)
+    // A SERVER MAY NOT SEND EXEC. Enforced, not documented: a
+    // client that honoured it would run whatever the far end
+    // asked, which inverts the entire point of a remote shell.
+    if arsh_ch_allowed(op, 0) == 0 {
+        ac_line("arshcli: opcode not allowed from a server")
+        ac_pump_rc = 8
+        return 0
+    }
+    if op == arsh_ch_data() { ac_write_all(1, AC_PT + 1, n - 1) }
+    if op == arsh_ch_stderr() { ac_write_all(2, AC_PT + 1, n - 1) }
+    if op == arsh_ch_exit() {
+        if n != 2 { ac_line("arshcli: a malformed exit record")  ac_pump_rc = 8  return 0 }
+        ac_pump_status = load8(AC_PT + 1)
+        ac_pump_sawexit = 1
+        return 0
+    }
+    if op == arsh_ch_close() { ac_pump_closed = 1  return 0 }
+    return 1
+}
+
+// TWO PUMPS, ONE PER OS, and the split is the stdin multiplex. Linux waits on
+// stdin and the wire together with ppoll and forwards what is typed. Windows
+// has no single call that waits on a console and a socket at once (that is
+// Stage 2: console raw mode and its own mux), so its pump reads the wire only
+// and `allow_stdin` is not read there: forwarding is off by construction.
+//
+// THE WAIT FOR THE NEXT RECORD IS UNBOUNDED ON BOTH. A command may print
+// nothing for minutes -- `sleep 60` -- and that is not a dead peer. The idle
+// deadline (AC_READ_IDLE_SECS) applies only once a record has begun, inside
+// ac_read_record, where silence part-way through really does mean the link is
+// gone. Bounding this outer wait by the same deadline would cut every quiet
+// command at 30 s and report it as truncated.
+fn ac_pump(uint64 fd, uint64 ctx, uint64 allow_stdin) -> uint64 {
+    ac_pump_status = 0
+    ac_pump_sawexit = 0
+    ac_pump_closed = 0
+    ac_pump_rc = 0
+    if get_target_os() != 2 {
+        uint64 stdin_open = allow_stdin
+        uint64 wire_open = 1
+        while wire_open != 0 {
+            if stdin_open != 0 { ac_pollfd_set(0, 0, AC_POLLIN) }
+            if stdin_open == 0 { ac_pollfd_set(0, AC_NOFD, 0) }
+            ac_pollfd_set(1, fd, AC_POLLIN)
+            if ac_is_err(ac_ppoll(2)) != 0 { ac_pump_rc = 11  wire_open = 0 }
+
+            if wire_open != 0 { if stdin_open != 0 { if ac_pollfd_rev(0) != 0 {
+                uint64 got = syscall_raw(ac_nr_read(), 0, AC_TX + 1, 4096, 0, 0, 0)
+                if ac_is_err(got) != 0 { got = 0 }
+                if got == 0 {
+                    stdin_open = 0
+                    ac_send_op(fd, ctx, 1, arsh_ch_close())
+                }
+                if got != 0 {
+                    store8(AC_TX, arsh_ch_data())
+                    if ac_send_framed(fd, ctx, 1, got + 1) == 0 { ac_pump_rc = 3  wire_open = 0 }
+                }
+            } } }
+
+            if wire_open != 0 { if ac_pollfd_rev(1) != 0 {
+                wire_open = ac_pump_record(fd, ctx)
+            } }
+        }
+    } else {
+        uint64 open = 1
+        while open != 0 {
+            uint64 w = sys_wait_readable(fd, 0xFFFFFFFF)
+            if w != 1 { ac_pump_rc = 11  open = 0 }
+            if open != 0 { open = ac_pump_record(fd, ctx) }
+        }
+    }
+    return ac_pump_rc
+}
+
+// --- one connection, many commands -------------------------------------------
+//
+// THE HANDSHAKE IS THE EXPENSIVE PART and it happens once. X25519, two Ed25519
+// operations and a round trip, against a phone 100-500 ms away: paying that per
+// line is what made the first prompt feel like a batch job rather than a shell.
+static u8[112] AC_SESS_CTX
+static uint64 AC_SESS_FD = 0
+
+fn ac_session_open(uint64 ip, uint64 port, uint64 pinned_pk) -> uint64 {
+    ac_diag = 2
+    ac_block_sigpipe()
+    u8[8] fd_arr
+    uint64 fdp = fd_arr
+    store64(fdp, 0)
+    uint64 hs = ac_client_handshake(ip, port, pinned_pk, AC_SESS_CTX, fdp)
+    if hs != 0 { return hs }
+    AC_SESS_FD = load64(fdp)
+    // SIGN BEFORE ANYTHING ELSE IS SENT, because that is the order the server
+    // enforces: exactly one record is read and it must be the auth.
+    if ac_client_key_set != 0 {
+        if ac_client_auth(AC_SESS_FD, AC_SESS_CTX, AC_CLIENT_SK) == 0 {
+            ac_line("arsh: auth send failed")
+            sys_sock_close(AC_SESS_FD)
+            return 3
+        }
+    }
+    return 0
+}
+
+fn ac_session_run(uint64 cmd) -> uint64 {
+    uint64 clen = str_len(cmd)
+    if clen + 21 > 65540 { ac_line("arsh: command too long")  return 2 }
+    store8(AC_TX, arsh_ch_exec())
+    uint64 i = 0
+    while i < clen { store8(AC_TX + 1 + i, load8(cmd + i))  i = i + 1 }
+    if ac_send_framed(AC_SESS_FD, AC_SESS_CTX, 1, clen + 1) == 0 {
+        ac_line("arsh: send failed")
+        return 3
+    }
+    // NO STDIN FORWARDING INSIDE A SESSION. The prompt is reading this process's
+    // stdin a line at a time; handing the same descriptor to the pump is what
+    // made the first command swallow every line after it.
+    return ac_pump(AC_SESS_FD, AC_SESS_CTX, 0)
+}
+
+// Tell the peer we are finished, so it goes back to listening instead of
+// waiting out its deadline, then drop the socket.
+fn ac_session_close() {
+    if ac_pump_closed == 0 { ac_send_op(AC_SESS_FD, AC_SESS_CTX, 1, arsh_ch_close()) }
+    sys_sock_close(AC_SESS_FD)
+    AC_SESS_FD = 0
+}
+
+fn ac_exec(uint64 ip, uint64 port, uint64 pinned_pk, uint64 cmd, uint64 use_pty) -> uint64 {
+    ac_diag = 2
+    ac_block_sigpipe()
+
+    u8[112] ctx_arr
+    u8[8]   fd_arr
+    uint64 ctx = ctx_arr
+    uint64 fdp = fd_arr
+    store64(fdp, 0)
+    uint64 hs = ac_client_handshake(ip, port, pinned_pk, ctx, fdp)
+    if hs != 0 { return hs }
+    uint64 fd = load64(fdp)
+    // SIGN BEFORE ANYTHING ELSE IS SENT, because that is the order the server
+    // enforces: exactly one record is read and it must be the auth.
+    if ac_client_key_set != 0 {
+        if ac_client_auth(fd, ctx, AC_CLIENT_SK) == 0 {
+            ac_line("arshcli: auth send failed")
+            sys_sock_close(fd)
+            return 3
+        }
+    }
+
+    uint64 clen = str_len(cmd)
+    if clen + 21 > 65540 { ac_line("arshcli: command too long")  return 2 }
+    // THE SIZE GOES FIRST, before the request, because the server has to apply
+    // it when it creates the pty -- a size that arrives afterwards leaves the
+    // shell's first screen drawn against 0x0.
+    if use_pty != 0 {
+        store8(AC_TX, arsh_ch_winch())
+        arsh_winch_put(AC_TX + 1, 24, 80)
+        if ac_send_framed(fd, ctx, 1, 5) == 0 { ac_line("arshcli: send failed")  return 3 }
+    }
+    uint64 reqop = arsh_ch_exec()
+    if use_pty != 0 { reqop = arsh_ch_exec_pty() }
+    store8(AC_TX, reqop)
+    uint64 i = 0
+    while i < clen { store8(AC_TX + 1 + i, load8(cmd + i))  i = i + 1 }
+    // ON WINDOWS THE COMMAND'S STDIN ENDS AT ONCE. That pump forwards nothing,
+    // so "no more data from me" is true the moment the request is sent -- and
+    // saying it is what lets a command that reads its stdin (`cat`, `read`, a
+    // shell with no script) see EOF instead of waiting for ever while this
+    // side waits for it, with no deadline, on the wire. The server closes the
+    // child's stdin on CLOSE, exactly as it does when the Linux client's own
+    // stdin reaches EOF; kernel.kr's non-interactive client sends EXEC then
+    // CLOSE the same way. It is sent ONCE: `closed_sent` stops the end-of-
+    // session CLOSE below from repeating it to a server (the handset's) that
+    // has already taken the first one as the end and gone back to listening.
+    // The two records leave in ONE write (ac_send_exec_close), so they share a
+    // TCP segment by construction rather than by the peer's Nagle algorithm.
+    uint64 closed_sent = 0
+    if get_target_os() != 2 {
+        if ac_send_framed(fd, ctx, 1, clen + 1) == 0 { ac_line("arshcli: send failed")  return 3 }
+    } else {
+        // The pair must fit AC_WIRE: one byte tighter than the EXEC alone.
+        if clen + 1 + 20 + 21 > 65560 { ac_line("arshcli: command too long")  return 2 }
+        if ac_send_exec_close(fd, ctx, clen + 1) == 0 { ac_line("arshcli: send failed")  return 3 }
+        closed_sent = 1
+    }
+
+    // NO STDIN ON WINDOWS, and not by a flag: ac_pump's Windows arm has no
+    // stdin path at all (see ac_pump), so ac_forward_stdin is read only by the
+    // Linux arm. Forcing it to 0 here as well would be code no run could see.
+    uint64 rc = ac_pump(fd, ctx, ac_forward_stdin)
+    // SAY WE ARE DONE. The server no longer closes after each command, so a
+    // one-shot that simply dropped the socket would leave the far end waiting
+    // for a record that is never coming.
+    if ac_pump_closed == 0 && closed_sent == 0 { ac_send_op(fd, ctx, 1, arsh_ch_close()) }
+    sys_sock_close(fd)
+    if rc != 0 { return rc }
+    // A SESSION THAT ENDED WITHOUT AN EXIT RECORD IS NOT A SUCCESS. Returning 0
+    // here would report "the command worked" for a peer that closed the channel
+    // without ever saying what happened.
+    if ac_pump_sawexit == 0 { ac_line("arshcli: no exit status")  return 12 }
+    return ac_pump_status
+}
+
+fn ac_usage() {
+    ac_line("usage: arsh [-p <profile>] [command ...]     a saved machine")
+    ac_line("       arsh                       a session on the default profile")
+    ac_line("       arsh <words ...>           run that there and exit")
+    ac_line("       arsh -- <words ...>        the same, for a command named below")
+    ac_line("       arsh setup [--force]       make this client's identity key")
+    ac_line("       arsh save <name> <ip> <port> <host-key-64-hex>")
+    ac_line("       arsh list                  the saved machines; * is the default")
+    ac_line("       arsh default <name>        which one bare `arsh` uses")
+    ac_line("       arsh forget <name>")
+    ac_line("       arsh [-p <profile>] put <file>   push a file to the machine's upload buffer")
+    ac_line("       arsh find <host-key-64-hex>  the phone's current address (E396, exit 2: none answered)")
+    ac_line("       arsh -p <profile> find       the same, for a saved machine (and its /24)")
+    ac_line("       arsh version")
+    ac_line("")
+    ac_line("the protocol harness, same binary:")
+    ac_line("       arshcli [--idle=<secs>] <mode> ...")
+    ac_line("       arshcli keygen")
+    ac_line("       arshcli serve <port> <host-sk-hex>        echo server, one connection")
+    ac_line("       arshcli stdio <host-sk-hex>               echo server on fd 0/1")
+    ac_line("       arshcli shell-serve <port> <host-sk-hex>  shell server, one connection")
+    ac_line("       arshcli collect <port> <host-sk-hex> <file>  write what arrives, one connection")
+    ac_line("       arshcli put-serve <port> <host-sk-hex> <file>  receive a file push, one connection")
+    ac_line("       arshcli shell <host-sk-hex>               shell server on fd 0/1")
+    ac_line("       arshcli connect <ip> <port> <pk-hex> <message>  echo client")
+    ac_line("       arshcli send <ip> <port> <pk-hex>            stdin -> a collector")
+    ac_line("       arshcli exec <ip> <port> <pk-hex> <command>     run it there")
+    ac_line("       arshcli putto [--lie-fnv] [--lie-len=N] <ip> <port> <pk-hex> <file>  push a file (flags are test hooks)")
+    ac_line("       arshcli pty <ip> <port> <pk-hex> [command]     the same, on a terminal")
+    ac_line("       arshcli hostile-exec <host-sk-hex>        a server that sends EXEC")
+    ac_line("       arshcli hostile-truncate <host-sk-hex>    a server that stops mid-record")
+    ac_line("       arshcli disc-dests [<hint-ip>]            print where a discovery would send (sends nothing)")
+    ac_line("       arshcli disc-respond <pk-hex> <port> [plain|wrongkey|wrongnonce|otherport|junkfirst|reopen] [secs]  a fake phone")
+    ac_line("       arshcli hostile-sig <port> <host-sk-hex>      a server whose signature is wrong")
+    ac_line("       arshcli attack <ip> <port> <pk-hex> <what>  a hostile CLIENT, for a server")
+    ac_line("  server: --auth=<file>  one 64-hex client key per line; empty refuses everyone")
+    ac_line("  client: --key=<file>   this client's 64-hex signing key")
+}
+
+// `serve` and `shell-serve` differ by one argument, and so do `stdio` and
+// `shell`. Sharing the argument handling means the two cannot drift into
+// accepting different forms of the same command line.
+fn ac_main_serve(uint64 shell) -> uint64 {
+    if ac_nargs() < 3 { ac_usage()  return 1 }
+    uint64 port = ac_parse_u64(ac_arg(1))
+    if port == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad port")  return 1 }
+    if port > 65535 { ac_line("arshcli: bad port")  return 1 }
+    u8[32] sk_arr
+    uint64 sk = sk_arr
+    if ac_parse_hex(ac_arg(2), sk, 32) == 0 {
+        ac_line("arshcli: bad host key")
+        return 1
+    }
+    return ac_serve(port, sk, shell)
+}
+// `exec` and `pty` differ by one argument. The command is OPTIONAL for pty --
+// an empty one is the interactive shell, which is the whole reason a terminal
+// is being asked for.
+fn ac_main_exec(uint64 use_pty) -> uint64 {
+    if ac_nargs() < 4 { ac_usage()  return 1 }
+    uint64 ip = ac_parse_ip(ac_arg(1))
+    if ip == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad address")  return 1 }
+    uint64 port = ac_parse_u64(ac_arg(2))
+    if port == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad port")  return 1 }
+    if port > 65535 { ac_line("arshcli: bad port")  return 1 }
+    u8[32] pk_arr
+    uint64 pk = pk_arr
+    if ac_parse_hex(ac_arg(3), pk, 32) == 0 {
+        ac_line("arshcli: bad pinned key")
+        return 1
+    }
+    uint64 cmd = ""
+    if ac_nargs() >= 5 { cmd = ac_arg(4) }
+    return ac_exec(ip, port, pk, cmd, use_pty)
+}
+
+// `collect` takes a path as well, and serves exactly one connection. Its own
+// main rather than a third value threaded through ac_main_serve: that function
+// exists so `serve` and `shell-serve` cannot drift into accepting different
+// command lines, and a mode with a different arity does not belong in it.
+fn ac_main_collect() -> uint64 {
+    if ac_nargs() < 4 { ac_usage()  return 1 }
+    uint64 port = ac_parse_u64(ac_arg(1))
+    if port == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad port")  return 1 }
+    if port > 65535 { ac_line("arshcli: bad port")  return 1 }
+    u8[32] sk_arr
+    uint64 sk = sk_arr
+    if ac_parse_hex(ac_arg(2), sk, 32) == 0 {
+        ac_line("arshcli: bad host key")
+        return 1
+    }
+    uint64 path = ac_arg(3)
+    // THE `.part` NAME IS BUILT HERE, not by the caller, so the two can never
+    // disagree about which file the rename commits.
+    u8[4096] part_arr
+    uint64 part = part_arr
+    uint64 pl = str_len(path)
+    if pl + 6 > 4096 { ac_line("arshcli: output path too long")  return 1 }
+    uint64 i = 0
+    while i < pl { store8(part + i, load8(path + i))  i = i + 1 }
+    store8(part + pl + 0, 46)   // .
+    store8(part + pl + 1, 112)  // p
+    store8(part + pl + 2, 97)   // a
+    store8(part + pl + 3, 114)  // r
+    store8(part + pl + 4, 116)  // t
+    store8(part + pl + 5, 0)
+    return ac_collect(port, sk, path, part)
+}
+
+// `put-serve <port> <host-key-hex> <path>` -- the reference PUT receiver, one
+// connection, for arsh-loopback.sh. Same arity and `.part` handling as
+// `collect`; a separate main for the same reason collect has one.
+fn ac_main_put_serve() -> uint64 {
+    if ac_nargs() < 4 { ac_usage()  return 1 }
+    uint64 port = ac_parse_u64(ac_arg(1))
+    if port == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad port")  return 1 }
+    if port > 65535 { ac_line("arshcli: bad port")  return 1 }
+    u8[32] sk_arr
+    uint64 sk = sk_arr
+    if ac_parse_hex(ac_arg(2), sk, 32) == 0 { ac_line("arshcli: bad host key")  return 1 }
+    uint64 path = ac_arg(3)
+    u8[4096] part_arr
+    uint64 part = part_arr
+    uint64 pl = str_len(path)
+    if pl + 6 > 4096 { ac_line("arshcli: output path too long")  return 1 }
+    uint64 i = 0
+    while i < pl { store8(part + i, load8(path + i))  i = i + 1 }
+    store8(part + pl + 0, 46)   // .
+    store8(part + pl + 1, 112)  // p
+    store8(part + pl + 2, 97)   // a
+    store8(part + pl + 3, 114)  // r
+    store8(part + pl + 4, 116)  // t
+    store8(part + pl + 5, 0)
+    return ac_put_serve(port, sk, path, part)
+}
+
+fn ac_main_stdio(uint64 shell) -> uint64 {
+    if ac_nargs() < 2 { ac_usage()  return 1 }
+    u8[32] sk_arr
+    uint64 sk = sk_arr
+    if ac_parse_hex(ac_arg(1), sk, 32) == 0 {
+        ac_line("arshcli: bad host key")
+        return 1
+    }
+    return ac_stdio(sk, shell)
+}
+
+// --- bare `arsh`: a prompt, a line at a time ---------------------------------
+//
+// NOT A pty, AND THE HANDSET IS THE REASON. `net/arsh_srv.kr` refuses
+// `EXEC_PTY` by name -- there is no pty on begonia and no line discipline to
+// build one from, which docs/ARSH.md has said since the server landed. A client
+// that asks anyway gets one line back, "this server has no pty -- send EXEC",
+// and an empty session. That is exactly what bare `arsh` did the first time it
+// was pointed at real hardware, and it is why this exists.
+//
+// SO THE PROMPT IS THIS SIDE'S. Each line becomes its own `EXEC` over its own
+// connection: a handshake per command, which is slower than a session and is
+// the honest shape of what the server offers today. `arshcli pty ...` still
+// asks for a real terminal, for peers that have one; when begonia grows an
+// interactive channel this becomes the fallback rather than the default.
+//
+// THE SESSION ID IS PRINTED ONCE AND THEN NOT AGAIN. It is the exchange hash,
+// and seeing it means the pinned host key checked out -- worth exactly one
+// line. Repeating it before every command would bury the output the operator
+// is actually reading, one line of hex at a time.
+static uint64 ac_quiet_session = 0
+static uint64 ac_forward_stdin = 1
+static u8[4096] AC_LINEBUF
+
+// One line from stdin, newline stripped. AC_LINE_EOF at end of input, which is
+// a different answer from an empty line: one ends the loop, the other reprompts.
+static uint64 AC_LINE_EOF = 0xFFFFFFFFFFFFFFFF
+
+fn ac_read_line() -> uint64 {
+    uint64 n = 0
+    while n + 1 < 4096 {
+        // THROUGH ac_getb, SO A PIPED SESSION HEARTBEATS TOO. This used to read
+        // stdin directly, which meant the editor kept a session alive at a
+        // prompt and a script that paused for two minutes silently lost its
+        // socket. Two paths into the same server should not disagree about
+        // whether the peer is still there.
+        uint64 ch = ac_getb()
+        if ch == AC_LINE_EOF {
+            if n == 0 { return AC_LINE_EOF }
+            break
+        }
+        if ch == 10 { break }
+        // A carriage return is what a line typed on a Windows terminal or piped
+        // from a CRLF file carries; sending it would make every command unknown.
+        if ch != 13 { store8(AC_LINEBUF + n, ch)  n = n + 1 }
+    }
+    store8(AC_LINEBUF + n, 0)
+    return n
+}
+
+// --- a line editor, because the far end has no pty ---------------------------
+//
+// WHY THIS IS THE CLIENT'S JOB. On a real remote shell the terminal is at the
+// far end: it echoes, it handles backspace, and readline there sees every
+// keystroke. begonia has no pty and refuses EXEC_PTY by name, so a session here
+// is line-at-a-time -- which means the kernel's own line discipline is the only
+// editor, and it gives backspace and nothing else. Arrow keys arrive as escape
+// sequences, get inserted into the line as literal bytes, and are sent to the
+// handset, which quite reasonably says it has never heard of `^[[A`.
+//
+// So the editing happens on this side. ICANON and ECHO go off, every byte
+// arrives as it is typed, and this echoes what it decides to echo.
+//
+// IT RESTORES THE TERMINAL ON EVERY PATH OUT. Leaving somebody's shell without
+// echo is a worse bug than the one this fixes, so the save happens before the
+// mode change and the restore is the last thing the prompt does -- on end of
+// input, on `exit`, and on an error.
+//
+// AND IT IS ONLY USED ON A TERMINAL. Piped input -- a heredoc, a script, the
+// gate -- reads through ac_read_line exactly as before, because raw mode on a
+// pipe is meaningless and history on a script is noise.
+
+static uint64 AC_HIST_MAX = 32
+static uint64 AC_HIST_LEN = 256
+static u8[8192] AC_HIST
+static uint64 ac_hist_n = 0
+static uint64 ac_hist_w = 0
+
+fn ac_hist_slot(uint64 i) -> uint64 { return AC_HIST + (i % AC_HIST_MAX) * AC_HIST_LEN }
+
+// The most recent line, or 0 when there is none. `back` is 1 for the last line.
+fn ac_hist_get(uint64 back) -> uint64 {
+    if back == 0 { return 0 }
+    if back > ac_hist_n { return 0 }
+    return ac_hist_slot(ac_hist_w - back)
+}
+
+// A REPEATED LINE IS NOT REMEMBERED TWICE. Running the same command three times
+// while watching something change would otherwise fill the history with it and
+// push everything else out of reach.
+fn ac_hist_add(uint64 s) {
+    uint64 l = str_len(s)
+    if l == 0 { return }
+    if ac_hist_n != 0 {
+        if str_eq(ac_hist_slot(ac_hist_w - 1), s) != 0 { return }
+    }
+    uint64 d = ac_hist_slot(ac_hist_w)
+    uint64 n = l
+    if n >= AC_HIST_LEN { n = AC_HIST_LEN - 1 }
+    uint64 i = 0
+    while i < n { store8(d + i, load8(s + i))  i = i + 1 }
+    store8(d + n, 0)
+    ac_hist_w = ac_hist_w + 1
+    if ac_hist_n < AC_HIST_MAX { ac_hist_n = ac_hist_n + 1 }
+}
+
+fn ac_putb(uint64 c) {
+    u8[1] b_arr
+    uint64 b = b_arr
+    store8(b, c)
+    ac_write(b, 1)
+}
+
+// Repaint the whole line and put the cursor back where it belongs.
+//
+// WHOLE-LINE REPAINT, not a clever minimal update. An insert in the middle
+// moves every character after it, so the cases where something cleverer would
+// help are exactly the cases where it is hardest to get right -- and a person
+// types slower than a terminal redraws.
+fn ac_redraw(uint64 prompt, uint64 buf, uint64 len, uint64 cur) {
+    ac_putb(13)
+    ac_puts(prompt)
+    ac_puts("> ")
+    ac_write(buf, len)
+    ac_puts("\x1b[K")
+    uint64 back = len - cur
+    if back != 0 {
+        ac_puts("\x1b[")
+        ac_put_u64(back)
+        ac_puts("D")
+    }
+}
+
+// A HEARTBEAT WHILE NOBODY IS TYPING, and it is not politeness.
+//
+// net/tcp.kr has one control block, so a session that stops talking holds the
+// only socket the handset has. The server now takes it back after ASRV_IDLE --
+// which would drop somebody who simply stopped to think, unless the client
+// says it is still there. WINCH is the right record for it: the server ignores
+// it in READY, every client is allowed to send it, and it needs no new opcode.
+static uint64 AC_BEAT_MS = 30000
+
+fn ac_beat() {
+    if AC_SESS_FD == 0 { return }
+    store8(AC_TX, arsh_ch_winch())
+    arsh_winch_put(AC_TX + 1, 24, 80)
+    ac_send_framed(AC_SESS_FD, AC_SESS_CTX, 1, 5)
+}
+
+fn ac_getb() -> uint64 {
+    while 1 != 0 {
+        ac_pollfd_set(0, 0, AC_POLLIN)
+        uint64 r = ac_ppoll_ms(1, AC_BEAT_MS)
+        if ac_is_err(r) != 0 { return AC_LINE_EOF }
+        if r == 0 { ac_beat()  continue }
+        u8[1] cb_arr
+        uint64 cb = cb_arr
+        uint64 got = syscall_raw(ac_nr_read(), 0, cb, 1, 0, 0, 0)
+        if ac_is_err(got) != 0 { return AC_LINE_EOF }
+        if got == 0 { return AC_LINE_EOF }
+        return load8(cb)
+    }
+    return AC_LINE_EOF
+}
+
+// Reads one line with editing into AC_LINEBUF. Returns the length, or
+// AC_LINE_EOF at end of input.
+fn ac_edit_line(uint64 prompt) -> uint64 {
+    uint64 len = 0
+    uint64 cur = 0
+    uint64 hb = 0
+    store8(AC_LINEBUF, 0)
+    ac_redraw(prompt, AC_LINEBUF, 0, 0)
+    while 1 != 0 {
+        uint64 c = ac_getb()
+        if c == AC_LINE_EOF {
+            // ^D ON AN EMPTY LINE IS END OF INPUT; with text on the line the
+            // terminal never sends it here, so this is a real EOF.
+            ac_putb(10)
+            return AC_LINE_EOF
+        }
+        if c == 13 { ac_putb(10)  store8(AC_LINEBUF + len, 0)  return len }
+        if c == 10 { ac_putb(10)  store8(AC_LINEBUF + len, 0)  return len }
+        if c == 4 {
+            if len == 0 { ac_putb(10)  return AC_LINE_EOF }
+            if cur < len {
+                uint64 i = cur
+                while i + 1 < len { store8(AC_LINEBUF + i, load8(AC_LINEBUF + i + 1))  i = i + 1 }
+                len = len - 1
+            }
+            ac_redraw(prompt, AC_LINEBUF, len, cur)
+            continue
+        }
+        if c == 3 {
+            // ^C abandons the line and gives a fresh prompt, the way a shell
+            // does -- it does not end the session, because ISIG is off and the
+            // only other way out would be killing the process.
+            ac_puts("^C")
+            ac_putb(10)
+            len = 0
+            cur = 0
+            hb = 0
+            store8(AC_LINEBUF, 0)
+            ac_redraw(prompt, AC_LINEBUF, 0, 0)
+            continue
+        }
+        if c == 12 {
+            ac_puts("\x1b[2J\x1b[H")
+            ac_redraw(prompt, AC_LINEBUF, len, cur)
+            continue
+        }
+        if c == 127 || c == 8 {
+            if cur != 0 {
+                uint64 i = cur - 1
+                while i + 1 < len { store8(AC_LINEBUF + i, load8(AC_LINEBUF + i + 1))  i = i + 1 }
+                len = len - 1
+                cur = cur - 1
+            }
+            ac_redraw(prompt, AC_LINEBUF, len, cur)
+            continue
+        }
+        if c == 1 { cur = 0  ac_redraw(prompt, AC_LINEBUF, len, cur)  continue }
+        if c == 5 { cur = len  ac_redraw(prompt, AC_LINEBUF, len, cur)  continue }
+        if c == 21 {
+            // ^U kills to the start, which is the whole line when the cursor is
+            // at the end -- the common case and the one people reach for.
+            uint64 i = 0
+            while cur + i < len { store8(AC_LINEBUF + i, load8(AC_LINEBUF + cur + i))  i = i + 1 }
+            len = len - cur
+            cur = 0
+            ac_redraw(prompt, AC_LINEBUF, len, cur)
+            continue
+        }
+        if c == 11 { len = cur  ac_redraw(prompt, AC_LINEBUF, len, cur)  continue }
+        if c == 23 {
+            uint64 e = cur
+            while cur != 0 { if load8(AC_LINEBUF + cur - 1) != 32 { break }  cur = cur - 1 }
+            while cur != 0 { if load8(AC_LINEBUF + cur - 1) == 32 { break }  cur = cur - 1 }
+            uint64 i = 0
+            while e + i < len { store8(AC_LINEBUF + cur + i, load8(AC_LINEBUF + e + i))  i = i + 1 }
+            len = len - (e - cur)
+            ac_redraw(prompt, AC_LINEBUF, len, cur)
+            continue
+        }
+        if c == 27 {
+            uint64 c2 = ac_getb()
+            if c2 == AC_LINE_EOF { return AC_LINE_EOF }
+            if c2 != 91 { if c2 != 79 { continue } }
+            uint64 c3 = ac_getb()
+            if c3 == AC_LINE_EOF { return AC_LINE_EOF }
+            // Up and Down walk the history; the line being typed is position 0
+            // and is NOT lost -- coming back down to it restores what was
+            // there, which is the behaviour every shell has and the one people
+            // notice the absence of.
+            if c3 == 65 {
+                if hb < ac_hist_n {
+                    hb = hb + 1
+                    uint64 h = ac_hist_get(hb)
+                    if h != 0 {
+                        len = str_len(h)
+                        if len >= 4096 { len = 4095 }
+                        uint64 i = 0
+                        while i < len { store8(AC_LINEBUF + i, load8(h + i))  i = i + 1 }
+                        store8(AC_LINEBUF + len, 0)
+                        cur = len
+                    }
+                }
+                ac_redraw(prompt, AC_LINEBUF, len, cur)
+                continue
+            }
+            if c3 == 66 {
+                if hb != 0 { hb = hb - 1 }
+                if hb == 0 {
+                    len = 0
+                    cur = 0
+                    store8(AC_LINEBUF, 0)
+                } else {
+                    uint64 h2 = ac_hist_get(hb)
+                    if h2 != 0 {
+                        len = str_len(h2)
+                        if len >= 4096 { len = 4095 }
+                        uint64 j = 0
+                        while j < len { store8(AC_LINEBUF + j, load8(h2 + j))  j = j + 1 }
+                        store8(AC_LINEBUF + len, 0)
+                        cur = len
+                    }
+                }
+                ac_redraw(prompt, AC_LINEBUF, len, cur)
+                continue
+            }
+            if c3 == 67 { if cur < len { cur = cur + 1 }  ac_redraw(prompt, AC_LINEBUF, len, cur)  continue }
+            if c3 == 68 { if cur != 0 { cur = cur - 1 }  ac_redraw(prompt, AC_LINEBUF, len, cur)  continue }
+            if c3 == 72 { cur = 0  ac_redraw(prompt, AC_LINEBUF, len, cur)  continue }
+            if c3 == 70 { cur = len  ac_redraw(prompt, AC_LINEBUF, len, cur)  continue }
+            if c3 == 51 {
+                uint64 c4 = ac_getb()
+                if c4 == AC_LINE_EOF { return AC_LINE_EOF }
+                if cur < len {
+                    uint64 i = cur
+                    while i + 1 < len { store8(AC_LINEBUF + i, load8(AC_LINEBUF + i + 1))  i = i + 1 }
+                    len = len - 1
+                }
+                ac_redraw(prompt, AC_LINEBUF, len, cur)
+                continue
+            }
+            // Any other sequence is swallowed rather than inserted: a page-up
+            // or an unrecognised key must not land in the command as bytes.
+            continue
+        }
+        if c < 32 { continue }
+        if c > 126 { continue }
+        if len + 1 >= 4096 { continue }
+        uint64 i = len
+        while i > cur { store8(AC_LINEBUF + i, load8(AC_LINEBUF + i - 1))  i = i - 1 }
+        store8(AC_LINEBUF + cur, c)
+        len = len + 1
+        cur = cur + 1
+        store8(AC_LINEBUF + len, 0)
+        ac_redraw(prompt, AC_LINEBUF, len, cur)
+    }
+    return len
+}
+
+fn ac_repl(uint64 ip, uint64 port, uint64 pk, uint64 label) -> uint64 {
+    uint64 o = ac_session_open(ip, port, pk)
+    if o != 0 { return o }
+    ac_puts("arsh: session open on '")
+    ac_puts(label)
+    ac_line("'. `exit` or end-of-input to leave.")
+    // A TERMINAL GETS THE EDITOR, A PIPE GETS THE PLAIN READER. Raw mode on a
+    // pipe is meaningless and history on a script is noise -- and the gate
+    // drives this with a heredoc, so the simple path stays the tested one.
+    uint64 tty = h_tty_is(0)
+    if tty != 0 { if h_tty_save(0) == 0 { tty = 0 } }
+    if tty != 0 { if h_tty_edit(0) == 0 { tty = 0 } }
+    uint64 last = 0
+    while 1 != 0 {
+        uint64 n = 0
+        if tty != 0 {
+            n = ac_edit_line(label)
+        } else {
+            ac_puts(label)
+            ac_puts("> ")
+            n = ac_read_line()
+        }
+        if n == AC_LINE_EOF {
+            if tty == 0 { ac_nl() }
+            break
+        }
+        if n == 0 { continue }
+        if str_eq(AC_LINEBUF, "exit") != 0 { break }
+        if str_eq(AC_LINEBUF, "quit") != 0 { break }
+        if tty != 0 { ac_hist_add(AC_LINEBUF) }
+        uint64 rc = ac_session_run(AC_LINEBUF)
+        if rc != 0 {
+            ac_puts("arsh: the session ended (")
+            ac_put_u64(rc)
+            ac_line(")")
+            sys_sock_close(AC_SESS_FD)
+            AC_SESS_FD = 0
+            if tty != 0 { h_tty_restore(0) }
+            return rc
+        }
+        // THE PEER MAY END IT TOO, and a prompt that carried on afterwards
+        // would send every later line into a closed socket and report each as
+        // its own failure. One line, once.
+        if ac_pump_closed != 0 {
+            ac_line("arsh: the peer closed the session")
+            sys_sock_close(AC_SESS_FD)
+            AC_SESS_FD = 0
+            if tty != 0 { h_tty_restore(0) }
+            return last
+        }
+        last = ac_pump_status
+    }
+    ac_session_close()
+    if tty != 0 { h_tty_restore(0) }
+    return last
+}
+// --- `arsh`: the everyday front end ------------------------------------------
+//
+// Everything above this point is the protocol and the harness that tests it.
+// This is the part a person uses. The working invocation until now was
+//
+//     arshcli --key=client.key exec 192.168.1.42 2222 <64 hex digits> 'ub'
+//
+// which nobody types twice -- they paste it from a note. That matters beyond
+// convenience: the 64 hex digits are the HOST KEY, and they are the whole of
+// the client's protection against something else answering on that address.
+// `arsh_tcp_connect` refuses before it sends a byte if they do not match. An
+// argument that tedious is an argument people find ways to stop supplying, so
+// saving it once under a name is a security change as much as an ergonomic one.
+//
+// THE LOCAL MODE NAMES WOULD OTHERWISE BE WORDS YOU CAN NEVER SEND. `version`
+// is this client's version; the handset has a `version` command too, and
+// `arsh version` cannot be both. `--` settles it: everything after it is the
+// remote command, whatever it is called. Without that escape, every name added
+// here would quietly take a word away from the handset's shell.
+//
+// ANYTHING THAT IS NOT A KNOWN MODE IS A REMOTE COMMAND, joined back together
+// with spaces, so `arsh vproc opp` works without quoting. A typo therefore goes
+// to the handset and comes back as its "unknown command", which is a better
+// failure than a local usage screen that hides what was actually asked.
+
+static u8[128]  AC_IDHEX
+static u8[4096] AC_CMDBUF
+static uint64 AC_PROFILE_NAME = 0
+
+// The placeholder tools/stamp-image.py patches: `ARSTAMP:` and exactly 32 bytes.
+//
+// A FUNCTION AND NOT A STATIC, for the reason core/stamp.kr sets out at length:
+// `static uint64 X = "literal"` does not store the literal's address in this
+// compiler, it reads back 0. Returning it from a function is the working form,
+// and it is what kernel.kr's ar_build_stamp already does.
+fn ac_build_stamp() -> uint64 { return "ARSTAMP:unstamped......................." }
+
+fn ac_version() -> uint64 {
+    ac_puts("arsh ")
+    ac_puts(ac_build_stamp() + 8)
+    ac_nl()
+    ac_line("protocol ARSH/1")
+    return 0
+}
+
+fn ac_hex_into(uint64 out, uint64 src, uint64 n) {
+    uint64 i = 0
+    while i < n {
+        uint64 b = load8(src + i)
+        uint64 hi = b >> 4
+        uint64 lo = b & 15
+        if hi < 10 { store8(out + i * 2, 48 + hi) } else { store8(out + i * 2, 87 + hi) }
+        if lo < 10 { store8(out + i * 2 + 1, 48 + lo) } else { store8(out + i * 2 + 1, 87 + lo) }
+        i = i + 1
+    }
+    store8(out + n * 2, 0)
+}
+
+fn ac_cfg_err(uint64 what) -> uint64 {
+    ac_puts("arsh: ")
+    ac_puts(what)
+    ac_puts(" (error ")
+    ac_put_u64(ar_errno())
+    ac_line(")")
+    return 1
+}
+
+// Loads the config and picks a profile: the one named with -p, or the default.
+// Returns ACFG_NONE and has already explained itself.
+fn ac_profile_pick() -> uint64 {
+    if acfg_load() == 0 {
+        ac_cfg_err("cannot read the saved profiles")
+        return ACFG_NONE
+    }
+    if AC_PROFILE_NAME != 0 {
+        uint64 i = acfg_find(AC_PROFILE_NAME)
+        if i == ACFG_NONE {
+            ac_puts("arsh: no profile called '")
+            ac_puts(AC_PROFILE_NAME)
+            ac_line("'")
+            ac_line("  `arsh list` shows what is saved")
+        }
+        return i
+    }
+    uint64 d = acfg_default()
+    if d != ACFG_NONE { return d }
+    // NOTHING SAVED AND NO DEFAULT ARE DIFFERENT SITUATIONS with different next
+    // steps, so they get different help. Printing "no default" to somebody who
+    // has never run this before sends them looking for a setting instead of
+    // telling them the two commands they actually need.
+    if acfg_count() == 0 {
+        ac_line("arsh: nothing saved yet. Two steps:")
+        ac_line("")
+        ac_line("  here          arsh setup                  makes this client's key")
+        ac_line("  on the phone  arsh allow <that key>       authorises it")
+        ac_line("  on the phone  arsh-srv                    prints the phone's host key")
+        ac_line("  here          arsh save phone <ip> 2222 <that host key>")
+        ac_line("")
+        // On Windows bare `arsh` is the interactive session, which is Stage 2
+        // (E393): point at what that build DOES run instead.
+        if get_target_os() != 2 { ac_line("Then `arsh` alone opens a session.") } else { ac_line("Then `arsh <command>` runs it on the phone.") }
+    } else {
+        ac_line("arsh: no default profile. `arsh default <name>`, or `arsh -p <name> ...`")
+    }
+    return ACFG_NONE
+}
+
+// --key= on the command line still wins, so the harness and anyone with a key
+// outside the store keep working unchanged.
+fn ac_identity_required() -> uint64 {
+    if ac_client_key_set != 0 { return 1 }
+    if acfg_identity_load(AC_IDHEX, 128) == 0 {
+        uint64 e = ar_errno()
+        if e == E_ARSH_KEY_PERMS {
+            ac_line("arsh: the saved identity key can be read by other accounts.")
+            ac_puts("  ")  ac_puts(acfg_identity_path())  ac_nl()
+            // REFUSED RATHER THAN REPAIRED, and the message says why. Quietly
+            // chmod'ing it would hide that the key HAS been readable, possibly
+            // for a long time, and only the operator can decide whether that
+            // means it needs replacing.
+            ac_line("  Refusing to use it: it has been exposed for as long as that was true.")
+            ac_line("  `chmod 600` if you are satisfied it never left this machine,")
+            ac_line("  otherwise `arsh setup --force` and re-run `arsh allow` on the phone.")
+            return 0
+        }
+        ac_line("arsh: no identity key saved. `arsh setup` makes one.")
+        return 0
+    }
+    if ac_parse_hex(AC_IDHEX, AC_CLIENT_SK, 32) == 0 {
+        ac_line("arsh: the saved identity key is not 64 hex digits")
+        return 0
+    }
+    ac_client_key_set = 1
+    return 1
+}
+
+fn ac_cmd_setup(uint64 force) -> uint64 {
+    u8[128] cur_arr
+    uint64 cur = cur_arr
+    if force == 0 {
+        if acfg_identity_load(cur, 128) != 0 {
+            ac_line("arsh: an identity key is already saved.")
+            ac_line("  `arsh setup --force` replaces it -- which means re-running")
+            ac_line("  `arsh allow <new public key>` on every machine that authorised the old one.")
+            return 1
+        }
+        // A key that exists but is unusable must not be replaced by accident
+        // either: that would destroy the evidence of the exposure.
+        if ar_errno() == E_ARSH_KEY_PERMS {
+            ac_line("arsh: an identity key is already saved, and its permissions are too open.")
+            ac_line("  `arsh setup --force` replaces it.")
+            return 1
+        }
+        // ONLY A MISSING OR MALFORMED KEY (E384) IS REPLACED WITHOUT --force.
+        // Any other refusal -- it exists but cannot be opened (E385), or did
+        // not read whole (E395) -- says nothing about whether a good key is
+        // there, and a fresh one renamed over it cannot be undone.
+        if ar_errno() != E_ARSH_NO_IDENTITY {
+            ac_cfg_err("an identity key may already be saved, but it cannot be read")
+            ac_line("  `arsh setup --force` replaces it.")
+            return 1
+        }
+    }
+    u8[32] sk_arr
+    u8[32] pk_arr
+    uint64 sk = sk_arr
+    uint64 pk = pk_arr
+    if rng_bytes(sk, 32) == 0 { ac_line("arsh: no entropy")  return 2 }
+    ed_publickey(pk, sk)
+    u8[80] hx_arr
+    uint64 hx = hx_arr
+    ac_hex_into(hx, sk, 32)
+    if acfg_identity_save(hx) == 0 { return ac_cfg_err("could not save the identity key") }
+    ac_puts("identity saved to ")  ac_puts(acfg_identity_path())
+    if get_target_os() != 2 { ac_line(" (mode 0600)") } else { ac_line(" (your profile directory's ACL protects it)") }
+    ac_puts("public key ")  ac_put_hex(pk, 32)  ac_nl()
+    ac_line("Authorise it on the handset:  arsh allow <that key>")
+    return 0
+}
+
+// Each field is checked separately so the message names the one that is wrong.
+// acfg_set would refuse all four with one code, which is right for a config
+// file and useless to somebody who has just mistyped a command.
+fn ac_cmd_save() -> uint64 {
+    if ac_nargs() < 5 {
+        ac_line("usage: arsh save <name> <ip> <port> <host-public-key-64-hex>")
+        ac_line("  the host key is what `arsh-srv` prints on the handset")
+        return 1
+    }
+    if acfg_load() == 0 { return ac_cfg_err("cannot read the saved profiles") }
+    if acfg_name_ok(ac_arg(1)) == 0 {
+        ac_line("arsh: a profile name must be letters, digits, '-', '_' or '.', and under 32 long")
+        return 1
+    }
+    if acfg_ip_ok(ac_arg(2)) == 0 {
+        ac_puts("arsh: '")  ac_puts(ac_arg(2))  ac_line("' is not a dotted-quad address")
+        return 1
+    }
+    uint64 port = ac_parse_u64(ac_arg(3))
+    if port == 0xFFFFFFFFFFFFFFFF { ac_line("arsh: bad port")  return 1 }
+    if port == 0 { ac_line("arsh: bad port")  return 1 }
+    if port > 65535 { ac_line("arsh: bad port")  return 1 }
+    if acfg_hex32_ok(ac_arg(4)) == 0 {
+        ac_puts("arsh: the host key must be exactly 64 hex digits (that one is ")
+        ac_put_u64(str_len(ac_arg(4)))
+        ac_line(" characters)")
+        return 1
+    }
+    uint64 existed = acfg_find(ac_arg(1))
+    if acfg_set(ac_arg(1), ac_arg(2), port, ac_arg(4)) == 0 {
+        return ac_cfg_err("could not save that profile")
+    }
+    if acfg_save() == 0 { return ac_cfg_err("could not write the config") }
+    if existed == ACFG_NONE { ac_puts("saved profile '") } else { ac_puts("updated profile '") }
+    ac_puts(ac_arg(1))
+    ac_puts("'")
+    if acfg_find(ac_arg(1)) == acfg_default() { ac_puts(" (the default)") }
+    ac_nl()
+    return 0
+}
+
+fn ac_cmd_list() -> uint64 {
+    if acfg_load() == 0 { return ac_cfg_err("cannot read the saved profiles") }
+    if acfg_count() == 0 {
+        ac_line("arsh: no profiles saved. `arsh save <name> <ip> <port> <host-key>`")
+        return 0
+    }
+    uint64 i = 0
+    while i < acfg_count() {
+        if i == acfg_default() { ac_puts("* ") } else { ac_puts("  ") }
+        ac_puts(acfg_name(i))
+        ac_puts("  ")
+        ac_puts(acfg_ip(i))
+        ac_puts(":")
+        ac_put_u64(acfg_port(i))
+        ac_puts("  ")
+        ac_puts(acfg_pk(i))
+        ac_nl()
+        i = i + 1
+    }
+    if acfg_default() == ACFG_NONE {
+        ac_line("(no default -- `arsh default <name>`)")
+    }
+    return 0
+}
+
+fn ac_cmd_default() -> uint64 {
+    if ac_nargs() < 2 { ac_line("usage: arsh default <name>")  return 1 }
+    if acfg_load() == 0 { return ac_cfg_err("cannot read the saved profiles") }
+    if acfg_set_default(ac_arg(1)) == 0 {
+        ac_puts("arsh: no profile called '")  ac_puts(ac_arg(1))  ac_line("'")
+        return 1
+    }
+    if acfg_save() == 0 { return ac_cfg_err("could not write the config") }
+    ac_puts("default is now '")  ac_puts(ac_arg(1))  ac_line("'")
+    return 0
+}
+
+fn ac_cmd_forget() -> uint64 {
+    if ac_nargs() < 2 { ac_line("usage: arsh forget <name>")  return 1 }
+    if acfg_load() == 0 { return ac_cfg_err("cannot read the saved profiles") }
+    if acfg_remove(ac_arg(1)) == 0 {
+        ac_puts("arsh: no profile called '")  ac_puts(ac_arg(1))  ac_line("'")
+        return 1
+    }
+    if acfg_save() == 0 { return ac_cfg_err("could not write the config") }
+    ac_puts("forgot '")  ac_puts(ac_arg(1))  ac_line("'")
+    // Removing the default leaves none rather than promoting a neighbour, and
+    // saying so here is the difference between a tool that changed a setting
+    // and one that is about to surprise somebody.
+    if acfg_default() == ACFG_NONE {
+        if acfg_count() != 0 {
+            ac_line("that was the default; there is now none. `arsh default <name>`")
+        }
+    }
+    return 0
+}
+
+// Joins argv[from..] with single spaces. An empty result means "no command",
+// which for a pty is the interactive shell.
+fn ac_join_args(uint64 from) -> uint64 {
+    uint64 n = 0
+    uint64 i = from
+    store8(AC_CMDBUF, 0)
+    while i < ac_nargs() {
+        uint64 a = ac_arg(i)
+        uint64 l = str_len(a)
+        if n != 0 {
+            if n + 1 >= 4096 { return 0 }
+            store8(AC_CMDBUF + n, 32)
+            n = n + 1
+        }
+        if n + l + 1 >= 4096 { return 0 }
+        uint64 j = 0
+        while j < l { store8(AC_CMDBUF + n + j, load8(a + j))  j = j + 1 }
+        n = n + l
+        i = i + 1
+    }
+    store8(AC_CMDBUF + n, 0)
+    return AC_CMDBUF
+}
+
+// The saved-profile connect. An empty command asks for a terminal, which is
+// what bare `arsh` does; anything else runs and exits, which is what
+// `arsh <words>` does.
+fn ac_connect_saved(uint64 cmd) -> uint64 {
+    uint64 idx = ac_profile_pick()
+    if idx == ACFG_NONE { return 1 }
+    if ac_identity_required() == 0 { return 1 }
+    uint64 ip = ac_parse_ip(acfg_ip(idx))
+    if ip == 0xFFFFFFFFFFFFFFFF { ac_line("arsh: the saved address does not parse")  return 1 }
+    u8[32] pk_arr
+    uint64 pk = pk_arr
+    if ac_parse_hex(acfg_pk(idx), pk, 32) == 0 {
+        ac_line("arsh: the saved host key does not parse")
+        return 1
+    }
+    ac_saved_idx = idx
+    // NO COMMAND MEANS THE PROMPT, NOT A pty. This asked for EXEC_PTY once and
+    // the handset answered "this server has no pty -- send EXEC", which
+    // arsh_srv.kr refuses by name and docs/ARSH.md has always said it does.
+    // ac_repl gives the same thing a line at a time over EXEC, which is what
+    // the server actually offers.
+    //
+    // AND ONLY ON LINUX, BY A LITERAL ARM HERE, not by a guard in main(): the
+    // prompt reaches raw syscalls (ac_repl -> h_tty_* -> h_ioctl in
+    // tools/hostsys.kr, and ac_edit_line -> ac_getb -> syscall_raw here), and
+    // reachability is syntactic, so the only way
+    // to keep them out of a Windows build is to prune the call site itself.
+    // An interactive Windows session is Stage 2.
+    if load8(cmd) == 0 {
+        if get_target_os() != 2 { return ac_repl(ip, acfg_port(idx), pk, acfg_name(idx)) } else { return ac_unsupported("an interactive session (a saved profile with no command)") }
+    }
+    return ac_exec(ip, acfg_port(idx), pk, cmd, 0)
+}
+
+// THE LINUX-ONLY MODES ARE GUARDED ONE BY ONE, below, as
+//     if get_target_os() != 2 { <the dispatch> } else { <E393> }
+// A literal comparison, which the compiler folds: a Windows build drops the
+// first arm, and with it everything only that arm reaches -- the servers, the
+// pty, the interactive prompt and tools/hostsys.kr's raw syscalls -- while a
+// Linux build drops the `else`. The saved-profile store runs on both since
+// Stage 1b; its one Linux-only path (the prompt) is pruned INSIDE
+// ac_connect_saved, because a guard here cannot prune a callee's call site.
+fn main() {
+    // BARE `arsh` OPENS A SESSION on the default profile. With nothing saved,
+    // ac_profile_pick prints the two steps that set one up -- so the no-config
+    // case still explains itself, it just explains the right thing.
+    if sys_argc() < 2 {
+        if get_target_os() != 2 { ac_exit(ac_connect_saved("")) } else { ac_exit(ac_unsupported("arsh with no arguments (a saved profile)")) }
+        return
+    }
+    // `--idle=<seconds>` -- how long a wire read may sit with nothing arriving
+    // before the session is declared cut. An operational knob, not only a test
+    // hook: 30 seconds is the line between "slow link" and "gone", and a peer
+    // across something genuinely slow may want more. It is also the only way to
+    // TEST the deadline, since a gate that waited out the default would cost
+    // half a minute of pure sleeping per run.
+    if cstr_starts_with(ac_arg(0), "--idle=") != 0 {
+        uint64 v = ac_parse_u64(ac_arg(0) + 7)
+        if v == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad --idle")  ac_exit(1)  return }
+        if v == 0 { ac_line("arshcli: --idle must be at least one second")  ac_exit(1)  return }
+        AC_READ_IDLE_SECS = v
+        ac_base = 16
+    }
+    // `--auth=<file>` on a server: the allow-list of client public keys, one
+    // 64-hex line each. `--key=<file>` on a client: its own signing key, 64 hex
+    // in a file.
+    //
+    // BOTH TAKE A PATH AND NEITHER TAKES THE KEY ITSELF. A secret in argv is
+    // readable from /proc by anyone on the machine, which is why ssh takes `-i`
+    // and not the bytes. The allow-list is public and takes a path only for
+    // consistency -- and because a list is a file.
+    //
+    // A LOOP, NOT A LADDER, so the flags may appear in any order and in any
+    // combination. Each consumed flag advances the base by one argument.
+    uint64 more = 1
+    while more != 0 {
+        more = 0
+        if ac_nargs() >= 1 {
+            if cstr_starts_with(ac_arg(0), "--profile=") != 0 {
+                AC_PROFILE_NAME = ac_arg(0) + 10
+                ac_base = ac_base + 8
+                more = 1
+            } else {
+            if str_eq(ac_arg(0), "-p") != 0 {
+                if ac_nargs() < 2 { ac_line("arsh: -p needs a profile name")  ac_exit(1)  return }
+                AC_PROFILE_NAME = ac_arg(1)
+                ac_base = ac_base + 16
+                more = 1
+            } else {
+            if cstr_starts_with(ac_arg(0), "--auth=") != 0 {
+                // LOADED HERE AND REQUIRED HERE. A file that will not open, or
+                // holds no well-formed key, leaves the trust set empty AND the
+                // requirement on -- so it refuses everybody rather than
+                // becoming the configuration that lets anybody in.
+                // A SERVER FLAG, so Linux-only like the servers it configures.
+                if get_target_os() != 2 {
+                    ac_trust_load(ac_arg(0) + 7)
+                    ac_auth_required = 1
+                    ac_puts("auth-required, keys ")  ac_put_u64(ac_trust_count())  ac_nl()
+                    ac_base = ac_base + 8
+                    more = 1
+                } else { ac_exit(ac_unsupported("--auth="))  return }
+            } else {
+            if cstr_starts_with(ac_arg(0), "--key=") != 0 {
+                if ac_read_key_file(ac_arg(0) + 6, AC_CLIENT_SK) == 0 {
+                    ac_line("arshcli: --key file is not 64 hex digits")
+                    ac_exit(1)
+                    return
+                }
+                ac_client_key_set = 1
+                ac_base = ac_base + 8
+                more = 1
+            }
+            }
+            }
+            }
+        }
+        // --to <ip>:<port> -- the hidden test knob (see ac_discover). Two words,
+        // like -p, so it is matched here rather than in the --x= ladder.
+        if more == 0 {
+            if ac_nargs() >= 2 {
+                if str_eq(ac_arg(0), "--to") != 0 {
+                    if ac_parse_to(ac_arg(1)) == 0 { ac_line("arshcli: bad --to (want <ip>:<port>)")  ac_exit(1)  return }
+                    ac_base = ac_base + 16
+                    more = 1
+                }
+            }
+        }
+        // --ifaces <spec>, the other hidden knob (see the destination comment).
+        // (the options may have used every word: ac_arg(0) is then 0, not a string)
+        if more == 0 {
+          if ac_nargs() >= 1 {
+            if str_eq(ac_arg(0), "--ifaces") != 0 {
+                if ac_nargs() < 2 { ac_line("arshcli: bad --ifaces (want none or <ip>/<prefix>[:ubl],...)")  ac_exit(1)  return }
+                if ac_parse_ifaces(ac_arg(1)) == 0 { ac_line("arshcli: bad --ifaces (want none or <ip>/<prefix>[:ubl],...)")  ac_exit(1)  return }
+                ac_base = ac_base + 16
+                more = 1
+            }
+          }
+        }
+    }
+    if ac_nargs() < 1 {
+        if get_target_os() != 2 { ac_exit(ac_connect_saved("")) } else { ac_exit(ac_unsupported("arsh with no arguments (a saved profile)")) }
+        return
+    }
+    uint64 mode = ac_arg(0)
+
+    // The everyday modes. `--` forces the rest to be a remote command, which is
+    // the only way to reach a handset command sharing a name with one of these.
+    if str_eq(mode, "--") != 0 {
+        ac_exit(ac_connect_saved(ac_join_args(1)))
+        return
+    }
+    if str_eq(mode, "version") != 0 { ac_exit(ac_version())  return }
+    if str_eq(mode, "setup") != 0 {
+        uint64 force = 0
+        if ac_nargs() >= 2 { if str_eq(ac_arg(1), "--force") != 0 { force = 1 } }
+        ac_exit(ac_cmd_setup(force))
+        return
+    }
+    if str_eq(mode, "save") != 0 { ac_exit(ac_cmd_save())  return }
+    if str_eq(mode, "list") != 0 { ac_exit(ac_cmd_list())  return }
+    if str_eq(mode, "default") != 0 { ac_exit(ac_cmd_default())  return }
+    if str_eq(mode, "forget") != 0 { ac_exit(ac_cmd_forget())  return }
+    if str_eq(mode, "help") != 0 { ac_usage()  ac_exit(0)  return }
+
+    if str_eq(mode, "keygen") != 0 {
+        ac_exit(ac_keygen())
+        return
+    }
+
+    if str_eq(mode, "serve") != 0 {
+        if get_target_os() != 2 { ac_exit(ac_main_serve(0)) } else { ac_exit(ac_unsupported(mode)) }
+        return
+    }
+    if str_eq(mode, "shell-serve") != 0 {
+        if get_target_os() != 2 { ac_exit(ac_main_serve(1)) } else { ac_exit(ac_unsupported(mode)) }
+        return
+    }
+    if str_eq(mode, "collect") != 0 {
+        if get_target_os() != 2 { ac_exit(ac_main_collect()) } else { ac_exit(ac_unsupported(mode)) }
+        return
+    }
+    if str_eq(mode, "put-serve") != 0 {
+        if get_target_os() != 2 { ac_exit(ac_main_put_serve()) } else { ac_exit(ac_unsupported(mode)) }
+        return
+    }
+    // A HOSTILE CLIENT, a test harness for servers: Linux-only by choice (it
+    // is not part of the Windows client), not because it could not build.
+    if str_eq(mode, "attack") != 0 {
+        if get_target_os() != 2 {
+            if ac_nargs() < 5 { ac_usage()  ac_exit(1)  return }
+            uint64 hip = ac_parse_ip(ac_arg(1))
+            if hip == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad address")  ac_exit(1)  return }
+            uint64 hport = ac_parse_u64(ac_arg(2))
+            if hport == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad port")  ac_exit(1)  return }
+            u8[32] hpk_arr
+            uint64 hpk = hpk_arr
+            if ac_parse_hex(ac_arg(3), hpk, 32) == 0 {
+                ac_line("arshcli: bad pinned key")
+                ac_exit(1)
+                return
+            }
+            ac_exit(ac_hostile_client(hip, hport, hpk, ac_arg(4)))
+        } else { ac_exit(ac_unsupported(mode)) }
+        return
+    }
+    if str_eq(mode, "send") != 0 {
+        if ac_nargs() < 4 { ac_usage()  ac_exit(1)  return }
+        uint64 sip = ac_parse_ip(ac_arg(1))
+        if sip == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad address")  ac_exit(1)  return }
+        uint64 sport = ac_parse_u64(ac_arg(2))
+        if sport == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad port")  ac_exit(1)  return }
+        if sport > 65535 { ac_line("arshcli: bad port")  ac_exit(1)  return }
+        u8[32] spk_arr
+        uint64 spk = spk_arr
+        if ac_parse_hex(ac_arg(3), spk, 32) == 0 {
+            ac_line("arshcli: bad pinned key")
+            ac_exit(1)
+            return
+        }
+        ac_exit(ac_send_stream(sip, sport, spk))
+        return
+    }
+    if str_eq(mode, "stdio") != 0 {
+        if get_target_os() != 2 { ac_exit(ac_main_stdio(0)) } else { ac_exit(ac_unsupported(mode)) }
+        return
+    }
+    if str_eq(mode, "shell") != 0 {
+        if get_target_os() != 2 { ac_exit(ac_main_stdio(1)) } else { ac_exit(ac_unsupported(mode)) }
+        return
+    }
+    if str_eq(mode, "hostile-truncate") != 0 {
+        if get_target_os() != 2 {
+            if ac_nargs() < 2 { ac_usage()  ac_exit(1)  return }
+            u8[32] tsk_arr
+            uint64 tsk = tsk_arr
+            if ac_parse_hex(ac_arg(1), tsk, 32) == 0 {
+                ac_line("arshcli: bad host key")
+                ac_exit(1)
+                return
+            }
+            ac_exit(ac_hostile_truncate(tsk))
+        } else { ac_exit(ac_unsupported(mode)) }
+        return
+    }
+
+    if str_eq(mode, "hostile-exec") != 0 {
+        if get_target_os() != 2 {
+            if ac_nargs() < 2 { ac_usage()  ac_exit(1)  return }
+            u8[32] hsk_arr
+            uint64 hsk = hsk_arr
+            if ac_parse_hex(ac_arg(1), hsk, 32) == 0 {
+                ac_line("arshcli: bad host key")
+                ac_exit(1)
+                return
+            }
+            ac_exit(ac_hostile(hsk))
+        } else { ac_exit(ac_unsupported(mode)) }
+        return
+    }
+
+    if str_eq(mode, "exec") != 0 { ac_exit(ac_main_exec(0))  return }
+    if str_eq(mode, "pty") != 0 { ac_exit(ac_main_exec(1))  return }
+
+    // `arsh [-p <profile>] put <file>` -- push a file to a saved machine.
+    if str_eq(mode, "put") != 0 {
+        if get_target_os() != 2 {
+            if ac_nargs() < 2 { ac_line("usage: arsh [-p <profile>] put <file>")  ac_exit(1)  return }
+            ac_exit(ac_put_saved(ac_arg(1)))
+        } else { ac_exit(ac_unsupported(mode)) }
+        return
+    }
+    // `arsh putto <ip> <port> <host-key-hex> <file>` -- push to an explicit machine.
+    if str_eq(mode, "putto") != 0 {
+        if get_target_os() != 2 {
+            // OPTIONAL LEADING TEST FLAGS, each shifting the positional arguments by
+            // one: `--lie-fnv` seals a wrong checksum, `--lie-len=N` declares N bytes
+            // and sends the file's real length, so arsh-loopback.sh can prove the
+            // receiver refuses to commit a mismatched or a short push -- the same
+            // family as the `attack`/`hostile-*` modes.
+            // `pa < ac_nargs()` GUARDS THE READ, not just the loop: ac_arg is
+            // unbounded and argv[argc] is NULL, so `putto` with only flags (or
+            // nothing) would str_eq a null pointer and crash. Stop scanning at the
+            // end of argv and let the arity check below print usage.
+            uint64 pa = 1
+            uint64 scan = 1
+            while scan != 0 && pa < ac_nargs() {
+                if str_eq(ac_arg(pa), "--lie-fnv") != 0 { ac_put_lie_fnv = 1  pa = pa + 1 } else {
+                if cstr_starts_with(ac_arg(pa), "--lie-len=") != 0 { ac_put_lie_len = ac_parse_u64(ac_arg(pa) + 10)  pa = pa + 1 } else {
+                    scan = 0
+                } }
+            }
+            if ac_nargs() < pa + 4 { ac_usage()  ac_exit(1)  return }
+            uint64 pip = ac_parse_ip(ac_arg(pa))
+            if pip == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad address")  ac_exit(1)  return }
+            uint64 pport = ac_parse_u64(ac_arg(pa + 1))
+            if pport == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad port")  ac_exit(1)  return }
+            if pport > 65535 { ac_line("arshcli: bad port")  ac_exit(1)  return }
+            u8[32] ppk_arr
+            uint64 ppk = ppk_arr
+            if ac_parse_hex(ac_arg(pa + 2), ppk, 32) == 0 { ac_line("arshcli: bad pinned key")  ac_exit(1)  return }
+            ac_exit(ac_put_file(pip, pport, ppk, ac_arg(pa + 3)))
+        } else { ac_exit(ac_unsupported(mode)) }
+        return
+    }
+
+    if str_eq(mode, "find") != 0 { ac_exit(ac_cmd_find())  return }
+    if str_eq(mode, "disc-dests") != 0 { ac_exit(ac_cmd_disc_dests())  return }
+    // A FAKE PHONE for the client's rows: Linux-only, like the other harnesses.
+    if str_eq(mode, "disc-respond") != 0 {
+        if get_target_os() != 2 {
+            if ac_nargs() < 3 { ac_usage()  ac_exit(1)  return }
+            u8[32] dpk_arr
+            uint64 dpk = dpk_arr
+            if ac_parse_hex(ac_arg(1), dpk, 32) == 0 { ac_line("arshcli: bad pinned key")  ac_exit(1)  return }
+            uint64 dport = ac_parse_u64(ac_arg(2))
+            if dport == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad port")  ac_exit(1)  return }
+            if dport == 0 { ac_line("arshcli: bad port")  ac_exit(1)  return }
+            if dport > 65535 { ac_line("arshcli: bad port")  ac_exit(1)  return }
+            uint64 dvar = 1
+            if ac_nargs() >= 4 { dvar = ac_disc_variant(ac_arg(3)) }
+            if dvar == 0 { ac_line("arshcli: disc-respond variant: plain|wrongkey|wrongnonce|otherport|junkfirst|reopen")  ac_exit(1)  return }
+            uint64 dsecs = 20
+            if ac_nargs() >= 5 { dsecs = ac_parse_u64(ac_arg(4)) }
+            if dsecs == 0 { ac_line("arshcli: bad seconds (1..3600)")  ac_exit(1)  return }
+            if dsecs > 3600 { ac_line("arshcli: bad seconds (1..3600)")  ac_exit(1)  return }
+            ac_exit(ac_disc_respond(dpk, dport, dvar, dsecs))
+        } else { ac_exit(ac_unsupported(mode)) }
+        return
+    }
+    if str_eq(mode, "hostile-sig") != 0 {
+        if get_target_os() != 2 {
+            if ac_nargs() < 3 { ac_usage()  ac_exit(1)  return }
+            uint64 gport = ac_parse_u64(ac_arg(1))
+            if gport == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad port")  ac_exit(1)  return }
+            u8[32] gsk_arr
+            uint64 gsk = gsk_arr
+            if ac_parse_hex(ac_arg(2), gsk, 32) == 0 { ac_line("arshcli: bad host key")  ac_exit(1)  return }
+            ac_exit(ac_hostile_sig(gport, gsk))
+        } else { ac_exit(ac_unsupported(mode)) }
+        return
+    }
+    if str_eq(mode, "connect") != 0 {
+        if ac_nargs() < 5 { ac_usage()  ac_exit(1)  return }
+        uint64 ip = ac_parse_ip(ac_arg(1))
+        if ip == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad address")  ac_exit(1)  return }
+        uint64 port = ac_parse_u64(ac_arg(2))
+        if port == 0xFFFFFFFFFFFFFFFF { ac_line("arshcli: bad port")  ac_exit(1)  return }
+        if port > 65535 { ac_line("arshcli: bad port")  ac_exit(1)  return }
+        u8[32] pk_arr
+        uint64 pk = pk_arr
+        if ac_parse_hex(ac_arg(3), pk, 32) == 0 {
+            ac_line("arshcli: bad pinned key")
+            ac_exit(1)
+            return
+        }
+        ac_exit(ac_connect(ip, port, pk, ac_arg(4)))
+        return
+    }
+
+    // NOT A USAGE SCREEN. Every mode above has been tried, so whatever this is,
+    // it is meant for the handset -- and printing local usage in response to
+    // `arsh vrpoc` would hide what was actually asked. The handset answers with
+    // its own "unknown command", which names the word that was wrong.
+    ac_exit(ac_connect_saved(ac_join_args(0)))
+    ac_exit(1)
+}

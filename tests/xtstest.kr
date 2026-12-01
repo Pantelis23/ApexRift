@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// xtstest.kr -- AES-128-XTS against PUBLISHED vectors, not against itself.
+//
+// A ROUND-TRIP TEST PROVES ALMOST NOTHING HERE. Encrypt-then-decrypt succeeds
+// for any invertible transform, including an XTS with the tweak multiplication
+// done big-endian, or with K1 and K2 swapped, or with the tweak never advanced
+// past the first unit. Every one of those is a cipher that works perfectly
+// against itself and matches no other implementation on earth -- which, for
+// something that will hold a volume, is the worst possible outcome: it looks
+// right until the day something else has to read it.
+//
+// So the assertions are ciphertexts from OpenSSL's own test data
+// (test/recipes/30-test_evp_data/evpciph_aes_common.txt), which are the IEEE
+// P1619 vectors. Round-trip rows exist too, but they are the weak half and are
+// labelled as such.
+//
+// THE THIRD VECTOR IS THE ONE THAT MATTERS. It is 512 bytes -- 32 data units --
+// so it is the only one that exercises the tweak multiplication CHAIN, and in
+// particular the carry out of the top byte that folds 0x87 back into byte 0.
+// The two 32-byte vectors advance the tweak exactly once between them.
+
+// --- the vectors, verbatim from OpenSSL's evpciph_aes_common.txt -------------
+//
+// Stored as the hex TEXT they are published as. Retyping a 512-byte ciphertext
+// into a byte array is exactly where a transcription error hides, and a wrong
+// vector makes a correct cipher fail or -- far worse -- a wrong one pass.
+//
+// FUNCTIONS RATHER THAN STATICS because KernRift refuses a string literal as a
+// static initialiser: the address is not known until the string table is laid
+// out, nothing patches it in, and the static would read back as 0.
+static uint64 XT_UNIT1 = 219902325555
+fn XT_V1_KEY() -> uint64 { return "1111111111111111111111111111111122222222222222222222222222222222" }
+fn XT_V1_PT() -> uint64 { return "4444444444444444444444444444444444444444444444444444444444444444" }
+fn XT_V1_CT() -> uint64 { return "c454185e6a16936e39334038acef838bfb186fff7480adc4289382ecd6d394f0" }
+fn XT_V2_KEY() -> uint64 { return "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f022222222222222222222222222222222" }
+fn XT_V2_CT() -> uint64 { return "af85336b597afc1a900b2eb21ec949d292df4c047e0b21532186a5971a227a89" }
+fn XT_V3_KEY() -> uint64 { return "2718281828459045235360287471352631415926535897932384626433832795" }
+fn XT_V3_CT() -> uint64 { return "27a7479befa1d476489f308cd4cfa6e2a96e4bbe3208ff25287dd3819616e89cc78cf7f5e543445f8333d8fa7f56000005279fa5d8b5e4ad40e736ddb4d35412328063fd2aab53e5ea1e0a9f332500a5df9487d07a5c92cc512c8866c7e860ce93fdf166a24912b422976146ae20ce846bb7dc9ba94a767aaef20c0d61ad02655ea92dc4c4e41a8952c651d33174be51a10c421110e6d81588ede82103a252d8a750e8768defffed9122810aaeb99f9172af82b604dc4b8e51bcb08235a6f4341332e4ca60482a4ba1a03b3e65008fc5da76b70bf1690db4eae29c5f1badd03c5ccf2a55d705ddcd86d449511ceb7ec30bf12b1fa35b913f9f747a8afd1b130e94bff94effd01a91735ca1726acd0b197c4e5b03393697e126826fb6bbde8ecc1e08298516e2c9ed03ff3c1b7860f6de76d4cecd94c8119855ef5297ca67e9f3e7ff72b1e99785ca0a7e7720c5b36dc6d72cac9574c8cbbc2f801e23e56fd344b07f22154beba0f08ce8891e643ed995c94d9a69c9f1b5f499027a78572aeebd74d20cc39881c213ee770b1010e4bea718846977ae119f7a023ab58cca0ad752afe656bb3c17256a9f6e9bf19fdd5a38fc82bbe872c5539edb609ef4f79c203ebb140f2e583cb2ad15b4aa5b655016a8449277dbd477ef2c8d6c017db738b18deb4a427d1923ce3ff262735779a418f20a282df920147beabe421ee5319d0568" }
+
+static uint64 xt_pass = 0
+static uint64 xt_fail = 0
+
+fn xt_check(uint64 label, uint64 cond) {
+    if cond != 0 { xt_pass = xt_pass + 1  return }
+    xt_fail = xt_fail + 1
+    puts("XTSTEST FAIL: ")
+    putsn(label)
+}
+
+// One hex digit, or 16 for "not a hex digit".
+fn xt_nib(uint64 c) -> uint64 {
+    if c >= 48 { if c <= 57 { return c - 48 } }
+    if c >= 97 { if c <= 102 { return c - 87 } }
+    if c >= 65 { if c <= 70 { return c - 55 } }
+    return 16
+}
+
+// Parse a hex string into `out`, returning the byte count. The vectors are
+// stored as text because that is the form they are published in: retyping them
+// as byte arrays is where a transcription error hides.
+fn xt_hex(uint64 s, uint64 out) -> uint64 {
+    uint64 i = 0
+    uint64 n = 0
+    while load8(s + i) != 0 {
+        uint64 hi = xt_nib(load8(s + i))
+        uint64 lo = xt_nib(load8(s + i + 1))
+        if hi == 16 { return n }
+        if lo == 16 { return n }
+        store8(out + n, (hi << 4) | lo)
+        n = n + 1
+        i = i + 2
+    }
+    return n
+}
+
+fn xt_eq(uint64 a, uint64 b, uint64 n) -> uint64 {
+    uint64 i = 0
+    while i < n {
+        if load8(a + i) != load8(b + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn cmd_xtstest() {
+    xt_pass = 0
+    xt_fail = 0
+    u8[32]  k
+    u8[512] pt
+    u8[512] ct
+    u8[512] got
+    u8[512] back
+    uint64 pk = k
+    uint64 pp = pt
+    uint64 pc = ct
+    uint64 pg = got
+    uint64 pb = back
+
+    // --- OpenSSL AES-128-XTS entry 1 -----------------------------------------
+    // IV 33333333330000000000000000000000 is the 128-bit LITTLE-ENDIAN data
+    // unit number, so it is 0x3333333333.
+    xt_hex(XT_V1_KEY(), pk)
+    uint64 n = xt_hex(XT_V1_PT(), pp)
+    xt_hex(XT_V1_CT(), pc)
+    xt_check("v1-key", xts_set_key(pk))
+    xt_check("v1-encrypt-ran", xts_encrypt(XT_UNIT1, pp, pg, n))
+    xt_check("v1-ciphertext", xt_eq(pg, pc, n))
+    xt_check("v1-decrypt-ran", xts_decrypt(XT_UNIT1, pc, pb, n))
+    xt_check("v1-plaintext", xt_eq(pb, pp, n))
+
+    // --- entry 2: a different K1, the SAME K2, unit and plaintext -------------
+    // The ciphertext must change completely. A K1 that was ignored -- which is
+    // what happens if both schedules are expanded from the same half of the key
+    // -- would produce entry 1's ciphertext here and pass every round-trip row.
+    xt_hex(XT_V2_KEY(), pk)
+    xt_hex(XT_V2_CT(), pc)
+    xt_check("v2-key", xts_set_key(pk))
+    xt_check("v2-encrypt-ran", xts_encrypt(XT_UNIT1, pp, pg, n))
+    xt_check("v2-ciphertext", xt_eq(pg, pc, n))
+
+    // --- entry 3: 512 bytes, 32 data units, unit 0 ---------------------------
+    // The plaintext is 0x00..0xff twice, generated rather than transcribed.
+    uint64 i = 0
+    while i < 512 { store8(pp + i, i & 0xFF)  i = i + 1 }
+    xt_hex(XT_V3_KEY(), pk)
+    uint64 cn = xt_hex(XT_V3_CT(), pc)
+    xt_check("v3-ciphertext-is-512", cn == 512)
+    xt_check("v3-key", xts_set_key(pk))
+    xt_check("v3-encrypt-ran", xts_encrypt(0, pp, pg, 512))
+    xt_check("v3-ciphertext", xt_eq(pg, pc, 512))
+    xt_check("v3-decrypt-ran", xts_decrypt(0, pc, pb, 512))
+    xt_check("v3-plaintext", xt_eq(pb, pp, 512))
+
+    // --- the tweak actually participates -------------------------------------
+    // Same key, same plaintext, a DIFFERENT unit number: the ciphertext must
+    // differ. Without this row an implementation that computed the tweak and
+    // then never used it would pass every vector above only by luck, and would
+    // reuse one keystream across the whole volume.
+    xt_check("unit-changes-the-ciphertext", xts_encrypt(1, pp, pg, 512))
+    xt_check("... and it does", xt_eq(pg, pc, 512) == 0)
+    // And decrypting with the wrong unit must NOT give the plaintext back.
+    xt_check("wrong-unit-decrypt-ran", xts_decrypt(1, pc, pb, 512))
+    xt_check("wrong unit does not recover the plaintext", xt_eq(pb, pp, 512) == 0)
+
+    // --- in-place is allowed and correct -------------------------------------
+    // blockdev_crypt encrypts a buffer into itself; if that aliased wrongly the
+    // volume would be written as garbage and every read would still round-trip
+    // through the same bug.
+    i = 0
+    while i < 512 { store8(pg + i, load8(pp + i))  i = i + 1 }
+    xt_check("in-place-encrypt-ran", xts_encrypt(0, pg, pg, 512))
+    xt_check("in-place matches the vector", xt_eq(pg, pc, 512))
+    xt_check("in-place-decrypt-ran", xts_decrypt(0, pg, pg, 512))
+    xt_check("in-place round trip", xt_eq(pg, pp, 512))
+
+    // --- refusals -------------------------------------------------------------
+    // A length that is not a multiple of 16 needs ciphertext stealing, which
+    // this does not implement. REFUSED rather than handled wrongly: a silently
+    // mishandled tail is the classic way a hand-written XTS is incompatible
+    // with every other implementation while looking fine.
+    ar_set_err(0xDEAD)
+    xt_check("odd length refused", xts_encrypt(0, pp, pg, 17) == 0)
+    xt_check("odd length code", ar_errno() == E_XTS_LEN)
+    ar_set_err(0xDEAD)
+    xt_check("zero length refused", xts_encrypt(0, pp, pg, 0) == 0)
+    xt_check("zero length code", ar_errno() == E_XTS_LEN)
+    // And with no key set at all.
+    xts_forget()
+    ar_set_err(0xDEAD)
+    xt_check("no key refused", xts_encrypt(0, pp, pg, 512) == 0)
+    xt_check("no key code", ar_errno() == E_XTS_INIT)
+    xt_check("no key refused on decrypt", xts_decrypt(0, pp, pg, 512) == 0)
+    xt_check("xts_forget cleared the ready flag", xts_is_ready() == 0)
+
+    puts("xtstest passed "); print(xt_pass); nl()
+    puts("xtstest FAILED "); print(xt_fail); nl()
+    if xt_fail == 0 { putsn("XTSTEST OK") } else { putsn("XTSTEST FAILED") }
+}

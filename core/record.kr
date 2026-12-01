@@ -1,0 +1,1085 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// record.kr — the crash and event record.
+//
+// A region of physical RAM that survives a warm reset, holding the last fault
+// and a ring of recent events, so a kernel that dies can explain itself on the
+// next boot. THE WRITE PATH allocates nothing, prints nothing and touches no
+// filesystem: rec_fault and rec_write run from a fault handler, where none of
+// those is trustworthy, and that holds transitively through everything they
+// call. The READERS and the self-tests in this file print freely -- they run
+// from the shell, where printing is the entire point. The original wording
+// claimed the property for the whole file, which eight functions here
+// contradict.
+//
+// See docs/superpowers/specs/2026-08-19-crash-record-design.md.
+//
+// CARVED, NOT FOUND. An earlier design placed this at a fixed 0x1800000, argued
+// from a gap between layout constants. That address is BB_MEM, the desktop back
+// buffer, which present() memcpys 3 MB over on every frame. Under UEFI the
+// question is worse: the page tables, the arena base and what lives at any low
+// address are all firmware-derived, so no constant is ours. The region is
+// therefore taken from memory the kernel has already decided it owns.
+//
+// 2 MiB for a 256 KiB record because the arena must stay 2 MiB-aligned -- the U
+// bit is applied at PDE granularity and the program stack owns a whole page.
+// The remainder is headroom for the boot-handoff work.
+
+// NO ARCH IMPORT HERE. Four names -- save_flags_cli, restore_flags, rdtsc and
+// rec_persist -- come from whichever the ENTRY imported: std/x86.kr plus
+// arch/x86_64/x86_cache.kr on x86_64 (kernel.kr:17 and :94),
+// arch/arm64/a64_sysreg.kr on arm64. KernRift resolves a call in one file
+// against a definition in another that the entry imported; std/pci_core.kr uses
+// the same split for its transport, and this file used to import std/x86.kr
+// directly, which made the arm64 build fail with `redefinition of function` the
+// moment anything else supplied the same names.
+//
+// Importing BOTH is a duplicate-definition error, which is the failure you
+// want: it is loud, it names the function, and it cannot be mistaken for the
+// record silently using the wrong architecture's primitives.
+
+static uint64 REC_SIZE = 0x200000
+static uint64 rec_region = 0
+
+fn rec_base() -> uint64 { return rec_region }
+fn rec_size() -> uint64 { return REC_SIZE }
+
+// Claim [base, base+2MiB) and return the first address after it. The caller
+// places the arena at the returned address, which is what keeps the region
+// BELOW the arena base -- and therefore supervisor-only, because
+// ar_mm_make_user is only ever called with the arena base.
+//
+// THE BASE MUST BE 64-BYTE ALIGNED, and that is now checked rather than
+// assumed. rec_write cleans cache lines by address and issues exactly one call
+// per line it wants durable, on the argument that a 32-byte ring entry at a
+// 32-byte offset cannot straddle a 64-byte line. That argument is true of the
+// OFFSETS and false of the sum if the base is odd: a misaligned region would
+// clean the first half of an entry and drop the second, losing half of every
+// event that spanned the boundary -- silently, and only on real hardware,
+// because no emulator here drops a dirty line at all.
+//
+// REFUSED, NOT ROUNDED. Rounding would move the region out from under a caller
+// that has already computed where its arena goes. Leaving rec_region at 0 makes
+// rec_init report ABSENT and every write path return early, which is visible on
+// the first boot instead of being a corruption found much later. The return
+// value is unchanged either way, so the caller's arena still lands where it
+// planned; it simply has no record.
+//
+// All three call sites satisfy this today -- kernel.kr:943 with a 2 MiB-aligned
+// firmware address, kernel.kr:1063 with AR_HEAP_BASE, begonia.kr with
+// BEG_REC_BASE -- so the guard exists for the next one.
+fn rec_reserve(uint64 base) -> uint64 {
+    if (base & 63) != 0 { rec_region = 0  return base + REC_SIZE }
+    rec_region = base
+    return base + REC_SIZE
+}
+
+// ---------------------------------------------------------------------------
+// Header, at offset 0
+// ---------------------------------------------------------------------------
+//
+// Field offsets are literals by choice. The stated reason -- that KernRift static
+// initialisers do not const-fold, so `static uint64 RH_BOOTSEQ = RH_VERSION + 8` is
+// "not legal here" -- is false: that exact form compiles and yields RH_VERSION's
+// declared value plus 8 (docs/KERNRIFT_GAPS.md G7). Literals are still defensible
+// for a wire format, where each offset is a fact about the bytes rather than a
+// derivation, but nothing forces them.
+
+static uint64 REC_MAGIC    = 0x3143455241724100   // "\0ArAREC1"
+static uint64 RH_MAGIC     = 0
+static uint64 RH_VERSION   = 8
+static uint64 RH_BOOTSEQ   = 16
+static uint64 RH_RINGHEAD  = 24
+
+// The layout version the warm branch will accept. Bump it whenever any offset
+// above changes, or whenever the meaning of a field changes: the magic alone
+// says "this is a record", and a record written by a kernel with a different
+// layout is exactly as unreadable as one written by some other subsystem.
+// Without this check the version field would be write-only decoration and an
+// old region would be walked through the new offsets. THE RING'S LAYOUT COUNTS
+// TOO -- REC_RING_OFF, REC_RING_SLOTS, REC_ENT and the RE_* offsets below are
+// all read back out of a region a previous boot wrote, so a change to any of
+// them is a change to what a warm boot inherits.
+static uint64 REC_VERSION  = 1
+
+// RH_RINGHEAD is the header field the ring head lives in, and rec_init restores
+// rec_seq from it on a warm boot. THAT IS ONLY CORRECT IF the field is a
+// MONOTONE EVENT COUNT rather than a wrapped slot index -- with a slot index,
+// restoring it hands the next event a sequence number the ring has already
+// used, and the reader's seq filter starts rejecting live entries. PINNED: the
+// ring's only writer, rec_write below, stores the raw s and never s % slots,
+// and the slot index is computed at the point of use instead of being kept.
+
+// How much of the reservation init actually zeroes: 256 KiB, the header +
+// fault slot + event ring. NOT the whole 2 MiB. Spec line 134 hands
+// +0x40000..2MiB to a later sub-project, and wiping it here would erase
+// whatever that lands there once it exists. The two constants deliberately
+// disagree; this name exists so the disagreement reads as intent rather than
+// as a mistyped REC_SIZE.
+static uint64 REC_ZERO_LEN = 0x40000
+
+// THE BYTES THE RECORD ACTUALLY USES, which is not REC_SIZE and never was.
+// REC_SIZE is 2 MiB because the x86 ARENA that follows the region has to stay
+// 2 MiB-aligned (see the header); the record's own footprint is REC_ZERO_LEN --
+// the header, the fault slot and the ring, and nothing above them. rec_init
+// zeroes exactly this much and the ring ends exactly here.
+//
+// The difference matters off x86, where there is no arena to align and the
+// region is a carveout from memory somebody else measured. A caller that
+// range-checks REC_SIZE there is asking permission for 1.75 MiB it will never
+// touch, and on begonia that span runs past the extent the retention evidence
+// actually covers. Range-check THIS.
+fn rec_footprint() -> uint64 { return REC_ZERO_LEN }
+
+// Four states, not the design's three. ABSENT is the machine too small to
+// carve the region at all (see the two carve sites in kernel.kr): with no
+// backing memory there is nothing to be cold or warm about, and reporting such
+// a machine as "cold" would claim a working record that does not exist.
+static uint64 REC_ST_COLD      = 0
+static uint64 REC_ST_WARM      = 1
+static uint64 REC_ST_CLOBBERED = 2
+static uint64 REC_ST_ABSENT    = 3
+static uint64 rec_st = 3
+
+// The sequence number stamped into the next event. Assigned by rec_init --
+// restored from the header on a warm boot, zeroed otherwise -- and consumed by
+// rec_write, which is the only writer -- rec_event and rec_abandon are both
+// thin wrappers over it.
+static uint64 rec_seq = 0
+
+// The code raised when the region held something that was not a record. Named
+// rather than written as a bare 239 at the raise site: docs/ERRORS.md owns the
+// number, and a literal at the only site that raises it is how the registry and
+// the tree drift apart. check_errors.py pins this declaration against the row.
+static uint64 E_REC_CLOBBERED = 239
+
+// ---------------------------------------------------------------------------
+// The fault slot, at +0x1000
+// ---------------------------------------------------------------------------
+//
+// ONE RECORD, NOT A RING. "What killed the last boot" has exactly one answer,
+// and it is the answer the whole subsystem exists to carry across a reset.
+// Offsets are literals for the same reason the header's are -- a wire format's
+// offsets are facts about the bytes -- and NOT because they have to be; see the
+// header above, and docs/KERNRIFT_GAPS.md G7.
+
+static uint64 REC_FAULT_OFF = 0x1000
+static uint64 RF_MAGIC = 0
+static uint64 RF_BOOT  = 8
+static uint64 RF_VEC   = 16
+static uint64 RF_ERR   = 24
+static uint64 RF_RIP   = 32
+static uint64 RF_CS    = 40
+static uint64 RF_CR2   = 48
+// "rFAULT1", little-endian. ITS OWN MAGIC, separate from the header's, because
+// "the region is a record" and "the slot holds a fault" are different
+// questions: rec_init builds a valid header on every boot, and most boots then
+// never fault. A slot validated by the header's magic would read as a fault
+// record full of zeroes.
+static uint64 REC_FAULT_MAGIC = 0x31544C55414672
+
+// THE CODE FOLLOWS THE PRIVILEGE LEVEL, and 237 is not a default. It is
+// documented as ring-3-only and as "a routine event, not a kernel failure" --
+// a program faults, the kernel kills it, the machine carries on. Stamping it
+// on a CPL-0 fault would make the registry say the opposite of what happened,
+// on the one entry a crash log exists to carry. 240 is the kernel half: the
+// fault there is nothing to return from.
+static uint64 E_FAULT_USER   = 237
+static uint64 E_FAULT_KERNEL = 240
+
+fn rec_fault_slot() -> uint64 { return rec_region + REC_FAULT_OFF }
+fn rec_fault_valid() -> uint64 {
+    if rec_region == 0 { return 0 }
+    if load64(rec_fault_slot() + RF_MAGIC) == REC_FAULT_MAGIC { return 1 }
+    return 0
+}
+// GUARDED, because rec_fault_slot() is rec_region + 0x1000 and rec_region is 0
+// on a machine too small to carve the region -- so an unguarded read here does
+// not return junk, it dereferences 0x1000, which is inside the page tables the
+// trampoline built. rec_fault_valid() already refuses that case; these two are
+// the interface the boot banner will read, and a caller that checks validity
+// first is a convention, not a guarantee.
+fn rec_fault_boot() -> uint64 {
+    if rec_region == 0 { return 0 }
+    return load64(rec_fault_slot() + RF_BOOT)
+}
+fn rec_fault_cpl() -> uint64 {
+    if rec_region == 0 { return 0 }
+    return load64(rec_fault_slot() + RF_CS) & 3
+}
+
+// Body first, magic last: a fault while recording a fault leaves an invalid
+// slot rather than a half-filled one that reads as complete.
+//
+// THE LATCH IS SCOPED TO ONE RECORDING, NOT TO THE BOOT. It is set on entry and
+// cleared after the rec_event below, so the single thing it blocks is a fault
+// raised INSIDE rec_fault or rec_event: that re-enters apex_fault_dispatch,
+// which calls rec_fault again, zeroes RF_MAGIC and replaces the root cause with
+// the recursion -- recursing until the stack triple faults. Held for the whole
+// boot instead, it would block far more than that, and the wrong thing: ring-3
+// faults are ROUTINE (docs/ERRORS.md 237), so one `ring3fault pf` early in a
+// boot would own the slot forever and mask the CPL-0 fault that actually ended
+// it -- the only case the "last boot died" banner fires for. This kernel's own
+// gate session runs three ring-3 faults, so on that session the banner could
+// never fire at all.
+//
+// SO THE LATCH IS RELEASED FOR RING-3 FAULTS AND HELD FOR RING-0 ONES, which is
+// not the same as releasing it always. The first draft of this cleared it
+// unconditionally, on the argument that "a CPL-0 fault halts, so nothing runs
+// afterwards to overwrite it". THAT ARGUMENT IS FALSE, and the counterexample is
+// two lines away in apex_fault_dispatch: rec_fault returns, and only THEN does
+// the machine print -- fault_report for ring 3, idt_report for ring 0. A fault
+// taken inside that print path re-enters the dispatcher, and with the latch
+// already released it overwrites the slot with the print-path fault and floods
+// the ring with duplicate kind-2 events until the stack triple faults. The next
+// boot would then name the recursion and not the root cause, which is the one
+// thing this slot exists to preserve.
+//
+// Releasing only for CPL 3 gives both properties at once: routine ring-3 faults
+// hand the slot back, so a later kernel death still lands in it, while the first
+// ring-0 fault owns it permanently -- including against a fault raised by the
+// code trying to report it.
+static uint64 rec_in_fault = 0
+
+fn rec_fault(uint64 vec, uint64 err, uint64 rip, uint64 cs, uint64 cr2) {
+    if rec_region == 0 { return }
+    if rec_in_fault != 0 { return }
+    rec_in_fault = 1
+    uint64 f = rec_fault_slot()
+    store64(f + RF_MAGIC, 0)
+    store64(f + RF_BOOT, rec_boot_seq())
+    store64(f + RF_VEC, vec)
+    store64(f + RF_ERR, err)
+    store64(f + RF_RIP, rip)
+    store64(f + RF_CS, cs)
+    store64(f + RF_CR2, cr2)
+    atomic_store(f + RF_MAGIC, REC_FAULT_MAGIC)
+    // One call: the slot starts at a 4 KiB boundary and its last field ends at
+    // +56, so the whole record lives in the first cache line. Magic is stored
+    // last and cleaned with the rest, so a reset between the field stores and
+    // this point leaves a slot with no magic -- unreadable, which is correct,
+    // rather than readable and half-written.
+    rec_persist(f)
+    uint64 code = E_FAULT_KERNEL
+    if (cs & 3) == 3 { code = E_FAULT_USER }
+    rec_event(2, code, rip)
+    // CONDITIONAL, and see the block above: a ring-0 fault keeps the latch so
+    // the reporting path cannot overwrite the fault it is reporting.
+    if (cs & 3) == 3 { rec_in_fault = 0 }
+}
+
+// ---------------------------------------------------------------------------
+// The event ring, at +0x2000
+// ---------------------------------------------------------------------------
+//
+// 7936 slots of 32 bytes = 248 KiB, which is exactly the span from +0x2000 (the
+// end of the 4 KiB fault slot) to +0x40000 (REC_ZERO_LEN, where the region
+// reserved for the boot-handoff work begins). Literals again, for the same reason
+// the header offsets are -- which is a wire format, not a compiler limit. Static
+// initialisers fold; the claim above that they do not was wrong (G7).
+static uint64 REC_RING_OFF   = 0x2000
+static uint64 REC_RING_SLOTS = 7936
+static uint64 REC_ENT        = 32
+static uint64 RE_STAMP = 0
+static uint64 RE_KIND  = 8
+static uint64 RE_CODE  = 12
+static uint64 RE_ARG   = 16
+static uint64 RE_SEQ   = 24
+
+// `kind` says what the arg means; `code` is always an ERRORS.md code or 0.
+//   0  kernel/record internal   arg unused
+//   1  operator mark            arg is the mark word
+//   2  fault                    arg is the faulting rip; code is 237 or 240
+//   3  self-test                arg is a fixed marker; written only by
+//                               rec_selftest's abandoned-entry probe, and
+//                               rolled back before it returns
+//   4  syscall refusal          arg is the pointer the program passed; code is
+//                               182, 183 or 241 -- svc_ptr_ok, svc_path_ok and
+//                               svc_mem_free are the three guards on the
+//                               service boundary, and each has its own code
+//   5  allocation failure       arg is the requested size in BYTES; code is 242
+//   6  sampler observation      arg is 6360 rr oooo aaaa -- an MT6360 register
+//                               number and the accumulated OR and AND masks of
+//                               every value seen for it; code is 0
+//   8  main-loop profile        arg is a selector in the top byte and a value
+//                               under it, sampled once a minute: 1 hz, 2 loops,
+//                               3 ep0, 4 bulk, 5 kbd, 6 rest, 7 paint. Ticks,
+//                               matching `diag`'s buckets. Superseded form:
+//                               code is 0. It exists because the rate is
+//                               otherwise reported over USB, which cannot
+//                               describe the one case worth measuring -- a
+//                               handset running with no cable in it
+//   9  usb port state           arg is a selector in the top byte and a live
+//                               register under it, sampled once a minute:
+//                               1 U2_CTRL_0P, 2 OTG_STS, 3 POWER_MGMT,
+//                               4 COMMON_INTR, 5 DEVICE_CONF; code is 0
+//  10  memory-claim warning     arg is the ADDRESS the warning is about. code
+//                               1 = the region lies inside memory another owner
+//                               has a documented claim on (on begonia, Android's
+//                               former pstore extent); code 2 = a canary placed
+//                               there by the previous boot came back DISTURBED,
+//                               which is a writer caught rather than predicted.
+//                               It is an event rather than a console line
+//                               because the boot that most needs to report it is
+//                               the one with no cable in it
+//   7  boot milestone           arg is an ASCII tag naming the stage the boot
+//                               has just finished; code is 0. It exists because
+//                               a handset that hangs before its console does so
+//                               where nobody can watch -- the panel shows a
+//                               static boot log and every stall looks the same
+//                               from the far end of a cable that is not there.
+//                               The NEXT boot reads how far the last one got
+//  11  journal write failure     arg is the count of bytes actually appended
+//                               (or read, for the boot-counter case) before
+//                               the failure, or 0 when the failure was a
+//                               lookup (nothing appended or read); code is
+//                               always 337 (E_JR_WRITE).
+//                               Raised by core/journal.kr's jr_flush and
+//                               jr_start, and ONLY there: the journal must
+//                               never journal its own write failures (that
+//                               would recurse through the very append that
+//                               just failed), so a failure reports through
+//                               the crash record instead, once per failure
+//                               episode rather than once per retry -- see
+//                               jr_flush's own comment for why once. Named
+//                               REC_KIND_JOURNAL in journal.kr, unlike the
+//                               bare literals the kinds above use at their
+//                               call sites: every one of THOSE call sites is
+//                               in a different file from this table, where a
+//                               named constant would need its own import just
+//                               to be read back; this kind's only call sites
+//                               are journal.kr's own, where the name costs
+//                               nothing and reads better than an unexplained
+//                               11 would
+//  12  BAD-path USB witness     arg is a selector in the top byte and a live
+//                               mtu3/USB counter under it, written once, right
+//                               before boards/begonia/begonia.kr's beg_hl_bad
+//                               resets a jumped kernel that judged itself BAD:
+//                               1 mtu3_d_ready, 2 mtu3_d_txbusy, 3 txpkts,
+//                               4 txbytes, 5 txq, 6 txcpr, 7 usb_cdc_tx_count,
+//                               8 usb_cdc_tx_dropped; code is 0. It exists
+//                               because the mute-swap hunt on 2026-09-21 had
+//                               two candidate mechanisms -- the pump never
+//                               running at all, or a TX descriptor stuck
+//                               armed -- and no boot had ever recorded which
+// Kinds are added as call sites are, not up front: a table of kinds nothing
+// emits is the same lie as a registry row nothing raises.
+//
+// WHY 6 IS A SAMPLER AND NOT A NIC EVENT. It carried a "not allocated" note for
+// a long time, and the reasoning is kept below because it is the better half of
+// the story: the number was free, but the note explains what a kind has to earn
+// before it gets one. The sampler earns it on the ground the NIC event could
+// not -- it records a transition that DID happen on hardware, is the only
+// witness that survives the reset which destroyed the first three attempts at
+// this measurement, and is bounded by the monotonicity of the masks it writes.
+//
+// WHAT 6 WAS ALMOST USED FOR, and why that one was refused.
+// It was reserved for NIC frame anomalies, on the belief that an intermittent
+// `21 frame(s) received` was one. It was not: QEMU 8.2.2 arms flush_queue_timer
+// for 1000 ms of virtual time on every write to RCTL, so the first ARP resolve
+// of a boot legitimately retransmits and the surplus reply makes an exact frame
+// count racy (net/arp.kr:296, docs/NETWORK.md). Nothing in the driver was wrong,
+// and an event that fired on that would record normal behaviour as an anomaly.
+// The three conditions in e1k_recv that ARE anomalies -- a descriptor with DD
+// set and length 0, a frame longer than E1K_RXBUFSZ, and an rx overrun -- are
+// each unreachable under QEMU's device model, and an event that cannot fire is
+// worse than no event. See the report for the per-condition argument.
+//
+// The 32-bit `code` field is why an event carries an ERRORS.md code and not a
+// second private enum: the reader decodes it through ar_strerror, so a code
+// added here without a rung there prints "unknown error" into a crash log.
+
+fn rec_slots() -> uint64 { return REC_RING_SLOTS }
+fn rec_seq_now() -> uint64 { return rec_seq }
+fn rec_entry(uint64 i) -> uint64 { return rec_region + REC_RING_OFF + i * REC_ENT }
+
+fn rec_state() -> uint64 { return rec_st }
+
+// ONE MAPPING, TWO READERS. `mem` and the [mem] boot line both name the state,
+// and a second copy of this if-ladder is how they end up disagreeing -- the
+// boot line is the only one that reaches serial under UEFI, so a drift there
+// would be invisible on the very path it exists to cover. CLOBBERED keeps its
+// shout: it is the one state that means another subsystem is writing here.
+// Callers that want the numeric detail of an unrecognised state still have
+// rec_state(); this returns "unknown" and leaves that to them.
+fn rec_state_name() -> uint64 {
+    if rec_st == 0 { return "cold" }
+    if rec_st == 1 { return "warm" }
+    if rec_st == 2 { return "CLOBBERED" }
+    if rec_st == 3 { return "absent" }
+    return "unknown"
+}
+fn rec_boot_seq() -> uint64 {
+    if rec_region == 0 { return 0 }
+    return load64(rec_region + RH_BOOTSEQ)
+}
+
+// Is the region all zeroes? Distinguishes a cold boot from a region another
+// subsystem has been writing to. Only the first 4 KiB is sampled: a page of
+// zeroes is conclusive enough, and a fault handler must not walk 2 MiB.
+fn rec_region_blank() -> uint64 {
+    uint64 i = 0
+    while i < 4096 {
+        if load64(rec_region + i) != 0 { return 0 }
+        i = i + 8
+    }
+    return 1
+}
+
+fn rec_init() {
+    // No region: the machine was too small to carve one. Say so rather than
+    // falling through to the cold-boot path, which would memset an address
+    // nobody reserved.
+    if rec_region == 0 { rec_st = REC_ST_ABSENT; return }
+    // BOTH, and the version is not a formality. A region carrying the magic but
+    // a version this kernel does not know falls through to the re-initialise
+    // path below, where it reads as CLOBBERED rather than blank -- which is the
+    // honest description: the bytes are somebody's, just not this layout's.
+    if load64(rec_region + RH_MAGIC) == REC_MAGIC && load64(rec_region + RH_VERSION) == REC_VERSION {
+        rec_st = REC_ST_WARM
+        store64(rec_region + RH_BOOTSEQ, load64(rec_region + RH_BOOTSEQ) + 1)
+        // RESTORE THE SEQUENCE, or the ring does not survive the reboot it
+        // exists for. Left at 0, the first new event stamps seq 1, the reader's
+        // `load64(e + RE_SEQ) == s` filter rejects every pre-reset entry, and
+        // they are overwritten one by one. The warm-reset test would fail
+        // against a ring that is technically intact and entirely unreadable.
+        rec_seq = load64(rec_region + RH_RINGHEAD)
+        // The boot counter is the one field a warm boot WRITES, and it is what
+        // the next boot reads to prove the region survived. Same line as the
+        // magic, so one call covers the header.
+        rec_persist(rec_region + RH_BOOTSEQ)
+        return
+    }
+    // TWO DELIBERATE NARROWINGS MEET HERE, and the gap between them is worth
+    // naming rather than leaving for someone to find. The blank test samples
+    // only the first 4 KiB, and init zeroes only the first 256 KiB (REC_ZERO_LEN).
+    // So: a clobber confined to +0x1000..0x40000 reads as COLD and is then
+    // silently wiped, and anything above +0x40000 survives a boot this code
+    // calls cold. Both are acceptable while the upper 1.75 MiB has no owner;
+    // whoever claims it inherits the obligation to validate its own contents,
+    // because rec_init will not have done it for them.
+    if rec_region_blank() != 0 { rec_st = REC_ST_COLD } else { rec_st = REC_ST_CLOBBERED }
+    memset(rec_region, 0, REC_ZERO_LEN)
+    rec_seq = 0
+    store64(rec_region + RH_VERSION, REC_VERSION)
+    store64(rec_region + RH_BOOTSEQ, 1)
+    store64(rec_region + RH_RINGHEAD, 0)
+    // Magic LAST: a power cut mid-initialise leaves no magic, so the next boot
+    // re-initialises rather than reading a half-built header as valid.
+    store64(rec_region + RH_MAGIC, REC_MAGIC)
+    // The header's four fields span offsets 0..31, one line, cleaned once and
+    // AFTER the magic store so the ordering the comment above describes is the
+    // ordering memory actually sees -- not merely the ordering of the stores.
+    rec_persist(rec_region + RH_MAGIC)
+    // AFTER the header is built, not before: rec_event writes into the ring and
+    // updates RH_RINGHEAD, and the memset above would erase both. A documented
+    // code that nothing ever raises is a lie in the registry, so the clobbered
+    // branch now raises 239 as its own event -- "another subsystem grew into
+    // this memory" must be readable on the next boot, not merely a state word
+    // that only `mem` prints while a shell is alive to be typed at.
+    if rec_st == REC_ST_CLOBBERED { rec_event(0, E_REC_CLOBBERED, 0) }
+}
+
+// ---------------------------------------------------------------------------
+// The writer
+// ---------------------------------------------------------------------------
+//
+// FIVE STORES, NOT FOUR, and the first one is the point.
+//
+// Writing seq last self-validates only a slot that was never written. After one
+// lap the slot holds an OLD VALID seq, so a writer that dies between the field
+// stores and the seq store -- a ring-0 fault, which cli does not mask -- leaves
+// old-seq with new-fields: a well-formed, wrong entry. Zeroing seq first means
+// an abandoned slot reads as zero and is skipped.
+//
+// KILLABLE, AND IT TOOK THREE WRONG CONCLUSIONS TO GET THERE. This store
+// survived every mutation for two tasks and was written off as dead code twice
+// and as unreachable once, by three different readers. It was neither: a fresh
+// slot is already zero, so on a first lap deleting the store changes nothing,
+// and killing it needs a slot written a FULL LAP ago, a writer that dies
+// between the field stores and the seq store, and a reader that asks for the
+// old sequence. Nothing in the kernel did the last two. "No row reddens" was a
+// missing harness, not dead code -- and those two are indistinguishable from
+// the mutation alone.
+//
+// rec_selftest supplies all three, and it drives THIS body through rec_write's
+// `die` flag rather than a copy of it. The first attempt duplicated the body
+// into rec_abandon, so the test falsified the duplicate's zeroing store while
+// this one stayed green under deletion -- the mutation the harness existed to
+// catch passed at 625/0.
+//
+// Measured on this line: delete it and rectest reports
+// `abandoned-slot-still-validates-as-old`.
+//
+// atomic_store for the real seq, plain stores for the fields: it is a RELEASE
+// store on both backends -- `mov` on x86, where TSO does not reorder stores
+// with stores, and `stlr` on arm64 -- so "the fields are visible before the seq
+// that validates them" is a contract rather than an artefact of an optimiser
+// that happens not to reorder stores today. IR op 90 is also marked as a side
+// effect and as invalidating CSE, so the compiler will not move it either.
+//
+// It emitted `lock xchg` until KernRift 6fe15b4, and that was a MISCOMPILE, not
+// a slower spelling: xchg swaps, so `s` came back holding the pre-store contents
+// of the slot and the RH_RINGHEAD store below wrote that instead. The ring could
+// not survive a reboot, and no single-boot test could see it.
+//
+// cli/restore rather than sti: rec_event is called from contexts that already
+// have interrupts off. Without it, an IRQ between the read and the write of
+// rec_seq gives both writers the same s, so both write the SAME slot and one
+// event is lost -- note the observable is a LOST event and an under-counted
+// rec_seq, never a duplicate seq in the ring and never a gap.
+//
+// RH_RINGHEAD IS A MONOTONE COUNT, not a slot index. rec_init restores rec_seq
+// from it on a warm boot, so storing s % REC_RING_SLOTS here would resume the
+// next boot at a tiny sequence number and make the reader's seq filter reject
+// every entry in the ring.
+// ONE WRITER, and the abort point is a parameter rather than a second copy.
+// rec_abandon used to be a hand-written duplicate of this body, which meant the
+// self-test falsified the DUPLICATE's zeroing store while the real one here
+// stayed unkillable -- the gate went green with this store deleted and red with
+// the copy's deleted, and the tree carried a comment claiming each. A test that
+// exercises a parallel implementation of the thing under test proves only that
+// the parallel implementation works.
+//
+// `die` is what a ring-0 fault between the field stores and the seq store
+// leaves behind: the sequence consumed, the fields written, and NEITHER the seq
+// nor the ring head stored. Nothing else differs, so the self-test now drives
+// WHAT IS NOT GATED HERE, AND WHY -- recorded in the tree because an argument
+// that lives only in a review file is an argument nobody will find.
+//
+// The design's testing table asks for a row proving no two events share a
+// sequence number under interrupt pressure. That row cannot be written, because
+// the observable it names does not exist: losing the cli below makes two
+// writers compute the SAME s and write the SAME slot, so the visible result is
+// a LOST event and an under-counted rec_seq -- never a duplicate seq, never a
+// gap. An assertion that every populated slot has a distinct seq passes with
+// the guard and without it, measured.
+//
+// What IS gated is the restore half: dropping restore_flags leaves interrupts
+// masked for the rest of the boot, and the session's `interrupted: yes` row
+// catches that. The cli half was measured deterministically once, by widening
+// the window between the read and the store of rec_seq -- guard on, 0 lost of
+// 69/63/63 ticks; guard off, 51/51, 52/52, 50/50 -- and is not a permanent row,
+// because making it one means shipping a hook that widens a critical section in
+// the kernel's fault path to make a race reproducible. That trade is not worth
+// it for a guard whose absence is already visible through the other half.
+
+// exactly the production path.
+fn rec_write(uint64 kind, uint64 code, uint64 arg, uint64 die) -> uint64 {
+    if rec_region == 0 { return 0 }
+    uint64 fl = save_flags_cli()
+    rec_seq = rec_seq + 1
+    uint64 s = rec_seq
+    uint64 e = rec_entry(s % REC_RING_SLOTS)
+    store64(e + RE_SEQ, 0)
+    store64(e + RE_STAMP, rdtsc())
+    store32(e + RE_KIND, kind)
+    store32(e + RE_CODE, code)
+    store64(e + RE_ARG, arg)
+    if die == 0 {
+        atomic_store(e + RE_SEQ, s)
+        store64(rec_region + RH_RINGHEAD, s)
+        // TWO CALLS, ONE PER LINE, and neither is a formality. The record's
+        // entire purpose is to be readable after the reset a crash causes, and
+        // on both backends a store that is still sitting in a dirty cache line
+        // when the machine resets is DROPPED rather than written back -- so
+        // without these the region is write-only and every warm boot reads
+        // COLD. Measured on the handset: begonia_r1probe.kr with a barrier
+        // alone left no pattern behind a PSCI warm reset, and the same probe
+        // with the line cleaned survived it repeatedly.
+        //
+        // The entry and the header are different cache lines (entries are 32 B
+        // and 32 B-aligned, so an entry never straddles a 64 B line, and the
+        // header is at offset 0), so one call cannot cover both. Asking for
+        // both by address beats one call plus an assumption about line size.
+        //
+        // INSIDE the critical section: an interrupt between the store and the
+        // clean would leave a durable-looking event that is not yet durable,
+        // and this is the one window where that matters.
+        rec_persist(e)
+        rec_persist(rec_region + RH_RINGHEAD)
+    }
+    restore_flags(fl)
+    return s
+}
+
+fn rec_event(uint64 kind, uint64 code, uint64 arg) {
+    rec_write(kind, code, arg, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Self-test: the abandoned slot
+// ---------------------------------------------------------------------------
+//
+// WHY THIS EXISTS. rec_event's first store zeroes the seq, and no ordinary row
+// can kill it: a fresh slot is already zero, so on a first lap deleting the
+// store changes nothing. Seeing a difference needs a slot written a FULL LAP
+// ago, a writer that dies between the field stores and the seq store, and a
+// reader that asks for the old sequence. Nothing in the kernel does the second
+// or third, so the store read as dead code for two tasks.
+//
+// It is not dead. Without it an abandoned slot keeps its previous seq with the
+// NEW fields underneath -- a well-formed, wrong entry -- and any reader that
+// walks back a full lap accepts it. errtest already injects deliberate block
+// failures to test rollback; this is the same idea for the ring.
+
+// Does the slot that sequence number s belongs in actually hold s?
+fn rec_slot_holds(uint64 s) -> uint64 {
+    if rec_region == 0 { return 0 }
+    uint64 e = rec_entry(s % REC_RING_SLOTS)
+    if load64(e + RE_SEQ) == s { return 1 }
+    return 0
+}
+
+// rec_event with a death injected between the field stores and the seq store.
+// Everything a real abort would have done is done: the sequence is consumed
+// (rec_seq advanced in memory), the fields are written, and NEITHER the seq nor
+// the ring head is stored -- which is exactly the state a ring-0 fault at that
+// instruction leaves behind. Returns the sequence it consumed.
+fn rec_abandon(uint64 kind, uint64 code, uint64 arg) -> uint64 {
+    return rec_write(kind, code, arg, 1)
+}
+
+fn rec_selftest_fail(uint64 label) -> uint64 {
+    puts("RECTEST FAIL: "); putsn(label)
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Self-test: the fault latch's two halves, and the banner's own-boot guard
+// ---------------------------------------------------------------------------
+//
+// WHY THIS EXISTS, and it is the same shape of hole as the abandoned slot
+// above. rec_fault's closing line is CONDITIONAL --
+//
+//     if (cs & 3) == 3 { rec_in_fault = 0 }
+//
+// -- and only one half of that condition was observable. The RELEASE half is
+// covered by the ordinary session: three ring-3 faults run, and `rec last`
+// between the second and the third is pinned to the second one's RIP, so a
+// latch that never released would leave the slot holding the FIRST fault and
+// redden that row. The HOLD half had NO coverage at all: reverting the line to
+// an unconditional `rec_in_fault = 0` reddened nothing in the whole gate.
+//
+// The hold exists so that a fault raised by the code REPORTING a kernel fault
+// cannot overwrite the fault being reported -- rec_fault returns, and only then
+// does apex_fault_dispatch print. That sequence cannot be staged for real: a
+// genuine CPL-0 fault inside idt_report halts the machine, so there is nothing
+// left to read the slot with, and the armed reset that `rec crash` uses fires
+// before the reporting path runs at all.
+//
+// So the second fault is INJECTED, by calling rec_fault directly with a ring-0
+// CS -- the same technique rec_abandon uses to stage a writer that dies
+// mid-write. It drives the production rec_fault and the production latch; what
+// it does not reproduce is the trap entry, which is not the part under test.
+//
+// BOTH DIRECTIONS, deliberately. A test for the hold alone is satisfied by
+// deleting the clear entirely, which would be a worse bug than the one it
+// catches -- one routine ring-3 fault would then own the slot for the rest of
+// the boot and mask the kernel death that ended it.
+//
+// DESTRUCTIVE, and therefore last: it overwrites the fault slot with values no
+// real fault produced. rec_selftest already has to run last for the ring's
+// sake, and this runs at the end of it.
+// AND ONE MORE THING THE MACHINE CANNOT SHOW ON ITS OWN: rec_boot_banner's
+// `rec_fault_boot() >= rec_boot_seq()` test. No reboot can cover it, because
+// the banner is only ever called at boot, before this boot has faulted -- so
+// deleting the guard changes nothing on any real boot. The one moment it
+// matters is "a CPL-0 record exists AND it belongs to the running boot", and
+// this test is the only place in the kernel where that state exists with a
+// console still attached to read the answer. It ends by calling the banner in
+// exactly that state; the gate asserts nothing came out.
+fn rec_latchtest() -> uint64 {
+    uint64 ok = 1
+    // THE SLOT IS BORROWED, NOT SPENT. Everything below fabricates faults in
+    // the real slot, and the last one it leaves there is a CPL-0 fault stamped
+    // with this boot. Left that way, the NEXT boot sees a valid ring-0 fault
+    // from an earlier boot and announces "last boot died: #PF rip=0x00c0de01"
+    // -- a kernel death that never happened, printed unprompted, on real
+    // hardware as readily as under QEMU. Running the self-test would also have
+    // destroyed a real fault record that a real crash had just written, which
+    // is the record's entire reason to exist.
+    //
+    // So the seven header fields are saved and put back. Cheaper and more
+    // honest than zeroing the magic on the way out: that would stop the
+    // counterfeit banner but still lose whatever was there.
+    uint64 sf = rec_fault_slot()
+    uint64 sv_magic = load64(sf + RF_MAGIC)
+    uint64 sv_boot  = load64(sf + RF_BOOT)
+    uint64 sv_vec   = load64(sf + RF_VEC)
+    uint64 sv_err   = load64(sf + RF_ERR)
+    uint64 sv_rip   = load64(sf + RF_RIP)
+    uint64 sv_cs    = load64(sf + RF_CS)
+    uint64 sv_cr2   = load64(sf + RF_CR2)
+    uint64 sv_latch = rec_in_fault
+    // AND THE RING, for the same reason and one layer down. Each rec_fault
+    // below reaches rec_event, so the fabricated faults land in the ring as
+    // well as the slot -- including a CPL-0 one that renders as
+    // `kind=2 code=240 ... arg=0x00c0de01`, a kernel death that never happened.
+    // The ring survives warm resets, so `rec tail` on any later boot shows it
+    // to whoever is reading a real crash. Fixing the slot and leaving the ring
+    // was half the fix.
+    uint64 sv_seq  = rec_seq
+    uint64 sv_head = load64(rec_region + RH_RINGHEAD)
+    // THE RELEASE FIRST, the ring-0 pair second, and the order is load-bearing:
+    // the slot has to be left holding a CPL-0 fault stamped with THIS boot for
+    // the banner check at the end to mean anything.
+    //
+    // Start from a known latch. The session's own ring-3 faults should have
+    // left it clear, but a test whose first assertion depends on that is
+    // testing the session and not the latch.
+    //
+    // CS 0x1B is the user code selector with RPL 3. Two ring-3 faults in a row:
+    // the second must land, because ring-3 faults are routine and the slot has
+    // to stay available for the kernel death that may follow them.
+    rec_in_fault = 0
+    rec_fault(14, 7, 0xA11CE0, 0x1B, 0)
+    if load64(rec_fault_slot() + RF_RIP) != 0xA11CE0 { ok = rec_selftest_fail("ring3-fault-not-recorded") }
+    rec_fault(14, 7, 0xB0B0B0, 0x1B, 0)
+    if load64(rec_fault_slot() + RF_RIP) != 0xB0B0B0 { ok = rec_selftest_fail("ring3-latch-not-released") }
+    // A ring-0 fault: CS 0x08 is the kernel code selector, RPL 0.
+    rec_in_fault = 0
+    rec_fault(14, 2, 0xC0DE01, 0x08, 0xC0DE02)
+    if load64(rec_fault_slot() + RF_RIP) != 0xC0DE01 { ok = rec_selftest_fail("ring0-fault-not-recorded") }
+    // THE HOLD. This stands in for a fault taken inside fault_report/idt_report,
+    // which run after rec_fault has returned. The slot must still name the
+    // ring-0 fault that is being reported, not this one.
+    rec_fault(13, 0, 0xBADBAD, 0x08, 0)
+    if load64(rec_fault_slot() + RF_RIP) != 0xC0DE01 { ok = rec_selftest_fail("ring0-latch-let-a-later-fault-overwrite") }
+    // Left as the kernel expects to find it, so a real fault later in this boot
+    // still records.
+    rec_in_fault = 0
+    // THE BANNER'S OWN-BOOT GUARD. The three assertions are the CONTROL, and
+    // without them the silence below proves nothing: an invalid slot, a CPL-3
+    // slot or a slot from an earlier boot would each keep the banner quiet for
+    // a reason that has nothing to do with the guard under test.
+    if rec_fault_valid() == 0 { ok = rec_selftest_fail("banner-control-slot-not-valid") }
+    if rec_fault_cpl() != 0 { ok = rec_selftest_fail("banner-control-slot-not-cpl0") }
+    if rec_fault_boot() != rec_boot_seq() { ok = rec_selftest_fail("banner-control-slot-not-this-boot") }
+    // Must print NOTHING. Asserted by the gate, which greps this segment for
+    // "last boot died" and fails on finding it -- the kernel cannot read back
+    // its own console.
+    rec_boot_banner()
+    // PUT IT BACK: INVALIDATE, restore the fields, revalidate. That is the order
+    // rec_fault itself uses, and the first version of this claimed to follow it
+    // while skipping the first step -- the comment said "a fault landing
+    // mid-restore must find no magic" and the code left the magic standing
+    // through all six field stores, so the slot read VALID with the fabricated
+    // CS and RIP still under it.
+    //
+    // Every software path is safe either way, because rec_fault zeroes the magic
+    // before it writes anything. The window that matters is the one this whole
+    // subsystem exists for: a reset arriving mid-write, which does not go
+    // through the fault path at all. On hardware whose RAM survives it, a boot
+    // landing in that window reads a chimera -- half this boot's real fault,
+    // half the self-test's -- and announces it.
+    store64(sf + RF_MAGIC, 0)
+    store64(sf + RF_BOOT, sv_boot)
+    store64(sf + RF_VEC, sv_vec)
+    store64(sf + RF_ERR, sv_err)
+    store64(sf + RF_RIP, sv_rip)
+    store64(sf + RF_CS, sv_cs)
+    store64(sf + RF_CR2, sv_cr2)
+    atomic_store(sf + RF_MAGIC, sv_magic)
+    rec_in_fault = sv_latch
+    // THE RING ENTRIES, UNPUBLISHED -- and the honest order of causes is the
+    // opposite of what this comment first claimed. What actually hides them is
+    // the rollback of rec_seq and the ring head two lines down: the reader
+    // walks sequence numbers from `head - n` to `head`, so once head is back
+    // where it started it never asks for the numbers these entries hold, and
+    // the next real event reuses their slots. Zeroing the seq changes nothing
+    // observable, which is why deleting the loop alone leaves the gate green.
+    //
+    // The loop stays as defence for a reader that scans SLOTS rather than
+    // walking sequence numbers -- the same reason rec_write zeroes the seq
+    // before writing its fields, and the same argument recorded there. It is
+    // belt and braces, and it is labelled as such rather than credited with the
+    // fix.
+    uint64 q = sv_seq + 1
+    while q <= rec_seq {
+        store64(rec_entry(q % REC_RING_SLOTS) + RE_SEQ, 0)
+        q = q + 1
+    }
+    rec_seq = sv_seq
+    store64(rec_region + RH_RINGHEAD, sv_head)
+    rec_undecoded_dump()
+    if ok != 0 { putsn("RECTEST OK: the ring-0 latch held, the ring-3 latch released, the banner stayed quiet") }
+    return ok
+}
+
+// EVERY DOCUMENTED CODE DECODES, ASKED OF THE LADDER ITSELF. The gate already
+// compares ERRORS.md against `if code ==` lines in core/arfs.kr, but that is a
+// structural check: it proves a decode LINE EXISTS, not that control ever
+// reaches it. A rung shadowed by an earlier one, or stranded behind an early
+// return, satisfies the grep and still prints "unknown error" to the person
+// reading a crash log -- which is the exact failure Task 1 existed to remove.
+//
+// So the guest is asked instead. This prints the codes in 1..REC_CODE_MAX that
+// ar_strerror does NOT decode; the gate compares that list against the numbers
+// ERRORS.md does not document. Both sides derived, and the answer comes from
+// calling the function rather than reading its source.
+static uint64 REC_CODE_MAX = 476
+
+fn rec_undecoded_dump() {
+    puts("RECCODES:")
+    uint64 c = 1
+    while c < REC_CODE_MAX {
+        if cstr_eq(ar_strerror(c), "unknown error") != 0 { puts(" "); print(c) }
+        c = c + 1
+    }
+    nl()
+}
+
+fn rec_selftest() -> uint64 {
+    if rec_region == 0 { putsn("RECTEST SKIP: no region"); return 0 }
+    // SAYS WHAT IT COSTS. The lap below writes REC_RING_SLOTS + 1 events, which
+    // is every slot: whatever forensic history the ring held is gone after this
+    // command, on a live machine as readily as in the gate. The fault slot is
+    // borrowed and restored, but the ring cannot be -- 7937 entries is the
+    // whole of it.
+    putsn("rectest: this writes a full lap and destroys the ring's existing events")
+    uint64 ok = 1
+    // ONE FULL LAP PLUS THE SLOT WE ARE ABOUT TO REUSE, so the target slot is
+    // guaranteed to hold a real, valid entry from the previous time round.
+    uint64 i = 0
+    while i < REC_RING_SLOTS + 1 {
+        rec_event(0, 0, i)
+        i = i + 1
+    }
+    uint64 s = rec_seq + 1
+    uint64 old = s - REC_RING_SLOTS
+    // CONTROL, and the row means nothing without it: the slot must currently
+    // validate as `old`. If the lap above did not actually wrap, the assertion
+    // below would pass for the wrong reason -- an unwritten slot also fails to
+    // hold `old`.
+    if rec_slot_holds(old) == 0 { ok = rec_selftest_fail("lap-control-old-entry-valid") }
+    if rec_abandon(3, 0, 0xABA4D0) != s { ok = rec_selftest_fail("abandon-consumed-wrong-seq") }
+    // THE TEST. The abandoned slot must not still answer to the sequence it
+    // held before. With the zeroing store it reads 0; without it, it keeps
+    // `old` with this call's fields beneath, and a full-lap reader prints it.
+    if rec_slot_holds(old) != 0 { ok = rec_selftest_fail("abandoned-slot-still-validates-as-old") }
+    // And it must not answer to its own sequence either -- the write never
+    // completed, so `s` was never stored.
+    if rec_slot_holds(s) != 0 { ok = rec_selftest_fail("abandoned-slot-validates-as-new") }
+    if ok != 0 { puts("RECTEST OK: "); print(REC_RING_SLOTS + 1); putsn(" events, abandoned slot rejected") }
+    // ITS OWN VERDICT LINE, not folded into the one above: the two answer
+    // different questions, and a single OK line would go silent for whichever
+    // half still worked.
+    if rec_latchtest() == 0 { ok = 0 }
+    return ok
+}
+
+// ---------------------------------------------------------------------------
+// The reader
+// ---------------------------------------------------------------------------
+//
+// The newest n events, oldest first. Walks SEQUENCE NUMBERS rather than slots,
+// and prints a slot only when the seq it holds is the one that sequence number
+// belongs in. That single comparison is what drops the three kinds of slot a
+// naive walk would print as data: never written (seq 0), abandoned mid-write
+// (seq zeroed first, so also 0), and lapped -- a slot still holding an entry
+// from the previous time round the ring.
+fn rec_dump_tail(uint64 n) {
+    if rec_region == 0 { putsn("rec: no region"); return }
+    uint64 head = rec_seq
+    uint64 first = 0
+    if head > n { first = head - n }
+    // NOT SEQLOCK-SHAPED, AND THAT IS AN ASSUMPTION WITH AN EXPIRY DATE. The
+    // seq is checked ONCE and the fields are then loaded with no re-check,
+    // while interrupts are enabled. A writer running in IRQ context that lapped
+    // the ring between the check and the prints would put new fields under a
+    // seq this reader has already accepted.
+    //
+    // THE ARGUMENT IS "NO WRITER CAN PREEMPT THIS LOOP AND LET IT RESUME", and
+    // it needs restating now that rec_fault exists -- until this task the only
+    // writers were rec_init and the shell's own `rec mark`, and the premise
+    // could be waved through as "nothing writes from an interrupt". A fault
+    // handler DOES write, and it can land on any instruction in this loop.
+    //
+    // Still unreachable, for a different reason. Preemption only matters if
+    // this loop RESUMES afterwards, and neither fault can arrange that. A CPL-0
+    // fault -- the only kind this ring-0 shell can take -- halts in idt_report,
+    // so the torn read is never performed, let alone printed. A CPL-3 fault
+    // cannot occur here at all: ring-3 code runs only inside a launcher, and
+    // rec_dump_tail is never called from one. Interrupts are enabled, but no
+    // IRQ handler calls rec_event.
+    //
+    // So WHEN THE FIRST RESUMABLE WRITER LANDS -- an IRQ-driven one, or a fault
+    // path that returns to the interrupted code instead of halting -- this loop
+    // must re-read RE_SEQ after the field loads and skip the entry if it
+    // changed. Written here rather than left as an unstated premise, because
+    // the reader looks correct either way and nothing else records why it is.
+    uint64 s = first + 1
+    while s <= head {
+        uint64 e = rec_entry(s % REC_RING_SLOTS)
+        if load64(e + RE_SEQ) == s {
+            uint64 c = load32(e + RE_CODE)
+            print(s); puts(" kind="); print(load32(e + RE_KIND))
+            puts(" code="); print(c)
+            // DECODED ONLY WHEN THERE IS A CODE. ar_strerror(0) answers
+            // "unknown error", which is the right answer to "what is code 0"
+            // and the wrong thing to print here: code 0 means the event carries
+            // no error at all, and every milestone and mark would come out
+            // annotated as a failure nobody can identify.
+            if c != 0 { puts(" ("); puts(ar_strerror(c)); puts(")") }
+            puts(" arg="); put_hex(load64(e + RE_ARG)); nl()
+        }
+        s = s + 1
+    }
+}
+
+// The fault slot, decoded. Prints nothing but what the slot holds: no CPL
+// judgement, no "last boot died" -- that banner belongs to the boot path, which
+// compares RF_BOOT against the current sequence, and this is the operator's
+// unconditional view of the same bytes.
+//
+// CPL IS PRINTED, not implied by the presence of a record. Both privilege
+// levels land in this slot on purpose (the writer records before the CPL test,
+// so the reader decides what to do with it), which means a valid slot says
+// nothing on its own about whether the machine died -- and a reader that
+// silently showed only kernel faults would make `rec last` answer "no fault
+// recorded" over three of them in this kernel's own gate session.
+fn rec_dump_fault() {
+    if rec_region == 0 { putsn("rec: no region"); return }
+    if rec_fault_valid() == 0 { putsn("rec: no fault recorded"); return }
+    uint64 f = rec_fault_slot()
+    // DERIVED FROM CS, not stored. The slot holds the frame; the code is a
+    // rendering of it, and a second copy in the slot could disagree with the
+    // CS beside it. Same rule as rec_fault's own choice, so the string here and
+    // the code in the ring entry can never say different things.
+    uint64 c = E_FAULT_KERNEL
+    if rec_fault_cpl() == 3 { c = E_FAULT_USER }
+    puts("rec: fault "); puts(idt_mnemonic(load64(f + RF_VEC)))
+    puts(" err="); put_hex(load64(f + RF_ERR))
+    puts(" cr2="); put_hex(load64(f + RF_CR2))
+    puts(" rip="); put_hex(load64(f + RF_RIP))
+    puts(" cpl="); print(rec_fault_cpl())
+    puts(" boot "); print(rec_fault_boot())
+    puts(" ("); puts(ar_strerror(c)); putsn(")")
+}
+
+// THE FEATURE THE WHOLE RECORD EXISTS FOR: a kernel that died explains itself
+// on the next boot, unprompted, before anyone can type anything.
+//
+// Announced only for a fault from a PREVIOUS boot AND at CPL 0.
+//
+// The CPL test is not optional. Ring-3 faults are routine and contained -- a
+// program dereferences a bad pointer, the kernel kills it, the machine carries
+// on. Without the test, any boot that contained a program fault and then shut
+// down cleanly would announce "last boot died" on the next boot, for a fault
+// that killed nothing.
+//
+// The boot test is not optional either, and for the mirror reason: without it
+// the banner fires for a fault this boot recorded seconds ago, which the
+// operator watched happen. `>=` rather than `>` because the two numbers are
+// equal for exactly that case -- rec_fault stamps RF_BOOT with rec_boot_seq().
+fn rec_boot_banner() {
+    if rec_fault_valid() == 0 { return }
+    if rec_fault_boot() >= rec_boot_seq() { return }
+    if rec_fault_cpl() != 0 { return }
+    uint64 f = rec_fault_slot()
+    puts("last boot died: ")
+    puts(idt_mnemonic(load64(f + RF_VEC)))
+    puts(" err="); put_hex(load64(f + RF_ERR))
+    puts(" cr2="); put_hex(load64(f + RF_CR2))
+    puts(" rip="); put_hex(load64(f + RF_RIP))
+    puts(" (boot "); print(rec_fault_boot()); putsn(")")
+}
+
+// ---------------------------------------------------------------------------
+// `rec crash` -- the deliberate kernel death, and the reset that follows it
+// ---------------------------------------------------------------------------
+//
+// NOTHING REBOOTS ON ITS OWN. A CPL-0 fault falls through apex_fault_dispatch
+// to idt_report, which is a `hlt` loop; QEMU does not reboot on `hlt`, and
+// omitting -no-reboot changes nothing because there is no guest-initiated reset
+// to allow. A second qemu invocation is not a substitute either -- `-kernel`
+// starts from zeroed RAM, so the record it would read is one that never
+// existed. The banner is therefore only testable if the guest resets itself,
+// and this latch is how the test asks for that.
+//
+// TEST-ONLY STATE REACHING INTO A PRODUCTION PATH. See the branch in
+// apex_fault_dispatch that reads it; that is where the cost is paid and where
+// it is argued.
+//
+// UNSETTABLE EXCEPT BY CRASHING. There is no `rec_reboot_arm()` to call: the
+// only writer is rec_crash_now, whose very next instruction faults. So the
+// latch cannot be left armed by anything -- there is no window in which the
+// kernel is "a fault away from rebooting" that the caller did not open on the
+// same line.
+static uint64 rec_reboot_armed = 0
+
+fn rec_reboot_pending() -> uint64 { return rec_reboot_armed }
+
+// 0x0000700000000000 is 112 TiB: far above anything ar_mm_map4g or the
+// firmware-derived UEFI map covers, on any machine this kernel runs on. A
+// write, not a read, so the error code carries W=1 and is distinguishable from
+// a stray fetch.
+//
+// AND IT CANNOT BE LEFT ARMED, but the guarantee is arithmetic rather than
+// structural, which is worth saying out loud. Nothing else assigns
+// rec_reboot_armed and the store on the next line faults, so the only path from
+// "armed" back to "running" goes through the dispatcher, which disarms. That
+// rests entirely on the address staying outside the mapped range above. If the
+// map ever grows to cover 112 TiB, this stops being a crash and becomes a latch
+// left set.
+fn rec_crash_now() {
+    rec_reboot_armed = 1
+    store64(0x0000700000000000, 1)
+    // ONLY REACHED IF THE STORE DID NOT FAULT, which on any machine this kernel
+    // boots on it must. Reaching here means the address became mapped -- the map
+    // grew, or the constant was edited -- and the latch would otherwise be left
+    // armed on an idle machine, so the next unrelated ring-0 fault would
+    // silently reboot instead of halting. Disarming here makes the invariant
+    // unconditional rather than contingent on the arithmetic above, at the cost
+    // of two instructions that never execute.
+    rec_reboot_armed = 0
+    putsn("rec: the crash store did not fault -- that address is mapped; disarmed")
+}
+
+// ---------------------------------------------------------------------------
+// `rec clobber` -- staging the CLOBBERED state for the boot that follows
+// ---------------------------------------------------------------------------
+//
+// THE ONE STATE NO BOOT CAN REACH BY ITSELF. cold and warm happen on their own
+// -- the first boot of a machine and every boot after it -- and absent happens
+// on any machine too small to carve the region. CLOBBERED needs a region that
+// holds SOMEBODY ELSE'S BYTES at the moment rec_init runs, and nothing in this
+// kernel produces that: it is the state that says another subsystem grew into
+// this memory, and no such subsystem exists yet. It was therefore proved once
+// by hand, with a probe that was then deleted -- which left rec_init's
+// `else { rec_st = REC_ST_CLOBBERED }` and the E_REC_CLOBBERED (239) raise
+// beside it with no gate row at all. Both stayed green under mutation for two
+// tasks, because nothing in the suite ever entered that branch.
+//
+// IT DELIBERATELY DOES NOT RESTORE, and that is the difference between this and
+// every other injection hook in the record. rec_latchtest fabricates faults and
+// puts the slot back, because the state it needs exists only for the duration
+// of the test. THE STATE THIS HOOK NEEDS IS THE ONE THE NEXT BOOT READS, so a
+// restore would erase the only thing it is for. What confines it instead:
+//
+//   - It is reachable only by typing `rec clobber`, exactly like `rec crash`.
+//     Nothing in the kernel calls it, and there is no path that reaches it by
+//     accident.
+//   - It touches ONE eight-byte field, the header magic. The ring, the fault
+//     slot and the boot counter are left exactly as they were; the next boot's
+//     rec_init is what wipes them, which is the behaviour under test.
+//   - It says so out loud, on the console, naming what the next boot will do.
+//
+// AND THE COST IS REAL: the next boot's memset destroys the fault slot, so a
+// machine that has just crashed and is holding the record of it must not be
+// told to do this. That is the honest description of what "another subsystem
+// grew into the region" costs, which is the point.
+//
+// A FOREIGN VALUE RATHER THAN ZERO, because zero is what a blank region holds
+// and CLOBBERED is precisely "not blank, and not ours". Zeroing the magic would
+// leave the verdict resting on RH_VERSION and the boot counter still being
+// non-zero a few bytes further on -- true today, and an accident. Writing
+// somebody else's word at offset 0 makes rec_region_blank fail on its FIRST
+// load, which is the shape of the real thing this state describes.
+static uint64 REC_FOREIGN = 0x214E574F5F544F4E   // "NOT_OWN!"
+
+fn rec_clobber_now() -> uint64 {
+    if rec_region == 0 { return 0 }
+    store64(rec_region + RH_MAGIC, REC_FOREIGN)
+    return 1
+}

@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// blockdev_crypt.kr -- whole-volume encryption, between the filesystem and the
+// device.
+//
+// WHY HERE AND NOT PER FILE. Android does per-file (FBE) and it is the better
+// answer, because a per-file key can be discarded per secret and the metadata
+// can stay readable while the contents are not. It also needs a key policy in
+// every inode and a change to the on-disk format. This is the layer where
+// "everything on the volume is unreadable without the passphrase" is one
+// property with one key and no format change above it, and that property is the
+// one the tree actually needs today: the Bluetooth link key, and every WPA2
+// passphrase and TLS private key that follows it, are written as plain bytes
+// into a volume anything can read.
+//
+// WHAT IT DOES NOT DO, said next to what it does:
+//
+//   * NOT AUTHENTICATED. XTS hides content; it does not detect tampering. An
+//     attacker who can write the device can flip ciphertext bits and the
+//     plaintext changes unpredictably within a 16-byte unit and UNDETECTED.
+//     Integrity needs a MAC per block and somewhere to keep it.
+//   * NOT PROTECTION AGAINST A RUNNING SYSTEM. The volume key is in kernel
+//     memory from `crypt unlock` until `crypt lock` or the next boot. This is
+//     encryption AT REST.
+//   * THE BLOCK MAP IS NOT HIDDEN. Which blocks changed, and how large the
+//     volume is, are visible. XTS leaks that a block was rewritten to the same
+//     value, because the same plaintext at the same address gives the same
+//     ciphertext.
+//
+// THE PASSPHRASE IS NOT THE VOLUME KEY. PBKDF2 derives a key-encrypting key
+// from the passphrase, and the volume key is stored WRAPPED under it with RFC
+// 3394 AES key wrap. Two reasons, and the second is the one that matters:
+// changing the passphrase rewraps 40 bytes instead of re-encrypting the volume,
+// and RFC 3394 carries its OWN INTEGRITY CHECK -- so a wrong passphrase is
+// DETECTED at unlock rather than silently producing a volume of garbage that
+// the filesystem then tries to mount. `aes_key_unwrap` is already gated in this
+// tree by chaintest.
+
+static uint64 CRYPT_MAGIC0 = 0x41724372          // "ArCr"
+static uint64 CRYPT_MAGIC1 = 0x79707431          // "ypt1"
+static uint64 CRYPT_VERSION = 1
+
+// The header lives in DEVICE block 0, in the clear, and the filesystem's block
+// N is device block N+1. A plaintext header is not a weakness: it holds a salt,
+// an iteration count and a wrapped key, none of which are secret, and the
+// alternative -- deriving the location from the passphrase -- would mean a
+// wrong passphrase is indistinguishable from an unencrypted volume.
+static uint64 CRYPT_HDR_BLOCKS = 1
+
+static uint64 CH_MAGIC0   = 0
+static uint64 CH_MAGIC1   = 4
+static uint64 CH_VERSION  = 8
+static uint64 CH_ITERS    = 12
+static uint64 CH_SALT     = 16     // 16 bytes
+static uint64 CH_WRAPPED  = 32     // 40 bytes: a 32-byte key wrapped per RFC 3394
+static uint64 CH_END      = 72
+
+// 4096 iterations is what WPA2 uses and this tree already runs at boot for a
+// PSK, so it is a cost that has been measured on the handset rather than
+// guessed. It is NOT enough against a serious offline attack on a short
+// passphrase, and saying so is more useful than a number that pretends
+// otherwise.
+static uint64 CRYPT_ITERS = 4096
+
+// Error codes 302-306. TWO MORE WERE DECLARED AND DELETED before they shipped:
+// E_CRYPT_ALREADY and E_CRYPT_NO_SCRATCH, neither of which any path raised. A
+// code that cannot fire is worse than no code -- it is a promise in the registry
+// that some condition is detected, and a reader who finds it will look for the
+// check that raises it. Same argument as the rec_event that was removed for
+// asserting an observation of something that could not occur.
+static uint64 E_CRYPT_NOT_ENCRYPTED = 302
+static uint64 E_CRYPT_VERSION       = 303
+static uint64 E_CRYPT_LOCKED        = 304
+static uint64 E_CRYPT_PASSPHRASE    = 305
+static uint64 E_CRYPT_TOO_SMALL     = 306
+
+static uint64 bdc_on     = 0        // the layer is active for this volume
+static uint64 bdc_locked = 1        // header read, key not yet derived
+static u8[4096] BDC_BUF             // one block of scratch for the header
+static u8[4096] BDC_IO              // one block of scratch for encrypt/decrypt
+static u8[16] BDC_KEK
+static u8[32] BDC_VOLKEY
+static u8[16] BDC_SALT
+static uint64 bdc_iters = 0
+
+fn bdc_active() -> uint64 { return bdc_on }
+fn bdc_is_locked() -> uint64 { return bdc_locked }
+fn bdc_iters_v() -> uint64 { return bdc_iters }
+
+// Zero every byte of key material. Called on lock, on a failed unlock, and
+// before deriving a new one -- a KEK left in a static outlives the reason it
+// existed, and this is the whole of what "lock" means.
+fn bdc_wipe_keys() {
+    uint64 i = 0
+    while i < 16 { store8(BDC_KEK + i, 0)  i = i + 1 }
+    i = 0
+    while i < 32 { store8(BDC_VOLKEY + i, 0)  i = i + 1 }
+    xts_forget()
+}
+
+// Install the mapped primitives into the dispatcher. Called once a key is
+// live -- never before, or the filesystem would read ciphertext through a
+// layer that cannot decrypt it and get zeroes with E_CRYPT_LOCKED, which is a
+// worse answer than the honest raw ciphertext.
+fn bdc_attach() {
+    bd_crypt_install(fn_addr("bdc_read"), fn_addr("bdc_write"),
+                     fn_addr("bdc_zero"), fn_addr("bdc_blocks"))
+}
+
+// Forget that this volume is encrypted at all. Distinct from bdc_lock, which
+// keeps the header known and only drops the key: this is for a caller that is
+// moving to a different volume, and for the test, which has to hand the ramdisk
+// back to every suite that formats a PLAIN one after it.
+fn bdc_forget_volume() {
+    bdc_lock()
+    bdc_on = 0
+    bdc_iters = 0
+    uint64 i = 0
+    while i < 16 { store8(BDC_SALT + i, 0)  i = i + 1 }
+}
+
+fn bdc_lock() {
+    bdc_wipe_keys()
+    bdc_locked = 1
+    bd_crypt_remove()
+}
+
+// Is there a crypto header on this device?
+fn bdc_probe() -> uint64 {
+    bdc_on = 0
+    bdc_locked = 1
+    if bd_raw_read(0, BDC_BUF) == 0 { return 0 }
+    if load32(BDC_BUF + CH_MAGIC0) != CRYPT_MAGIC0 { return 0 }
+    if load32(BDC_BUF + CH_MAGIC1) != CRYPT_MAGIC1 { return 0 }
+    if load32(BDC_BUF + CH_VERSION) != CRYPT_VERSION {
+        ar_set_err(E_CRYPT_VERSION)
+        return 0
+    }
+    bdc_iters = load32(BDC_BUF + CH_ITERS)
+    uint64 i = 0
+    while i < 16 { store8(BDC_SALT + i, load8(BDC_BUF + CH_SALT + i))  i = i + 1 }
+    bdc_on = 1
+    return 1
+}
+
+// Derive the KEK, unwrap the volume key, install it. Returns 1 on success.
+//
+// A WRONG PASSPHRASE FAILS HERE, LOUDLY, and that is RFC 3394 doing its job:
+// the unwrap checks a known 64-bit integrity value and refuses. Without that
+// the wrong key would install silently and every block would decrypt to noise
+// the filesystem would then try to parse -- and fs_mount's own magic check
+// would report "not an ArFS volume", which is a true statement and a
+// completely misleading diagnosis.
+fn bdc_unlock(uint64 pass, uint64 passlen) -> uint64 {
+    if bdc_on == 0 { return ar_set_err(E_CRYPT_NOT_ENCRYPTED) }
+    bdc_wipe_keys()
+    if pbkdf2_hmac_sha1(pass, passlen, BDC_SALT, 16, bdc_iters, BDC_KEK, 16) == 0 {
+        bdc_locked = 1
+        return ar_set_err(E_CRYPT_PASSPHRASE)
+    }
+    if bd_raw_read(0, BDC_BUF) == 0 { bdc_locked = 1  return 0 }
+    if aes_key_unwrap(BDC_KEK, BDC_BUF + CH_WRAPPED, 4, BDC_VOLKEY) == 0 {
+        bdc_wipe_keys()
+        bdc_locked = 1
+        return ar_set_err(E_CRYPT_PASSPHRASE)
+    }
+    if xts_set_key(BDC_VOLKEY) == 0 {
+        bdc_wipe_keys()
+        bdc_locked = 1
+        return 0
+    }
+    bdc_locked = 0
+    bdc_attach()
+    return 1
+}
+
+// Write a crypto header and a fresh volume key. DESTROYS the volume: every
+// block below is now interpreted as ciphertext, and nothing that was there
+// before can be read again. The caller is responsible for meaning it.
+fn bdc_format(uint64 pass, uint64 passlen, uint64 volkey32, uint64 salt16) -> uint64 {
+    if bd_raw_blocks() < CRYPT_HDR_BLOCKS + 1 { return ar_set_err(E_CRYPT_TOO_SMALL) }
+    bdc_wipe_keys()
+    uint64 i = 0
+    while i < 16 { store8(BDC_SALT + i, load8(salt16 + i))  i = i + 1 }
+    bdc_iters = CRYPT_ITERS
+    if pbkdf2_hmac_sha1(pass, passlen, BDC_SALT, 16, bdc_iters, BDC_KEK, 16) == 0 {
+        return ar_set_err(E_CRYPT_PASSPHRASE)
+    }
+    memset(BDC_BUF, 0, 4096)
+    store32(BDC_BUF + CH_MAGIC0, CRYPT_MAGIC0)
+    store32(BDC_BUF + CH_MAGIC1, CRYPT_MAGIC1)
+    store32(BDC_BUF + CH_VERSION, CRYPT_VERSION)
+    store32(BDC_BUF + CH_ITERS, bdc_iters)
+    i = 0
+    while i < 16 { store8(BDC_BUF + CH_SALT + i, load8(salt16 + i))  i = i + 1 }
+    if aes_key_wrap(BDC_KEK, volkey32, 4, BDC_BUF + CH_WRAPPED) == 0 { return 0 }
+    if bd_raw_write(0, BDC_BUF) == 0 { return 0 }
+    i = 0
+    while i < 32 { store8(BDC_VOLKEY + i, load8(volkey32 + i))  i = i + 1 }
+    if xts_set_key(BDC_VOLKEY) == 0 { return 0 }
+    bdc_on = 1
+    bdc_locked = 0
+    bdc_attach()
+    return 1
+}
+
+// --- the mapped primitives ----------------------------------------------------
+//
+// THE DATA UNIT NUMBER IS THE DEVICE BLOCK, NOT THE FILESYSTEM BLOCK. They
+// differ by the header, and using the filesystem's number would be a silent
+// off-by-one that still round-trips -- every block would decrypt correctly and
+// the volume would simply be incompatible with any other implementation of this
+// same format, which is the exact class of bug xtstest's vectors exist to stop.
+fn bdc_read(uint64 n, uint64 buf) -> uint64 {
+    if bdc_locked != 0 { if buf != 0 { memset(buf, 0, BLOCK_SIZE) }  return ar_set_err(E_CRYPT_LOCKED) }
+    uint64 dev = n + CRYPT_HDR_BLOCKS
+    if bd_raw_read(dev, BDC_IO) == 0 { if buf != 0 { memset(buf, 0, BLOCK_SIZE) }  return 0 }
+    if xts_decrypt(dev, BDC_IO, buf, BLOCK_SIZE) == 0 {
+        if buf != 0 { memset(buf, 0, BLOCK_SIZE) }
+        return 0
+    }
+    return 1
+}
+
+fn bdc_write(uint64 n, uint64 buf) -> uint64 {
+    if bdc_locked != 0 { return ar_set_err(E_CRYPT_LOCKED) }
+    uint64 dev = n + CRYPT_HDR_BLOCKS
+    if xts_encrypt(dev, buf, BDC_IO, BLOCK_SIZE) == 0 { return 0 }
+    return bd_raw_write(dev, BDC_IO)
+}
+
+// ZEROING IS AN ENCRYPTED WRITE OF ZEROES, not a raw zero. A raw zero would
+// leave a block that decrypts to noise -- and a filesystem that reads a "zeroed"
+// block back as 4096 random bytes is a filesystem whose bitmap and inode tables
+// are quietly wrong. The cost is that a zeroed block is indistinguishable from
+// any other written block on the device, which is a property, not a defect.
+fn bdc_zero(uint64 n) -> uint64 {
+    if bdc_locked != 0 { return ar_set_err(E_CRYPT_LOCKED) }
+    memset(BDC_BUF, 0, BLOCK_SIZE)
+    return bdc_write(n, BDC_BUF)
+}
+
+// The filesystem sees one block fewer than the device has: the header.
+fn bdc_blocks() -> uint64 {
+    uint64 raw = bd_raw_blocks()
+    if raw <= CRYPT_HDR_BLOCKS { return 0 }
+    return raw - CRYPT_HDR_BLOCKS
+}

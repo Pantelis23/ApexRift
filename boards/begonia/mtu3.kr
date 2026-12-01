@@ -1,0 +1,2289 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/mtu3.kr — MediaTek MTU3 (SSUSB) in device mode, on MT6785.
+//
+// STAGED, AND THE STAGING IS THE WHOLE METHOD. On a handset with no console, a
+// driver written blind and flashed whole returns one bit per cycle -- "it did
+// not work". Each stage here is a slice that produces a READING, and every
+// later stage inherits what the earlier ones settled.
+//
+//   Stage A  mtu3_power_up  -- out of reset, device domain on, port to device
+//                             mode. DONE and measured: see docs/USB.md.
+//   Stage B  mtu3_connect   -- assert the D+ pull-up and watch for the host.
+//                             Answers no descriptors on purpose.
+//   Stage C  (not written)  -- EP0, then the two bulk endpoints and the
+//                             transport seam core/usb_cdc.kr drains into.
+//
+// WHY STAGE A WAS WORTH A FLASH ON ITS OWN. The register map in docs/USB.md is
+// transcribed from a Linux header, and nothing had confirmed one offset of it
+// against this silicon. The plan was that clearing IP_SW_RST would make
+// HW_SUB_ID go non-zero and settle it. IT DID NOT -- the ID still reads 0 --
+// and the map was confirmed anyway, by something better: three registers were
+// WRITTEN at documented offsets and read back exactly the documented bit
+// changes, and two status registers went from all-zero to documented patterns
+// as a consequence. Proof by action rather than by expected constant, which is
+// the witness Stage B below is built on from the start.
+//
+// NO PHY WORK HERE, AND IT TURNS OUT NONE IS NEEDED FOR THE CLOCKS.
+// /soc/t-phy@11e40000 is a separate block with a long initialisation in Linux,
+// and porting it on the guess that it was required would have been days of
+// undocumented work. Instead Stage A polled SYSPLL_STABLE with a bounded wait
+// and reported. It came up in ZERO spins with the PHY untouched. A timeout
+// would have been an equally useful result -- it would have said the PHY is
+// needed and named the next task -- which is the point of measuring rather than
+// assuming in either direction. Whether the PHY matters for signal quality or
+// for VBUS detection is still open.
+
+import "../../arch/arm64/mmu_arm64.kr"
+import "../../core/usb_ch9.kr"
+import "../../core/usb_cdc.kr"
+
+// The two windows, from this handset's own device tree (/soc/usb@11201000):
+// `mac` and `ippc` are separate reg entries and are NOT contiguous.
+static uint64 MTU3_IPPC = 0x11203e00
+static uint64 MTU3_MAC  = 0x11201000
+
+// ippc offsets -- see docs/USB.md for where these come from and the caveat
+// that attaches to all of them.
+static uint64 IPPC_PW_CTRL0    = 0x00      // bit 0 SSUSB_IP_SW_RST
+static uint64 IPPC_PW_CTRL1    = 0x04      // bit 0 SSUSB_IP_HOST_PDN
+static uint64 IPPC_PW_CTRL2    = 0x08      // bit 0 SSUSB_IP_DEV_PDN
+static uint64 IPPC_PW_STS1     = 0x10      // bit 0 SSUSB_SYSPLL_STABLE
+static uint64 IPPC_PW_STS2     = 0x14      // bit 0 SSUSB_U2_MAC_SYS_RST_B_STS
+static uint64 IPPC_OTG_STS     = 0x18      // bit 9 SSUSB_VBUS_VALID
+static uint64 IPPC_U2_CTRL_0P  = 0x50      // bits 0 DIS, 1 PDN, 2 HOST
+static uint64 IPPC_HW_SUB_ID   = 0xA4      // the map's own witness
+
+// mac offsets
+static uint64 MAC_DEVICE_CONF  = 0x800     // DEV_ADDR bits 30:24, speed bits 2:0
+
+// EXPLICIT MASKS RATHER THAN `& ~BIT`. KernRift accepts `~`, but every constant
+// here is a single bit of a 32-bit register and the inverted form is what the
+// hardware sees -- writing it out means a reader checks one hex literal against
+// the datasheet instead of computing a complement in their head. The registers
+// are 32-bit, so the complements are 32-bit: a 64-bit `~1` would carry ones
+// through bits 32-63 and store32 would drop them, which is harmless here and
+// would not be if any of these were 64-bit.
+static uint64 NOT_BIT0 = 0xFFFFFFFE
+static uint64 NOT_BIT1 = 0xFFFFFFFD
+static uint64 NOT_BIT2 = 0xFFFFFFFB
+
+fn mtu3_ippc_rd(uint64 off) -> uint64 { return load32(MTU3_IPPC + off) }
+fn mtu3_ippc_wr(uint64 off, uint64 v) { store32(MTU3_IPPC + off, v) }
+fn mtu3_mac_rd(uint64 off) -> uint64 { return load32(MTU3_MAC + off) }
+
+// A bounded settle. There is no timer on this board -- cntvct_el0 is readable
+// but its frequency is unmeasured here -- so this counts iterations rather than
+// pretending to count microseconds. The number it RETURNS is the measurement:
+// 0 means the bit was already set, a small number means it settled promptly,
+// and the cap means it never came up at all.
+//
+// BOUNDED IS NOT A DETAIL. An unbounded `while (!ready)` on a block that never
+// leaves reset is a phone frozen with a half-drawn panel and no way to tell
+// that apart from a bus hang. The cap turns "never" into a printable number.
+static uint64 MTU3_SETTLE_CAP = 2000000
+
+fn mtu3_wait_bit0(uint64 off) -> uint64 {
+    uint64 i = 0
+    while i < MTU3_SETTLE_CAP {
+        if (mtu3_ippc_rd(off) & 1) != 0 { return i }
+        i = i + 1
+    }
+    return MTU3_SETTLE_CAP
+}
+
+// --- the results of the last power-up, for the caller to print ---------------
+//
+// Returned through statics rather than out-parameters because there are nine of
+// them and the caller is a diagnostic that prints each on its own line.
+static uint64 mtu3_pll_spins = 0
+static uint64 mtu3_mac_spins = 0
+static uint64 mtu3_sub_id = 0
+static uint64 mtu3_sts1 = 0
+static uint64 mtu3_sts2 = 0
+static uint64 mtu3_ctrl0 = 0
+static uint64 mtu3_ctrl2 = 0
+static uint64 mtu3_u2ctrl = 0
+static uint64 mtu3_devconf = 0
+static uint64 mtu3_otg = 0
+
+fn mtu3_pll_spins_v() -> uint64 { return mtu3_pll_spins }
+fn mtu3_mac_spins_v() -> uint64 { return mtu3_mac_spins }
+fn mtu3_sub_id_v() -> uint64    { return mtu3_sub_id }
+fn mtu3_sts1_v() -> uint64      { return mtu3_sts1 }
+fn mtu3_sts2_v() -> uint64      { return mtu3_sts2 }
+fn mtu3_ctrl0_v() -> uint64     { return mtu3_ctrl0 }
+fn mtu3_ctrl2_v() -> uint64     { return mtu3_ctrl2 }
+fn mtu3_u2ctrl_v() -> uint64    { return mtu3_u2ctrl }
+fn mtu3_devconf_v() -> uint64   { return mtu3_devconf }
+fn mtu3_otg_v() -> uint64       { return mtu3_otg }
+fn mtu3_settle_cap() -> uint64  { return MTU3_SETTLE_CAP }
+
+// Bring the IP out of reset and power the device domain.
+//
+// Returns 1 if both status bits came up, 0 otherwise. Either way every register
+// read is left in the statics above, because a failure that reports only
+// "0" costs a flash cycle to investigate and a failure that reports the
+// registers may not need another one at all.
+// A DELAY IN CNTVCT TICKS, NOT ITERATIONS. Every iteration-calibrated wait on
+// this board has broken when the regime changed -- EL2 versus EL1, caches off
+// versus on -- and mtu3_wait_bit0 above says as much in its own comment.
+// CNTVCT_EL0 runs at a fixed rate whatever the core is doing. The iteration
+// backstop is not redundancy for its own sake: if the counter is not running
+// this is on the boot path, and an unbounded wait here is a phone that never
+// reaches a prompt with no way to say why.
+static uint64 MTU3_RST_TICKS = 1300          // ~100 us at CNTVCT's 13 MHz
+static uint64 MTU3_DELAY_GUARD = 20000000
+
+fn mtu3_delay_ticks(uint64 n) {
+    uint64 t0 = rdtsc()
+    uint64 guard = 0
+    while rdtsc() - t0 < n {
+        guard = guard + 1
+        if guard > MTU3_DELAY_GUARD { return }
+    }
+}
+
+fn mtu3_power_up() -> uint64 {
+    // 0. ASSERT THE RESET BEFORE CLEARING IT, AND THIS IS THE STEP THAT MAKES A
+    //    HOT-SWAPPED KERNEL BOOT LIKE A FLASHED ONE.
+    //
+    //    Step 1 below takes the IP *out* of reset, and from a cold boot that is
+    //    the whole job: the bootloader leaves SSUSB_IP_SW_RST asserted, so
+    //    clearing it starts a controller with no state. After a kexec it is a
+    //    NO-OP -- the outgoing kernel cleared the same bit minutes ago and the
+    //    IP is still running, with EP0 and both bulk endpoints configured, the
+    //    QMU queues started, a SAR pointing into the old kernel's ring and a
+    //    host that still believes it is talking to an addressed device. The
+    //    incoming kernel then "initialises" a controller that was never
+    //    stopped, and what happens next depends on which descriptor the engine
+    //    was parked on when the CPU jumped.
+    //
+    //    The vendor's ssusb_ip_sw_reset() asserts, waits a microsecond and
+    //    clears; this holds the pulse for ~100 us, which costs nothing next to
+    //    the SYSPLL settle below and leaves no argument about pulse width.
+    uint64 r = mtu3_ippc_rd(IPPC_PW_CTRL0)
+    mtu3_ippc_wr(IPPC_PW_CTRL0, r | 1)
+    mtu3_delay_ticks(MTU3_RST_TICKS)
+
+    // 1. Out of software reset. This is the action that validates the map:
+    //    HW_SUB_ID reads 0 while the IP is in reset, and a wrong base reads 0
+    //    forever, so a non-zero ID afterwards is the difference between them.
+    uint64 v = mtu3_ippc_rd(IPPC_PW_CTRL0)
+    mtu3_ippc_wr(IPPC_PW_CTRL0, v & NOT_BIT0)
+
+    // 2. Power the DEVICE domain. IP_HOST_PDN is deliberately left set: the
+    //    xHCI host role is a separate child node in the device tree and this
+    //    tree has no use for it, so powering it would be spending current and
+    //    adding a second controller's worth of state for nothing.
+    v = mtu3_ippc_rd(IPPC_PW_CTRL2)
+    mtu3_ippc_wr(IPPC_PW_CTRL2, v & NOT_BIT0)
+
+    // 3. The U2 port: out of disable, out of powerdown, and out of HOST mode.
+    //    R7 read 0x4f here, so all three of those bits were set -- the port was
+    //    disabled, powered down AND pointed at the host role. Device mode needs
+    //    the opposite of all three.
+    //
+    //    BITS 3 AND 6 WERE ALSO SET AND ARE NOT NAMED in mtu3_hw_regs.h. They
+    //    are preserved rather than cleared: clearing a bit whose meaning is
+    //    unknown is a guess, and the safe direction for an unknown bit the
+    //    bootloader chose to set is to leave it alone.
+    v = mtu3_ippc_rd(IPPC_U2_CTRL_0P)
+    v = v & NOT_BIT0
+    v = v & NOT_BIT1
+    v = v & NOT_BIT2
+    mtu3_ippc_wr(IPPC_U2_CTRL_0P, v)
+
+    // 4. Wait for the two status bits, separately, so a failure names WHICH one
+    //    did not come up. SYSPLL_STABLE not rising points at the PHY; the MAC
+    //    reset not releasing with a stable PLL points somewhere else entirely,
+    //    and collapsing both into one "ready" flag would lose that.
+    mtu3_pll_spins = mtu3_wait_bit0(IPPC_PW_STS1)
+    mtu3_mac_spins = mtu3_wait_bit0(IPPC_PW_STS2)
+
+    mtu3_sub_id  = mtu3_ippc_rd(IPPC_HW_SUB_ID)
+    mtu3_sts1    = mtu3_ippc_rd(IPPC_PW_STS1)
+    mtu3_sts2    = mtu3_ippc_rd(IPPC_PW_STS2)
+    mtu3_ctrl0   = mtu3_ippc_rd(IPPC_PW_CTRL0)
+    mtu3_ctrl2   = mtu3_ippc_rd(IPPC_PW_CTRL2)
+    mtu3_u2ctrl  = mtu3_ippc_rd(IPPC_U2_CTRL_0P)
+    mtu3_otg     = mtu3_ippc_rd(IPPC_OTG_STS)
+    // The mac window, which R7 read as 0 with the IP in reset. If the map is
+    // right and the block is now alive, this stops reading 0 -- or at least
+    // becomes a register that responds. It is read LAST so that a hang here
+    // leaves every ippc value already captured.
+    mtu3_devconf = mtu3_mac_rd(MAC_DEVICE_CONF)
+
+    if mtu3_pll_spins >= MTU3_SETTLE_CAP { return 0 }
+    if mtu3_mac_spins >= MTU3_SETTLE_CAP { return 0 }
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// Stage B: connect, and find out whether a host notices
+// ---------------------------------------------------------------------------
+//
+// STILL NO ENDPOINT HANDLING. This stage asserts the D+ pull-up and then
+// watches for the host to act. It answers no descriptors, so enumeration will
+// fail -- and that is fine, because the question here is not "does the device
+// work" but "does the wire work": pull-up, chirp, high-speed handshake, bus
+// reset, start-of-frame. Every one of those is below the descriptor layer and
+// none of them can be tested on x86.
+//
+// THE WITNESSES ARE CAUSAL, WHICH IS THE LESSON FROM STAGE A. Nothing here
+// waits for a value someone expects a register to hold. COMMON_USB_INTR's bits
+// latch when the HOST does something -- resets the bus, sends a frame -- and
+// DEVICE_CONF's speed field is written by hardware when the speed is
+// negotiated. An expected constant tests your assumption about the constant as
+// much as the thing you meant to test; a latched consequence of an action you
+// took does not.
+//
+// AND THE HOST IS A SECOND, INDEPENDENT OBSERVER. The handset is plugged into a
+// PC, so `dmesg` there sees the attach whatever the panel says. A device that
+// pulls up and chirps but answers nothing shows as "new high-speed USB device"
+// followed by a descriptor-read error, which is a far more precise result than
+// any register dump: it confirms the whole analogue path in one line written by
+// somebody else's driver.
+
+static uint64 MAC_EP0CSR         = 0x100
+static uint64 MAC_EPISR          = 0x080
+static uint64 MAC_LV1ISR         = 0x000
+static uint64 MAC_DEV_LINK_INTR  = 0x854   // EPCTL_CSR_BASE 0x800 + 0x54
+static uint64 MAC_POWER_MGMT     = 0x2404  // USB2_CSR_BASE 0x2400 + 0x04
+static uint64 MAC_DEVICE_CONTROL = 0x240C
+static uint64 MAC_COMMON_INTR    = 0x241C
+
+// U3D_POWER_MANAGEMENT
+static uint64 PM_SUSPENDM_ENABLE = 0x0001  // bit 0
+static uint64 PM_HS_ENABLE       = 0x0020  // bit 5
+static uint64 PM_SOFT_CONN       = 0x0040  // bit 6
+// U3D_DEVICE_CONTROL
+static uint64 DC_SESSION         = 0x0001  // bit 0
+// U3D_COMMON_USB_INTR: the bits a host causes
+static uint64 CI_RESET           = 0x0004  // bit 2
+static uint64 CI_SOF             = 0x0008  // bit 3
+static uint64 CI_CONN            = 0x0010  // bit 4
+// U2_CTRL_0P, for phase 2
+static uint64 U2_OTG_SEL         = 0x0080  // bit 7
+static uint64 U2_VBUSVALID       = 0x0200  // bit 9
+static uint64 U2_FORCE_IDDIG     = 0x0800  // bit 11
+static uint64 U2_RG_IDDIG        = 0x1000  // bit 12
+
+fn mtu3_mac_wr(uint64 off, uint64 v) { store32(MTU3_MAC + off, v) }
+
+static uint64 mtu3_b_pm_before = 0
+static uint64 mtu3_b_dc_before = 0
+static uint64 mtu3_b_ci1 = 0
+static uint64 mtu3_b_ci2 = 0
+static uint64 mtu3_b_spins1 = 0
+static uint64 mtu3_b_spins2 = 0
+static uint64 mtu3_b_devconf = 0
+static uint64 mtu3_b_link = 0
+static uint64 mtu3_b_episr = 0
+static uint64 mtu3_b_ep0csr = 0
+static uint64 mtu3_b_lv1isr = 0
+static uint64 mtu3_b_otg = 0
+static uint64 mtu3_b_pm_after = 0
+static uint64 mtu3_b_phase = 0
+
+fn mtu3_b_pm_before_v() -> uint64 { return mtu3_b_pm_before }
+fn mtu3_b_dc_before_v() -> uint64 { return mtu3_b_dc_before }
+fn mtu3_b_pm_after_v() -> uint64  { return mtu3_b_pm_after }
+fn mtu3_b_ci1_v() -> uint64     { return mtu3_b_ci1 }
+fn mtu3_b_ci2_v() -> uint64     { return mtu3_b_ci2 }
+fn mtu3_b_spins1_v() -> uint64  { return mtu3_b_spins1 }
+fn mtu3_b_spins2_v() -> uint64  { return mtu3_b_spins2 }
+fn mtu3_b_devconf_v() -> uint64 { return mtu3_b_devconf }
+fn mtu3_b_link_v() -> uint64    { return mtu3_b_link }
+fn mtu3_b_episr_v() -> uint64   { return mtu3_b_episr }
+fn mtu3_b_ep0csr_v() -> uint64  { return mtu3_b_ep0csr }
+fn mtu3_b_lv1isr_v() -> uint64  { return mtu3_b_lv1isr }
+fn mtu3_b_otg_v() -> uint64     { return mtu3_b_otg }
+fn mtu3_b_phase_v() -> uint64   { return mtu3_b_phase }
+
+// Watch for any bit a HOST causes: bus reset, connect, or start-of-frame.
+// Returns the spin count at which one appeared, or the cap.
+fn mtu3_wait_host(uint64 cap) -> uint64 {
+    uint64 i = 0
+    while i < cap {
+        uint64 v = load32(MTU3_MAC + MAC_COMMON_INTR)
+        if (v & CI_RESET) != 0 { return i }
+        if (v & CI_SOF) != 0 { return i }
+        if (v & CI_CONN) != 0 { return i }
+        i = i + 1
+    }
+    return cap
+}
+
+// Returns the phase that saw the host: 1 plain connect, 2 after forcing the
+// port into peripheral mode, 0 if neither did.
+//
+// TWO EXPERIMENTS IN ONE FLASH, because a flash cycle is the expensive resource
+// here and these two questions are not independent. Stage A left an open
+// puzzle: OTG_STS reported VBUS_VALID CLEAR with the cable plugged into a host.
+// If that is real, the PHY may never enable the pull-up and phase 1 sees
+// nothing. Phase 2 forces the port to believe it is a peripheral with valid
+// VBUS and tries again. Running them separately would cost two cycles to learn
+// what one can, and running only phase 2 would leave us unable to say whether
+// the forcing was necessary.
+// IPPC_U2_CTRL_0P as it was before phase 2 forced it. Written only by phase 2,
+// read only by the restore that follows it.
+static uint64 mtu3_b_u2_before = 0
+
+fn mtu3_connect() -> uint64 {
+    mtu3_b_pm_before = mtu3_mac_rd(MAC_POWER_MGMT)
+    mtu3_b_dc_before = mtu3_mac_rd(MAC_DEVICE_CONTROL)
+
+    // Session first: OTG session valid, or the MAC has no reason to run.
+    uint64 v = mtu3_mac_rd(MAC_DEVICE_CONTROL)
+    mtu3_mac_wr(MAC_DEVICE_CONTROL, v | DC_SESSION)
+
+    // HS_ENABLE BEFORE SOFT_CONN, and the order is not cosmetic. High speed is
+    // negotiated by chirping during the bus reset that follows attach; a device
+    // that pulls up first and enables high speed afterwards has already missed
+    // the window and comes up full speed, which is a working device with the
+    // wrong descriptors -- our configuration reports 512-byte bulk endpoints
+    // that are illegal at full speed.
+    v = mtu3_mac_rd(MAC_POWER_MGMT)
+    mtu3_mac_wr(MAC_POWER_MGMT, v | PM_SUSPENDM_ENABLE | PM_HS_ENABLE)
+    v = mtu3_mac_rd(MAC_POWER_MGMT)
+    mtu3_mac_wr(MAC_POWER_MGMT, v | PM_SOFT_CONN)
+    mtu3_b_pm_after = mtu3_mac_rd(MAC_POWER_MGMT)
+
+    mtu3_b_spins1 = mtu3_wait_host(MTU3_SETTLE_CAP)
+    mtu3_b_ci1 = mtu3_mac_rd(MAC_COMMON_INTR)
+    mtu3_b_phase = 0
+    if mtu3_b_spins1 < MTU3_SETTLE_CAP { mtu3_b_phase = 1 }
+
+    if mtu3_b_phase == 0 {
+        // Phase 2. Drop the pull-up first: a host that has already given up on
+        // a silent device needs to see a disconnect before it will look again,
+        // and re-attaching is the only way to get a second bus reset.
+        v = mtu3_mac_rd(MAC_POWER_MGMT)
+        mtu3_mac_wr(MAC_POWER_MGMT, v & 0xFFFFFFBF)      // clear SOFT_CONN
+
+        // Force the port to be a peripheral with valid VBUS. OTG_SEL selects
+        // software control of the role, FORCE_IDDIG plus RG_IDDIG say
+        // "B-device", and VBUSVALID supplies the signal Stage A found missing.
+        // All four are set together because they are one decision.
+        // SAVED SO IT CAN BE PUT BACK. See the restore below for why leaving
+        // these bits set on a bus nobody answered on is not harmless.
+        mtu3_b_u2_before = mtu3_ippc_rd(IPPC_U2_CTRL_0P)
+        v = mtu3_b_u2_before
+        v = v | U2_OTG_SEL | U2_VBUSVALID | U2_FORCE_IDDIG | U2_RG_IDDIG
+        mtu3_ippc_wr(IPPC_U2_CTRL_0P, v)
+
+        v = mtu3_mac_rd(MAC_POWER_MGMT)
+        mtu3_mac_wr(MAC_POWER_MGMT, v | PM_SOFT_CONN)
+        mtu3_b_pm_after = mtu3_mac_rd(MAC_POWER_MGMT)
+
+        mtu3_b_spins2 = mtu3_wait_host(MTU3_SETTLE_CAP)
+        mtu3_b_ci2 = mtu3_mac_rd(MAC_COMMON_INTR)
+        if mtu3_b_spins2 < MTU3_SETTLE_CAP { mtu3_b_phase = 2 }
+
+        // NEITHER PHASE FOUND A HOST: PUT THE PORT BACK THE WAY IT WAS.
+        //
+        // Phase 2 tells the PHY that VBUS is valid and forces the role bit.
+        // That is a fair thing to TRY when the question is whether the pull-up
+        // reaches a host at all, and a bad state to walk away in: left set, the
+        // controller believes it is already attached, so a cable plugged in
+        // later is not a transition it can see. The handset then never
+        // enumerates again for the rest of that boot, whatever is done with the
+        // cable -- and the only boot that gets here is one with nothing
+        // attached, which is exactly the boot with no console to notice from.
+        //
+        // A phone that enumerated at boot never runs phase 2, so its hot-plug
+        // works perfectly and this is invisible. Bouncing SOFT_CONN by hand
+        // changed nothing, which is what ruled out the pull-up and pointed at
+        // the PHY.
+        //
+        // The pull-up goes back up afterwards, so an attach that happens later
+        // drives SETUP traffic into the ep0 service the main loop already runs
+        // and enumeration proceeds -- no retry logic, because none is needed
+        // once the port can see the attach.
+        // THE RESTORE THAT WAS HERE IS GONE, AND IT WAS ACTIVELY HARMFUL.
+        //
+        // It put U2_CTRL_0P back to its pre-phase-2 value on the theory that
+        // walking away from a forced PHY was wrong. The measurement says the
+        // opposite: with the forcing removed, a cable inserted later leaves
+        // VBUS_VALID clear and the host never sees a device. The forcing is not
+        // debris to clean up, it is the only thing making this port usable on a
+        // board that does not report VBUS -- so it STAYS, and the pull-up goes
+        // back up with it.
+        if mtu3_b_phase == 0 {
+            v = mtu3_mac_rd(MAC_POWER_MGMT)
+            mtu3_mac_wr(MAC_POWER_MGMT, v | PM_SOFT_CONN)
+        }
+    }
+
+    // The full picture either way. DEVICE_CONF's low three bits are the speed
+    // the hardware negotiated -- written by the MAC, not by us, so a non-zero
+    // value there is the strongest single statement that a host is driving this
+    // bus. It also finally confirms the mac window: Stage A could not, because
+    // 0 is the correct DEVICE_CONF for a device nobody has enumerated.
+    mtu3_b_devconf = mtu3_mac_rd(MAC_DEVICE_CONF)
+    mtu3_b_link    = mtu3_mac_rd(MAC_DEV_LINK_INTR)
+    mtu3_b_episr   = mtu3_mac_rd(MAC_EPISR)
+    mtu3_b_ep0csr  = mtu3_mac_rd(MAC_EP0CSR)
+    mtu3_b_lv1isr  = mtu3_mac_rd(MAC_LV1ISR)
+    mtu3_b_otg     = mtu3_ippc_rd(IPPC_OTG_STS)
+    return mtu3_b_phase
+}
+
+// ---------------------------------------------------------------------------
+// Stage C: EP0, so the host gets its descriptors
+// ---------------------------------------------------------------------------
+//
+// THE SOFTWARE ON BOTH SIDES OF THIS ALREADY WORKS. core/usb_ch9.kr answers
+// every request in a replayed Linux enumeration byte-for-byte in the x86 gate,
+// and Stage B proved the wire: the host attaches us as a high-speed device and
+// times out reading descriptors because nothing answers. This is the join.
+//
+// THE HANDSHAKE IS NOT GUESSABLE AND WAS NOT GUESSED. Register offsets say
+// where EP0CSR lives; they say nothing about how a SETUP packet is
+// acknowledged, how a data packet is committed, or in what order. That protocol
+// was read out of Linux's drivers/usb/mtu3/mtu3_gadget_ep0.c (GPL-2.0) rather
+// than inferred from bit names -- no code is copied and the file is not
+// vendored, but the SEQUENCE below is theirs and is credited:
+//
+//   * EP0_RXPKTRDY (16), EP0_SETUPPKTRDY (17) and EP0_SENTSTALL (22) are
+//     WRITE-1-TO-CLEAR. Every read-modify-write of EP0CSR must mask them out
+//     first, or writing the register back acknowledges events that have not
+//     been handled. That mask is EP0_W1C below and it is the single easiest
+//     thing to get wrong here.
+//   * A SETUP is acknowledged by writing EP0_SETUPPKTRDY back, and the same
+//     write chooses the data direction with EP0_DPHTX (20): set for IN, clear
+//     for OUT.
+//   * A request with no data stage is finished by writing SETUPPKTRDY|DATAEND
+//     together -- that IS the status stage.
+//   * Each IN packet is committed with EP0_TXPKTRDY (18); DATAEND (19) is
+//     written afterwards, once the hardware has clocked the last one out.
+//   * A stall is EP0_SENDSTALL (25), plus SETUPPKTRDY when there is no data
+//     stage to abandon.
+//
+// POLLED, NOT INTERRUPT-DRIVEN, because this board installs no exception
+// vectors -- see core/usb_cdc.kr's header for the same reason and the same
+// caveat about what changes if that ever stops being true.
+
+static uint64 MAC_RXCOUNT0 = 0x108
+static uint64 MAC_FIFO0    = 0x300
+static uint64 MAC_EPIESR   = 0x088     // EP interrupt enable SET
+// MAC_EPISR (0x080, EP interrupt status, W1C) is declared once, above.
+static uint64 MAC_USB3_CONFIG    = 0x141C   // USB3_MAC_CSR_BASE 0x1400 + 0x1C
+static uint64 MAC_LINK_RESET_INFO = 0x2424  // USB2_CSR_BASE 0x2400 + 0x24
+
+// EP0CSR bits
+static uint64 EP0_RXPKTRDY    = 0x00010000   // bit 16, W1C
+static uint64 EP0_SETUPPKTRDY = 0x00020000   // bit 17, W1C
+static uint64 EP0_TXPKTRDY    = 0x00040000   // bit 18 -- WRITE-ONLY in practice, see below
+static uint64 EP0_DATAEND     = 0x00080000   // bit 19
+static uint64 EP0_DPHTX       = 0x00100000   // bit 20
+static uint64 EP0_FIFOFULL    = 0x00800000   // bit 23 -- "a packet is resident", RO
+static uint64 EP0_SENDSTALL   = 0x02000000   // bit 25
+// ~(RXPKTRDY | SETUPPKTRDY | SENTSTALL): bits 16, 17 and 22 cleared from any
+// value about to be written back.
+static uint64 EP0_W1C         = 0xFFBCFFFF
+static uint64 EP0_MAXPKT_CLR  = 0xFFFFFC00   // bits 9:0 are EP0_MAXPKTSZ
+static uint64 EP0_MAXPKT      = 64
+
+static uint64 MTU3_EP0_WAIT = 200000
+
+static u8[64] MTU3_SETUP_BUF
+static u8[64] MTU3_OUT_BUF
+
+// Counters, because on a handset the only report is a number on a panel.
+static uint64 mtu3_c_setups = 0
+static uint64 mtu3_c_in = 0
+static uint64 mtu3_c_out = 0
+static uint64 mtu3_c_stalls = 0
+static uint64 mtu3_c_addr = 0
+static uint64 mtu3_c_lastreq = 0
+static uint64 mtu3_c_timeouts = 0
+
+// THE INSTRUMENTS FOR THE IN DATA PHASE, and what the first flash of them
+// taught. They were added because `t/o 0` was vacuous -- a wait on a bit that
+// is never observed set reports success instantly -- and the flash then showed
+// the vacuity ran one level deeper than diagnosed: `m` came back 00900440,
+// FIFOFULL and DPHTX set, TXPKTRDY ABSENT, read ~200ns after writing it.
+//
+// TXPKTRDY IS WRITE-ONLY IN PRACTICE ON THIS IP. Neither mainline mtu3 nor the
+// begonia vendor kernel reads EP0_TXPKTRDY back ANYWHERE -- both only ever
+// write it, and both gate "may I load the next packet" on EP0_FIFOFULL being
+// clear instead (mtu3_ep0_isr, MU3D_EP0_STATE_TX). So a readback without bit
+// 18 does not mean the arm was refused, and a wait for bit 18 to clear was
+// never a wait at all. FIFOFULL is the readable truth: set while a loaded
+// packet sits untransmitted, clear once the host has clocked it out.
+//
+//   txarm   sticky OR of EP0CSR read IMMEDIATELY after each TXPKTRDY write.
+//           FIFOFULL (0x00800000) present = the FIFO write landed a packet.
+//           DPHTX (0x00100000) present = the direction survived. Bit 18 is
+//           recorded but carries no information -- see above.
+//   txspins max poll index at which FIFOFULL read clear after arming. A real
+//           transmission waits for the host's next IN token, so hundreds+ is
+//           a packet that genuinely left; the cap (with t/o climbing) is a
+//           loaded, armed packet the controller never transmitted.
+//   endcsr  sticky OR of EP0CSR read right after each DATAEND write -- the
+//           post-drain state, so a status stage that goes wrong is visible.
+static uint64 mtu3_c_txarm = 0
+static uint64 mtu3_c_txspins = 0
+static uint64 mtu3_c_endcsr = 0
+
+fn mtu3_c_setups_v() -> uint64  { return mtu3_c_setups }
+fn mtu3_c_in_v() -> uint64      { return mtu3_c_in }
+fn mtu3_c_out_v() -> uint64     { return mtu3_c_out }
+fn mtu3_c_stalls_v() -> uint64  { return mtu3_c_stalls }
+fn mtu3_c_addr_v() -> uint64    { return mtu3_c_addr }
+fn mtu3_c_lastreq_v() -> uint64 { return mtu3_c_lastreq }
+fn mtu3_c_timeouts_v() -> uint64 { return mtu3_c_timeouts }
+fn mtu3_c_txarm_v() -> uint64    { return mtu3_c_txarm }
+fn mtu3_c_txspins_v() -> uint64  { return mtu3_c_txspins }
+fn mtu3_c_endcsr_v() -> uint64   { return mtu3_c_endcsr }
+
+fn mtu3_ep0_csr() -> uint64 { return mtu3_mac_rd(MAC_EP0CSR) & EP0_W1C }
+
+// Program the control endpoint's packet size AND enable EP0 in EPIESR.
+//
+// THE SECOND HALF WAS MISSING ON THE FIRST ATTEMPT AND THAT IS WHAT COST A
+// FLASH CYCLE. The vendor's mtu3_ep0_setup() does exactly two things, and only
+// the first is obvious from the register names: set EP0_MAXPKTSZ, then write
+// EP0ISR|SETUPENDISR to U3D_EPIESR. Doing only the first produced a device the
+// host attached to as high-speed and then timed out on -- `device descriptor
+// read/64, error -110` -- because the endpoint never presented a SETUP packet
+// to be serviced at all.
+//
+// EPIESR IS AN ENABLE REGISTER AND WE POLL, which is exactly why it was left
+// out: an interrupt-enable looks irrelevant to a driver that takes no
+// interrupts. It is not. On this IP it gates whether the endpoint reports the
+// event at all, so a polled implementation needs it just as much as an
+// interrupt-driven one. The general shape of the mistake -- "that register is
+// only for interrupts, and we do not use interrupts" -- is worth remembering
+// past this file.
+//
+// Without the packet size the very first request breaks, and it is the one the
+// host asks precisely to LEARN that number: GET_DESCRIPTOR for 8 bytes.
+//
+// CALLED FROM mtu3_bus_events AFTER EACH RESET, not once from the init path.
+// See that function for why -- it is the correction that made this work.
+fn mtu3_ep0_init() {
+    uint64 csr = mtu3_mac_rd(MAC_EP0CSR)
+    csr = csr & EP0_MAXPKT_CLR
+    csr = csr | EP0_MAXPKT
+    csr = csr & EP0_W1C
+    mtu3_mac_wr(MAC_EP0CSR, csr)
+    // EP0ISR is bit 0, SETUPENDISR is bit 16. Written, not read-modify-written:
+    // EPIESR is a SET register -- writing a 1 enables that source and a 0 does
+    // nothing -- so there is no previous value to preserve.
+    mtu3_mac_wr(MAC_EPIESR, 0x00010001)
+
+    // High speed means USB3_EN must be CLEAR. The device tree already says this
+    // part is high-speed only, so the U3 MAC is not expected to be present at
+    // all -- Stage A saw U3_MAC_RST_B_STS stay 0 -- but the vendor's
+    // set_speed() clears this bit for USB_SPEED_HIGH and leaving a stale 1 in
+    // it is a state nobody has tested.
+    uint64 u3c = mtu3_mac_rd(MAC_USB3_CONFIG)
+    mtu3_mac_wr(MAC_USB3_CONFIG, u3c & NOT_BIT0)
+
+    // "Delay about 0.1us from detecting reset to send chirp-K" -- the vendor
+    // clears this field unconditionally for every speed, and chirp-K timing is
+    // precisely what decides whether the high-speed handshake succeeds.
+    uint64 lri = mtu3_mac_rd(MAC_LINK_RESET_INFO)
+    mtu3_mac_wr(MAC_LINK_RESET_INFO, lri & 0xFFF0FFFF)
+}
+
+// Bounded wait for a bit in EP0CSR to clear. Counts a timeout rather than
+// spinning forever: a control endpoint that stops draining must not take the
+// panel with it.
+// Wait for the armed packet to LEAVE -- FIFOFULL reading clear -- which is the
+// only completion signal this IP exposes to a reader.
+//
+// THIS REPLACES A WAIT ON TXPKTRDY THAT WAS NEVER A WAIT. The handset showed
+// EP0CSR without bit 18 two hundred nanoseconds after writing it, and both
+// reference drivers turn out never to read TXPKTRDY back at all -- they write
+// it and then gate on FIFOFULL (mtu3_ep0_isr, TX state: proceed only when
+// `(csr & EP0_FIFOFULL) == 0`). The old wait therefore returned success
+// instantly on every packet, and everything downstream of it -- above all the
+// DATAEND write -- happened microseconds after the SETUP instead of after the
+// transmission. See mtu3_ep0_tx for what that broke.
+//
+// The spin count is the reading: a genuine drain waits for the host's next IN
+// token, so hundreds+ means a packet that really left, and the cap (counted in
+// t/o) means a loaded, armed packet the controller never transmitted -- a
+// result the panel could not previously express.
+fn mtu3_ep0_wait_drain() -> uint64 {
+    uint64 i = 0
+    while i < MTU3_EP0_WAIT {
+        if (mtu3_mac_rd(MAC_EP0CSR) & EP0_FIFOFULL) == 0 {
+            if i > mtu3_c_txspins { mtu3_c_txspins = i }
+            return 1
+        }
+        i = i + 1
+    }
+    mtu3_c_timeouts = mtu3_c_timeouts + 1
+    return 0
+}
+
+// 32-BIT BULK, THEN A HALFWORD, THEN A BYTE -- the vendor's exact shape, and
+// this replaces a byte-at-a-time loop that was WRONG.
+//
+// The first version wrote every byte individually, reasoning that a FIFO push
+// is sized by the access so N byte-writes push N bytes. The comment beside it
+// even noted that reads were kept 32-bit because byte reads were "an untested
+// bet" -- and then took that bet on the write side anyway. It cost a flash
+// cycle. Measured on the handset: SETUP packets arrived and were parsed
+// (`hist` showed 8006, GET_DESCRIPTOR), nothing stalled, TXPKTRDY cleared every
+// time so the hardware accepted and clocked out each packet -- `t/o 0` -- and
+// the host still timed out. Hardware says it sent something; host received
+// nothing usable. The only place left for the bytes to go missing is the FIFO
+// itself.
+//
+// The vendor uses writeb ONLY for a single trailing byte after a word-aligned
+// burst, never for the body. That is consistent with a FIFO that accumulates
+// into a word and accepts narrow access only to finish a partial one -- in
+// which case a run of byte writes assembles nothing and the endpoint clocks out
+// an empty packet, which is exactly the observation.
+//
+// Little-endian load: the bytes go out in the order they sit in memory.
+fn mtu3_fifo_write(uint64 p, uint64 n) {
+    uint64 i = 0
+    while n - i >= 4 {
+        uint64 w = load8(p + i)
+        w = w | (load8(p + i + 1) << 8)
+        w = w | (load8(p + i + 2) << 16)
+        w = w | (load8(p + i + 3) << 24)
+        store32(MTU3_MAC + MAC_FIFO0, w)
+        i = i + 4
+    }
+    if n - i >= 2 {
+        uint64 h = load8(p + i) | (load8(p + i + 1) << 8)
+        store16(MTU3_MAC + MAC_FIFO0, h)
+        i = i + 2
+    }
+    if i < n {
+        store8(MTU3_MAC + MAC_FIFO0, load8(p + i))
+    }
+}
+
+// READS ARE 32-BIT, WHICH IS NOT SYMMETRIC WITH THE WRITES ABOVE, on purpose.
+// The vendor driver reads whole words and discards the surplus rather than
+// doing byte reads for a tail, so a byte-wide read is not known to pull one
+// byte from this FIFO. Following the access width that is known to work costs
+// a few discarded bytes on an odd length and avoids betting on an untested one.
+fn mtu3_fifo_read(uint64 p, uint64 n) {
+    uint64 got = 0
+    while got < n {
+        uint64 w = load32(MTU3_MAC + MAC_FIFO0)
+        uint64 b = 0
+        while b < 4 {
+            if got + b < n { store8(p + got + b, (w >> (b * 8)) & 0xFF) }
+            b = b + 1
+        }
+        got = got + 4
+    }
+}
+
+fn mtu3_ep0_stall(uint64 nodata) {
+    uint64 csr = mtu3_ep0_csr() | EP0_SENDSTALL
+    if nodata != 0 { csr = csr | EP0_SETUPPKTRDY }
+    mtu3_mac_wr(MAC_EP0CSR, csr)
+    mtu3_c_stalls = mtu3_c_stalls + 1
+}
+
+// Send an IN reply, in packets of at most EP0_MAXPKT.
+//
+// A SHORT FINAL PACKET IS WHAT ENDS THE TRANSFER, which is why the length here
+// is already truncated to wLength by usb_ch9.kr: a reply exactly filling the
+// last packet leaves the host waiting for more. The 67-byte configuration
+// descriptor is the case that exercises this -- 64 then 3.
+// THE DEFECT THIS FUNCTION CARRIED, found by the panel's own readings:
+// DATAEND WAS BEING WRITTEN BEFORE THE PACKET HAD BEEN TRANSMITTED. The wait
+// between arming and DATAEND polled TXPKTRDY, a bit this IP never exposes to
+// readers (the handset read EP0CSR without bit 18 two hundred nanoseconds
+// after setting it; neither reference driver reads it back anywhere). So the
+// wait passed instantly and DATAEND landed microseconds after the SETUP, with
+// the reply still resident in the FIFO -- the panel's `m 00900440`: FIFOFULL
+// set, DPHTX set. In the vendor, DATAEND is written only in the TX_END arm of
+// the ISR, on the interrupt that fires AFTER the packet has drained; ending
+// the data phase while the packet is still queued is a sequence no reference
+// implementation has ever executed. It also explains why the no-data requests
+// all worked: their DATAEND rides the SETUP ack, which is the one legal early
+// shape (that IS the status stage for a transfer with no data phase).
+//
+// So: arm, wait for FIFOFULL to clear -- the drain signal the vendor gates on
+// -- and only then DATAEND. A transfer whose packet never drains gets NO
+// DATAEND at all: ending a phase that never happened is how the previous bug
+// looked, and the timeout counter plus `w` at the cap already report it.
+//
+// EP0_DPHTX IS RE-ASSERTED EXPLICITLY in every data-phase write rather than
+// trusted to the read-modify-write -- measured harmless (DPHTX does read
+// back: `m` bit 20), and correct by construction since this phase is TX.
+fn mtu3_ep0_tx(uint64 p, uint64 n) {
+    uint64 sent = 0
+    if n == 0 {
+        // A zero-length IN is still a packet: the host asked for data and gets
+        // an empty answer, which is different from getting nothing. An empty
+        // packet raises no FIFOFULL, so the drain wait below returns at once
+        // and DATAEND follows immediately -- earlier than the vendor's (it
+        // waits for the transmit interrupt even for a ZLP), and untestable
+        // from here: no request in a normal enumeration takes this path.
+        mtu3_mac_wr(MAC_EP0CSR, mtu3_ep0_csr() | EP0_DPHTX | EP0_TXPKTRDY)
+        mtu3_c_txarm = mtu3_c_txarm | mtu3_mac_rd(MAC_EP0CSR)
+        mtu3_ep0_wait_drain()
+        mtu3_mac_wr(MAC_EP0CSR, mtu3_ep0_csr() | EP0_DPHTX | EP0_DATAEND)
+        mtu3_c_endcsr = mtu3_c_endcsr | mtu3_mac_rd(MAC_EP0CSR)
+        return
+    }
+    while sent < n {
+        uint64 chunk = n - sent
+        if chunk > EP0_MAXPKT { chunk = EP0_MAXPKT }
+        mtu3_fifo_write(p + sent, chunk)
+        mtu3_mac_wr(MAC_EP0CSR, mtu3_ep0_csr() | EP0_DPHTX | EP0_TXPKTRDY)
+        // Read straight back, before any waiting: FIFOFULL here proves the
+        // FIFO write landed a packet, DPHTX that the direction held. (Bit 18
+        // is recorded too but means nothing -- see the instrument block.)
+        mtu3_c_txarm = mtu3_c_txarm | mtu3_mac_rd(MAC_EP0CSR)
+        // Wait for the packet to actually leave before loading the next one
+        // or ending the phase. The FIFO holds one packet; the drain signal is
+        // FIFOFULL clearing, and it is host-timed -- it waits for an IN token.
+        if mtu3_ep0_wait_drain() == 0 { return }
+        sent = sent + chunk
+    }
+    // DATAEND strictly after the last packet has GONE, never with it queued.
+    mtu3_mac_wr(MAC_EP0CSR, mtu3_ep0_csr() | EP0_DPHTX | EP0_DATAEND)
+    mtu3_c_endcsr = mtu3_c_endcsr | mtu3_mac_rd(MAC_EP0CSR)
+}
+
+// Service one SETUP if the hardware has one. Returns 1 if it did.
+static uint64 mtu3_ep0_seen = 0
+static uint64 mtu3_c_speedchg = 0
+static uint64 mtu3_c_busrst = 0
+fn mtu3_ep0_seen_v() -> uint64 { return mtu3_ep0_seen }
+fn mtu3_c_speedchg_v() -> uint64 { return mtu3_c_speedchg }
+fn mtu3_c_busrst_v() -> uint64 { return mtu3_c_busrst }
+
+// EP0 IS CONFIGURED AFTER EVERY BUS RESET, NOT ONCE AT STARTUP, and getting
+// that wrong is what cost the previous two flash cycles.
+//
+// The vendor driver never calls mtu3_ep0_setup() from its init path. It calls
+// it from the LINK interrupt (mtu3_core.c:730), once the host has reset the bus
+// and a speed has been negotiated. mtu3_csr_init's own comment says why: "CSR
+// registers will be reset to default value if port is disabled". A host resets
+// the bus before it asks for anything, so an EP0 configured at startup is
+// configured and then wiped, and the endpoint that answers the first SETUP is
+// an unconfigured one.
+//
+// This is also why adding the EPIESR enable alone changed nothing: it was the
+// right register written at the wrong time. Both halves of mtu3_ep0_setup have
+// to run here, after the event.
+//
+// Acknowledging is W1C -- write the bits back that were read set. Without that
+// the events stay latched, every later poll re-triggers on a reset that
+// happened once, and a second real reset is invisible underneath the first.
+fn mtu3_bus_events() {
+    uint64 link = mtu3_mac_rd(MAC_DEV_LINK_INTR)
+    if (link & 1) != 0 {                        // SSUSB_DEV_SPEED_CHG_INTR
+        mtu3_mac_wr(MAC_DEV_LINK_INTR, link)
+        mtu3_c_speedchg = mtu3_c_speedchg + 1
+        mtu3_ep0_init()
+    }
+    uint64 ci = mtu3_mac_rd(MAC_COMMON_INTR)
+    if (ci & CI_RESET) != 0 {
+        mtu3_mac_wr(MAC_COMMON_INTR, ci)
+        mtu3_c_busrst = mtu3_c_busrst + 1
+        // A bus reset means the host has forgotten us: address 0, unconfigured.
+        // usb_ch9_init restores exactly that state, which is what the
+        // specification requires and what the next SET_ADDRESS assumes.
+        usb_ch9_init()
+        // AND THE HARDWARE'S SHADOW OF IT. mtu3_c_addr exists so the DEVICE_CONF
+        // write happens only when the address actually changes; leaving it stale
+        // across a reset means a host that reassigns the SAME address finds the
+        // write skipped and the controller still listening on 0. The panel
+        // showed DEV_ADDR back at 0 after a reset, so the hardware clears its
+        // half -- this keeps ours in step.
+        mtu3_c_addr = 0
+        mtu3_ep0_init()
+    }
+}
+
+// The last four requests, so "what did the host ask next" is answerable without
+// another flash cycle. Each entry is (bmRequestType << 8) | bRequest.
+static uint64 mtu3_hist0 = 0
+static uint64 mtu3_hist1 = 0
+static uint64 mtu3_hist2 = 0
+static uint64 mtu3_hist3 = 0
+fn mtu3_hist0_v() -> uint64 { return mtu3_hist0 }
+fn mtu3_hist1_v() -> uint64 { return mtu3_hist1 }
+fn mtu3_hist2_v() -> uint64 { return mtu3_hist2 }
+fn mtu3_hist3_v() -> uint64 { return mtu3_hist3 }
+
+fn mtu3_ep0_service() -> uint64 {
+    mtu3_bus_events()
+
+    // ACKNOWLEDGE EPISR BEFORE ANYTHING ELSE. It is write-1-to-clear and the
+    // vendor driver clears it at the top of every EP0 interrupt
+    // (mtu3_gadget_ep0.c:707). Leaving it latched is what stopped this working:
+    // the panel showed EPISR stuck at 1 with EP0ISR set, one SETUP serviced --
+    // SET_ADDRESS, which is what xHCI sends first -- and then nothing, because
+    // an unacknowledged status latch stops the endpoint reporting further
+    // events. The device answers exactly one request and goes deaf.
+    //
+    // Reading it and writing the same value back clears only what was set,
+    // which is what W1C means and why this cannot lose an event that arrived
+    // between the two accesses.
+    uint64 eis = mtu3_mac_rd(MAC_EPISR)
+    if eis != 0 { mtu3_mac_wr(MAC_EPISR, eis) }
+
+    uint64 csr = mtu3_mac_rd(MAC_EP0CSR)
+    // Sticky, for the same reason the caller keeps its own copy: SETUPPKTRDY is
+    // cleared as soon as it is handled, so "did one ever arrive" is a question
+    // only an accumulated value can answer.
+    mtu3_ep0_seen = mtu3_ep0_seen | csr
+    if (csr & EP0_SETUPPKTRDY) == 0 { return 0 }
+
+    uint64 count = mtu3_mac_rd(MAC_RXCOUNT0)
+    if count > 64 { count = 64 }
+    mtu3_fifo_read(MTU3_SETUP_BUF, count)
+    mtu3_c_setups = mtu3_c_setups + 1
+
+    uint64 bmrt = load8(MTU3_SETUP_BUF + 0)
+    uint64 brq  = load8(MTU3_SETUP_BUF + 1)
+    uint64 wval = load8(MTU3_SETUP_BUF + 2) | (load8(MTU3_SETUP_BUF + 3) << 8)
+    uint64 widx = load8(MTU3_SETUP_BUF + 4) | (load8(MTU3_SETUP_BUF + 5) << 8)
+    uint64 wlen = load8(MTU3_SETUP_BUF + 6) | (load8(MTU3_SETUP_BUF + 7) << 8)
+    mtu3_c_lastreq = (bmrt << 8) | brq
+    mtu3_hist3 = mtu3_hist2
+    mtu3_hist2 = mtu3_hist1
+    mtu3_hist1 = mtu3_hist0
+    mtu3_hist0 = mtu3_c_lastreq
+
+    uint64 outcome = usb_ctrl_setup(bmrt, brq, wval, widx, wlen)
+
+    if outcome == 0 {
+        uint64 nodata = 1
+        if wlen != 0 { nodata = 0 }
+        mtu3_ep0_stall(nodata)
+        return 1
+    }
+
+    if wlen == 0 {
+        // DEV_ADDR IS WRITTEN BEFORE THE STATUS STAGE, NOT AFTER, and getting
+        // that backwards is what made this device answer exactly one request
+        // for three flash cycles.
+        //
+        // The hardware latches the new address when the status handshake
+        // COMPLETES. The vendor driver therefore writes DEVICE_CONF inside the
+        // SETUP handler and only then calls ep0_do_status_stage(). Writing it
+        // afterwards -- which is what this did -- puts the value in a register
+        // the controller has already stopped consulting: the handshake went out
+        // at the old address, the host moved to the new one, and we stayed deaf
+        // on address 0.
+        //
+        // The symptom was unmistakable once there was a request history to look
+        // at: `hist 0005 0005 0005 0005`. SET_ADDRESS, four times, nothing else
+        // ever. That is not a device failing to answer -- it is a device that
+        // answers, is addressed, and then cannot hear the host at the address it
+        // was just given, so the host resets and starts over forever.
+        //
+        // usb_ctrl_status_done() still runs after, keeping the software's own
+        // record in step; usb_ch9.kr defers ITS address for the different and
+        // still-correct reason documented there.
+        usb_ctrl_status_done()
+        if usb_ctrl_address() != mtu3_c_addr {
+            mtu3_c_addr = usb_ctrl_address()
+            uint64 dc = mtu3_mac_rd(MAC_DEVICE_CONF)
+            dc = dc & 0x80FFFFFF                       // clear DEV_ADDR, bits 30:24
+            dc = dc | ((mtu3_c_addr & 0x7F) << 24)
+            mtu3_mac_wr(MAC_DEVICE_CONF, dc)
+        }
+        // The status stage LAST: acknowledging the SETUP and ending the
+        // transfer are the same write, and by now DEVICE_CONF already holds the
+        // address the completion will latch.
+        mtu3_mac_wr(MAC_EP0CSR, mtu3_ep0_csr() | EP0_SETUPPKTRDY | EP0_DATAEND)
+        return 1
+    }
+
+    if (bmrt & 0x80) != 0 {
+        // IN: acknowledge the SETUP and declare the direction in one write.
+        //
+        // NO SETTLE AFTER THE ACK. A timing hypothesis lived here for one
+        // flash -- wait for SETUPPKTRDY to retire, with a 32-read floor, on
+        // the theory that the vendor's inter-write microseconds were load-
+        // bearing. Measured dead: the ack retires on poll 0 (`a 0`), the
+        // floor ran, and nothing changed. The actual defect was the DATAEND
+        // timing in mtu3_ep0_tx, which the same flash's `m` reading exposed.
+        mtu3_mac_wr(MAC_EP0CSR, mtu3_ep0_csr() | EP0_SETUPPKTRDY | EP0_DPHTX)
+        mtu3_c_in = mtu3_c_in + 1
+        mtu3_ep0_tx(usb_ctrl_ptr(), usb_ctrl_len())
+        return 1
+    }
+
+    // OUT: acknowledge with DPHTX clear, then wait for the data.
+    uint64 c2 = mtu3_ep0_csr()
+    c2 = c2 & 0xFFEFFFFF                               // clear DPHTX
+    mtu3_mac_wr(MAC_EP0CSR, c2 | EP0_SETUPPKTRDY)
+    uint64 i = 0
+    while i < MTU3_EP0_WAIT {
+        if (mtu3_mac_rd(MAC_EP0CSR) & EP0_RXPKTRDY) != 0 {
+            uint64 n = mtu3_mac_rd(MAC_RXCOUNT0)
+            if n > 64 { n = 64 }
+            mtu3_fifo_read(MTU3_OUT_BUF, n)
+            usb_ctrl_out(MTU3_OUT_BUF, n)
+            mtu3_c_out = mtu3_c_out + 1
+            mtu3_mac_wr(MAC_EP0CSR, mtu3_ep0_csr() | EP0_RXPKTRDY | EP0_DATAEND)
+            return 1
+        }
+        i = i + 1
+    }
+    mtu3_c_timeouts = mtu3_c_timeouts + 1
+    return 1
+}
+
+// Pump EP0 for a bounded number of iterations. Returns the number of SETUPs
+// serviced, which is the whole report: a host performing a normal enumeration
+// sends a dozen or more, and zero means the descriptors never got asked for.
+fn mtu3_ep0_pump(uint64 rounds) -> uint64 {
+    uint64 i = 0
+    while i < rounds {
+        mtu3_ep0_service()
+        i = i + 1
+    }
+    return mtu3_c_setups
+}
+
+// ---------------------------------------------------------------------------
+// Stage D: the bulk endpoints, so the console carries bytes
+// ---------------------------------------------------------------------------
+//
+// EP0 IS PIO AND BULK CANNOT BE, and that is the fact that shapes this whole
+// section. It was checked rather than assumed, because it decides the design:
+//
+//   * `U3D_FIFO0` (0x300) is the ONLY CPU-visible FIFO data port in the IP.
+//     mtu3.h defines MU3D_EP_TXCR0(epnum) and friends for the control
+//     registers, but there is no USB_FIFO(epnum) -- no per-endpoint port
+//     exists to write.
+//   * The per-endpoint FIFOs are internal hardware RAM. Software does not
+//     write bytes into them; it tells the endpoint WHERE its slice lives, via
+//     the FIFOADDR field of TXnCSR2/RXnCSR2, and the engine fills it.
+//   * The vendor driver sets TX_DMAREQEN / RX_DMAREQEN unconditionally in
+//     mtu3_config_ep and has no PIO path for a non-zero endpoint at all.
+//
+// So bulk data moves through QMU -- a Queue Management Unit that walks a ring
+// of 16-byte General Purpose Descriptors in DRAM, each pointing at a payload
+// buffer. We build the descriptors, hand it the ring address, and start it.
+//
+// POLLED, LIKE EVERYTHING ELSE HERE. The vendor learns a transfer finished from
+// a QMU done interrupt; this board installs no exception vectors, so we learn it
+// the way the descriptor already records it: the engine clears the GPD's
+// Hardware-Own bit when it is finished with that descriptor. No interrupt is
+// enabled -- not the QMU done interrupts, not the queue error interrupts --
+// because an enabled interrupt with no vector behind it is strictly worse than
+// no interrupt.
+//
+// Credited, not copied: the GPD layout and the start sequence are Linux's
+// drivers/usb/mtu3/mtu3_qmu.c and mtu3_core.c (GPL-2.0).
+
+// EP2 is the bulk pair -- usb_desc.kr declares 0x82 IN and 0x02 OUT, with the
+// interrupt notify endpoint on 0x81. MU3D_EP_TXCR0(2) = 0x110 + (2-1)*0x10.
+static uint64 MAC_TX2CSR0 = 0x120
+static uint64 MAC_TX2CSR1 = 0x124
+static uint64 MAC_TX2CSR2 = 0x128
+static uint64 MAC_RX2CSR0 = 0x220
+static uint64 MAC_RX2CSR1 = 0x224
+static uint64 MAC_RX2CSR2 = 0x228
+// USB_QMU_TQCSR(2) = U3D_TXQCSR1 0x510 + (2-1)*0x10, and so on.
+// EP1 IN is the CDC notify endpoint. MU3D_EP_TXCR0(1) = 0x110 + (1-1)*0x10.
+static uint64 MAC_TX1CSR0 = 0x110
+static uint64 MAC_TX1CSR1 = 0x114
+static uint64 MAC_TX1CSR2 = 0x118
+static uint64 MAC_TXQCSR2 = 0x520
+static uint64 MAC_TXQSAR2 = 0x524
+static uint64 MAC_TXQCPR2 = 0x528     // engine-written: which GPD it is parked on
+static uint64 MAC_RXQCSR2 = 0x620
+static uint64 MAC_RXQSAR2 = 0x624
+static uint64 MAC_RXQCPR2 = 0x628
+static uint64 MAC_QCR1    = 0x404
+static uint64 MAC_QCR3    = 0x40C
+static uint64 MAC_EP_RST  = 0x804     // EPCTL_CSR_BASE 0x800 + 0x04
+static uint64 MAC_CAP_TXFIFOSZ = 0xC08
+static uint64 MAC_CAP_RXFIFOSZ = 0xC0C
+static uint64 MAC_CAP_EPINFO   = 0xC10
+
+static uint64 EPN_DMAREQEN = 0x20000000   // TX_DMAREQEN / RX_DMAREQEN, bit 29
+static uint64 QMU_Q_START  = 0x1
+static uint64 QMU_Q_RESUME = 0x2
+static uint64 QMU_Q_ACTIVE = 0x8000       // bit 15
+
+// Consecutive uncollected-descriptor polls before the recovery in
+// mtu3_bulk_service acts. It started at zero -- disarmed -- because the
+// threshold had to sit far above whatever a healthy transfer reaches and that
+// number had never been measured. It has been now, on both sides:
+//
+//   healthy, host reading   ~6,575 polls per packet, which is one USB frame
+//   wedged swap            201,917 polls, and still climbing when the kernel
+//                          gave up and reset itself
+//
+// A thirty-fold separation, so 50,000 is unambiguous in both directions.
+//
+// A LONG RUN IS NOT BY ITSELF A FAULT, and that is why the recovery is gated on
+// usb_cdc_attached() as well. When no host has the port open the engine is
+// correctly sitting on a descriptor nobody has come to collect, and the run
+// grows without limit -- measured at 1.79 MILLION on a perfectly healthy phone
+// that simply had no reader. Acting on length alone would "recover" a queue
+// that was never broken, every single idle minute.
+static uint64 MTU3_TXSTUCK_KICK = 50000
+static uint64 GPD_HWO      = 0x1          // bit 0, Hardware Own
+static uint64 GPD_IOC      = 0x80         // bit 7, Interrupt On Completion
+
+// EP_RST(is_in, epnum) = (is_in ? BIT(16) : BIT(0)) << epnum, for epnum 2.
+static uint64 EP2_IN_RST  = 0x40000       // BIT(16) << 2
+static uint64 EP2_OUT_RST = 0x4           // BIT(0)  << 2
+static uint64 EP1_IN_RST  = 0x20000       // BIT(16) << 1
+
+// QMU_TX_ZLP(2) = BIT(0)<<2; QMU_RX_COZ(2) = BIT(16)<<2; QMU_RX_ZLP(2) = BIT(0)<<2
+static uint64 QMU_TX_ZLP_EP2 = 0x4
+static uint64 QMU_RX_COZ_EP2 = 0x40000
+static uint64 QMU_RX_ZLP_EP2 = 0x4
+
+// THE DMA WINDOW. mmu_arm64.kr maps 0x42E00000-0x43000000 Device-nGnRE and
+// begonia_heap.kr gives up its top 2 MiB to make it so; see both for why this
+// is the top of our own heap and not a fresh address. Everything the engine
+// touches lives here, so no cache maintenance appears anywhere in this file.
+//
+// Two GPDs per ring is the documented minimum ("the size of GPD ring should be
+// >= 2"): the engine always needs a next-descriptor to advance into, and a
+// console never has more than one packet outstanding per direction. Spread
+// across separate pages purely so a stray write is obvious in a dump.
+static uint64 QMU_TX_GPD = 0x42E00000     // 2 x 16 bytes
+static uint64 QMU_RX_GPD = 0x42E00100
+static uint64 QMU_TX_BUF = 0x42E01000     // 512 bytes, one HS bulk packet
+static uint64 QMU_RX_BUF = 0x42E02000
+static uint64 QMU_GPD_SZ = 16
+
+static uint64 MTU3_BULK_MPS = 512
+
+// FIFO ADDRESSES, SPACED BY WHAT AN ENDPOINT ACTUALLY OCCUPIES -- WHICH IS NOT
+// ITS SEGMENT SIZE. This got a flash cycle wrong and the arithmetic is worth
+// spelling out, because the multiplier is easy to read past:
+//
+//     num_bits       = DIV_ROUND_UP(maxp, 512)   = 1     for a 512-byte bulk EP
+//     fifo_seg_size  = num_bits * 512            = 512
+//     num_bits       = num_bits * (slot + 1)     = 2     <-- THIS ONE
+//     fifo_size      = num_bits * 512            = 1024
+//
+// So FIFOSEGSIZE describes one packet slot, but the endpoint RESERVES
+// (slot + 1) of them. With slot 1 a 512-byte bulk endpoint owns 1024 bytes.
+// The first version of this file spaced TX at 512 and RX at 1024, sized as one
+// segment each, and they overlapped by half a kilobyte. Measured on the
+// handset: 820 bytes of boot log completed through the TX descriptors and
+// never reached the host, while the RX endpoint reported forty one-byte
+// receptions the host had never sent -- TX payload bleeding through FIFO RAM
+// that RX also owned.
+//
+// The layout now respects the real footprint and does not overlap under EITHER
+// of the vendor's allocation schemes (separate TX/RX RAMs on a U3-capable IP,
+// or one shared RAM with EP0's 64 bytes at the bottom on a U2 IP), which is
+// what keeps this correct without measuring which one applies:
+//
+//     byte  512 .. 1535   EP2 TX, bulk IN,  slot 1 -> 1024 bytes
+//     byte 1536 .. 2559   EP2 RX, bulk OUT, slot 1 -> 1024 bytes
+//     byte 2560 .. 3071   EP1 TX, notify,   slot 0 ->  512 bytes
+//
+// FIFOADDR is in 16-byte units, hence 32 / 96 / 160. FIFOSEGSIZE stays
+// ilog2(512) = 9 for all three: it describes the packet slot, not the
+// reservation, and even the 16-byte notify endpoint rounds up to a full unit.
+//
+// This needs 3072 bytes of endpoint FIFO. CAP_EPNTXFFSZ and CAP_EPNRXFFSZ are
+// on the panel so that is a checkable claim rather than an assumed one.
+static uint64 QMU_TX_FIFOADDR = 32
+static uint64 QMU_RX_FIFOADDR = 96
+static uint64 QMU_NOTIFY_FIFOADDR = 160
+static uint64 QMU_FIFOSEGSIZE = 9
+
+// The panel's Stage D readings. Every one of these is a value the hardware or
+// the engine wrote, not a value we hoped for -- the lesson from `t/o 0` and
+// from reading TXPKTRDY back on an endpoint that never exposes it.
+static uint64 mtu3_d_ready    = 0   // 1 once the endpoints are configured
+static uint64 mtu3_d_txpkts   = 0   // GPDs the engine completed for us (TX)
+static uint64 mtu3_d_rxpkts   = 0   // GPDs the engine completed for us (RX)
+static uint64 mtu3_d_txbytes  = 0
+static uint64 mtu3_d_rxbytes  = 0
+static uint64 mtu3_d_txcsr    = 0   // sticky OR of TX2CSR0 after configuring
+static uint64 mtu3_d_rxcsr    = 0
+static uint64 mtu3_d_txq      = 0   // sticky OR of TXQCSR2 -- QMU_Q_ACTIVE here
+                                    // is the engine saying it accepted START
+static uint64 mtu3_d_rxq      = 0
+static uint64 mtu3_d_capinfo  = 0   // CAP_EPINFO: how many EPs the IP has
+static uint64 mtu3_d_capff    = 0   // CAP_EPNTXFFSZ, so the FIFO note above is
+                                    // checkable rather than merely argued
+static uint64 mtu3_d_txbusy   = 0   // a TX GPD is outstanding
+static uint64 mtu3_d_capffrx  = 0   // CAP_EPNRXFFSZ -- the RX half of the claim
+static uint64 mtu3_d_txcpr    = 0   // TXQCPR2: which GPD the ENGINE is parked on
+static uint64 mtu3_d_rxcpr    = 0
+static uint64 mtu3_d_gen      = 0   // the SET_CONFIGURATION generation we set up for
+
+// WHICH DESCRIPTOR IS OURS TO WRITE NEXT, and the whole reason this is not a
+// constant. The engine does not stay on the descriptor it just finished: it
+// advances to that descriptor's `next` and parks there. The vendor never
+// re-arms a fixed GPD either -- mtu3_prepare_tx_gpd writes into `ring->enqueue`
+// and then advances enqueue around the ring, and qmu_done_tx completes every
+// GPD from `dequeue` up to but EXCLUDING the one TQCPR names.
+//
+// An earlier version of this file always armed GPD[0] and cleared GPD[1]. That
+// hands the engine a permanently software-owned descriptor to sit on: it
+// re-fetches GPD[1], sees HWO clear, deactivates, and never looks at GPD[0]
+// again. Exactly one packet per direction would ever move, and the panel would
+// have shown `rdy 1`, ACTIVE latched in `tq`, `tp 1` -- alive-looking and dead.
+// Caught in review; recorded because it is the same failure family as reading
+// back a write-only bit, and it would have cost a flash to learn.
+static uint64 mtu3_d_txcur    = 0
+static uint64 mtu3_d_rxcur    = 0
+
+// A LOG OF WHAT EACH RX COMPLETION ACTUALLY CONTAINED, because the counters
+// cannot say. `rp 44 rb 44` -- forty-four completions of exactly one byte when
+// three were sent -- is a scalar reading of something that needs a sequence:
+// it cannot distinguish "the engine really delivered a byte forty-four times"
+// from "we mistook a descriptor we had just cleared for a completed one".
+//
+// Each entry is what was true at the moment the completion was noticed:
+//   dw0  the descriptor's flag word. HWO must be clear (that is why we are
+//        here); the capacity field we wrote should still be intact. A dw0 of
+//        0x00000000 means the descriptor was ZEROED rather than completed --
+//        which is what mtu3_bulk_init does to both GPDs, and would make this
+//        our own bug rather than the engine's.
+//   dw3  the length word the engine writes. This is where the 1 comes from.
+//   cpr  RXQCPR2 -- which descriptor the engine says it is on. If this does
+//        NOT advance across entries, nothing was received and the completions
+//        are ours.
+//   b0   the first byte of the payload buffer, so a "1 byte" claim can be
+//        checked against what is actually there.
+static uint64 MTU3_RXLOG_N = 12
+static u64[12] mtu3_rxlog_dw0
+static u64[12] mtu3_rxlog_dw3
+static u64[12] mtu3_rxlog_cpr
+static u64[12] mtu3_rxlog_b0
+static uint64 mtu3_rxlog_at = 0
+
+// HOW MANY TIMES THE ENDPOINTS WERE BROUGHT UP. mtu3_bulk_init zeroes both RX
+// descriptors, and a zeroed descriptor reads HWO-clear -- which the service
+// loop cannot tell from a descriptor the engine finished. If this number is
+// anywhere near the phantom completion count, the phantoms are ours.
+static uint64 mtu3_d_inits = 0
+fn mtu3_d_inits_v() -> uint64 { return mtu3_d_inits }
+
+fn mtu3_rxlog_n() -> uint64 { return MTU3_RXLOG_N }
+fn mtu3_rxlog_used() -> uint64 {
+    if mtu3_rxlog_at > MTU3_RXLOG_N { return MTU3_RXLOG_N }
+    return mtu3_rxlog_at
+}
+fn mtu3_rxlog_dw0_at(uint64 i) -> uint64 { return mtu3_rxlog_dw0[i] }
+fn mtu3_rxlog_dw3_at(uint64 i) -> uint64 { return mtu3_rxlog_dw3[i] }
+fn mtu3_rxlog_cpr_at(uint64 i) -> uint64 { return mtu3_rxlog_cpr[i] }
+fn mtu3_rxlog_b0_at(uint64 i) -> uint64 { return mtu3_rxlog_b0[i] }
+
+fn mtu3_d_ready_v() -> uint64   { return mtu3_d_ready }
+fn mtu3_d_txbusy_v() -> uint64  { return mtu3_d_txbusy }
+fn mtu3_d_txpkts_v() -> uint64  { return mtu3_d_txpkts }
+fn mtu3_d_rxpkts_v() -> uint64  { return mtu3_d_rxpkts }
+fn mtu3_d_txbytes_v() -> uint64 { return mtu3_d_txbytes }
+fn mtu3_d_rxbytes_v() -> uint64 { return mtu3_d_rxbytes }
+fn mtu3_d_txcsr_v() -> uint64   { return mtu3_d_txcsr }
+fn mtu3_d_rxcsr_v() -> uint64   { return mtu3_d_rxcsr }
+fn mtu3_d_txq_v() -> uint64     { return mtu3_d_txq }
+fn mtu3_d_rxq_v() -> uint64     { return mtu3_d_rxq }
+fn mtu3_d_capinfo_v() -> uint64 { return mtu3_d_capinfo }
+fn mtu3_d_capff_v() -> uint64   { return mtu3_d_capff }
+fn mtu3_d_capffrx_v() -> uint64 { return mtu3_d_capffrx }
+fn mtu3_d_txcpr_v() -> uint64   { return mtu3_d_txcpr }
+
+// --- THE DEADLOCK THIS ENDPOINT CAN ENTER, AND THE THREE NUMBERS THAT SHOW IT -
+//
+// mtu3_bulk_service kicks the TX queue in exactly one place: when it ARMS a
+// descriptor, which it only does while txbusy is 0, which only becomes 0 when
+// the engine clears HWO on the descriptor it was handed. So if the engine ever
+// fails to pick up an armed descriptor, nothing ever kicks it again -- the
+// completion needs a kick and the kick needs a completion. The queue stops for
+// good and the console goes mute with the kernel still running.
+//
+// THAT IS WHAT A WEDGED SWAP LOOKS LIKE FROM THE INSIDE. 2026-09-24 read the
+// kind-12 witness off one: ready 1, txbusy STUCK AT 1, 23 packets out, TQCPR
+// parked on GPD[1]. Everything after the boot log went into a ring nobody
+// drained. See docs/PHONE.md.
+//
+// mtu3_d_txq CANNOT SAY WHETHER THE QUEUE WAS RUNNING, and that is why
+// txcsrlive exists: txq is a sticky OR, so it reports ACTIVE if the queue was
+// ever active since boot, which it always was. A scalar that cannot be false
+// is not evidence. txcsrlive is the last LIVE read taken while stuck.
+// A TOTAL IS THE WRONG SHAPE HERE, measured rather than reasoned: the first
+// version of this counted every pass that found the descriptor uncollected and
+// read 1,650,067 on a perfectly healthy phone, because the service loop spins
+// and an in-flight packet is uncollected for most of its life. A number that
+// large on a working device cannot indicate a fault.
+//
+// WHAT SEPARATES THE TWO IS THE RUN, NOT THE TOTAL. A healthy transfer is
+// collected after some bounded number of consecutive polls; a wedged one is
+// never collected, so its run grows without limit. txstuckmax is therefore the
+// diagnostic and txstuck is kept only as a denominator.
+static uint64 mtu3_d_txstuck   = 0   // total passes with an uncollected armed GPD
+static uint64 mtu3_d_txstuckrun = 0  // consecutive such passes, cleared on collection
+static uint64 mtu3_d_txstuckmax = 0  // the longest run this boot -- THE diagnostic
+static uint64 mtu3_d_txrekick  = 0   // RESUMEs issued by the recovery below
+static uint64 mtu3_d_txrestart = 0   // full TX-queue restarts, the second stage
+static uint64 mtu3_d_txcsrlive = 0   // live TXQCSR2 at the last such pass
+fn mtu3_d_txstuck_v() -> uint64    { return mtu3_d_txstuck }
+fn mtu3_d_txstuckmax_v() -> uint64 { return mtu3_d_txstuckmax }
+fn mtu3_d_txstuckrun_v() -> uint64  { return mtu3_d_txstuckrun }
+fn mtu3_d_txrekick_v() -> uint64   { return mtu3_d_txrekick }
+fn mtu3_d_txrestart_v() -> uint64  { return mtu3_d_txrestart }
+fn mtu3_d_txcsrlive_v() -> uint64  { return mtu3_d_txcsrlive }
+
+// IS THE TX QUEUE WEDGED RIGHT NOW? One question, one answer, asked by the boot
+// health check so that a console which stops after it has already carried
+// traffic is a FAILURE rather than a silence nobody judges.
+//
+// THE RUN, NOT THE TOTAL, and not txbusy on its own. A busy queue is ordinary:
+// every transmitted packet is busy between the arm and the collection. What is
+// not ordinary is a run that has already outlived BOTH stages of the recovery
+// above -- the RESUME at MTU3_TXSTUCK_KICK and the full restart at four times
+// that. Past that point the queue has been kicked, restarted, and is still
+// holding the same descriptor, and there is nothing left for this driver to
+// try.
+//
+// SO THE THRESHOLD IS THE RECOVERY'S, DERIVED FROM IT rather than written
+// again: moving MTU3_TXSTUCK_KICK must move this with it, or the check starts
+// condemning queues the recovery has not finished working on.
+fn mtu3_tx_wedged() -> uint64 {
+    // NO HOST, NO WEDGE, and this is not belt-and-braces -- it is the
+    // difference between a fault and the ordinary state of an unplugged phone.
+    // Measured on the handset 2026-09-25, read over the radio with the cable
+    // idle: `stuckmax 1463508  restart 0  busy 0  dtr 0`. A million and a half
+    // consecutive polls with an uncollected descriptor, and nothing wrong: no
+    // host had the port open, so nothing was draining the ring and the queue
+    // was doing exactly what it should. The recovery is gated on attachment for
+    // the same reason and correctly did nothing.
+    //
+    // Without this line the predicate reads that as a wedge. Its only caller
+    // today reaches it solely when attached, so this changes no behaviour --
+    // but a predicate that is wrong on its own terms is one a future caller
+    // will be wrong with, and this one's answer feeds a BAD verdict that resets
+    // the handset.
+    if usb_cdc_attached() == 0 { return 0 }
+    if mtu3_d_txbusy == 0 { return 0 }
+    if mtu3_d_txstuckrun <= MTU3_TXSTUCK_KICK * 8 { return 0 }
+    return 1
+}
+fn mtu3_d_rxcpr_v() -> uint64   { return mtu3_d_rxcpr }
+
+// A DSB BEFORE EVERY KICK, and Device-nGnRE does not make it optional.
+//
+// The no-reordering guarantee of Device memory covers accesses to the SAME
+// peripheral. The GPD and payload stores go to DRAM at 0x42E0xxxx; the RESUME
+// write goes to the controller at 0x11201xxx. Those are different slaves and
+// nothing orders one against the other, so the kick can reach the engine while
+// the descriptor stores are still in flight -- the engine then reads a stale
+// clear HWO, deactivates, and the queue is wedged with a hardware-owned
+// descriptor sitting in memory that nobody is looking at.
+//
+// The reference driver has this barrier on every single register write and it
+// is invisible in the source: Linux writel() is `dsb(st); str`. Stage C never
+// needed it because EP0 is PIO to one peripheral and there is no second party.
+fn mtu3_dsb() { asm { "dsb sy" } }
+
+// --- the descriptors ----------------------------------------------------------
+//
+// A GPD is four little-endian 32-bit words, and the two directions do NOT use
+// them the same way. dw0 carries the flags for both, but the RX buffer capacity
+// lives in dw0[31:16] while the TX transmit length lives in dw3[15:0]. Getting
+// that backwards yields an engine that reports success and moves nothing, so
+// the two builders below are written separately rather than parameterised.
+//
+// (These are the OG field positions. The EL variants shift the length fields
+// and are selected by `gen2cp`, which the vendor derives from IP_TRUNK_VERS in
+// the HW_SUB_ID register -- the register that reads 0x00000000 on this handset.
+// Zero is below the 0x1003 threshold, so OG is the right choice, and it is also
+// what a zero read defaults to. Recorded because "the register read zero" has
+// already misled this file twice: see the sub-id note in docs/USB.md.)
+
+fn qmu_gpd_wr(uint64 gpd, uint64 dw0, uint64 next, uint64 buf, uint64 dw3) {
+    // Writes everything EXCEPT the handover. Callers set HWO afterwards, on
+    // purpose: the moment it is set the engine may read every other field, so
+    // every other field has to be there first, and a `dsb sy` has to stand
+    // between them and the kick.
+    store32(gpd + 0, dw0)
+    store32(gpd + 4, next)
+    store32(gpd + 8, buf)
+    store32(gpd + 12, dw3)
+}
+
+fn qmu_gpd_hwo(uint64 gpd) -> uint64 { return load32(gpd + 0) & GPD_HWO }
+
+// Arm the TX descriptor the engine is parked on to transmit `n` bytes.
+//
+// `cur` is that descriptor; `other` is where the engine will go next, and it is
+// cleared first so the engine stops there rather than running into whatever
+// that slot held last. Both descriptors point at the same payload buffer --
+// only one transfer is ever outstanding, so there is nothing to double-buffer.
+fn qmu_tx_arm(uint64 n) {
+    uint64 cur   = QMU_TX_GPD + mtu3_d_txcur * QMU_GPD_SZ
+    uint64 other = QMU_TX_GPD + (1 - mtu3_d_txcur) * QMU_GPD_SZ
+    store32(other + 0, 0)
+    qmu_gpd_wr(cur, 0, other, QMU_TX_BUF, n)
+    store32(cur + 0, GPD_IOC | GPD_HWO)
+    mtu3_dsb()
+}
+
+// Arm the RX descriptor the engine is parked on. dw0[31:16] is the capacity we
+// offer; dw3 is zeroed so the length the engine writes back cannot be mistaken
+// for a stale one.
+fn qmu_rx_arm() {
+    uint64 cur   = QMU_RX_GPD + mtu3_d_rxcur * QMU_GPD_SZ
+    uint64 other = QMU_RX_GPD + (1 - mtu3_d_rxcur) * QMU_GPD_SZ
+    store32(other + 0, 0)
+    qmu_gpd_wr(cur, MTU3_BULK_MPS << 16, other, QMU_RX_BUF, 0)
+    store32(cur + 0, (MTU3_BULK_MPS << 16) | GPD_IOC | GPD_HWO)
+    mtu3_dsb()
+}
+
+fn qmu_tx_gpd_cur() -> uint64 { return QMU_TX_GPD + mtu3_d_txcur * QMU_GPD_SZ }
+fn qmu_rx_gpd_cur() -> uint64 { return QMU_RX_GPD + mtu3_d_rxcur * QMU_GPD_SZ }
+
+// Bytes the engine actually moved, from dw3[15:0] of the descriptor it just
+// finished. This is what qmu_done_tx/qmu_done_rx read for request->actual.
+fn qmu_len_of(uint64 gpd) -> uint64 { return load32(gpd + 12) & 0xFFFF }
+
+// --- bringing the endpoints up ------------------------------------------------
+
+fn mtu3_bulk_init() -> uint64 {
+    // RE-RUN ON EVERY SET_CONFIGURATION, not once. usb_ctrl_config() is
+    // level-triggered and cannot tell a fresh enumeration from steady state;
+    // the generation counter can. A bus reset restarts the HOST's data toggles
+    // at DATA0 while this endpoint keeps its own, and a toggle mismatch is not
+    // an error on USB -- it is a packet the device ACKs and throws away. The
+    // EP_RST below is what clears the toggle, so it has to happen again.
+    if mtu3_d_ready != 0 {
+        if mtu3_d_gen == usb_ctrl_config_gen() { return 1 }
+    }
+    mtu3_d_gen = usb_ctrl_config_gen()
+    mtu3_d_inits = mtu3_d_inits + 1
+    mtu3_d_txbusy = 0
+    mtu3_d_txcur = 0
+    mtu3_d_rxcur = 0
+
+    mtu3_d_capinfo = mtu3_mac_rd(MAC_CAP_EPINFO)
+    mtu3_d_capff   = mtu3_mac_rd(MAC_CAP_TXFIFOSZ)
+    mtu3_d_capffrx = mtu3_mac_rd(MAC_CAP_RXFIFOSZ)
+
+    // Reset both halves of EP2 (and EP1-IN) before configuring: the endpoint
+    // keeps data-toggle and queue state across a host re-enumeration.
+    uint64 v = mtu3_mac_rd(MAC_EP_RST)
+    mtu3_mac_wr(MAC_EP_RST, v | EP2_IN_RST | EP2_OUT_RST | EP1_IN_RST)
+    mtu3_mac_wr(MAC_EP_RST, v & 0xFFF9FFFB)
+
+    // TX (bulk IN). csr0 is max packet size plus the DMA request enable; csr1
+    // carries SLOT and the endpoint type (TYPE_BULK is 0, so it contributes
+    // nothing and is not written); csr2 places the FIFO slice.
+    //
+    // SLOT 1 = MTU3_U2_IP_SLOT_DEFAULT. The vendor picks the slot default from
+    // the IP TYPE (U2-only vs U3-capable), NOT from the negotiated speed -- so
+    // Stage B forcing high speed says nothing about it, and an earlier version
+    // of this comment claimed otherwise. 1 is the conservative value and is
+    // correct either way: it only bounds how many packets may be in flight.
+    mtu3_mac_wr(MAC_TX2CSR0, MTU3_BULK_MPS | EPN_DMAREQEN)
+    mtu3_mac_wr(MAC_TX2CSR1, 1 << 8)
+    mtu3_mac_wr(MAC_TX2CSR2, QMU_TX_FIFOADDR | (QMU_FIFOSEGSIZE << 16))
+
+    mtu3_mac_wr(MAC_RX2CSR0, MTU3_BULK_MPS | EPN_DMAREQEN)
+    mtu3_mac_wr(MAC_RX2CSR1, 1 << 8)
+    mtu3_mac_wr(MAC_RX2CSR2, QMU_RX_FIFOADDR | (QMU_FIFOSEGSIZE << 16))
+
+    // EP1 IN, THE CDC NOTIFY ENDPOINT: CONFIGURED, NEVER ARMED, DELIBERATELY.
+    // We describe it to the host, so cdc_acm submits an interrupt URB to it the
+    // moment anything opens the tty. A configured endpoint with no data queued
+    // NAKs, which is a well-defined answer the host waits on quietly. An
+    // endpoint whose CSRs are all zero may instead ignore the token, and the
+    // host logs transaction errors -- noise in the one channel we use to
+    // observe this thing. No DMAREQEN and no QMU queue: nothing will ever be
+    // sent on it, which is exactly the intent. TYPE_INT is 1 in the type field
+    // at bit 4. Its FIFO slice uses the SAME segment size as the bulk pair --
+    // not a smaller one sized to the 16-byte max packet -- because
+    // fifo_seg_size is num_bits * MTU3_EP_FIFO_UNIT with a 512-byte unit, so
+    // DIV_ROUND_UP(16,512) still rounds up to one whole segment and ilog2 of
+    // that is 9, not 4.
+    // SLOT 0, NOT 1, for this one: mtu3_ep_enable sets
+    // `mep->slot = usb_endpoint_xfer_int(desc) ? 0 : mtu->slot` -- interrupt
+    // endpoints get no extra slot, which is also why it reserves 512 bytes
+    // rather than 1024.
+    mtu3_mac_wr(MAC_TX1CSR0, 16)
+    mtu3_mac_wr(MAC_TX1CSR1, 1 << 4)
+    mtu3_mac_wr(MAC_TX1CSR2, QMU_NOTIFY_FIFOADDR | (QMU_FIFOSEGSIZE << 16))
+
+    mtu3_d_txcsr = mtu3_d_txcsr | mtu3_mac_rd(MAC_TX2CSR0)
+    mtu3_d_rxcsr = mtu3_d_rxcsr | mtu3_mac_rd(MAC_RX2CSR0)
+
+    // Send a zero-length packet when a TX GPD asks for one; do not expect one
+    // on RX, but do advance to the next descriptor if the host sends one.
+    v = mtu3_mac_rd(MAC_QCR1)
+    mtu3_mac_wr(MAC_QCR1, v | QMU_TX_ZLP_EP2)
+    v = mtu3_mac_rd(MAC_QCR3)
+    mtu3_mac_wr(MAC_QCR3, (v & 0xFFFFFFFB) | QMU_RX_COZ_EP2)
+
+    // NO QUEUE ERROR INTERRUPTS ENABLED (TQERRIESR0, RQERRIESR0/1). Those gate
+    // ISR delivery, not detection, and this board installs no vectors. The one
+    // real consequence -- an RX checksum or length error stops the queue with
+    // no recovery path -- is unreachable here: the checksum unit is off at
+    // reset and the vendor never turns it on, our RX capacity equals the max
+    // packet size so a length overrun cannot occur, and a host ZLP is handled
+    // by QMU_RX_COZ above.
+    //
+    // NOR THE QMU FORMAT REGISTER (U3D_QFCR). The engine defaults to the OG
+    // GPD layout and the vendor writes QFCR only to switch a gen2cp IP to the
+    // new one. We never write it, so the OG field positions this file uses are
+    // correct even in the paranoid reading where HW_SUB_ID's 0x00000000 means
+    // "unreadable" rather than "version zero" -- the format is chosen by
+    // software, not by silicon version. That is a stronger argument than the
+    // version comparison, and it is the one to trust.
+
+    // Descriptors software-owned before the engine is pointed at them, and a
+    // barrier before the pointer lands: the zeroing goes to DRAM and the SAR
+    // write goes to the controller, two different slaves with nothing ordering
+    // them.
+    store32(QMU_TX_GPD + 0, 0)
+    store32(QMU_TX_GPD + QMU_GPD_SZ, 0)
+    store32(QMU_RX_GPD + 0, 0)
+    store32(QMU_RX_GPD + QMU_GPD_SZ, 0)
+    mtu3_dsb()
+
+    mtu3_mac_wr(MAC_TXQSAR2, QMU_TX_GPD)
+    mtu3_mac_wr(MAC_RXQSAR2, QMU_RX_GPD)
+
+    // The upper address bits (TQHIAR/RQHIAR) are deliberately not written: our
+    // DMA window is at 0x42E00000, so the high half is zero, and the register
+    // resets to zero. Named because a ring placed above 4 GiB would need them.
+
+    mtu3_mac_wr(MAC_TXQCSR2, QMU_Q_START)
+    mtu3_mac_wr(MAC_RXQCSR2, QMU_Q_START)
+    mtu3_d_txq = mtu3_d_txq | mtu3_mac_rd(MAC_TXQCSR2)
+    mtu3_d_rxq = mtu3_d_rxq | mtu3_mac_rd(MAC_RXQCSR2)
+
+    // Offer the host somewhere to put its first packet.
+    qmu_rx_arm()
+    mtu3_qmu_kick(MAC_RXQCSR2)
+
+    mtu3_d_ready = 1
+    return 1
+}
+
+// RESUME, NOT START, and reissued if the queue reads inactive. START restarts
+// the queue from the address in the SAR register, which replays the ring from
+// the top; RESUME tells an already-running engine that the descriptor it
+// stopped on is now hardware-owned. An engine that has run dry deactivates,
+// and a single RESUME on an inactive queue is ignored -- the vendor's own
+// mtu3_qmu_resume() reads the CSR back and reissues for exactly that reason.
+// Put the TX queue back at the top of its ring, with software following.
+//
+// Only ever called by the second recovery stage in mtu3_bulk_service, and it
+// deliberately does NOT re-run mtu3_bulk_init: the endpoints, the FIFOs and the
+// RX side are all working during a TX wedge, and re-initialising them would
+// take the RX descriptor away from an engine that is using it correctly.
+//
+// The order is the same one mtu3_bulk_init uses and for the same reason -- the
+// descriptors are software-owned before the engine is pointed at them, with a
+// barrier between, because the zeroing goes to DRAM and the SAR write goes to
+// the controller and nothing orders one against the other.
+// DELIBERATELY WEDGE THE TX QUEUE, so the recovery can be tested instead of
+// waited for.
+//
+// Twelve consecutive swaps came out clean with txrekick 0, which is a fine
+// result and proves nothing about whether the recovery WORKS -- only that it
+// does not misfire. A cure that has never been seen to cure anything is not a
+// cure, and the failure it is for happens perhaps twice in ten swaps.
+//
+// WHAT IT SIMULATES, AND WHAT IT DOES NOT. It hands the engine a descriptor
+// and never rings the doorbell: HWO is set on the current GPD with no RESUME
+// after it, so software believes a transfer is outstanding and the engine has
+// not been told to look. That reproduces the SHAPE the witness describes -- a
+// hardware-owned descriptor nobody collects, txbusy stuck at 1, the run
+// climbing -- without reproducing whatever silicon-level cause the real wedge
+// has. It therefore tests the recovery MACHINERY: that it fires at the
+// threshold, that the restart leaves a queue which works, and that the console
+// comes back. Those are the parts that can be wrong in a way no swap would
+// reveal until it mattered.
+//
+// THE RISK IS BOUNDED. If the recovery does not work the console goes mute,
+// which is a flash away -- fastboot is unaffected and begonia-cycle.sh verifies
+// what boots. That is why this is a handset command and not a boot path.
+fn mtu3_tx_wedge() -> uint64 {
+    if mtu3_d_ready == 0 { return 0 }
+    uint64 cur = QMU_TX_GPD + mtu3_d_txcur * QMU_GPD_SZ
+    store32(cur + 0, GPD_IOC | GPD_HWO)
+    mtu3_dsb()
+    mtu3_d_txbusy = 1
+    mtu3_d_txstuckrun = 0
+    return 1
+}
+
+fn mtu3_tx_restart() {
+    store32(QMU_TX_GPD + 0, 0)
+    store32(QMU_TX_GPD + QMU_GPD_SZ, 0)
+    mtu3_dsb()
+    mtu3_mac_wr(MAC_TXQSAR2, QMU_TX_GPD)
+    mtu3_mac_wr(MAC_TXQCSR2, QMU_Q_START)
+    // SOFTWARE FOLLOWS THE HARDWARE, not the other way round. START replays
+    // from TXQSAR, which is GPD[0], so txcur has to be 0 or the next arm writes
+    // the descriptor the engine is not on -- which is the desynchronisation
+    // this whole function exists to undo.
+    mtu3_d_txcur = 0
+    mtu3_d_txbusy = 0
+    mtu3_d_txstuckrun = 0
+    mtu3_d_txrestart = mtu3_d_txrestart + 1
+}
+
+fn mtu3_qmu_kick(uint64 csr) {
+    mtu3_mac_wr(csr, QMU_Q_RESUME)
+    if (mtu3_mac_rd(csr) & QMU_Q_ACTIVE) == 0 {
+        mtu3_mac_wr(csr, QMU_Q_RESUME)
+    }
+}
+
+// --- moving the bytes ---------------------------------------------------------
+//
+// One packet outstanding per direction, which is all a console needs and the
+// only shape a two-GPD ring supports without bookkeeping. TX takes from the
+// usb_cdc ring only when the previous descriptor has come back, so a burst of
+// kernel output drains one 512-byte packet per pass rather than being dropped.
+fn mtu3_bulk_service() {
+    if mtu3_d_ready == 0 { return }
+
+    // --- TX: has the engine finished the one we handed it? ---
+    if mtu3_d_txbusy != 0 {
+        uint64 g = qmu_tx_gpd_cur()
+        if qmu_gpd_hwo(g) == 0 {
+            mtu3_d_txbusy = 0
+            mtu3_d_txpkts = mtu3_d_txpkts + 1
+            // COUNTED ON COMPLETION, FROM THE DESCRIPTOR, not at arm time from
+            // our own argument. Counting what we queued would report bytes the
+            // engine never moved, which is the reporting-success-regardless
+            // failure this endpoint has already produced twice.
+            mtu3_d_txbytes = mtu3_d_txbytes + qmu_len_of(g)
+            mtu3_d_txcur = 1 - mtu3_d_txcur
+            mtu3_d_txstuckrun = 0
+        } else {
+            // STILL HARDWARE-OWNED. Either the engine is working on it, which
+            // is ordinary and common, or the engine is not running at all and
+            // nothing in this function would ever kick it again -- see the
+            // deadlock note above mtu3_d_txstuck.
+            //
+            // THE QUEUE'S OWN ACTIVE BIT TELLS THE TWO APART, read LIVE rather
+            // than out of the sticky mtu3_d_txq. An inactive queue holding a
+            // hardware-owned descriptor is wedged BY DEFINITION: the engine has
+            // deactivated and the descriptor it deactivated on is one it was
+            // supposed to consume.
+            //
+            // RESUME IS THE DOCUMENTED REMEDY and this is the vendor's own
+            // recovery applied where it was missing. mtu3_qmu_kick already
+            // reissues once at arm time for exactly this reason; the gap was
+            // that after that single retry there was no further attempt, ever.
+            // Kicking only while INACTIVE means a healthy transfer in flight is
+            // never disturbed, and the counters say afterwards whether this
+            // ever fired.
+            mtu3_d_txstuck = mtu3_d_txstuck + 1
+            mtu3_d_txstuckrun = mtu3_d_txstuckrun + 1
+            if mtu3_d_txstuckrun > mtu3_d_txstuckmax { mtu3_d_txstuckmax = mtu3_d_txstuckrun }
+            // ONE READ PER 65536 POLLS, NOT ONE PER POLL, and the difference is
+            // not cosmetic. The first version read TXQCSR2 on every pass that
+            // found the descriptor uncollected -- which is most passes, because
+            // an in-flight packet is uncollected for a whole USB frame -- and
+            // that is 1.65 MILLION MMIO reads of a LIVE queue register, issued
+            // into the tightest loop this driver has, while the engine is using
+            // it. An instrument has no business being the busiest thing on the
+            // bus it is measuring.
+            //
+            // The diagnostic loses nothing: a stuck run is either short (and
+            // uninteresting) or unbounded (and one sample per 6.5 ms of
+            // spinning describes it perfectly well).
+            if (mtu3_d_txstuckrun & 0xFFFF) == 0 {
+                mtu3_d_txcsrlive = mtu3_mac_rd(MAC_TXQCSR2)
+            }
+            uint64 lc = mtu3_d_txcsrlive
+            // THE CONDITION THIS RECOVERY WAS FIRST GIVEN WAS WRONG, and the
+            // counter is what said so. It re-kicked only an INACTIVE queue, on
+            // the theory that the engine had deactivated and needed the
+            // vendor's RESUME; on the handset txrekick read 0 and txcsrlive
+            // read 0x8000, so the queue is ACTIVE while the descriptor sits
+            // uncollected. An engine that has not deactivated will not be
+            // helped by being told to resume.
+            //
+            // So the trigger is the RUN LENGTH instead, and it is deliberately
+            // left un-armed until a healthy maximum has been measured on
+            // hardware: MTU3_TXSTUCK_KICK is the threshold, and 0 means never.
+            // Arming it against an unmeasured guess would risk kicking a
+            // healthy in-flight transfer, and what that does to this engine is
+            // exactly the kind of thing this file has been bitten by before.
+            // TWO STAGES, AND ONLY WHILE A HOST IS LISTENING. The gate is
+            // usb_cdc_attached(): with no reader the engine is correctly
+            // parked on a descriptor nobody has collected, and nothing here
+            // is a fault to recover from.
+            //
+            // Stage one is the vendor's RESUME. The handset says the queue
+            // reads ACTIVE during a wedge, so this is not expected to help --
+            // it is issued anyway because it is one register write, it cannot
+            // hurt an engine that is genuinely working, and mtu3_d_txrekick
+            // beside mtu3_d_txrestart says afterwards which stage did the job.
+            //
+            // Stage two restarts the queue, and it is what the evidence
+            // actually points at: an ACTIVE engine that never consumes the
+            // descriptor in front of it is not going to be talked round by
+            // being told to resume. START replays the ring from the address in
+            // TXQSAR -- this file's own comment on mtu3_qmu_kick says so -- so
+            // re-owning both descriptors first and resetting txcur to match
+            // puts software and hardware back on the same GPD.
+            //
+            // IT COSTS AT MOST ONE PACKET. The bytes already taken from the
+            // CDC ring for the abandoned descriptor are lost; the next service
+            // pass re-arms from the ring and the console carries on. Half a
+            // line of output against a console that is dead until the next
+            // reset is not a close trade.
+            if MTU3_TXSTUCK_KICK != 0 && usb_cdc_attached() != 0 {
+                if mtu3_d_txstuckrun == MTU3_TXSTUCK_KICK {
+                    mtu3_d_txrekick = mtu3_d_txrekick + 1
+                    mtu3_qmu_kick(MAC_TXQCSR2)
+                }
+                if mtu3_d_txstuckrun == MTU3_TXSTUCK_KICK * 4 {
+                    mtu3_tx_restart()
+                }
+            }
+        }
+    }
+    if mtu3_d_txbusy == 0 {
+        uint64 n = usb_cdc_tx_take(QMU_TX_BUF, MTU3_BULK_MPS)
+        if n != 0 {
+            qmu_tx_arm(n)
+            mtu3_qmu_kick(MAC_TXQCSR2)
+            mtu3_d_txq = mtu3_d_txq | mtu3_mac_rd(MAC_TXQCSR2)
+            mtu3_d_txcpr = mtu3_mac_rd(MAC_TXQCPR2)
+            mtu3_d_txbusy = 1
+        }
+    }
+
+    // --- RX: has a packet landed? ---
+    uint64 r = qmu_rx_gpd_cur()
+    if qmu_gpd_hwo(r) == 0 {
+        uint64 got = qmu_len_of(r)
+        // RECORD BEFORE ACTING, and only the first MTU3_RXLOG_N: the earliest
+        // completions are the ones worth having, since by the time a human
+        // types anything the interesting ones have long scrolled past.
+        if mtu3_rxlog_at < MTU3_RXLOG_N {
+            mtu3_rxlog_dw0[mtu3_rxlog_at] = load32(r + 0)
+            mtu3_rxlog_dw3[mtu3_rxlog_at] = load32(r + 12)
+            mtu3_rxlog_cpr[mtu3_rxlog_at] = mtu3_mac_rd(MAC_RXQCPR2)
+            mtu3_rxlog_b0[mtu3_rxlog_at] = load8(QMU_RX_BUF)
+        }
+        mtu3_rxlog_at = mtu3_rxlog_at + 1
+        mtu3_d_rxpkts = mtu3_d_rxpkts + 1
+        if got != 0 {
+            if got > MTU3_BULK_MPS { got = MTU3_BULK_MPS }
+            usb_cdc_rx_put(QMU_RX_BUF, got)
+            mtu3_d_rxbytes = mtu3_d_rxbytes + got
+        }
+        mtu3_d_rxcur = 1 - mtu3_d_rxcur
+        qmu_rx_arm()
+        mtu3_qmu_kick(MAC_RXQCSR2)
+        mtu3_d_rxq = mtu3_d_rxq | mtu3_mac_rd(MAC_RXQCSR2)
+        mtu3_d_rxcpr = mtu3_mac_rd(MAC_RXQCPR2)
+    }
+}
+
+// --- bulk receive, straight into a caller's buffer -----------------------------
+//
+// THE CDC RING CANNOT CARRY A FILE. It is 256 bytes, sized for somebody typing,
+// and mtu3_bulk_service pushes packets of up to MTU3_BULK_MPS into it -- so a
+// 512-byte packet loses half of itself before any reader sees it. That is
+// correct for a console and useless for a transfer.
+//
+// Enlarging the ring was the other option and was rejected: core/usb_cdc.kr is
+// shared with x86_64 and its 42 gate assertions pin the capacity ("a 300-byte
+// put keeps 256"). Changing a proven contract to serve a new use is how the
+// contract stops meaning anything. This takes the packet before the ring does,
+// leaving the console path exactly as it was.
+//
+// Returns bytes copied, 0 if no packet had landed.
+fn mtu3_bulk_recv(uint64 dst, uint64 cap) -> uint64 {
+    if mtu3_d_ready == 0 { return 0 }
+    uint64 r = qmu_rx_gpd_cur()
+    if qmu_gpd_hwo(r) != 0 { return 0 }
+    uint64 got = qmu_len_of(r)
+    mtu3_d_rxpkts = mtu3_d_rxpkts + 1
+    uint64 n = got
+    if n > MTU3_BULK_MPS { n = MTU3_BULK_MPS }
+    if n > cap { n = cap }
+    uint64 i = 0
+    while i < n {
+        store8(dst + i, load8(QMU_RX_BUF + i))
+        i = i + 1
+    }
+    mtu3_d_rxbytes = mtu3_d_rxbytes + n
+    mtu3_d_rxcur = 1 - mtu3_d_rxcur
+    qmu_rx_arm()
+    mtu3_qmu_kick(MAC_RXQCSR2)
+    mtu3_d_rxq = mtu3_d_rxq | mtu3_mac_rd(MAC_RXQCSR2)
+    mtu3_d_rxcpr = mtu3_mac_rd(MAC_RXQCPR2)
+    return n
+}
+
+// Pump both: EP0 keeps answering control requests (a host re-reads descriptors,
+// and SET_CONTROL_LINE_STATE arrives whenever a program opens the tty), and the
+// bulk endpoints come up as soon as the host has configured us.
+//
+// GATED ON SET_CONFIGURATION, not on time. usb_ctrl_config() is non-zero only
+// after the host has selected our configuration, which is the point at which
+// the endpoints described in that configuration legally exist.
+// Drain the TX ring as hard as the host will take it, bounded.
+//
+// ONE PACKET PER MAIN-LOOP PASS IS NOT ENOUGH, and the ring overflow proved it.
+// That loop also repaints the whole panel and does an SPI touch read, so it
+// runs a few hundred times a second at best -- call it 100 KB/s of console
+// against a host that polls bulk IN every 125 microseconds and would take
+// megabytes. The bottleneck was entirely ours.
+//
+// Bounded, not "until empty": each packet has to wait for the host's IN token,
+// and a host that has stopped reading would otherwise hang this loop forever
+// with the watchdog disabled and no console to say why. 64 packets is 32 KiB a
+// pass, twice the ring, so a full ring always clears in one visit while a dead
+// host costs one bounded spin.
+fn mtu3_bulk_drain(uint64 rounds) {
+    // ONE UNCONDITIONAL PASS FIRST, AND THIS LINE IS THE WHOLE FUNCTION'S
+    // CORRECTNESS. mtu3_bulk_service does BOTH directions: it hands the next TX
+    // packet to the engine and it collects any RX descriptor the host has
+    // filled. The first version of this loop skipped straight out when the TX
+    // ring was empty -- so at idle, which is precisely when someone is waiting
+    // to type, RX was never serviced and the console went permanently deaf.
+    // The boot log went out (ring non-empty), then nothing, ever, in either
+    // direction. It replaced an unconditional service call with a conditional
+    // one, and the RX half went with it unnoticed.
+    mtu3_bulk_service()
+    uint64 i = 1
+    while i < rounds {
+        if usb_cdc_tx_count() == 0 { i = rounds }
+        else {
+            mtu3_bulk_service()
+            i = i + 1
+        }
+    }
+}
+
+// STOPS WHEN THE HOST IS DONE, INSTEAD OF ALWAYS SPINNING THE FULL COUNT.
+//
+// Measured: this burst was 59 of the 132 seconds this board took to reach its
+// shell -- by far the largest single cost of booting. The 4,000,000 was chosen
+// during bring-up when enumeration did not work at all and the fear was giving
+// up too early; it was never revisited once it did work, and a fixed spin count
+// costs its full price on every success.
+//
+// SET_CONFIGURATION is the host saying it is finished: it has read every
+// descriptor and chosen a configuration. A margin of rounds after that covers
+// the trailing control traffic a host sends next -- SET_CONTROL_LINE_STATE
+// arrives when something opens the tty, and cdc_acm probes with a few more --
+// and the main loop services EP0 forever afterwards anyway, so nothing is lost
+// by leaving early. `rounds` remains the cap for the case that matters: a host
+// that never answers.
+fn mtu3_pump(uint64 rounds) -> uint64 {
+    uint64 i = 0
+    uint64 settle = 0
+    while i < rounds {
+        if usb_ctrl_config() != 0 {
+            settle = settle + 1
+            if settle > 200000 { i = rounds }
+        }
+        mtu3_ep0_service()
+        if usb_ctrl_config() != 0 {
+            mtu3_bulk_init()
+            mtu3_bulk_drain(64)
+            // EP3 IS SERVICED HERE TOO, and unconditionally rather than only
+            // when a frame is wanted: the receive descriptor completes on the
+            // host's schedule, and a link that is only polled from link_recv
+            // stops collecting the moment the stack stops asking.
+            mtu3_eem_init()
+            mtu3_eem_service()
+        }
+        i = i + 1
+    }
+    return mtu3_c_setups
+}
+
+// --- EP3: the CDC-EEM bulk pair -----------------------------------------------
+//
+// A SECOND BULK PAIR ON THE SAME CONTROLLER, entirely parallel to EP2's. The
+// console keeps EP2; ethernet gets EP3, described by the third interface
+// core/usb_desc.kr builds when usb_eem_on is set. Nothing here is shared with
+// the console path except the register accessors, the GPD helpers and the DMA
+// window -- deliberately, so a link that stalls cannot take the one channel
+// that would say so with it.
+//
+// THE REGISTER STRIDE IS THE ONLY THING THAT CHANGES. MU3D_EP_TXCR0(n) is
+// 0x110 + (n-1)*0x10 and the queue registers follow the same shape, so EP3's
+// block is EP2's plus 0x10 throughout. Written out rather than computed because
+// a wrong offset here writes a live controller register and the failure is a
+// controller that reports success and moves nothing.
+static uint64 MAC_TX3CSR0 = 0x130
+static uint64 MAC_TX3CSR1 = 0x134
+static uint64 MAC_TX3CSR2 = 0x138
+static uint64 MAC_RX3CSR0 = 0x230
+static uint64 MAC_RX3CSR1 = 0x234
+static uint64 MAC_RX3CSR2 = 0x238
+static uint64 MAC_TXQCSR3 = 0x530
+static uint64 MAC_TXQSAR3 = 0x534
+static uint64 MAC_TXQCPR3 = 0x538
+static uint64 MAC_RXQCSR3 = 0x630
+static uint64 MAC_RXQSAR3 = 0x634
+static uint64 MAC_RXQCPR3 = 0x638
+
+// EP_RST(is_in, epnum) = (is_in ? BIT(16) : BIT(0)) << epnum, for epnum 3.
+// The clear mask below is ~(EP3_IN_RST | EP3_OUT_RST) and is written as a
+// literal for the same reason EP2's is: a const expression in a static
+// initialiser is not folded by this compiler.
+static uint64 EP3_IN_RST   = 0x80000
+static uint64 EP3_OUT_RST  = 0x8
+static uint64 EP3_RST_CLR  = 0xFFF7FFF7
+// QMU_TX_ZLP(3) = BIT(0)<<3; QMU_RX_COZ(3) = BIT(16)<<3.
+static uint64 QMU_TX_ZLP_EP3 = 0x8
+static uint64 QMU_RX_COZ_EP3 = 0x80000
+
+// FIFO slices, in 16-byte units, continuing where the console's three stopped.
+// EP2 took 32 and 96 at 1024 bytes each and EP1-IN took 160 at 512, ending at
+// 3072. These take 1024 each, so the device now needs 5120 bytes of endpoint
+// FIFO -- a checkable claim, not an assumed one: CAP_TXFIFOSZ and CAP_RXFIFOSZ
+// are already on the `diag` panel.
+static uint64 EEM_TX_FIFOADDR = 192
+static uint64 EEM_RX_FIFOADDR = 256
+
+// Rings and payloads in the same Device-nGnRE window the console uses, clear of
+// its descriptors at 0x42E00000/0x42E00100 and its buffers at 0x42E01000/2000.
+static uint64 EEM_TX_GPD = 0x42E00200
+static uint64 EEM_RX_GPD = 0x42E00300
+static uint64 EEM_TX_BUF = 0x42E03000
+static uint64 EEM_RX_BUF = 0x42E04000
+
+// An ethernet frame is at most 1514 bytes and EEM wraps it in a two-byte header
+// and a four-byte CRC field, so 1520 is the largest thing that crosses this
+// pair. 2048 is the next power of two and keeps the two buffers a page apart.
+static uint64 EEM_BUF_CAP = 2048
+
+static uint64 mtu3_e_ready   = 0
+static uint64 mtu3_e_gen     = 0
+static uint64 mtu3_e_txcur   = 0
+static uint64 mtu3_e_rxcur   = 0
+static uint64 mtu3_e_txbusy  = 0
+static uint64 mtu3_e_txpkts  = 0
+static uint64 mtu3_e_rxpkts  = 0
+static uint64 mtu3_e_txbytes = 0
+static uint64 mtu3_e_rxbytes = 0
+static uint64 mtu3_e_inits   = 0
+// Bytes sitting in EEM_RX_BUF that the link layer has not taken yet. The RX
+// descriptor is NOT re-armed while this is non-zero: re-arming would hand the
+// engine the buffer whose contents nobody has read.
+static uint64 mtu3_e_rxlen   = 0
+
+fn mtu3_eem_ready() -> uint64    { return mtu3_e_ready }
+fn mtu3_e_txpkts_v() -> uint64   { return mtu3_e_txpkts }
+fn mtu3_e_rxpkts_v() -> uint64   { return mtu3_e_rxpkts }
+fn mtu3_e_txbytes_v() -> uint64  { return mtu3_e_txbytes }
+fn mtu3_e_rxbytes_v() -> uint64  { return mtu3_e_rxbytes }
+fn mtu3_e_inits_v() -> uint64    { return mtu3_e_inits }
+
+fn eem_tx_arm(uint64 n) {
+    uint64 cur   = EEM_TX_GPD + mtu3_e_txcur * QMU_GPD_SZ
+    uint64 other = EEM_TX_GPD + (1 - mtu3_e_txcur) * QMU_GPD_SZ
+    store32(other + 0, 0)
+    qmu_gpd_wr(cur, 0, other, EEM_TX_BUF, n)
+    store32(cur + 0, GPD_IOC | GPD_HWO)
+    mtu3_dsb()
+}
+
+// dw0[31:16] is the capacity offered. The console offers one max-packet; this
+// offers the whole buffer, because an ethernet frame is three bulk packets and
+// the engine is what reassembles them into one descriptor completion.
+fn eem_rx_arm() {
+    uint64 cur   = EEM_RX_GPD + mtu3_e_rxcur * QMU_GPD_SZ
+    uint64 other = EEM_RX_GPD + (1 - mtu3_e_rxcur) * QMU_GPD_SZ
+    store32(other + 0, 0)
+    qmu_gpd_wr(cur, EEM_BUF_CAP << 16, other, EEM_RX_BUF, 0)
+    store32(cur + 0, (EEM_BUF_CAP << 16) | GPD_IOC | GPD_HWO)
+    mtu3_dsb()
+}
+
+fn mtu3_eem_init() -> uint64 {
+    if usb_eem_enabled() == 0 { return 0 }
+    // Same generation gate as mtu3_bulk_init, and for the same reason: a bus
+    // reset restarts the host's data toggles while the endpoint keeps its own.
+    if mtu3_e_ready != 0 {
+        if mtu3_e_gen == usb_ctrl_config_gen() { return 1 }
+    }
+    mtu3_e_gen    = usb_ctrl_config_gen()
+    mtu3_e_inits  = mtu3_e_inits + 1
+    mtu3_e_txbusy = 0
+    mtu3_e_txcur  = 0
+    mtu3_e_rxcur  = 0
+    mtu3_e_rxlen  = 0
+
+    uint64 v = mtu3_mac_rd(MAC_EP_RST)
+    mtu3_mac_wr(MAC_EP_RST, v | EP3_IN_RST | EP3_OUT_RST)
+    mtu3_mac_wr(MAC_EP_RST, v & EP3_RST_CLR)
+
+    mtu3_mac_wr(MAC_TX3CSR0, MTU3_BULK_MPS | EPN_DMAREQEN)
+    mtu3_mac_wr(MAC_TX3CSR1, 1 << 8)
+    mtu3_mac_wr(MAC_TX3CSR2, EEM_TX_FIFOADDR | (QMU_FIFOSEGSIZE << 16))
+
+    mtu3_mac_wr(MAC_RX3CSR0, MTU3_BULK_MPS | EPN_DMAREQEN)
+    mtu3_mac_wr(MAC_RX3CSR1, 1 << 8)
+    mtu3_mac_wr(MAC_RX3CSR2, EEM_RX_FIFOADDR | (QMU_FIFOSEGSIZE << 16))
+
+    v = mtu3_mac_rd(MAC_QCR1)
+    mtu3_mac_wr(MAC_QCR1, v | QMU_TX_ZLP_EP3)
+    v = mtu3_mac_rd(MAC_QCR3)
+    mtu3_mac_wr(MAC_QCR3, v | QMU_RX_COZ_EP3)
+
+    store32(EEM_TX_GPD + 0, 0)
+    store32(EEM_TX_GPD + QMU_GPD_SZ, 0)
+    store32(EEM_RX_GPD + 0, 0)
+    store32(EEM_RX_GPD + QMU_GPD_SZ, 0)
+    mtu3_dsb()
+
+    mtu3_mac_wr(MAC_TXQSAR3, EEM_TX_GPD)
+    mtu3_mac_wr(MAC_RXQSAR3, EEM_RX_GPD)
+    mtu3_mac_wr(MAC_TXQCSR3, QMU_Q_START)
+    mtu3_mac_wr(MAC_RXQCSR3, QMU_Q_START)
+
+    eem_rx_arm()
+    mtu3_qmu_kick(MAC_RXQCSR3)
+
+    mtu3_e_ready = 1
+    return 1
+}
+
+fn mtu3_eem_service() {
+    if mtu3_e_ready == 0 { return }
+    if mtu3_e_txbusy != 0 {
+        uint64 g = EEM_TX_GPD + mtu3_e_txcur * QMU_GPD_SZ
+        if qmu_gpd_hwo(g) == 0 {
+            mtu3_e_txbusy  = 0
+            mtu3_e_txpkts  = mtu3_e_txpkts + 1
+            mtu3_e_txbytes = mtu3_e_txbytes + qmu_len_of(g)
+            mtu3_e_txcur   = 1 - mtu3_e_txcur
+        }
+    }
+    if mtu3_e_rxlen == 0 {
+        uint64 r = EEM_RX_GPD + mtu3_e_rxcur * QMU_GPD_SZ
+        if qmu_gpd_hwo(r) == 0 {
+            uint64 got = qmu_len_of(r)
+            mtu3_e_rxpkts = mtu3_e_rxpkts + 1
+            if got > EEM_BUF_CAP { got = EEM_BUF_CAP }
+            mtu3_e_rxlen   = got
+            mtu3_e_rxbytes = mtu3_e_rxbytes + got
+            mtu3_e_rxcur   = 1 - mtu3_e_rxcur
+        }
+    }
+}
+
+fn mtu3_eem_rx_len() -> uint64 { return mtu3_e_rxlen }
+fn mtu3_eem_rx_buf() -> uint64 { return EEM_RX_BUF }
+fn mtu3_eem_tx_buf() -> uint64 { return EEM_TX_BUF }
+fn mtu3_eem_tx_cap() -> uint64 { return EEM_BUF_CAP }
+fn mtu3_eem_tx_busy() -> uint64 { return mtu3_e_txbusy }
+
+// The link layer is finished with the buffer: offer it back to the engine.
+fn mtu3_eem_rx_release() {
+    mtu3_e_rxlen = 0
+    eem_rx_arm()
+    mtu3_qmu_kick(MAC_RXQCSR3)
+}
+
+fn mtu3_eem_tx_go(uint64 n) -> uint64 {
+    if mtu3_e_ready == 0 { return 0 }
+    if mtu3_e_txbusy != 0 { return 0 }
+    if n == 0 { return 0 }
+    if n > EEM_BUF_CAP { return 0 }
+    eem_tx_arm(n)
+    mtu3_qmu_kick(MAC_TXQCSR3)
+    mtu3_e_txbusy = 1
+    return 1
+}
+
+// FORCE THE HOST TO LOOK AGAIN.
+//
+// The descriptor set is built fresh on every GET_DESCRIPTOR, so turning an
+// interface on changes nothing by itself: a host that has already enumerated
+// this device will not ask again until it sees the device leave and come back.
+// Dropping the pull-up and raising it is the same gesture mtu3_connect's phase 2
+// uses to recover from a host that gave up, used here for the opposite purpose
+// -- we want it to give up, so that it starts over and reads the new set.
+//
+// BOTH READY FLAGS ARE CLEARED, because the endpoints are about to be
+// reconfigured from scratch. Leaving them set would let mtu3_bulk_init's
+// generation gate decide nothing had changed and skip the EP_RST that clears
+// the data toggles, which is the failure that looks like a link that enumerates
+// and then moves nothing.
+// THE PORT, READ LIVE, so somebody who cannot attach a console can still find
+// out what the hardware thinks is plugged into it.
+//
+// A handset booted with no cable never enumerates again for the rest of that
+// boot, and two fixes aimed at the obvious causes -- bouncing the pull-up, then
+// undoing phase 2's forcing of the PHY -- both failed. The question those
+// skipped is the first one: when a cable is inserted, does ANY of this change?
+// OTG_STS bit 9 is VBUS_VALID and is driven by the hardware, so it answers that
+// without depending on a theory about what should happen next.
+fn mtu3_port_snapshot(uint64 which) -> uint64 {
+    if which == 1 { return mtu3_ippc_rd(IPPC_U2_CTRL_0P) }
+    if which == 2 { return mtu3_ippc_rd(IPPC_OTG_STS) }
+    if which == 3 { return mtu3_mac_rd(MAC_POWER_MGMT) }
+    if which == 4 { return mtu3_mac_rd(MAC_COMMON_INTR) }
+    if which == 5 { return mtu3_mac_rd(MAC_DEVICE_CONF) }
+    return 0xFFFFFFFF
+}
+
+// STOP THE DEVICE BEFORE SOMEBODY OVERWRITES ITS DESCRIPTORS.
+//
+// The QMU engine DMAs received packets into descriptors and buffers that live
+// in this kernel's memory. A kexec copies a new kernel over exactly that
+// memory, and the controller does not know or care -- it keeps writing. CPU
+// interrupt masking does nothing about a DMA engine, which is why masking DAIF
+// changed nothing.
+//
+// MEASURED, by accident and then on purpose: a swap performed with the cable
+// OUT reached four splash checkpoints in the new kernel, and the same swap with
+// the cable IN died before the new kernel painted anything at all. Same code,
+// same image; the difference is whether a host was still sending.
+//
+// Clearing SOFT_CONN drops the pull-up, so the host sees a disconnect and stops
+// within microseconds. The delay is for whatever was already in flight -- USB
+// calls 2.5 us of SE0 a disconnect and real hosts debounce far longer, so 20 ms
+// is generous for a path taken once, immediately before a jump.
+fn mtu3_quiesce() {
+    uint64 v = mtu3_mac_rd(MAC_POWER_MGMT)
+    mtu3_mac_wr(MAC_POWER_MGMT, v & 0xFFFFFFBF)      // clear SOFT_CONN
+    mtu3_d_ready = 0
+    mtu3_e_ready = 0
+    a64_delay_us(20000)
+    // AND LEAVE THE IP THE WAY THE BOOTLOADER LEAVES IT: IN RESET.
+    //
+    // Dropping SOFT_CONN takes the device off the wire; it does NOT stop the
+    // controller. The endpoints stay configured, both QMU queues stay started,
+    // TXQSAR2 still points into this kernel's ring and the engine stays parked
+    // on whichever descriptor it reached. The kernel we are about to jump into
+    // then calls mtu3_power_up(), whose entire job is to CLEAR
+    // SSUSB_IP_SW_RST -- correct and sufficient from a cold boot, where the
+    // bootloader left the bit asserted, and a NO-OP here, where this kernel
+    // cleared it minutes ago. So the incoming kernel "initialises" a
+    // controller that was never stopped, and what happens next depends on
+    // exactly where the engine was when the CPU jumped.
+    //
+    // That is the mute swap. docs/PHONE.md has the measurement: seven clean
+    // builds and six wedged ones separating purely by compiled size, because
+    // the size is what moves the timing that decides it.
+    //
+    // THE FIX BELONGS ON THIS SIDE OF THE JUMP. Teaching the incoming kernel to
+    // re-initialise a hot controller means writing a second bring-up path that
+    // only ever runs after a kexec -- the one path no cold boot exercises and
+    // nothing else tests. Asserting the reset here makes the state the next
+    // kernel is handed IDENTICAL to the state the bootloader hands it, so the
+    // one bring-up path that has always worked is the one that runs, and it is
+    // correct for the same reason it was already correct.
+    //
+    // Bit 0 of IPPC_PW_CTRL0 is SSUSB_IP_SW_RST, and that is measured rather
+    // than transcribed: mtu3.kr's Stage A note says HW_SUB_ID reads 0 whether
+    // the bit is set or clear, so it could never confirm the bit that way. On
+    // 2026-09-22 it was confirmed directly -- writing the bit from the console
+    // on a healthy phone killed USB between the command and its own read-back,
+    // and the host logged the disconnect.
+    //
+    // SAFE IF THE JUMP DOES NOT HAPPEN. beg_kexec can still return when the
+    // trampoline refuses, and USB is already unusable by then -- SOFT_CONN is
+    // down and d_ready is 0. The recovery path is unchanged: mtu3_reattach()
+    // calls mtu3_power_up() first, which clears this bit before doing anything
+    // else, so a reattach brings the port back exactly as it did before.
+    uint64 r = mtu3_ippc_rd(IPPC_PW_CTRL0)
+    mtu3_ippc_wr(IPPC_PW_CTRL0, r | 1)
+}
+
+// ATTACH AS AN EVENT, NOT AS A ONE-OFF AT BOOT.
+//
+// mtu3_connect runs once, during bring-up, and nothing re-runs it. That is fine
+// for a handset booted with its cable already in and wrong for every other
+// case: a cable plugged into a running phone is a thing that HAPPENS, and this
+// driver had no way to notice it. Measured the hard way -- a phone booted with
+// no host, confirmed alive at its own shell, produced not one line of host
+// kernel log when a cable was inserted. Not a failed enumeration; nothing.
+//
+// Two fixes were tried first on the belief that the port was merely in a bad
+// state and the existing ep0 service would pick a late attach up by itself:
+// bouncing SOFT_CONN by hand, and undoing phase 2's forcing of the PHY. Both
+// failed, because both answered the wrong question. Nothing was going to notice
+// the cable, whatever state the port was left in.
+//
+// This is the whole peripheral attach, not just the pull-up: SESSION and the
+// speed enables are what phase 1 sets, and a re-attach that skips them asks the
+// MAC to answer on a bus it has not been told to run. The SE0 gap is the same
+// 200 ms mtu3_reenumerate uses -- USB calls 2.5 us a disconnect and real hosts
+// debounce far longer.
+// THE WHOLE BOOT SEQUENCE, REPLAYED. Power up the IP, then run both connect
+// phases exactly as bring-up does.
+//
+// Every earlier attempt did a PART of this -- bounce the pull-up, restore the
+// PHY bits, re-assert SESSION and the speed enables, force VBUSVALID -- and all
+// four failed with the host seeing nothing at all. The thing none of them did
+// is the thing that demonstrably WORKS: the sequence the boot itself runs. If
+// replaying it with a cable physically present still produces no attach, then
+// no amount of register writing at this layer is the answer, and the attach
+// signal has to come from the MT6360 -- which does report cable presence
+// correctly, measured against a 25 s unplug.
+//
+// Returns what mtu3_connect returns: 1 or 2 for the phase that saw a host, 0
+// for neither. The caller re-initialises ep0 and the descriptors on success.
+// --- the USB2 PHY, which this driver has never touched -------------------------
+//
+// WHY IT IS HERE NOW. mtu3.kr has said since Stage A that t-phy@11e40000 is
+// deliberately untouched, that the PLL locks without it, and that "whether the
+// PHY matters for signal quality or for VBUS detection is still open". It is no
+// longer open. On a boot with no host attached, the port is powered, the pull-up
+// is asserted, and OTG_STS never reports VBUS with a cable physically inserted;
+// 233 consecutive full re-bring-ups returned "no host". Nothing in SSUSB or the
+// MAC can fix that, because the block that senses VBUS is this one.
+//
+// WHY IT ONLY BREAKS WITHOUT A CABLE. The preloader uses USB for its own
+// download mode, so a power-on with a cable present leaves a configured PHY
+// behind and ApexRift inherits it -- which is exactly why hot-plug works on a
+// boot that enumerated, and why this went unnoticed for months. A hostless
+// power-on leaves nothing to inherit.
+//
+// PROVENANCE, STATED PLAINLY: the offsets and bits below are from Linux's
+// phy-mtk-tphy (GPL-2.0), not from an MT6785 datasheet, which does not exist
+// publicly. That is a weaker source than this tree usually accepts, so every
+// write is READ BACK and banked -- a bit that does not stick says the map is
+// wrong, which is a result rather than a silence.
+// THE COM BLOCK IS AT +0x300, NOT AT THE NODE BASE. The first version of this
+// applied phy-mtk-tphy's register offsets straight to 0x11e40000 and every read
+// came back 0x00000000 -- which looked exactly like a disproved theory and was
+// actually a write into nothing. Dumping the window on a boot where USB WORKS
+// settled it: 0x11e40000 holds 0x1e1e1900 (alive), +0x18 holds zero, and the
+// real U2 COM registers are 0x300 further on, which is
+// SSUSB_SIFSLV_V2_U2PHY_COM in the driver -- this is a v2 layout part.
+//
+// Read on a working boot, which is what makes these addresses evidence rather
+// than a guess: ACR0 0x00463c6e, ACR1 0x00a44400, ACR5 0x00801000,
+// ACR6 0x00100442 -- and 0x00100442 has BIT(20) SET. The comparator enable is
+// real, it lives at 0x11e40318, and a port that enumerates has it on.
+static uint64 U2PHY_COM  = 0x11e40300            // t-phy@11e40000 + V2_U2PHY_COM
+static uint64 U2PHY_ACR6 = 0x018                 // U3P_USBPHYACR6 -> 0x11e40318
+static uint64 U2PHY_DTM1 = 0x06C                 // U3P_U2PHYDTM1  -> 0x11e4036c
+static uint64 PA6_OTG_VBUSCMP_EN = 0x100000      // BIT(20) -- the VBUS comparator
+// BIT(23), PA6_RG_U2_BC11_SW_EN -- the Battery Charging 1.1 detection path.
+//
+// THIS IS THE BIT. Measured, by comparing the same register on two boots:
+//
+//   cable at boot, USB works : ACR6 = 0x00100442
+//   no cable at boot, broken : ACR6 = 0x00900442
+//
+// One bit apart, and it is this one. While BC1.1 is enabled the charger
+// detection circuit owns D+/D-, so the transceiver is not driving the bus and
+// there is NO DEVICE for a host to see -- which is why the host logged nothing
+// whatsoever, not even a failed enumeration, through seven different attempts
+// at the controller and the MAC. phy-mtk-tphy clears it in the same statement
+// that enables the comparator, commented "DP/DM BC1.1 path Disable".
+//
+// It is set only on a hostless boot because that is when charger detection is
+// left holding the lines -- nothing has claimed them for USB.
+static uint64 PA6_BC11_SW_EN     = 0x800000      // BIT(23)
+
+static uint64 mtu3_phy_acr6 = 0
+static uint64 mtu3_phy_dtm1 = 0
+fn mtu3_phy_acr6_v() -> uint64 { return mtu3_phy_acr6 }
+fn mtu3_phy_dtm1_v() -> uint64 { return mtu3_phy_dtm1 }
+
+// u2_phy_instance_power_on, reduced to the two writes that concern VBUS. The
+// driver also clears XCVRSEL/DATAIN in DTM0; that is left alone deliberately --
+// those force the transceiver into test states, and a wrong mask there breaks a
+// PHY that currently works on every cable-in boot. The comparator is the claim
+// being tested, so it is the only thing changed.
+fn mtu3_phy_u2_power_on() {
+    uint64 v = load32(U2PHY_COM + U2PHY_ACR6)
+    v = v & ~PA6_BC11_SW_EN                      // give D+/D- back to USB
+    v = v | PA6_OTG_VBUSCMP_EN                   // and let the PHY see VBUS
+    store32(U2PHY_COM + U2PHY_ACR6, v)
+    mtu3_phy_acr6 = load32(U2PHY_COM + U2PHY_ACR6)
+    // DTM1 IS LEFT ALONE, and the working boot is why. It reads 0x00000000
+    // there -- no VBUSVALID forced, no AVALID, nothing -- because the hardware
+    // supplies VBUS and the driver has nothing to override. Forcing those bits
+    // would make the hostless port differ from the one that demonstrably works,
+    // which is the opposite of what this is trying to achieve. Recorded anyway,
+    // so a later attempt can see what it actually holds.
+    mtu3_phy_dtm1 = load32(U2PHY_COM + U2PHY_DTM1)
+}
+
+fn mtu3_rebringup() -> uint64 {
+    mtu3_d_ready = 0
+    mtu3_e_ready = 0
+    // START FROM HARDWARE MODE, OR PHASE 1 IS NOT PHASE 1.
+    //
+    // mtu3_connect's first phase is meant to ask whether the port works with
+    // the hardware deciding role and VBUS for itself; phase 2 only forces those
+    // if it does not. But a previous failed attempt leaves the forcing bits SET
+    // -- U2_CTRL_0P reads 0x1ac8 rather than 0x48 -- so every retry ran phase 1
+    // already in software-forced mode. Measured: 118 consecutive re-bring-ups,
+    // every one returning phase 0, with a cable physically plugged in.
+    //
+    // Forcing OTG_SEL and FORCE_IDDIG takes role and VBUS away from the pad,
+    // which is exactly the detection a genuine cable insertion needs to reach.
+    // So the retry clears them first and lets phase 1 have the hardware. Phase
+    // 2 will force again if it still finds nothing, which is the fallback it
+    // was written to be rather than a state to start from.
+    uint64 v = mtu3_ippc_rd(IPPC_U2_CTRL_0P)
+    v = v & ~U2_OTG_SEL
+    v = v & ~U2_VBUSVALID
+    v = v & ~U2_FORCE_IDDIG
+    v = v & ~U2_RG_IDDIG
+    mtu3_ippc_wr(IPPC_U2_CTRL_0P, v)
+    // THE PHY FIRST. Everything below it is the controller, and a controller
+    // cannot sense a cable the PHY is not watching for.
+    mtu3_phy_u2_power_on()
+    if mtu3_power_up() == 0 { return 0 }
+    return mtu3_connect()
+}
+
+fn mtu3_reattach() {
+    uint64 v = mtu3_mac_rd(MAC_POWER_MGMT)
+    mtu3_mac_wr(MAC_POWER_MGMT, v & 0xFFFFFFBF)      // clear SOFT_CONN
+    mtu3_d_ready = 0
+    mtu3_e_ready = 0
+    // FORCE VBUSVALID, WHICH IS THE WHOLE REASON PHASE 2 EXISTS.
+    //
+    // MEASURED on a handset sitting at its own shell with a cable physically
+    // plugged in: OTG_STS read 0x04000400 -- bit 9, VBUS_VALID, CLEAR. The port
+    // was powered (U2_CTRL_0P 0x48, neither DIS nor PDN set) and the pull-up was
+    // asserted (POWER_MGMT bit 6), and COMMON_INTR was 0: no reset, no SOF, no
+    // connect. A PHY that does not believe VBUS is present will not present its
+    // termination, so the host sees nothing at all -- not a failed enumeration,
+    // nothing -- which is exactly what the host log showed.
+    //
+    // This board has never reported VBUS_VALID properly; discovering that is
+    // what phase 2 was written for. So an attach here has to say the same thing
+    // phase 2 says. Three earlier attempts at this bug all wrote MAC registers
+    // and left this alone, which is why none of them moved anything.
+    v = mtu3_ippc_rd(IPPC_U2_CTRL_0P)
+    v = v | U2_OTG_SEL | U2_VBUSVALID | U2_FORCE_IDDIG | U2_RG_IDDIG
+    mtu3_ippc_wr(IPPC_U2_CTRL_0P, v)
+    v = mtu3_mac_rd(MAC_DEVICE_CONTROL)
+    mtu3_mac_wr(MAC_DEVICE_CONTROL, v | DC_SESSION)
+    v = mtu3_mac_rd(MAC_POWER_MGMT)
+    mtu3_mac_wr(MAC_POWER_MGMT, v | PM_SUSPENDM_ENABLE | PM_HS_ENABLE)
+    a64_delay_us(200000)
+    v = mtu3_mac_rd(MAC_POWER_MGMT)
+    mtu3_mac_wr(MAC_POWER_MGMT, v | PM_SOFT_CONN)
+}
+
+fn mtu3_reenumerate() {
+    uint64 v = mtu3_mac_rd(MAC_POWER_MGMT)
+    mtu3_mac_wr(MAC_POWER_MGMT, v & 0xFFFFFFBF)      // clear SOFT_CONN
+    mtu3_d_ready = 0
+    mtu3_e_ready = 0
+    // USB calls 2.5 us of SE0 a disconnect; real hosts debounce far longer.
+    // 200 ms is generous on a path taken by hand, once.
+    a64_delay_us(200000)
+    v = mtu3_mac_rd(MAC_POWER_MGMT)
+    mtu3_mac_wr(MAC_POWER_MGMT, v | PM_SOFT_CONN)
+}

@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// gdt.kr — ApexRift's own GDT and TSS.
+//
+// Stage 1a of docs/ISOLATION.md. Nothing here protects anything yet: the
+// program still runs in ring 0. This is the scaffolding ring 3 needs, split
+// out precisely because every failure mode in this file is a TRIPLE FAULT with
+// no output. If the machine boots after this, this file is right.
+//
+// The boot stub (KernRift src/main.kr, the x86_64 multiboot entry stub -- no
+// line numbers: the stub moved at the 23ee9d8 pin and will move again, and the
+// layout below was re-checked there) already loaded a three-entry GDT:
+// null, 0x00AF9A000000FFFF at 0x08, 0x00CF92000000FFFF at 0x10. Indices 1 and 2
+// here are BYTE-IDENTICAL to those, which is what lets us install a new GDT
+// without reloading CS or SS -- and there is no far-jump or retfq form in the
+// assembler to reload CS with. The layout is not free to change.
+
+// Selector values. The RPL matters and is not decoration: iretq to ring 3 with
+// CS = 0x20 (RPL 0) against a DPL-3 descriptor is #GP, not a ring transition.
+static uint64 SEL_KCODE = 0x08
+static uint64 SEL_KDATA = 0x10
+static uint64 SEL_UDATA = 0x1B          // 0x18 | RPL 3
+static uint64 SEL_UCODE = 0x23          // 0x20 | RPL 3
+static uint64 SEL_TSS   = 0x28
+
+// 7 slots: null, kcode, kdata, udata, ucode, and TSS which occupies TWO.
+static u8[56] gdt_table
+static u8[16] gdt_ptr
+
+// A 64-bit TSS is 104 bytes. RSP0 at 0x04, IST1 at 0x24, I/O map base at 0x66.
+static u8[104] tss_body
+
+// IST1's stack. IST does NOT back RSP0 up -- it REPLACES it for that vector --
+// so this must be storage of its own. Before this file there was exactly one
+// kernel stack in the system.
+//
+// 16 KiB because the deepest syscall path is an ArFS write, which nests
+// fs_write -> file_bmap_alloc -> bd_read_block with a 4096-byte scratch buffer
+// live at several levels. The guard word at the base is checked by
+// gdt_ist1_intact(), so an overflow is detectable instead of silently eating
+// whatever precedes it.
+static u8[16384] ist1_stack
+static uint64 IST1_GUARD = 0x1518747364616548
+
+// RSP0's stack. Needed for the same reason IST1's is, and missed for longer.
+//
+// RSP0 is where the CPU lands on ANY ring 3 -> ring 0 transition through a gate
+// that does not name an IST: every fault, and -- the case that actually bites --
+// every hardware interrupt. The int 0x80 gate uses IST1 and was therefore fine,
+// which is exactly why this went unnoticed: the trap path is the one that got
+// tested, and the timer path is the one every real program takes.
+//
+// MEASURED, not reasoned about. With RSP0 left at 0, a ring-3 program that runs
+// long enough for one IRQ0 -- 10 ms, so all of them -- dies on the first tick.
+// The output is nothing at all: `ring3spin` printed no line, the shell never
+// came back, and QEMU exited. There is no fault report because reporting a
+// fault needs a stack too, so #PF -> #DF -> shutdown, and the only symptom is
+// silence. ring3test survived it by finishing in three instructions.
+static u8[16384] rsp0_stack
+static uint64 RSP0_GUARD = 0x3053505220706F54
+
+static uint64 gdt_installed = 0
+
+fn gdt_desc(uint64 slot, uint64 value) {
+    store64(gdt_table + slot * 8, value)
+}
+
+// The TSS descriptor is 16 bytes and is the one entry that has to be computed.
+//
+// EVERY FIELD IS PARENTHESISED. std/x86.kr:184 records that `&` binds TIGHTER
+// than `<<` in this language, so `base & 0xFFFFFF << 16` parses as
+// `base & (0xFFFFFF << 16)` and yields a descriptor with a garbage base -- a
+// triple fault from code that reads correctly.
+//
+// 0x89 is P=1, DPL=0, S=0, type=9 (available 64-bit TSS). S=1, or type 0xB
+// (busy), faults with nothing on the wire.
+fn gdt_tss_desc(uint64 base) {
+    uint64 lo = 0x67                                     // limit, 104 - 1
+    lo = lo | ((base & 0xFFFFFF) << 16)                  // base[23:0]
+    lo = lo | (0x89 << 40)                               // P|DPL0|S=0|type=9
+    lo = lo | (((base >> 24) & 0xFF) << 56)              // base[31:24]
+    store64(gdt_table + 40, lo)
+    // High qword is base[63:32] and nothing else. Bits 8-12 of its upper dword
+    // are architecturally reserved and a nonzero value is #GP, so the top half
+    // is left zero rather than assembled from anything.
+    store64(gdt_table + 48, (base >> 32) & 0xFFFFFFFF)
+}
+
+fn gdt_ist1_top() -> uint64 {
+    uint64 top = ist1_stack + 16384
+    return top & 0xFFFFFFFFFFFFFFF0
+}
+
+// Has the IST1 stack overflowed? Cheap enough to call from the shell.
+fn gdt_ist1_intact() -> uint64 {
+    if load64(ist1_stack) == IST1_GUARD { return 1 }
+    return 0
+}
+
+// RSP0's top, 16-byte aligned. Same shape as gdt_ist1_top, same reason.
+fn gdt_rsp0_top() -> uint64 {
+    uint64 top = rsp0_stack + 16384
+    return top & 0xFFFFFFFFFFFFFFF0
+}
+
+// Has the RSP0 stack overflowed? A ring-3 program cannot reach this memory --
+// it is kernel-only by page-table permission -- so a tripped guard means the
+// KERNEL nested too deep on it, not that a program did something.
+fn gdt_rsp0_intact() -> uint64 {
+    if load64(rsp0_stack) == RSP0_GUARD { return 1 }
+    return 0
+}
+
+// Override RSP0. gdt_init already points it at rsp0_stack, which is what a
+// caller wants; this exists for a scheduler that eventually wants a per-task
+// kernel stack.
+//
+// WHAT NOT TO PASS: the kernel stack top. That was the original plan, recorded
+// here as a warning because it reads like the obvious thing to do. While a
+// program runs, the kernel's own continuation (cmd_run -> svc_run_program ->
+// svc_trampoline) is SUSPENDED on that stack and svc_exit_asm depends on those
+// exact bytes; IRQ0 is unmasked, so the first tick would push a frame over them
+// and run irq0_handle straight down through the frames it has to return
+// through -- the precise corruption a TSS exists to prevent. A stack of its own
+// is the answer to that, and leaving RSP0 at 0 was not.
+fn gdt_set_rsp0(uint64 rsp) {
+    store64(tss_body + 4, rsp)
+}
+fn gdt_get_rsp0() -> uint64 {
+    return load64(tss_body + 4)
+}
+
+fn gdt_init() -> uint64 {
+    // ltr sets the descriptor's type to BUSY, and ltr on a busy descriptor is
+    // #GP. Install is once-only and says so, rather than leaving a second call
+    // to fault somewhere unrelated.
+    if gdt_installed != 0 { return 0 }
+
+    memset(gdt_table, 0, 56)
+    memset(tss_body, 0, 104)
+    memset(ist1_stack, 0, 16384)
+    store64(ist1_stack, IST1_GUARD)
+    memset(rsp0_stack, 0, 16384)
+    store64(rsp0_stack, RSP0_GUARD)
+
+    gdt_desc(0, 0)
+    gdt_desc(1, 0x00AF9A000000FFFF)      // kernel code, DPL 0 -- as booted
+    gdt_desc(2, 0x00CF92000000FFFF)      // kernel data, DPL 0 -- as booted
+    gdt_desc(3, 0x00CFF2000000FFFF)      // user data,   DPL 3
+    gdt_desc(4, 0x00AFFA000000FFFF)      // user code,   DPL 3
+    gdt_tss_desc(tss_body)
+
+    store64(tss_body + 0x24, gdt_ist1_top())
+    store64(tss_body + 0x04, gdt_rsp0_top())
+
+    // THE FIELD THAT DECIDES WHETHER RING 3 CAN DO PORT I/O.
+    //
+    // If the I/O map base is <= the segment limit, the CPU reads a permission
+    // bitmap OUT OF THE TSS BODY, where a zero bit means ALLOWED. A zeroed TSS
+    // with limit 0x67 would give base 0, so bytes 0..0x66 would be read as a
+    // bitmap covering ports 0x000-0x337 -- almost entirely zero. Ring 3 would
+    // keep the PIC, the PIT, PS/2, CMOS and the UART, nothing would fault, and
+    // every test would still pass while the isolation claim was false.
+    //
+    // 0x68 is past the limit, which is how you say "no bitmap".
+    store16(tss_body + 0x66, 0x68)
+
+    store16(gdt_ptr + 0, 55)             // limit = 56 - 1
+    store64(gdt_ptr + 2, gdt_table)
+    lgdt(gdt_ptr)
+
+    // CS/SS must be reloaded before anything can take an interrupt: the
+    // firmware's selector may not exist in our table at all. See the comment on
+    // gdt_reload_cs -- under UEFI it is 0x38, which lands past our limit.
+    gdt_reload_cs(SEL_KCODE, SEL_KDATA)
+    ltr_sel(SEL_TSS)
+    gdt_installed = 1
+    return 1
+}
+
+// Reload CS and SS by RETURNING THROUGH iretq.
+//
+// Necessary because the firmware's code selector is not ours. Under multiboot
+// the stub leaves CS = 0x08 and our descriptors 1 and 2 are byte-identical to
+// the ones it loaded, so nothing needed reloading -- an earlier version of this
+// file said exactly that, and it was true for the only boot path that existed.
+// Under UEFI, OVMF hands us CS = 0x38. After lgdt that selector indexes slot 7
+// of a 7-slot table: past the limit. Nothing faults at once, because CS's
+// hidden descriptor cache still holds the old values -- it faults on the first
+// interrupt that iretqs back to 0x38, which is a triple fault with no output.
+//
+// There is no far-jump and no retfq form in the assembler, but iretq is right
+// there and pops CS AND SS as a pair, which is exactly the job. Pop the return
+// address, build an interrupt frame that returns to it under the selectors we
+// want, and iretq into it. The caller sees an ordinary function return.
+//
+// Harmless on the multiboot path, where it reloads the selectors CS and SS
+// already hold. That is the point: one code path, no boot-dependent branch to
+// get out of step.
+@naked
+fn gdt_reload_cs(uint64 code_sel, uint64 data_sel) {
+    asm { "pop rax" }          // return address
+    asm { "mov rcx, rsp" }     // the rsp to restore, now that ret addr is off
+    asm { "push rsi" }         // SS   <- data_sel
+    asm { "push rcx" }         // RSP
+    asm { "pushfq" }           // RFLAGS
+    asm { "push rdi" }         // CS   <- code_sel
+    asm { "push rax" }         // RIP  <- return address
+    asm { "iretq" }
+}
+
+fn ltr_sel(uint64 sel) {
+    asm { "ltr ax" } in(sel -> rax)
+}

@@ -1,0 +1,57 @@
+--- ep0 ---
+setups 17
+stall 0
+t/o 0
+addr 40
+req 00002122
+devconf 28000003
+ep0csr 00000440
+episr 00000000
+seen 008a0440
+busrst 2
+spdchg 1
+hist0 00002122
+hist1 00002122
+hist2 00002122
+hist3 00002122
+dataend 00080440
+txarm 00900440
+drainspin 813
+--- bulk ---
+rdy 1
+tp 9
+tb 1970
+rp 44
+rb 44
+tc 21000200
+rc 20020200
+tk 42e00010
+rk 42e00100
+tq 00008000
+rq 00008000
+epinfo 00000808
+txfifosz 00002000
+rxfifosz 00002000
+txdrop 0
+rxdrop 0
+txqueued 465
+rxqueued 0
+dtr 1
+--- phy ---
+subid 00000000
+sts1 00003d0f
+sts2 00000001
+u2ctrl 00000048
+otg 04000400
+pllspins 0
+macspins 0
+connphase 1
+--- record ---
+state CLOBBERED
+bootseq 1
+recseq 2
+--- touch ---
+fingers 0
+x0 3249
+y0 300
+--- end ---

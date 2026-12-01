@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arch/x86_64/x86_cache.kr — rec_persist for x86_64.
+//
+// THE SEAM. core/record.kr calls rec_persist(addr) after every store that has
+// to outlive a reset, and does not define it: the ENTRY supplies it, exactly as
+// it supplies save_flags_cli, restore_flags and rdtsc. kernel.kr (x86_64)
+// imports this file; boards/begonia/begonia.kr (arm64) gets the arm64 version
+// from arch/arm64/a64_sysreg.kr. Importing both is a redefinition error, which
+// is the failure mode you want -- loud, named, and impossible to mistake for
+// the record quietly using the wrong architecture's cache maintenance.
+//
+// WHY THIS IS NOT A NO-OP ON x86. The tempting claim is that x86 caches are
+// coherent and survive a reboot, so nothing is needed. Intel SDM Vol. 3A
+// §11.5.3 is the opposite: on RESET# the internal caches are invalidated
+// WITHOUT writeback. INIT# leaves them alone, but the record has to survive the
+// reset path too, and that is precisely the path a crashing kernel takes. A
+// dirty line holding the last fault is then dropped, and the next boot reads
+// COLD from a region that was written correctly -- the same failure the arm64
+// side was measured to have (see a64_sysreg.kr's rec_persist).
+//
+// RAW HEX, AND THE GAP THAT FORCED IT. krc2's x86 textual assembler does not
+// know clflush, sfence, mfence or wbinvd -- measured, all four:
+//     error: unrecognized asm instruction 'clflush [rax]'
+//     hint: use raw hex bytes instead
+// Filed in the KernRift repo (docs/roadmap-next.md). The bytes below are
+// llvm-mc's, not hand-assembled:
+//     clflush (%rax)   # encoding: [0x0f,0xae,0x38]
+//     sfence           # encoding: [0x0f,0xae,0xf8]
+//
+// NOTHING IN THE LANGUAGE STOPS THIS FILE BEING BUILT FOR arm64. I assumed the
+// `in(addr -> rax)` constraint would catch it, then measured, and it does not:
+//
+//   * raw hex is not arch-checked -- krc2 validates TEXTUAL instructions
+//     against the target and passes hex through, so an arm64 build of this file
+//     succeeds and emits nonsense. Not even a faithful byte copy: the arm64
+//     backend takes one 32-bit word per token where x86 takes space-separated
+//     bytes, so `0x0F 0xAE 0x38` came out as `38 00 ae 00`;
+//   * register constraints are not arch-checked either -- x86 register names
+//     are the ONLY names krc2 accepts on any target (a64_sysreg.kr's header
+//     records the same finding from the other side: `x0` is rejected there).
+//
+// So `in(addr -> rax)` compiles clean for arm64 and guards nothing. The only
+// free in-file guard would be a textual x86-only instruction, and the ones
+// krc2 knows cost real time in a path that runs from a fault handler (`pause`
+// is ~140 cycles on Skylake and later; `nop` is accepted by BOTH backends and
+// so guards nothing). The guard is therefore structural -- this file lives
+// under arch/x86_64/ and test.sh asserts no arm64 entry imports it. Both the
+// missing cache instructions and the unchecked raw hex are filed in the
+// KernRift repo (docs/roadmap-next.md).
+
+// Clean the cache line holding `addr` all the way to memory, and fence so the
+// writeback is ordered before anything the caller does next.
+//
+// One call covers one line. record.kr issues a separate call per line it wants
+// durable (the ring entry and the header are different lines), rather than one
+// call and a hope about line size.
+fn rec_persist(uint64 addr) {
+    asm { "clflush [rax]" } in(addr -> rax)
+    asm { "sfence" }
+}

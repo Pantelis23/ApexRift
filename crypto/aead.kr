@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// aead.kr — ChaCha20-Poly1305, RFC 8439 §2.8.
+//
+// Encryption alone is not enough for anything that talks to a network: a
+// stream cipher without authentication lets an attacker flip any bit of the
+// plaintext by flipping the same bit of the ciphertext, and the receiver cannot
+// tell. This binds the two together.
+//
+// THE THREE THINGS THIS CONSTRUCTION GETS RIGHT, each of which is a real attack
+// if skipped:
+//
+//   1. THE MAC KEY IS DERIVED PER NONCE, from counter block 0 of the cipher
+//      itself, and the message is encrypted from counter block 1. Poly1305 is a
+//      ONE-TIME MAC: authenticating two messages under one key lets an attacker
+//      solve for r and forge freely afterwards. Using the long-term key here
+//      would be a total break, not a weakening.
+//
+//   2. THE LENGTHS ARE AUTHENTICATED, as two little-endian 64-bit trailers.
+//      Without them an attacker shifts bytes between the associated data and the
+//      ciphertext -- the concatenation is identical, so the tag still verifies
+//      while the message means something else.
+//
+//   3. BOTH SECTIONS ARE PADDED TO 16 BYTES before the next begins. Without the
+//      padding, `aad="ab", ct="cd"` and `aad="abc", ct="d"` produce the same MAC
+//      input, and the lengths in (2) are the only thing left distinguishing them.
+//
+// AND THE TAG IS CHECKED BEFORE THE PLAINTEXT IS USED. Decrypt-then-verify hands
+// attacker-controlled bytes to a parser and only afterwards decides they were
+// forged, which has broken more systems than bad ciphers have.
+
+static uint64 E_AEAD_AUTH_FAILED = 210
+
+// The one-time Poly1305 key for this (key, nonce): the first 32 bytes of the
+// keystream block at counter 0. The message starts at counter 1, so the two
+// never overlap.
+fn aead_otk(uint64 key, uint64 nonce, uint64 out32) {
+    cc_block(key, 0, nonce)
+    memcpy(out32, cc_out_base(), 32)
+}
+
+fn aead_pad16(uint64 n) -> uint64 {
+    uint64 r = n % 16
+    if r == 0 { return 0 }
+    return 16 - r
+}
+
+// Build the MAC input: aad || pad || ct || pad || le64(aadlen) || le64(ctlen).
+fn aead_mac_len(uint64 aadlen, uint64 ctlen) -> uint64 {
+    return aadlen + aead_pad16(aadlen) + ctlen + aead_pad16(ctlen) + 16
+}
+
+fn aead_put_le64(uint64 p, uint64 v) {
+    uint64 i = 0
+    while i < 8 {
+        store8(p + i, ((v >> (i * 8))) & 0xFF)
+        i = i + 1
+    }
+}
+
+fn aead_mac_build(uint64 buf, uint64 aad, uint64 aadlen, uint64 ct, uint64 ctlen) -> uint64 {
+    uint64 n = 0
+    if aadlen != 0 { memcpy(buf, aad, aadlen) }
+    n = aadlen
+    uint64 p = aead_pad16(aadlen)
+    if p != 0 { memset(buf + n, 0, p) }
+    n = n + p
+    if ctlen != 0 { memcpy(buf + n, ct, ctlen) }
+    n = n + ctlen
+    p = aead_pad16(ctlen)
+    if p != 0 { memset(buf + n, 0, p) }
+    n = n + p
+    aead_put_le64(buf + n, aadlen)
+    aead_put_le64(buf + n + 8, ctlen)
+    return n + 16
+}
+
+// Encrypt and authenticate. `out` receives ctlen bytes, `tag16` the 16-byte tag.
+// `out` may equal `pt`.
+fn aead_seal(uint64 key, uint64 nonce, uint64 aad, uint64 aadlen,
+             uint64 pt, uint64 ptlen, uint64 out, uint64 tag16) -> uint64 {
+    uint64 otk = alloc(32)
+    if otk == 0 { return 0 }
+    aead_otk(key, nonce, otk)
+
+    // Counter 1: block 0 was spent on the MAC key.
+    cc_xor(out, pt, ptlen, key, 1, nonce)
+
+    uint64 mlen = aead_mac_len(aadlen, ptlen)
+    uint64 mbuf = alloc(mlen)
+    if mbuf == 0 { dealloc(otk); return 0 }
+    aead_mac_build(mbuf, aad, aadlen, out, ptlen)
+    poly1305_mac(otk, mbuf, mlen, tag16)
+
+    dealloc(mbuf)
+    dealloc(otk)
+    return 1
+}
+
+// Verify, then decrypt. Returns 1 only if the tag was valid.
+//
+// THE ORDER IS THE POINT. The tag is computed over the ciphertext and compared
+// BEFORE a single byte is decrypted, so a forged message never becomes
+// plaintext that some parser upstream might act on. `out` is left untouched when
+// verification fails -- a caller that ignores the return value still has nothing
+// attacker-chosen in its buffer.
+fn aead_open(uint64 key, uint64 nonce, uint64 aad, uint64 aadlen,
+             uint64 ct, uint64 ctlen, uint64 tag16, uint64 out) -> uint64 {
+    uint64 otk = alloc(32)
+    if otk == 0 { return 0 }
+    aead_otk(key, nonce, otk)
+
+    uint64 mlen = aead_mac_len(aadlen, ctlen)
+    uint64 mbuf = alloc(mlen)
+    if mbuf == 0 { dealloc(otk); return 0 }
+    aead_mac_build(mbuf, aad, aadlen, ct, ctlen)
+    uint64 want = alloc(16)
+    if want == 0 { dealloc(mbuf); dealloc(otk); return 0 }
+    poly1305_mac(otk, mbuf, mlen, want)
+
+    uint64 ok = poly1305_verify(want, tag16)
+    dealloc(want)
+    dealloc(mbuf)
+    dealloc(otk)
+    if ok == 0 { return ar_set_err(E_AEAD_AUTH_FAILED) }
+
+    cc_xor(out, ct, ctlen, key, 1, nonce)
+    return 1
+}
+
+// --- known answers ------------------------------------------------------------------
+//
+// A MAC CANNOT BE TESTED AGAINST ITSELF any more than a cipher can: a wrong tag
+// is still sixteen plausible bytes, and a wrong AEAD still decrypts its own
+// output. The gate compares these against OpenSSL's POLY1305 and against
+// python-cryptography's ChaCha20Poly1305 -- see tools/poly_ref.py, which fails if
+// those two disagree with each other.
+fn ae_hexout(uint64 p, uint64 n) {
+    uint64 i = 0
+    while i < n {
+        put_hex2(load8(p + i))
+        i = i + 1
+    }
+    nl()
+}
+
+fn cmd_polytest() {
+    uint64 key = alloc(32)
+    uint64 msg = alloc(64)
+    uint64 tag = alloc(16)
+    if key == 0 { return }
+    if msg == 0 { return }
+    if tag == 0 { return }
+
+    // RFC 8439 §2.5.2.
+    uint64 K1 = "\x85\xd6\xbe\x78\x57\x55\x6d\x33\x7f\x44\x52\xfe\x42\xd5\x06\xa8\x01\x03\x80\x8a\xfb\x0d\xb2\xfd\x4a\xbf\xf6\xaf\x41\x49\xf5\x1b"
+    memcpy(key, K1, 32)
+    uint64 M1 = "Cryptographic Forum Research Group"
+    memcpy(msg, M1, 34)
+    poly1305_mac(key, msg, 34, tag)
+    puts("poly m1: "); ae_hexout(tag, 16)
+
+    // key = 00..1f for the rest, so a hardcoded answer cannot cover them all.
+    uint64 i = 0
+    while i < 32 { store8(key + i, i); i = i + 1 }
+
+    i = 0
+    while i < 32 { store8(msg + i, i); i = i + 1 }
+    poly1305_mac(key, msg, 32, tag)
+    puts("poly m2: "); ae_hexout(tag, 16)
+
+    // THE EMPTY MESSAGE. No blocks run at all, so the tag is just s -- and a
+    // implementation that mishandles a zero-length input often loops once anyway
+    // and authenticates a block of padding that is not there.
+    poly1305_mac(key, msg, 0, tag)
+    puts("poly m3: "); ae_hexout(tag, 16)
+
+    // ONE BYTE: the partial-block path, where the appended 1 bit must land at
+    // byte 1 and not at bit 128.
+    store8(msg, 1)
+    poly1305_mac(key, msg, 1, tag)
+    puts("poly m4: "); ae_hexout(tag, 16)
+
+    // EXACTLY ONE FULL BLOCK: no partial block at all, which is the boundary the
+    // `>= 16` loop condition decides.
+    i = 0
+    while i < 16 { store8(msg + i, 65); i = i + 1 }
+    poly1305_mac(key, msg, 16, tag)
+    puts("poly m5: "); ae_hexout(tag, 16)
+
+    // --- the AEAD ---------------------------------------------------------------
+    uint64 nonce = alloc(12)
+    uint64 aad = alloc(16)
+    uint64 pt = alloc(128)
+    uint64 ct = alloc(128)
+    if nonce == 0 { return }
+    if aad == 0 { return }
+    if pt == 0 { return }
+    if ct == 0 { return }
+
+    // RFC 8439 §2.8.2.
+    i = 0
+    while i < 32 { store8(key + i, i); i = i + 1 }
+    memset(nonce, 0, 12)
+    store8(nonce + 4, 0x40)
+    store8(nonce + 5, 0x41)
+    store8(nonce + 6, 0x42)
+    store8(nonce + 7, 0x43)
+    store8(nonce + 8, 0x44)
+    store8(nonce + 9, 0x45)
+    store8(nonce + 10, 0x46)
+    store8(nonce + 11, 0x47)
+    uint64 AAD1 = "\x50\x51\x52\x53\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7"
+    memcpy(aad, AAD1, 12)
+    uint64 PT1 = "Ladies and Gentlemen of the class of '99"
+    // FORTY BYTES, counted rather than eyeballed: RFC 8439's plaintext ends in
+    // "'99" and a 39 here truncates it, which changes the ciphertext AND the tag
+    // and looks exactly like a broken AEAD.
+    memcpy(pt, PT1, 40)
+    if aead_seal(key, nonce, aad, 12, pt, 40, ct, tag) != 0 {
+        puts("aead a1: "); ae_hexout(ct, 40); puts("aead t1: "); ae_hexout(tag, 16)
+    }
+
+    // Everything empty: no plaintext, no associated data. The length trailers are
+    // the ONLY input to the MAC, so this catches a construction that skips them.
+    memset(nonce, 0, 12)
+    i = 0
+    while i < 12 { store8(nonce + i, i); i = i + 1 }
+    if aead_seal(key, nonce, aad, 0, pt, 0, ct, tag) != 0 {
+        puts("aead t2: "); ae_hexout(tag, 16)
+    }
+
+    // One byte each, so both padding runs are exercised.
+    store8(pt, 120)
+    store8(aad, 121)
+    if aead_seal(key, nonce, aad, 1, pt, 1, ct, tag) != 0 {
+        puts("aead a3: "); ae_hexout(ct, 1); puts("aead t3: "); ae_hexout(tag, 16)
+    }
+
+    // --- and it must REFUSE a forgery -------------------------------------------
+    //
+    // The rows above prove it computes what everyone else computes. This proves it
+    // rejects: flip one bit of the tag, and one bit of the ciphertext, and both
+    // must fail. An AEAD that verifies its own output but accepts anything else
+    // is not an AEAD.
+    uint64 out = alloc(128)
+    if out != 0 {
+        aead_seal(key, nonce, aad, 1, pt, 1, ct, tag)
+        uint64 good = aead_open(key, nonce, aad, 1, ct, 1, tag, out)
+        store8(tag, load8(tag) ^ 1)
+        uint64 badtag = aead_open(key, nonce, aad, 1, ct, 1, tag, out)
+        store8(tag, load8(tag) ^ 1)
+        store8(ct, load8(ct) ^ 1)
+        uint64 badct = aead_open(key, nonce, aad, 1, ct, 1, tag, out)
+        store8(ct, load8(ct) ^ 1)
+        store8(aad, load8(aad) ^ 1)
+        uint64 badaad = aead_open(key, nonce, aad, 1, ct, 1, tag, out)
+        puts("aead verify: good="); print(good)
+        puts(" flipped-tag="); print(badtag)
+        puts(" flipped-ct="); print(badct)
+        puts(" flipped-aad="); print(badaad)
+        nl()
+        dealloc(out)
+    }
+
+    dealloc(ct)
+    dealloc(pt)
+    dealloc(aad)
+    dealloc(nonce)
+    dealloc(tag)
+    dealloc(msg)
+    dealloc(key)
+    putsn("POLYTEST DONE")
+}

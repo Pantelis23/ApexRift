@@ -1,0 +1,677 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/rxreorder.kr -- 802.11 Block Ack receive reordering: frames back in
+// sequence-number order before TCP sees them.
+//
+// WHY THIS EXISTS. With 802.11n the access point sends aggregates, and a frame
+// the radio lost inside one is retried AFTER the frames that followed it
+// arrived. Measured on the handset the first time HT was on: a 1 MiB fetch saw
+// 516 segments "arrive past a hole" and 15 holes filled within two ticks -- not
+// loss, reordering -- and ran at 825 KB/s, a quarter of the 802.11g rate. Every
+// out-of-order segment makes TCP send a duplicate ACK at once, three of those
+// are the server's signal to retransmit and halve its window, and so a
+// reordering the radio would have repaired in milliseconds became a congestion
+// event per aggregate. The vendor driver never lets TCP see it
+// (CFG_RX_REORDERING_ENABLED, qmProcessPktWithReordering), and neither does
+// Linux (ieee80211_sta_manage_reorder_buf).
+//
+// THE RULES, per traffic identifier, over 12-bit sequence numbers:
+//   * a frame at the head of the window goes straight through;
+//   * one inside the window is held until everything before it has arrived;
+//   * one behind the head is a duplicate or a straggler already given up on,
+//     and is dropped -- delivering it would reorder what was already released;
+//   * one beyond the window moves the window so it is the last slot, releasing
+//     whatever was held in front of it, holes and all;
+//   * a hole is given up on once a held frame has waited the timeout, which is
+//     how a frame the access point stopped retrying is skipped.
+// The vendor waits 200 ms (QM_RX_BA_ENTRY_MISS_TIMEOUT_MS) and also moves the
+// window on a Block Ack Request, which this firmware does not forward -- the
+// timeout is the only way a lost frame is passed over here.
+//
+// A-MSDU: ONE SEQUENCE NUMBER, SEVERAL FRAMES. The chip splits an A-MSDU and
+// delivers each piece as its own frame, every one carrying the MPDU's sequence
+// number, with the descriptor's payload format saying which piece it is (0 a
+// whole MSDU, 3 first, 2 middle, 1 last). Treating the second piece as a
+// duplicate of the first would throw away all but one frame of every A-MSDU.
+// So a slot holds a CHAIN of pieces, the head moves past a sequence number only
+// once its last piece is in, and -- as qmProcessPktWithReordering does -- when a
+// first piece turns out to be a duplicate, the middle and last pieces of that
+// same sequence number are dropped with it.
+//
+// STATE IS AN INSTANCE, allocated by rr_new, not file statics, so the self-test
+// runs on its own and cannot wipe the windows of a live connection on the
+// handset. Held pieces are heap blocks, freed as they are released: nothing
+// here assumes a frame's size.
+//
+// PORTABLE ON PURPOSE: sequence numbers and bytes in, bytes out, ticks passed
+// in by the caller. No radio, which is what lets rrtest run under QEMU.
+//
+// USE. A received frame goes to rr_input: 1 means deliver it now, as it is; 0
+// means the module took it. Before reading a new frame, call rr_pop, which
+// copies out the next frame that is now in order, if any. rr_input must only be
+// called after rr_pop has returned 0 -- that is what guarantees no window move
+// is half-finished when the next frame arrives.
+
+// Payload formats, RX_PAYLOAD_FORMAT_* in the descriptor's ucBssid bits 0-1.
+static uint64 RR_MSDU   = 0
+static uint64 RR_LAST   = 1
+static uint64 RR_MIDDLE = 2
+static uint64 RR_FIRST  = 3
+
+static uint64 RR_WIN = 64            // slots per identifier; the vendor's RxHtBaSize
+
+// Instance layout, all 8-byte words:
+//   0     head[8]         next sequence number to deliver
+//   64    started[8]
+//   128   held[8]         pieces held
+//   192   flush_to[8]     a window move in progress: head advances to this
+//   256   flushing[8]
+//   320   dup_amsdu[8]    the last first piece was a duplicate...
+//   384   dup_sn[8]       ...of this sequence number
+//   448   chain[512]      per identifier and slot: first held piece
+//   4544  tail[512]       and last
+//   8640  done[512]       the slot's last piece (or whole MSDU) is held
+//   12736 at[512]         tick the slot's first piece arrived
+//   16832 pending piece, 16840 its tid, 16848 its sn, 16856 its format
+//   16864 timeout
+//   16872 counters: direct, held, released, dup, timeout, moved, skipped
+// A piece is a heap block: +0 next, +8 length, +16 the frame.
+static uint64 RRC_SIZE     = 16928
+static uint64 RRC_STARTED  = 64
+static uint64 RRC_HELD     = 128
+static uint64 RRC_FLUSH_TO = 192
+static uint64 RRC_FLUSHING = 256
+static uint64 RRC_DUPA     = 320
+static uint64 RRC_DUPSN    = 384
+static uint64 RRC_CHAIN    = 448
+static uint64 RRC_TAIL     = 4544
+static uint64 RRC_DONE     = 8640
+static uint64 RRC_AT       = 12736
+static uint64 RRC_PEND     = 16832
+static uint64 RRC_TIMEOUT  = 16864
+static uint64 RRC_N_DIRECT = 16872
+static uint64 RRC_N_HELD   = 16880
+static uint64 RRC_N_REL    = 16888
+static uint64 RRC_N_DUP    = 16896
+static uint64 RRC_N_TMO    = 16904
+static uint64 RRC_N_MOVED  = 16912
+static uint64 RRC_N_SKIP   = 16920
+
+fn rr_get(uint64 c, uint64 off) -> uint64 { return load64(c + off) }
+fn rr_put(uint64 c, uint64 off, uint64 v) { store64(c + off, v) }
+fn rr_bump(uint64 c, uint64 off) { store64(c + off, load64(c + off) + 1) }
+
+// Test hook: the next piece allocation fails, once.
+static uint64 rr_t_nomem = 0
+
+// A new instance with a 20-tick hole timeout, or 0 when there is no memory.
+fn rr_new() -> uint64 {
+    uint64 c = alloc(RRC_SIZE)
+    if c == 0 { return 0 }
+    memset(c, 0, RRC_SIZE)
+    rr_put(c, RRC_TIMEOUT, 20)
+    return c
+}
+
+fn rr_set_timeout(uint64 c, uint64 ticks) { if c != 0 { rr_put(c, RRC_TIMEOUT, ticks) } }
+fn rr_hole_wait_of(uint64 c) -> uint64 { if c == 0 { return 0 }  return rr_get(c, RRC_TIMEOUT) }
+
+fn rr_direct_of(uint64 c) -> uint64   { if c == 0 { return 0 }  return rr_get(c, RRC_N_DIRECT) }
+fn rr_held_of(uint64 c) -> uint64     { if c == 0 { return 0 }  return rr_get(c, RRC_N_HELD) }
+fn rr_released_of(uint64 c) -> uint64 { if c == 0 { return 0 }  return rr_get(c, RRC_N_REL) }
+fn rr_dup_of(uint64 c) -> uint64      { if c == 0 { return 0 }  return rr_get(c, RRC_N_DUP) }
+fn rr_timeout_of(uint64 c) -> uint64  { if c == 0 { return 0 }  return rr_get(c, RRC_N_TMO) }
+fn rr_moved_of(uint64 c) -> uint64    { if c == 0 { return 0 }  return rr_get(c, RRC_N_MOVED) }
+fn rr_skipped_of(uint64 c) -> uint64  { if c == 0 { return 0 }  return rr_get(c, RRC_N_SKIP) }
+fn rr_counters_reset(uint64 c) {
+    if c == 0 { return }
+    uint64 o = RRC_N_DIRECT
+    while o <= RRC_N_SKIP { rr_put(c, o, 0)  o = o + 8 }
+}
+
+// Every slot empty and every window unstarted: a new association numbers its
+// frames afresh. Held pieces are freed.
+fn rr_reset(uint64 c) {
+    if c == 0 { return }
+    uint64 slot = 0
+    while slot < 512 {
+        uint64 p = rr_get(c, RRC_CHAIN + slot * 8)
+        while p != 0 {
+            uint64 nx = load64(p)
+            dealloc(p)
+            p = nx
+        }
+        rr_put(c, RRC_CHAIN + slot * 8, 0)
+        rr_put(c, RRC_TAIL + slot * 8, 0)
+        rr_put(c, RRC_DONE + slot * 8, 0)
+        slot = slot + 1
+    }
+    uint64 t = 0
+    while t < 8 {
+        rr_put(c, t * 8, 0)
+        rr_put(c, RRC_STARTED + t * 8, 0)
+        rr_put(c, RRC_HELD + t * 8, 0)
+        rr_put(c, RRC_FLUSHING + t * 8, 0)
+        rr_put(c, RRC_DUPA + t * 8, 0)
+        t = t + 1
+    }
+    uint64 pend = rr_get(c, RRC_PEND)
+    if pend != 0 { dealloc(pend) }
+    rr_put(c, RRC_PEND, 0)
+}
+
+fn rr_destroy(uint64 c) {
+    if c == 0 { return }
+    rr_reset(c)
+    dealloc(c)
+}
+
+fn rr_piece(uint64 buf, uint64 len) -> uint64 {
+    if rr_t_nomem != 0 {
+        rr_t_nomem = 0
+        return 0
+    }
+    uint64 p = alloc(16 + len)
+    if p == 0 { return 0 }
+    store64(p, 0)
+    store64(p + 8, len)
+    memcpy(p + 16, buf, len)
+    return p
+}
+
+fn rr_is_first(uint64 fmt) -> uint64 {
+    if fmt == RR_MSDU || fmt == RR_FIRST { return 1 }
+    return 0
+}
+fn rr_is_last(uint64 fmt) -> uint64 {
+    if fmt == RR_MSDU || fmt == RR_LAST { return 1 }
+    return 0
+}
+
+// Hold piece `p` in the slot for `sn`. Frees it and counts a duplicate if the
+// slot already has this sequence number's start, or all of it.
+fn rr_hold(uint64 c, uint64 tid, uint64 sn, uint64 fmt, uint64 p, uint64 now) {
+    uint64 slot = tid * 64 + (sn & 63)
+    uint64 head = rr_get(c, RRC_CHAIN + slot * 8)
+    uint64 dup = 0
+    if rr_get(c, RRC_DONE + slot * 8) != 0 { dup = 1 }
+    if rr_is_first(fmt) != 0 && head != 0 { dup = 1 }
+    if dup != 0 {
+        rr_bump(c, RRC_N_DUP)
+        if fmt == RR_FIRST {
+            rr_put(c, RRC_DUPA + tid * 8, 1)
+            rr_put(c, RRC_DUPSN + tid * 8, sn)
+        }
+        dealloc(p)
+        return
+    }
+    if head == 0 {
+        rr_put(c, RRC_CHAIN + slot * 8, p)
+        rr_put(c, RRC_AT + slot * 8, now)
+    } else {
+        store64(rr_get(c, RRC_TAIL + slot * 8), p)
+    }
+    rr_put(c, RRC_TAIL + slot * 8, p)
+    if rr_is_last(fmt) != 0 { rr_put(c, RRC_DONE + slot * 8, 1) }
+    rr_put(c, RRC_HELD + tid * 8, rr_get(c, RRC_HELD + tid * 8) + 1)
+    rr_bump(c, RRC_N_HELD)
+}
+
+fn rr_advance(uint64 c, uint64 tid) {
+    uint64 h = rr_get(c, tid * 8)
+    rr_put(c, RRC_DONE + (tid * 64 + (h & 63)) * 8, 0)
+    rr_put(c, tid * 8, (h + 1) & 0xFFF)
+}
+
+// 1: deliver `buf` now. 0: taken (held, or dropped as a duplicate).
+fn rr_input(uint64 c, uint64 tid, uint64 sn, uint64 fmt, uint64 buf, uint64 len, uint64 now) -> uint64 {
+    if c == 0 { return 1 }
+    tid = tid & 7
+    sn = sn & 0xFFF
+    fmt = fmt & 3
+    if len == 0 {
+        rr_bump(c, RRC_N_DIRECT)
+        return 1
+    }
+    if rr_get(c, RRC_STARTED + tid * 8) == 0 {
+        rr_put(c, RRC_STARTED + tid * 8, 1)
+        rr_put(c, tid * 8, sn)
+    }
+    // The rest of an A-MSDU whose first piece was a duplicate.
+    if rr_is_first(fmt) != 0 {
+        rr_put(c, RRC_DUPA + tid * 8, 0)
+    } else {
+        if rr_get(c, RRC_DUPA + tid * 8) != 0 && rr_get(c, RRC_DUPSN + tid * 8) == sn {
+            rr_bump(c, RRC_N_DUP)
+            return 0
+        }
+    }
+    uint64 d = (sn - rr_get(c, tid * 8)) & 0xFFF
+    // Behind the head -- every piece of it, so no duplicate marking is needed:
+    // the rest of this sequence number is behind the head too.
+    if d >= 2048 {
+        rr_bump(c, RRC_N_DUP)
+        return 0
+    }
+    if d == 0 {
+        // rr_pop returned 0, so nothing is held at the head: nothing can be
+        // ahead of this frame. The head moves once the sequence number is whole.
+        if rr_is_last(fmt) != 0 { rr_advance(c, tid) }
+        rr_bump(c, RRC_N_DIRECT)
+        return 1
+    }
+    if d >= RR_WIN {
+        // The window moves whether or not this frame can be kept: frames keep
+        // arriving further ahead, and a head left behind would soon be 2048
+        // behind them and drop everything as old.
+        rr_put(c, RRC_FLUSH_TO + tid * 8, (sn - RR_WIN + 1) & 0xFFF)
+        rr_put(c, RRC_FLUSHING + tid * 8, 1)
+        rr_bump(c, RRC_N_MOVED)
+        uint64 pp = rr_piece(buf, len)
+        if pp == 0 {
+            rr_bump(c, RRC_N_DIRECT)
+            return 1
+        }
+        rr_put(c, RRC_PEND, pp)
+        rr_put(c, RRC_PEND + 8, tid)
+        rr_put(c, RRC_PEND + 16, sn)
+        rr_put(c, RRC_PEND + 24, fmt)
+        return 0
+    }
+    uint64 p = rr_piece(buf, len)
+    // No memory: out of order is still better than not at all.
+    if p == 0 {
+        rr_bump(c, RRC_N_DIRECT)
+        return 1
+    }
+    rr_hold(c, tid, sn, fmt, p, now)
+    return 0
+}
+
+// Releases the first piece held at `tid`'s head. Returns its length, or 0 when
+// nothing was released. A piece too long for `out` is dropped, not cut; rr_pop's
+// loop then comes back for whatever follows it.
+fn rr_take_head(uint64 c, uint64 tid, uint64 out, uint64 cap) -> uint64 {
+    uint64 h = rr_get(c, tid * 8)
+    uint64 slot = tid * 64 + (h & 63)
+    uint64 p = rr_get(c, RRC_CHAIN + slot * 8)
+    if p == 0 { return 0 }
+    uint64 nx = load64(p)
+    rr_put(c, RRC_CHAIN + slot * 8, nx)
+    if nx == 0 { rr_put(c, RRC_TAIL + slot * 8, 0) }
+    rr_put(c, RRC_HELD + tid * 8, rr_get(c, RRC_HELD + tid * 8) - 1)
+    uint64 len = load64(p + 8)
+    uint64 got = 0
+    if len <= cap {
+        memcpy(out, p + 16, len)
+        got = len
+        rr_bump(c, RRC_N_REL)
+    }
+    dealloc(p)
+    // The head moves past a sequence number only when its last piece has gone.
+    if nx == 0 && rr_get(c, RRC_DONE + slot * 8) != 0 { rr_advance(c, tid) }
+    return got
+}
+
+// The oldest first-arrival among the slots `tid` holds pieces in.
+fn rr_oldest(uint64 c, uint64 tid) -> uint64 {
+    uint64 best = 0
+    uint64 have = 0
+    uint64 i = 0
+    while i < 64 {
+        if rr_get(c, RRC_CHAIN + (tid * 64 + i) * 8) != 0 {
+            uint64 arrived = rr_get(c, RRC_AT + (tid * 64 + i) * 8)
+            if have == 0 || arrived < best { best = arrived  have = 1 }
+        }
+        i = i + 1
+    }
+    return best
+}
+
+fn rr_head_empty(uint64 c, uint64 tid) -> uint64 {
+    uint64 h = rr_get(c, tid * 8)
+    if rr_get(c, RRC_CHAIN + (tid * 64 + (h & 63)) * 8) == 0 { return 1 }
+    return 0
+}
+
+// Copies the next in-order frame to `out` and returns its length, or 0.
+fn rr_pop(uint64 c, uint64 out, uint64 cap, uint64 now) -> uint64 {
+    if c == 0 { return 0 }
+    uint64 tid = 0
+    while tid < 8 {
+        uint64 guard = 0
+        while guard < 8400 {
+            guard = guard + 1
+            if rr_get(c, RRC_FLUSHING + tid * 8) != 0 {
+                if rr_get(c, tid * 8) == rr_get(c, RRC_FLUSH_TO + tid * 8) {
+                    rr_put(c, RRC_FLUSHING + tid * 8, 0)
+                    uint64 pend = rr_get(c, RRC_PEND)
+                    if pend != 0 && rr_get(c, RRC_PEND + 8) == tid {
+                        rr_put(c, RRC_PEND, 0)
+                        rr_hold(c, tid, rr_get(c, RRC_PEND + 16), rr_get(c, RRC_PEND + 24), pend, now)
+                    }
+                } else {
+                    uint64 fl = rr_take_head(c, tid, out, cap)
+                    if fl != 0 { return fl }
+                    // Nothing (more) held here: the move passes over the slot,
+                    // whole, partial or empty.
+                    if rr_get(c, tid * 8) != rr_get(c, RRC_FLUSH_TO + tid * 8) {
+                        if rr_head_empty(c, tid) != 0 {
+                            rr_advance(c, tid)
+                            rr_bump(c, RRC_N_SKIP)
+                        }
+                    }
+                }
+            } else {
+                if rr_get(c, RRC_HELD + tid * 8) == 0 { guard = 8400 } else {
+                    uint64 n = rr_take_head(c, tid, out, cap)
+                    if n != 0 { return n }
+                    if rr_head_empty(c, tid) != 0 {
+                        if (now - rr_oldest(c, tid)) >= rr_get(c, RRC_TIMEOUT) {
+                            rr_advance(c, tid)
+                            rr_bump(c, RRC_N_TMO)
+                        } else {
+                            guard = 8400
+                        }
+                    }
+                }
+            }
+        }
+        tid = tid + 1
+    }
+    return 0
+}
+
+// --- self-test, callable from any shell -----------------------------------------
+static uint64 rr_t_pass = 0
+static uint64 rr_t_fail = 0
+static uint64 rr_t_c = 0
+static u8[4096] RR_T_IN
+static u8[4096] RR_T_OUT
+fn rr_expect(uint64 got, uint64 want) {
+    if got == want { rr_t_pass = rr_t_pass + 1 } else { rr_t_fail = rr_t_fail + 1 }
+}
+// A frame whose bytes name its sequence number and length, so a release in the
+// wrong order or of the wrong piece is caught by content, not only by count.
+fn rr_t_frame(uint64 sn, uint64 len) -> uint64 {
+    uint64 i = 0
+    while i < len { store8(RR_T_IN + i, (sn + i * 7) & 0xFF)  i = i + 1 }
+    store8(RR_T_IN, sn & 0xFF)
+    store8(RR_T_IN + 1, (sn >> 8) & 0xFF)
+    return RR_T_IN
+}
+fn rr_t_in(uint64 tid, uint64 sn, uint64 fmt, uint64 len, uint64 now) -> uint64 {
+    return rr_input(rr_t_c, tid, sn, fmt, rr_t_frame(sn, len), len, now)
+}
+fn rr_t_sn_of(uint64 p) -> uint64 { return load8(p) | (load8(p + 1) << 8) }
+// Pops once and checks it is frame `sn` of `len` bytes, intact.
+fn rr_t_pop_is(uint64 sn, uint64 len, uint64 now) {
+    uint64 got = rr_pop(rr_t_c, RR_T_OUT, 4096, now)
+    rr_expect(got, len)
+    if got == len {
+        rr_expect(rr_t_sn_of(RR_T_OUT), sn)
+        rr_expect(load8(RR_T_OUT + len - 1), (sn + (len - 1) * 7) & 0xFF)
+    }
+}
+fn rr_t_pop_none(uint64 now) { rr_expect(rr_pop(rr_t_c, RR_T_OUT, 4096, now), 0) }
+fn rr_selftest_passed() -> uint64 { return rr_t_pass }
+
+// Returns the number of failed cases. Runs on its own instance.
+fn rr_selftest() -> uint64 {
+    rr_t_pass = 0
+    rr_t_fail = 0
+    rr_t_c = rr_new()
+    if rr_t_c == 0 { return 1 }
+    uint64 M = RR_MSDU
+
+    // In order: every frame goes straight through, nothing is held.
+    rr_expect(rr_t_in(0, 100, M, 60, 0), 1)
+    rr_expect(rr_t_in(0, 101, M, 60, 0), 1)
+    rr_expect(rr_t_in(0, 102, M, 60, 0), 1)
+    rr_t_pop_none(0)
+
+    // One hole: 104 waits for 103, and comes out right after it, intact --
+    // including a frame longer than any Ethernet frame, which a fixed-size slot
+    // could not have held.
+    rr_expect(rr_t_in(0, 104, M, 3000, 1), 0)
+    rr_t_pop_none(2)
+    rr_expect(rr_t_in(0, 103, M, 80, 3), 1)
+    rr_t_pop_is(104, 3000, 3)
+    rr_t_pop_none(3)
+
+    // Behind the head is a duplicate: dropped, not delivered.
+    rr_expect(rr_t_in(0, 102, M, 60, 4), 0)
+    // So is a second copy of a frame still held.
+    rr_expect(rr_t_in(0, 107, M, 60, 4), 0)
+    rr_expect(rr_t_in(0, 107, M, 61, 4), 0)
+    // Several held behind two holes come out in order once the holes fill.
+    rr_expect(rr_t_in(0, 106, M, 70, 5), 0)
+    rr_t_pop_none(5)
+    rr_expect(rr_t_in(0, 105, M, 90, 6), 1)
+    rr_t_pop_is(106, 70, 6)
+    rr_t_pop_is(107, 60, 6)
+    rr_t_pop_none(6)
+
+    // A hole that never fills is given up on after the timeout, not before.
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 10, M, 60, 100), 1)
+    rr_expect(rr_t_in(0, 12, M, 60, 100), 0)
+    rr_expect(rr_t_in(0, 13, M, 60, 101), 0)
+    rr_t_pop_none(119)
+    rr_t_pop_is(12, 60, 120)
+    rr_t_pop_is(13, 60, 120)
+    rr_t_pop_none(120)
+    // ...and the frame that finally turns up is too late.
+    rr_expect(rr_t_in(0, 11, M, 60, 121), 0)
+    rr_expect(rr_t_in(0, 14, M, 60, 121), 1)
+
+    // Beyond the window: what was held in front is released at once, holes
+    // and all, and the frame that moved the window waits in its new place.
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 0, M, 60, 200), 1)
+    rr_expect(rr_t_in(0, 5, M, 60, 200), 0)
+    rr_expect(rr_t_in(0, 69, M, 60, 201), 0)
+    rr_t_pop_is(5, 60, 201)
+    rr_t_pop_none(201)
+    // Slot 5 is 69's slot too (69 & 63): the old frame had to leave first.
+    rr_t_pop_is(69, 60, 221)
+    rr_expect(rr_t_in(0, 70, M, 60, 222), 1)
+
+    // EXACTLY one window ahead is beyond it. Frame 65 against a head of 1 has
+    // the head's own slot (65 & 63 == 1); held there, the next pop would hand
+    // it out as frame 1.
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 0, M, 60, 230), 1)
+    rr_expect(rr_t_in(0, 65, M, 60, 230), 0)
+    rr_t_pop_none(230)
+    rr_t_pop_is(65, 60, 250)
+
+    // A reset forgets what was held: a frame left in slot 12 is not released
+    // into the next association's window when its head reaches slot 12.
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 10, M, 60, 260), 1)
+    rr_expect(rr_t_in(0, 12, M, 60, 260), 0)
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 11, M, 60, 261), 1)
+    rr_expect(rr_t_in(0, 13, M, 60, 261), 0)
+    rr_t_pop_none(262)
+
+    // A window move across the wrap: head 0 after 4095, and a frame at 70
+    // moves it to 7. A head that ran on to 4096 would never meet 7.
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 4095, M, 60, 270), 1)
+    rr_expect(rr_t_in(0, 70, M, 60, 270), 0)
+    rr_t_pop_none(270)
+    rr_t_pop_is(70, 60, 290)
+
+    // Sequence numbers wrap at 4096.
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 4094, M, 60, 300), 1)
+    rr_expect(rr_t_in(0, 0, M, 60, 300), 0)
+    rr_expect(rr_t_in(0, 4095, M, 60, 300), 1)
+    rr_t_pop_is(0, 60, 300)
+    rr_expect(rr_t_in(0, 1, M, 60, 300), 1)
+
+    // Identifiers are independent: a hole on 0 holds nothing back on 5.
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 50, M, 60, 400), 1)
+    rr_expect(rr_t_in(0, 52, M, 60, 400), 0)
+    rr_expect(rr_t_in(5, 900, M, 60, 400), 1)
+    rr_expect(rr_t_in(5, 901, M, 60, 400), 1)
+    rr_t_pop_none(401)
+
+    // --- A-MSDU ------------------------------------------------------------------
+    // At the head, every piece goes through, and the head moves only after the
+    // last: the next sequence number is then in order.
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 500, M, 60, 500), 1)
+    rr_expect(rr_t_in(0, 501, RR_FIRST, 61, 500), 1)
+    rr_expect(rr_t_in(0, 501, RR_MIDDLE, 62, 500), 1)
+    rr_expect(rr_t_in(0, 501, RR_LAST, 63, 500), 1)
+    rr_expect(rr_t_in(0, 502, M, 64, 500), 1)
+    // Held behind a hole, all of an A-MSDU's pieces come out, in order.
+    rr_expect(rr_t_in(0, 504, RR_FIRST, 71, 501), 0)
+    rr_expect(rr_t_in(0, 504, RR_MIDDLE, 72, 501), 0)
+    rr_expect(rr_t_in(0, 504, RR_LAST, 73, 501), 0)
+    rr_expect(rr_t_in(0, 505, M, 74, 501), 0)
+    rr_t_pop_none(501)
+    rr_expect(rr_t_in(0, 503, M, 75, 502), 1)
+    rr_t_pop_is(504, 71, 502)
+    rr_t_pop_is(504, 72, 502)
+    rr_t_pop_is(504, 73, 502)
+    rr_t_pop_is(505, 74, 502)
+    rr_t_pop_none(502)
+    // A repeated A-MSDU behind the head: its first piece is a duplicate, and so
+    // are the middle and last that follow it -- not new frames.
+    rr_expect(rr_t_in(0, 504, RR_FIRST, 71, 503), 0)
+    rr_expect(rr_t_in(0, 504, RR_MIDDLE, 72, 503), 0)
+    rr_expect(rr_t_in(0, 504, RR_LAST, 73, 503), 0)
+    rr_expect(rr_t_in(0, 506, M, 76, 503), 1)
+    // A repeated start of an A-MSDU still held drops that copy's other pieces,
+    // and the held original is released once, whole.
+    rr_expect(rr_t_in(0, 508, RR_FIRST, 81, 504), 0)
+    rr_expect(rr_t_in(0, 508, RR_LAST, 82, 504), 0)
+    rr_expect(rr_t_in(0, 508, RR_FIRST, 83, 504), 0)
+    rr_expect(rr_t_in(0, 508, RR_LAST, 84, 504), 0)
+    rr_expect(rr_t_in(0, 507, M, 85, 505), 1)
+    rr_t_pop_is(508, 81, 505)
+    rr_t_pop_is(508, 82, 505)
+    rr_t_pop_none(505)
+    rr_expect(rr_t_in(0, 509, M, 86, 505), 1)
+    // A new A-MSDU clears that: its middle piece is not a duplicate.
+    rr_expect(rr_t_in(0, 510, RR_FIRST, 87, 506), 1)
+    rr_expect(rr_t_in(0, 510, RR_MIDDLE, 88, 506), 1)
+    rr_expect(rr_t_in(0, 510, RR_LAST, 89, 506), 1)
+    // An A-MSDU whose last piece never comes is given up on by the timeout,
+    // and what was held behind it is released.
+    rr_expect(rr_t_in(0, 511, RR_FIRST, 90, 507), 1)
+    rr_expect(rr_t_in(0, 512, M, 91, 507), 0)
+    rr_t_pop_none(526)
+    rr_t_pop_is(512, 91, 527)
+
+    // Duplicates of pieces still held, each check on its own.
+    // A second FIRST before the slot is complete: one copy, not two.
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 519, M, 60, 520), 1)
+    rr_expect(rr_t_in(0, 521, RR_FIRST, 101, 520), 0)
+    rr_expect(rr_t_in(0, 521, RR_FIRST, 102, 520), 0)
+    rr_expect(rr_t_in(0, 520, M, 60, 520), 1)
+    rr_t_pop_is(521, 101, 520)
+    rr_t_pop_none(520)
+    // A LAST for a slot already complete is not appended to it.
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 529, M, 60, 530), 1)
+    rr_expect(rr_t_in(0, 531, M, 103, 530), 0)
+    rr_expect(rr_t_in(0, 531, RR_LAST, 104, 530), 0)
+    rr_expect(rr_t_in(0, 530, M, 60, 530), 1)
+    rr_t_pop_is(531, 103, 530)
+    rr_t_pop_none(530)
+    rr_expect(rr_t_in(0, 532, M, 60, 530), 1)
+    // A retransmitted A-MSDU arriving while the original is still incomplete:
+    // its first piece is a duplicate, and its middle and last are dropped with
+    // it -- only the original's pieces come out.
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 539, M, 60, 540), 1)
+    rr_expect(rr_t_in(0, 541, RR_FIRST, 105, 540), 0)
+    rr_expect(rr_t_in(0, 541, RR_MIDDLE, 106, 540), 0)
+    rr_expect(rr_t_in(0, 541, RR_FIRST, 107, 541), 0)
+    rr_expect(rr_t_in(0, 541, RR_MIDDLE, 108, 541), 0)
+    rr_expect(rr_t_in(0, 541, RR_LAST, 109, 541), 0)
+    rr_expect(rr_t_in(0, 540, M, 60, 542), 1)
+    rr_t_pop_is(541, 105, 542)
+    rr_t_pop_is(541, 106, 542)
+    rr_t_pop_none(542)
+    // The marking names ONE sequence number: a later piece of another, whose
+    // start was not a duplicate, is kept.
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 559, M, 60, 560), 1)
+    rr_expect(rr_t_in(0, 561, RR_FIRST, 110, 560), 0)
+    rr_expect(rr_t_in(0, 562, RR_FIRST, 111, 560), 0)
+    rr_expect(rr_t_in(0, 561, RR_FIRST, 112, 560), 0)
+    rr_expect(rr_t_in(0, 562, RR_LAST, 113, 560), 0)
+    rr_expect(rr_t_in(0, 560, M, 60, 561), 1)
+    rr_t_pop_is(561, 110, 561)
+    rr_t_pop_none(561)
+    rr_t_pop_is(562, 111, 580)
+    rr_t_pop_is(562, 113, 580)
+    // And it lasts only until the next A-MSDU starts: then a middle piece of
+    // the marked sequence number is taken again, as the vendor's flag is.
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 569, M, 60, 590), 1)
+    rr_expect(rr_t_in(0, 571, RR_FIRST, 114, 590), 0)
+    rr_expect(rr_t_in(0, 571, RR_FIRST, 115, 590), 0)
+    rr_expect(rr_t_in(0, 572, RR_FIRST, 116, 590), 0)
+    rr_expect(rr_t_in(0, 571, RR_MIDDLE, 117, 590), 0)
+    rr_expect(rr_t_in(0, 570, M, 60, 591), 1)
+    rr_t_pop_is(571, 114, 591)
+    rr_t_pop_is(571, 117, 591)
+    // A held A-MSDU released before its last piece leaves the head on it, so
+    // the last piece, arriving now, is in order rather than old.
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 579, M, 60, 600), 1)
+    rr_expect(rr_t_in(0, 581, RR_FIRST, 118, 600), 0)
+    rr_expect(rr_t_in(0, 580, M, 60, 600), 1)
+    rr_t_pop_is(581, 118, 600)
+    rr_t_pop_none(600)
+    rr_expect(rr_t_in(0, 581, RR_LAST, 119, 601), 1)
+    rr_expect(rr_t_in(0, 582, M, 60, 601), 1)
+
+    // A piece too long for the caller's buffer is dropped, not cut, and the
+    // head still moves past it.
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 600, M, 60, 600), 1)
+    rr_expect(rr_t_in(0, 602, M, 2000, 600), 0)
+    rr_expect(rr_t_in(0, 603, M, 60, 600), 0)
+    rr_expect(rr_t_in(0, 601, M, 60, 601), 1)
+    rr_expect(rr_pop(rr_t_c, RR_T_OUT, 1024, 601), 60)
+    rr_expect(rr_t_sn_of(RR_T_OUT), 603)
+
+    // No memory for a piece: delivered as it is rather than lost. And past the
+    // window, the window still moves, so what follows is not all "too old".
+    rr_reset(rr_t_c)
+    rr_expect(rr_t_in(0, 700, M, 60, 700), 1)
+    rr_t_nomem = 1
+    rr_expect(rr_t_in(0, 702, M, 60, 700), 1)
+    rr_t_nomem = 1
+    rr_expect(rr_t_in(0, 800, M, 60, 700), 1)
+    rr_t_pop_none(700)
+    rr_expect(rr_t_in(0, 737, M, 60, 701), 1)
+    rr_expect(rr_t_in(0, 738, M, 60, 701), 1)
+
+    rr_destroy(rr_t_c)
+    rr_t_c = 0
+    return rr_t_fail
+}
+
+// The shell command both boards call: `rrtest`.
+static u8[24] RR_NUM
+fn rr_report() {
+    uint64 fails = rr_selftest()
+    puts("rrtest: ")
+    cstr_u64_dec(RR_NUM, 24, rr_t_pass)
+    puts(RR_NUM)
+    puts(" passed, ")
+    cstr_u64_dec(RR_NUM, 24, fails)
+    puts(RR_NUM)
+    puts(" failed\n")
+    if fails == 0 { puts("RRTEST OK\n") } else { puts("RRTEST FAILED\n") }
+}

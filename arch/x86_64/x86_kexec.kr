@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_kexec.kr -- replace the running kernel without a reboot, on x86_64.
+//
+// THE arm64 SIDE HAS HAD THIS SINCE 2026-09-06 and x86_64 has not, which is the
+// wrong way round for a project whose endgame is ONE image booting on both.
+//
+// WHAT IS EASIER HERE THAN ON arm64. begonia's kexec nearly died on a detail
+// this architecture does not have: mmu_table_storage is a `static u8[12288]`
+// INSIDE the kernel image, so the copy destroyed the page tables and anything
+// MMU-dependent afterwards ran on tables that no longer existed. On x86_64 the
+// --emit=image stub puts PML4/PDPT/PD at 0x1000-0x4000 and ar_mm_map4g puts the
+// upper PDs at 0x1400000 -- all BELOW the image at 0x400000 and none of it
+// inside the copy. The destination cannot eat its own translation.
+//
+// WHAT IS HARDER. Long mode makes paging MANDATORY: there is no equivalent of
+// arm64's "clear SCTLR.M and carry on". And the incoming image's entry is
+// 32-BIT PROTECTED-MODE CODE -- KernRift's stub builds its own page tables and
+// enters long mode itself -- so handing it long mode would run 32-bit bytes as
+// 64-bit ones. The handoff therefore has to LEAVE long mode: compatibility mode
+// via a far return, CR0.PG off, EFER.LME off, CR4.PAE off, then jump.
+//
+// AND THAT NEEDS A CS RELOAD, WHICH THIS TREE COULD NOT WRITE. core/gdt.kr says
+// so in its header -- "there is no far-jump or retfq form in the assembler to
+// reload CS with", which is also why its layout "is not free to change". So the
+// trampoline is DATA, byte for byte, exactly as the arm64 one is: built into
+// scratch memory and entered with call_ptr, never assembled from source.
+//
+// THE BYTES CAME FROM AN ASSEMBLER, NOT FROM ARITHMETIC IN A COMMENT. The
+// source is scratch/tramp.s, assembled with `llvm-mc -triple=x86_64` and
+// disassembled back -- the 64-bit half under x86-64 rules and the 32-bit half
+// under i386 rules, because reading `.code32` output as 64-bit shows plausible
+// nonsense. That round trip immediately caught `push $compat32` assembling to
+// `push $0x0`: the label is section-relative and a far return needs an absolute
+// address. Nothing about that is visible by staring at hex.
+//
+// THE TRAMPOLINE ADDRESS IS BAKED IN. compat32, ENTRY_SLOT and GDT_PTR are
+// absolute operands inside those bytes, so the blob is correct at 0x1600000 and
+// nowhere else. x86_kexec_tramp_build refuses any other base rather than
+// writing a blob whose internal references point elsewhere.
+//
+// 0x1600000 is 22 MiB: above the upper PDs at 0x1400000, below the heap at
+// AR_HEAP_BASE (32 MiB), and far above the image it is about to overwrite.
+//
+// AND IT TAKES ITS ARGUMENTS FROM MEMORY, NOT FROM REGISTERS. See
+// x86_kexec_param below: the calling convention differs between the multiboot
+// and UEFI builds, and this trampoline is one blob shared by both.
+//
+// AND IT BRINGS ITS OWN STACK. The copy needs no stack -- rep movsb uses none
+// -- but the push/push/lretq that follow it do, and under UEFI the stack
+// firmware handed us can sit ANYWHERE, including inside the range being
+// overwritten. Under multiboot it cannot: that build puts the stack at
+// 0x3F0000, below the image.
+//
+// ITS NECESSITY IS NOT WHAT IT WAS WRITTEN AS. The line landed alongside the
+// CR4.PCIDE fix while a UEFI kexec was resetting the machine, and the comment
+// here claimed it as the cause. Re-measured 2026-09-25 with everything else in
+// place: removing it -- `cli` followed by seven nops instead of the rsp load --
+// still completes a UEFI -> multiboot kexec cleanly on OVMF q35 at 4 GiB, all
+// seven gate rows green. So it is NOT what that reset was, and the gate row
+// below does not pin it.
+//
+// IT STAYS ANYWAY, as correctness rather than as a fix. Where firmware put the
+// stack is firmware's choice and varies by build, memory size and what ran
+// before us; "this one machine happens to survive it" is not a property to
+// depend on when the alternative costs seven bytes. What changed is the claim,
+// not the code.
+
+fn x86_kexec_tramp_at() -> uint64 { return 0x1600000 }
+fn x86_kexec_len()      -> uint64 { return 137 }
+
+// THE TRAMPOLINE TAKES NO REGISTER ARGUMENTS. It reads src, dst, len and entry
+// out of this block instead, and the caller writes them with x86_kexec_param.
+//
+// It took them in registers once, and that was a real bug: `call_ptr` passes
+// the SysV registers on a --emit=multiboot build and the Microsoft x64 ones on
+// --emit=uefi (`kexec abi` prints which), so the same trampoline read the
+// source pointer as the entry address under UEFI and jumped into the heap.
+// The observed fault EIP was the heap buffer's own address. A memory block has
+// no calling convention to get wrong.
+fn x86_kexec_param_at() -> uint64 { return x86_kexec_tramp_at() + 0x140 }
+
+fn x86_kexec_param(uint64 src, uint64 dst, uint64 len, uint64 entry) {
+    store64(x86_kexec_param_at() +  0, src)
+    store64(x86_kexec_param_at() +  8, dst)
+    store64(x86_kexec_param_at() + 16, len)
+    store64(x86_kexec_param_at() + 24, entry)
+}
+
+// The pseudo-descriptor and the GDT sit past the code, at the offsets the code
+// names. A 32-bit code and data pair with base 0 and a 4 GiB limit: the kernel's
+// own GDT has no 32-bit code segment, and cannot -- gdt.kr's slots are pinned by
+// the boot stub's layout.
+fn x86_kexec_tramp_build(uint64 t) -> uint64 {
+    if t != x86_kexec_tramp_at() { return 0 }
+    store64(t +   0, 0x01600800C4C748FA)   // cli; mov $0x1600800,%rsp
+    store64(t +   8, 0x0160015825048B4C)   // mov 0x1600158,%r8
+    store64(t +  16, 0x0160010025048944)   // mov %r8d,0x1600100
+    store64(t +  24, 0x0160014025348B48)   // mov 0x1600140,%rsi
+    store64(t +  32, 0x01600148253C8B48)   // mov 0x1600148,%rdi
+    store64(t +  40, 0x01600150250C8B48)   // mov 0x1600150,%rcx
+    store64(t +  48, 0x102514010FA4F3FC)   // cld; rep movsb %ds:(%rsi),%es:(%rdi); lgdt 0x1600110
+    store64(t +  56, 0x004468086A016001)   // push $0x8; push $0x1600044
+    store64(t +  64, 0x000010B8CB480160)   // lretq; mov $0x10,%eax
+    store64(t +  72, 0x0FD08EC08ED88E00)   // mov %eax,%ds; mov %eax,%es; mov %eax,%ss; mov %cr4,%eax
+    store64(t +  80, 0x0FFFFDFFFF25E020)   // and $0xfffdffff,%eax; mov %eax,%cr4
+    store64(t +  88, 0xFFFF25C0200FE022)   // mov %cr0,%eax; and $0x7fffffff,%eax
+    store64(t +  96, 0x0080B9C0220F7FFF)   // mov %eax,%cr0; mov $0xc0000080,%ecx
+    store64(t + 104, 0xFFFEFF25320FC000)   // rdmsr; and $0xfffffeff,%eax
+    store64(t + 112, 0xE083E0200F300FFF)   // wrmsr; mov %cr4,%eax; and $0xffffffdf,%eax
+    store64(t + 120, 0xADB002B8E0220FDF)   // mov %eax,%cr4; mov $0x2badb002,%eax
+    store64(t + 128, 0x60010025FFDB312B)   // xor %ebx,%ebx; jmp *0x1600100
+    store8 (t + 136, 0x01)               // 
+    // GDT pseudo-descriptor at +0x110: limit (3 entries - 1), then the base.
+    store16(t + 0x110, 23)
+    store64(t + 0x112, t + 0x120)
+    store64(t + 0x120, 0)                    // null
+    store64(t + 0x128, 0x00CF9A000000FFFF)   // 0x08: 32-bit code, base 0, 4 GiB
+    store64(t + 0x130, 0x00CF92000000FFFF)   // 0x10: 32-bit data, base 0, 4 GiB
+    return 1
+}
+
+// Find the multiboot header and read the addresses out of it.
+//
+// SCANNED, NOT ASSUMED AT OFFSET 0. The specification requires the header in
+// the first 8 KiB at a 4-byte boundary, and says nothing about it being first;
+// KernRift happens to put it at 0, and a kexec that depended on that would
+// break silently on any other producer. Returns the header offset or 0.
+fn x86_mb_header(uint64 img, uint64 len) -> uint64 {
+    uint64 lim = 8192
+    if len < lim { lim = len }
+    uint64 o = 0
+    while o + 32 <= lim {
+        if load32(img + o) == 0x1BADB002 {
+            // The checksum is part of the identification, not decoration: the
+            // three words must sum to zero mod 2^32, which is what separates a
+            // real header from the same four bytes occurring in data.
+            uint64 sum = load32(img + o) + load32(img + o + 4) + load32(img + o + 8)
+            if (sum & 0xFFFFFFFF) == 0 { return o }
+        }
+        o = o + 4
+    }
+    return 0xFFFFFFFF
+}

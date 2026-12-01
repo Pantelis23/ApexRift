@@ -1,0 +1,1247 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arx.kr — ARX container loader. ApexRift's ELF analog.
+//
+// Loads a program from ArFS into memory and returns its entry address. See
+// docs/ARX_FORMAT.md for the format; this file is the only consumer.
+//
+// THIS PARSES UNTRUSTED INPUT, AND IT RUNS BEFORE ANY OF THE PROTECTION DOES.
+// The file comes off a filesystem the user writes, and every check here happens
+// in the KERNEL, at kernel privilege, deciding where to place a program and what
+// permissions to give it. The isolation this loader sets up cannot protect the
+// loader: a validation miss is direct memory corruption rather than a bad exit
+// code, exactly as it was when there was no isolation at all.
+// Every bounds test goes through range_ok() -- never open-coded -- and the
+// validation ORDER in arx_load is normative, because several checks exist only
+// to make the next one safe.
+
+// ---------------------------------------------------------------------------
+// Format constants
+// ---------------------------------------------------------------------------
+
+// Bytes 7F 'A' 'R' 'X' read back as a little-endian u32. The high bit stops a
+// text file from ever matching, the same reason ELF leads with 0x7F.
+static uint64 ARX_MAGIC   = 0x5852417F
+static uint64 ARX_VERSION = 1
+static uint64 ARX_HDR_MIN = 64
+
+// Header field offsets.
+static uint64 H_MAGIC     = 0
+static uint64 H_VERSION   = 4
+static uint64 H_HDRSIZE   = 6
+static uint64 H_ARCH      = 8
+static uint64 H_FLAGS     = 10
+static uint64 H_TABCOUNT  = 12
+static uint64 H_TABOFF    = 16
+static uint64 H_ENTRY     = 24
+static uint64 H_IMGSIZE   = 32
+static uint64 H_ALIGN     = 40
+static uint64 H_CKSUM     = 48
+static uint64 H_RESERVED  = 56
+
+// Table directory entry (24 B) and segment entry (40 B).
+static uint64 T_KIND      = 0
+static uint64 T_FLAGS     = 4
+static uint64 T_OFF       = 8
+static uint64 T_SIZE      = 16
+static uint64 T_ENTSZ     = 24
+
+static uint64 S_FILEOFF   = 0
+static uint64 S_MEMOFF    = 8
+static uint64 S_FILESZ    = 16
+static uint64 S_MEMSZ     = 24
+static uint64 S_FLAGS     = 32
+static uint64 S_ALIGN     = 36
+static uint64 S_ENTSZ     = 40
+
+static uint64 ARX_ARCH_X86_64 = 1
+static uint64 ARX_ARCH_ARM64  = 2
+
+// arm64's PC-relative addressing is PAGE-granular, and that is a load-time
+// constraint, not a codegen detail. ADRP computes
+//     Xd = (PC & ~0xFFF) + (imm << 12)
+// and the following ADD supplies the low 12 bits, so the pair is only correct
+// if the image is placed at an address CONGRUENT MOD 4096 to the layout it was
+// built against. Offsets in this format are from the image base, so that
+// reduces to: the base must be 4096-aligned. Move an arm64 image by anything
+// that is not a multiple of 4096 and every ADRP+ADD pair silently resolves to
+// the wrong page -- no fault, just wrong data at the wrong address.
+//
+// x86_64 has no equivalent rule: RIP-relative displacement is byte-granular,
+// so any base works. This is the one place where the two arches genuinely
+// differ in what the LOADER must guarantee.
+static uint64 ARX_ARM64_MIN_ALIGN = 4096
+
+static uint64 ARX_FLAG_PIC      = 1
+// Bit 1: the program wants a services table and its entry takes one argument
+// (docs/ARX_FORMAT.md, Stage 1.5). Bit clear = the Stage 1 zero-argument entry.
+static uint64 ARX_FLAG_SERVICES = 2
+// Every bit this loader understands. Unknown bits are REFUSED rather than
+// ignored -- see the check in arx_load_image for why that matters more than it
+// looks.
+// A LOADABLE KERNEL MODULE. The same container, loaded to a different place
+// with a different contract: kernel memory rather than the arena, kernel
+// privilege rather than EL0/ring 3, and a MODINFO table the loader reads before
+// it enters anything. See docs/MODULE_FORMAT.md.
+static uint64 ARX_FLAG_MODULE   = 4
+// Every bit this loader understands. Unknown bits are REFUSED rather than
+// ignored -- see the check in arx_load_image for why that matters more than it
+// looks.
+static uint64 ARX_FLAGS_KNOWN   = 7
+static uint64 ARX_KIND_SEGMENT = 1
+// Kind 6. Only a module carries one, and for a module it is MANDATORY, so a
+// loader that does not know this kind refuses the file rather than loading a
+// privileged image without checking what ABI it was built against.
+static uint64 ARX_KIND_MODINFO = 6
+
+// --- kind 7, SIGTAB: authenticity, which the checksum is not -----------------
+//
+// `checksum` is FNV-1a. It catches a truncated download and nothing else: FNV is
+// trivially invertible, so anybody who can edit the file can fix the checksum in
+// the same pass. A container is read off a filesystem the operator can write,
+// and a MODULE out of one is entered AT KERNEL PRIVILEGE with the kernel's own
+// service table in its first argument. Integrity was never the property that
+// mattered there.
+//
+//   contents: 32-byte key id | 64-byte Ed25519 signature      = 96 bytes
+//
+// The key id is SHA-256 of the 32-byte public key, so the verifier can say
+// "signed by a key I do not hold" rather than trying every key it has and
+// reporting a failed signature -- two very different things to read in a log.
+//
+// WHAT IS SIGNED IS EVERYTHING IN FRONT OF THE SIGNATURE. The table's data must
+// be the LAST bytes of the file, and the covered region is [0, sig_off). That
+// puts the whole header, the whole directory -- including this table's own entry
+// -- and every segment inside the signature, and it leaves no bytes outside it:
+// a file with anything after the signature is refused rather than signed-in-part.
+// Nothing needs to be zeroed first, unlike the checksum, because the signature
+// lives outside the region it covers.
+//
+// ORDER: build, checksum, then sign. The checksum field is inside the covered
+// region, so a producer that signed first and checksummed after would produce a
+// signature over a header that no longer exists.
+static uint64 ARX_KIND_SIGTAB  = 7
+static uint64 ARX_SIG_KEYID    = 32
+static uint64 ARX_SIG_SIGLEN   = 64
+static uint64 ARX_SIG_SIZE     = 96
+// 24 fixed bytes -- abi, version, reserved -- then the NUL-terminated name.
+static uint64 ARX_MODINFO_FIXED = 24
+static uint64 ARX_MODINFO_NAME_MAX = 63
+
+// WHICH CONTRACT THE CALLER IS ASKING FOR, and it is asked rather than
+// inferred. 0 = an unprivileged program for the arena; 1 = a module for kernel
+// memory. The container says which it IS; this says which the caller WANTS, and
+// the two must agree -- a mismatch either way is refused.
+//
+// THAT MATCHING IS THE WHOLE POINT OF THE FLAG. Loading a program as a module
+// would run untrusted code from a user-writable filesystem at kernel privilege
+// with the kernel's own service table in its first argument. Loading a module
+// as a program is the harmless direction and is still refused, because a module
+// entered with the program services table reads a nine-slot table as the much
+// larger one it expects and calls whatever lies past the end.
+static uint64 arx_want_module = 0
+fn arx_set_want_module(uint64 m) { arx_want_module = m }
+// MODINFO, read out during validation so the caller can name a module whose
+// init then refuses. Pointers into the CALLER'S buffer, valid only until it is
+// freed -- module.kr copies the name before that happens.
+static uint64 arx_mod_abi_v  = 0
+static uint64 arx_mod_ver_v  = 0
+static uint64 arx_mod_name_v = 0
+fn arx_mod_abi() -> uint64  { return arx_mod_abi_v }
+fn arx_mod_ver() -> uint64  { return arx_mod_ver_v }
+fn arx_mod_name() -> uint64 { return arx_mod_name_v }
+static uint64 ARX_TFLAG_MANDATORY = 1
+static uint64 ARX_SEG_W   = 2
+static uint64 ARX_SEG_X   = 4
+
+// Caps. Both are far beyond any real file and exist so an attacker-controlled
+// count cannot drive an unbounded walk.
+static uint64 ARX_MAX_TABLES = 32
+static uint64 ARX_MAX_SEGS   = 32
+// A Stage 1 payload is bytes. The cap is the first of two guards on an
+// attacker-controlled allocation size; see arx_load step 8.
+static uint64 ARX_MAX_IMAGE  = 16777216
+
+// ---------------------------------------------------------------------------
+// Error codes 147-168 — see docs/ERRORS.md (source of truth).
+// ---------------------------------------------------------------------------
+// --- module codes raised by this file -----------------------------------
+//
+// They live here rather than in module.kr because THIS is where they are
+// raised, and rule 5 says the shell surfaces codes rather than inventing them.
+// module.kr owns 288-298, the ones it raises itself.
+static uint64 E_MOD_NOT_MODULE    = 282
+static uint64 E_MOD_IS_MODULE     = 283
+static uint64 E_MOD_NO_MODINFO    = 284
+static uint64 E_MOD_MODINFO_RANGE = 285
+static uint64 E_MOD_NAME          = 286
+static uint64 E_MOD_NO_HEAP       = 287
+
+static uint64 E_ARX_TOO_SMALL     = 147
+static uint64 E_ARX_MAGIC         = 148
+static uint64 E_ARX_VERSION       = 149
+static uint64 E_ARX_HDRSIZE       = 150
+static uint64 E_ARX_ARCH          = 151
+static uint64 E_ARX_NOT_PIC       = 152
+static uint64 E_ARX_RESERVED      = 153
+static uint64 E_ARX_ALIGN         = 154
+static uint64 E_ARX_CHECKSUM      = 155
+static uint64 E_ARX_TABLE_COUNT   = 156
+static uint64 E_ARX_TABLE_RANGE   = 157
+static uint64 E_ARX_TABLE_UNKNOWN = 158
+static uint64 E_ARX_SEG_TABLE     = 159
+static uint64 E_ARX_SEG_COUNT     = 160
+static uint64 E_ARX_SEG_FILE_RANGE = 161
+static uint64 E_ARX_SEG_MEM_RANGE = 162
+static uint64 E_ARX_SEG_FILESZ    = 163
+static uint64 E_ARX_SEG_OVERLAP   = 164
+static uint64 E_ARX_SEG_ALIGN     = 165
+static uint64 E_ARX_IMAGE_SIZE    = 166
+static uint64 E_ARX_NO_HEAP       = 167
+static uint64 E_ARX_ENTRY         = 168
+static uint64 E_ARX_ARCH_UNKNOWN  = 175
+static uint64 E_ARX_ALIGN_PAGE    = 176
+// Raised by this file's unknown-flag-bit check, so it belongs to this file.
+// It previously lived in arxsvc.kr, which meant embedding the LOADER dragged in
+// a file of x86_64 inline asm -- fatal for any non-x86 host, and the reason
+// arm64_witness.kr could not build without it.
+static uint64 E_ARX_FLAGS_UNKNOWN = 170
+static uint64 E_ARX_SIG_RANGE     = 311
+static uint64 E_ARX_SIG_UNKNOWN   = 312
+static uint64 E_ARX_SIG_BAD       = 313
+
+// --- the verifier is INSTALLED, not imported ---------------------------------
+//
+// core/arx.kr is imported by ten bare-metal harnesses that have no business
+// carrying Ed25519 and SHA-256, and by both kernels that do. So this file does
+// the FORMAT half -- where the table is, how big it is, that it is last -- and
+// calls out for the arithmetic, exactly as core/blockdev.kr calls out to the
+// encryption layer. A build with no verifier installed cannot check a signature
+// and says so; it does not quietly accept one.
+static uint64 arx_sig_fn = 0
+
+fn arx_sig_install(uint64 f) { arx_sig_fn = f }
+
+// Was the container this loader last examined signed, and by whom?
+static uint64 arx_sig_present = 0
+fn arx_sig_present_v() -> uint64 { return arx_sig_present }
+
+// arx_host_arch() -> uint64 IS SUPPLIED BY THE EMBEDDER, like arena_alloc and
+// ar_set_err. It returns the architecture this build is EXECUTING ON, which
+// decides whether a container can be entered -- not what it can be parsed as.
+//
+// Not defined here because the language has no compile-time arch predicate, so
+// a definition in this file would be a hardcoded guess about its host. Keeping
+// it out means every arch-dependent rule below is written against the
+// container's declared arch, and the single host-dependent fact has exactly one
+// place to live. kernel.kr returns x86_64; arm64_witness.kr returns arm64.
+
+// Base of the most recent successful load, so a caller can hand it back to
+// dealloc. Single-u64 returns mean arx_load cannot report both this and the
+// entry address.
+static uint64 arx_image_base = 0
+fn arx_last_base() -> uint64 { return arx_image_base }
+// The PROTECTED span -- the aligned base and image_size, not the raw block.
+// Releasing has to restore exactly what loading took away, and the raw block
+// starts up to `align` bytes earlier.
+static uint64 arx_prot_base = 0
+static uint64 arx_prot_len  = 0
+
+// GIVE THE PAGES BACK BEFORE THE BLOCK. A loaded image leaves its pages
+// read-only and no-execute where its segments said so; the allocator then hands
+// that memory to the next program, which finds its data segment unwritable for
+// a reason nothing in its own load explains.
+//
+// Not optional even though CR0.WP is clear: WP exempts the KERNEL from
+// read-only, not ring 3, and it is ring 3 that has to write there next.
+fn arx_release() -> uint64 {
+    if arx_prot_len != 0 {
+        // Unchecked DELIBERATELY, and only here. This restores RWX on memory that
+        // is already mapped, so the split it would need has necessarily already
+        // happened on the load path -- there is no new table to allocate. A
+        // failure would also leave the caller no better option: the image is
+        // being torn down, and refusing to finish that is worse than finishing
+        // it. The load path above is where the check belongs and is.
+        ar_mm_protect(arx_prot_base, arx_prot_len, 1, 1)
+        arx_prot_base = 0
+        arx_prot_len = 0
+    }
+    return arena_free(arx_image_base)
+}
+
+// WHERE THE LAST LOAD PUT ITS PROTECTED RANGE. A program is released through
+// arx_release, which reads the statics directly -- there is only ever one
+// program. MODULES ARE DIFFERENT: several are loaded at once, each outlives the
+// next load, and each has to be torn down individually, so module.kr records
+// these per module the moment its load returns and does its own release. The
+// statics are overwritten by the next load and are only valid until then.
+fn arx_last_prot_base() -> uint64 { return arx_prot_base }
+fn arx_last_prot_len()  -> uint64 { return arx_prot_len }
+// Clear them WITHOUT restoring permissions, for a caller that has taken over
+// ownership of the range. Without this, loading a module and then a program
+// leaves arx_release pointing at the module's pages, and releasing the program
+// would hand the module's memory back to the allocator while the module is
+// still running from it.
+fn arx_forget_prot() {
+    arx_prot_base = 0
+    arx_prot_len = 0
+    arx_image_base = 0
+}
+// The launcher has to know whether to call entry() or entry(services), and a
+// single-u64 return cannot carry both the address and the flags. Same reason
+// arx_image_base exists. Re-reading the file header at the call site would be
+// the tempting wrong answer -- the file is gone by then.
+static uint64 arx_image_flags = 0
+fn arx_last_flags() -> uint64 { return arx_image_flags }
+
+// ---------------------------------------------------------------------------
+// Is [off, off+size) inside [0, limit)?
+//
+// BOTH lines are required and the order matters. `limit - size` is u64
+// arithmetic: when size > limit it wraps to a huge value and `off > huge` is
+// false for every off, including 0 -- so the second test ALONE accepts a
+// 100-byte file that declares a 2^63-byte segment, which is then memcpy'd.
+// The first line is what makes the second safe, not a redundant sanity check.
+//
+// size == 0 is handled: off > limit rejects, off == limit accepts an empty
+// range, which is harmless.
+// ---------------------------------------------------------------------------
+fn range_ok(uint64 off, uint64 size, uint64 limit) -> uint64 {
+    if size > limit { return 0 }
+    if off > limit - size { return 0 }
+    return 1
+}
+
+// FNV-1a over the buffer with the 8 checksum bytes treated as zero, so the
+// field can live inside the region it covers. Integrity only: a malicious file
+// forges this trivially. It is NOT a security boundary and must never be
+// described as one -- authenticity needs signing, which has no key story.
+fn arx_checksum(uint64 buf, uint64 len) -> uint64 {
+    uint64 h = 0xcbf29ce484222325
+    uint64 i = 0
+    while i < len {
+        uint64 b = load8(buf + i)
+        if i >= H_CKSUM {
+            if i < H_CKSUM + 8 { b = 0 }
+        }
+        h = h ^ b
+        h = h * 0x100000001b3
+        i = i + 1
+    }
+    return h
+}
+
+fn arx_is_pow2(uint64 v) -> uint64 {
+    if v == 0 { return 0 }
+    if (v & (v - 1)) != 0 { return 0 }
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// Load an ARX image from `buf` (already read from the filesystem, `len` bytes).
+// Returns the ENTRY ADDRESS on success, 0 with ar_errno set on refusal.
+//
+// The step numbering matches docs/ARX_FORMAT.md. The order is normative.
+// ---------------------------------------------------------------------------
+fn arx_load_image(uint64 buf, uint64 len) -> uint64 {
+    // 0. Before reading ANY field, establish there is a header to read. Without
+    // this a 3-byte file makes every load64 below a heap over-read -- and on a
+    // reclaiming free list that returns whatever the last freed block held.
+    if len < ARX_HDR_MIN { return ar_set_err(E_ARX_TOO_SMALL) }
+
+    // 1. Header fields.
+    if load32(buf + H_MAGIC) != ARX_MAGIC { return ar_set_err(E_ARX_MAGIC) }
+    if load16(buf + H_VERSION) != ARX_VERSION { return ar_set_err(E_ARX_VERSION) }
+    uint64 hdrsize = load16(buf + H_HDRSIZE)
+    // Deliberately a range, not `== 64`: the field exists so a later version can
+    // grow the header detectably, and an equality test would make it pointless.
+    if hdrsize < ARX_HDR_MIN { return ar_set_err(E_ARX_HDRSIZE) }
+    if hdrsize > len { return ar_set_err(E_ARX_HDRSIZE) }
+    // ARCH IS CHECKED IN TWO PLACES, and the split is deliberate.
+    //
+    // Here: is this a value the FORMAT defines? Anything else is a malformed
+    // container and cannot be reasoned about further.
+    //
+    // Whether this MACHINE can run it is a different question with a different
+    // answer, asked at step 7.5 after the container is fully validated. Doing
+    // it there rather than here means an arm64 container is parsed, bounds-
+    // checked and checksummed by an x86_64 kernel before being refused -- so
+    // the arm64-specific format rules below are exercised by arxtest TODAY,
+    // on the only machine we have, instead of waiting for an arm64 port to
+    // discover whether they were ever right.
+    uint64 arch = load16(buf + H_ARCH)
+    if arch != ARX_ARCH_X86_64 && arch != ARX_ARCH_ARM64 {
+        return ar_set_err(E_ARX_ARCH_UNKNOWN)
+    }
+    uint64 hflags = load16(buf + H_FLAGS)
+    if (hflags & ARX_FLAG_PIC) == 0 { return ar_set_err(E_ARX_NOT_PIC) }
+    // UNKNOWN BITS ARE REFUSED. Ignoring them is how a loader silently mis-runs
+    // an artifact built for a later stage: a Stage 1 loader meeting a services
+    // program would call its one-argument entry with no argument, and the
+    // program would read whatever the register held as a table of function
+    // pointers. The MANDATORY table flag fences new TABLES; this fences new
+    // header semantics, and nothing else does.
+    if (hflags & ~ARX_FLAGS_KNOWN) != 0 { return ar_set_err(E_ARX_FLAGS_UNKNOWN) }
+    // THE CONTAINER'S CLAIM AND THE CALLER'S REQUEST MUST AGREE. Checked here,
+    // before any allocation and long before any entry, because the two failures
+    // this prevents are not symmetric: running a program at kernel privilege is
+    // the one that matters, and it must be impossible rather than unlikely.
+    uint64 is_mod = 0
+    if (hflags & ARX_FLAG_MODULE) != 0 { is_mod = 1 }
+    if is_mod != arx_want_module {
+        if is_mod != 0 { return ar_set_err(E_MOD_IS_MODULE) }
+        return ar_set_err(E_MOD_NOT_MODULE)
+    }
+    if load64(buf + H_RESERVED) != 0 { return ar_set_err(E_ARX_RESERVED) }
+
+    uint64 align = load64(buf + H_ALIGN)
+    if arx_is_pow2(align) == 0 { return ar_set_err(E_ARX_ALIGN) }
+    // 16 is the allocator's own granularity; anything finer cannot be honoured.
+    if align < 16 { return ar_set_err(E_ARX_ALIGN) }
+    // A WHOLE PAGE, ON EVERY ARCHITECTURE, for two independent reasons that
+    // happen to want the same number.
+    //
+    // arm64 needs it for addressing: ADRP resolves a 4 KiB page relative to PC,
+    // so an image is only correct at a base congruent mod 4096 to its build
+    // layout, which the loader gets by rounding up to `align`. A sub-page align
+    // asks to be mis-loaded, silently -- every ADRP+ADD pair resolves to the
+    // wrong page with no fault.
+    //
+    // EVERY ARCH NEEDS IT FOR W^X, and that is the reason this check is no
+    // longer inside the arm64 branch. ar_mm_protect works in whole pages, so a
+    // segment that does not start on a page boundary cannot be given its own
+    // permissions without changing a neighbour's. This loader used to accept
+    // such an image and SKIP per-segment protection entirely -- it loaded and
+    // ran as one RWX blob, with no diagnostic. That is a security control
+    // failing open: the weakest input silently selects the weakest enforcement,
+    // which is the wrong direction for a check to fail in. Refused now, and the
+    // refusal is the whole point.
+    //
+    // Nothing in this tree produces a sub-page image -- krc emits 4096 on both
+    // arches -- so this rejects only hand-built or hostile containers, which is
+    // exactly who it is for.
+    if align < ARX_ARM64_MIN_ALIGN { return ar_set_err(E_ARX_ALIGN_PAGE) }
+
+    uint64 image_size = load64(buf + H_IMGSIZE)
+    if image_size == 0 { return ar_set_err(E_ARX_IMAGE_SIZE) }
+    if image_size > ARX_MAX_IMAGE { return ar_set_err(E_ARX_IMAGE_SIZE) }
+
+    // 3/4. Cap the count BEFORE multiplying by the entry size, so the product
+    // cannot overflow, then bounds-check the directory itself.
+    uint64 tabcount = load32(buf + H_TABCOUNT)
+    if tabcount == 0 { return ar_set_err(E_ARX_TABLE_COUNT) }
+    if tabcount > ARX_MAX_TABLES { return ar_set_err(E_ARX_TABLE_COUNT) }
+    uint64 taboff = load64(buf + H_TABOFF)
+    if range_ok(taboff, tabcount * T_ENTSZ, len) == 0 { return ar_set_err(E_ARX_TABLE_RANGE) }
+
+    // 5. Walk the directory. Exactly one SEGMENT table; an unknown kind is fatal
+    // only when MANDATORY -- that flag is the ONLY thing protecting this loader
+    // from a later-stage file, since new stages add kinds without bumping
+    // `version`.
+    uint64 segoff = 0
+    uint64 segsize = 0
+    uint64 segfound = 0
+    uint64 modoff = 0
+    uint64 modsize = 0
+    uint64 modfound = 0
+    uint64 sigoff = 0
+    uint64 sigsize = 0
+    uint64 sigfound = 0
+    uint64 ti = 0
+    arx_mod_abi_v = 0
+    arx_mod_ver_v = 0
+    arx_mod_name_v = 0
+    while ti < tabcount {
+        uint64 t = buf + taboff + ti * T_ENTSZ
+        uint64 kind = load32(t + T_KIND)
+        if kind == ARX_KIND_SEGMENT {
+            if segfound != 0 { return ar_set_err(E_ARX_SEG_TABLE) }
+            segfound = 1
+            segoff  = load64(t + T_OFF)
+            segsize = load64(t + T_SIZE)
+        } else {
+            if kind == ARX_KIND_MODINFO {
+                // A SECOND MODINFO IS REFUSED rather than last-wins. Two tables
+                // declaring two ABIs is a file that does not know what it is,
+                // and picking one would make the answer depend on table order.
+                if modfound != 0 { return ar_set_err(E_MOD_MODINFO_RANGE) }
+                modfound = 1
+                modoff  = load64(t + T_OFF)
+                modsize = load64(t + T_SIZE)
+            } else {
+                if kind == ARX_KIND_SIGTAB {
+                    // A SECOND SIGNATURE IS REFUSED, for the reason a second
+                    // MODINFO is: two signatures over two different regions is
+                    // a file whose authenticity depends on which one a verifier
+                    // happens to read first.
+                    if sigfound != 0 { return ar_set_err(E_ARX_SIG_RANGE) }
+                    sigfound = 1
+                    sigoff  = load64(t + T_OFF)
+                    sigsize = load64(t + T_SIZE)
+                } else {
+                    if (load32(t + T_FLAGS) & ARX_TFLAG_MANDATORY) != 0 {
+                        return ar_set_err(E_ARX_TABLE_UNKNOWN)
+                    }
+                }
+            }
+        }
+        ti = ti + 1
+    }
+    if segfound == 0 { return ar_set_err(E_ARX_SEG_TABLE) }
+    // 5b. MODINFO, for a module. Validated in full HERE -- before any
+    // allocation, and long before the module is entered -- because everything
+    // it carries exists to be checked while refusing is still free.
+    if arx_want_module != 0 {
+        if modfound == 0 { return ar_set_err(E_MOD_NO_MODINFO) }
+        if range_ok(modoff, modsize, len) == 0 { return ar_set_err(E_MOD_MODINFO_RANGE) }
+        // Room for the fixed part AND at least a one-character name with its
+        // terminator. A table exactly ARX_MODINFO_FIXED long has no name at all.
+        if modsize < ARX_MODINFO_FIXED + 2 { return ar_set_err(E_MOD_MODINFO_RANGE) }
+        uint64 mrec = buf + modoff
+        if load64(mrec + 16) != 0 { return ar_set_err(E_MOD_MODINFO_RANGE) }
+        // THE NAME MUST TERMINATE INSIDE THE TABLE. Without this the kernel
+        // copies from a producer-controlled offset until it happens to find a
+        // zero, which for a truncated file is an over-read of the load buffer.
+        uint64 nlen = 0
+        uint64 nmax = modsize - ARX_MODINFO_FIXED
+        if nmax > ARX_MODINFO_NAME_MAX + 1 { nmax = ARX_MODINFO_NAME_MAX + 1 }
+        uint64 term = 0
+        while nlen < nmax {
+            if load8(mrec + ARX_MODINFO_FIXED + nlen) == 0 { term = 1  break }
+            nlen = nlen + 1
+        }
+        if term == 0 { return ar_set_err(E_MOD_NAME) }
+        if nlen == 0 { return ar_set_err(E_MOD_NAME) }
+        arx_mod_abi_v  = load64(mrec + 0)
+        arx_mod_ver_v  = load64(mrec + 8)
+        arx_mod_name_v = mrec + ARX_MODINFO_FIXED
+    }
+    if segsize % S_ENTSZ != 0 { return ar_set_err(E_ARX_SEG_TABLE) }
+    if range_ok(segoff, segsize, len) == 0 { return ar_set_err(E_ARX_SEG_TABLE) }
+
+    uint64 nseg = segsize / S_ENTSZ
+    if nseg == 0 { return ar_set_err(E_ARX_SEG_COUNT) }
+    if nseg > ARX_MAX_SEGS { return ar_set_err(E_ARX_SEG_COUNT) }
+
+    // 6. Every segment, fully validated before a single byte is copied.
+    uint64 si = 0
+    while si < nseg {
+        uint64 s = buf + segoff + si * S_ENTSZ
+        uint64 sfoff = load64(s + S_FILEOFF)
+        uint64 smoff = load64(s + S_MEMOFF)
+        uint64 sfsz  = load64(s + S_FILESZ)
+        uint64 smsz  = load64(s + S_MEMSZ)
+        if sfsz > smsz { return ar_set_err(E_ARX_SEG_FILESZ) }
+        if load32(s + S_ALIGN) != 0 { return ar_set_err(E_ARX_SEG_ALIGN) }
+        if range_ok(sfoff, sfsz, len) == 0 { return ar_set_err(E_ARX_SEG_FILE_RANGE) }
+        if range_ok(smoff, smsz, image_size) == 0 { return ar_set_err(E_ARX_SEG_MEM_RANGE) }
+        // Overlap makes load order observable, so two files with the same bytes
+        // in a different table order would produce different images.
+        uint64 sj = 0
+        while sj < si {
+            uint64 o = buf + segoff + sj * S_ENTSZ
+            uint64 omoff = load64(o + S_MEMOFF)
+            uint64 omsz  = load64(o + S_MEMSZ)
+            if smoff < omoff + omsz {
+                if omoff < smoff + smsz { return ar_set_err(E_ARX_SEG_OVERLAP) }
+            }
+            sj = sj + 1
+        }
+        si = si + 1
+    }
+
+    // 2 (deferred). `entry` needs the segment table, so it is checked here --
+    // but still before any allocation and long before the call. "Inside the
+    // image" is not enough: zeroed bss is inside the image and is garbage to
+    // execute, so require entry to land in an X segment's FILE-BACKED bytes.
+    // No separate `entry < image_size` test: every segment has already been
+    // bounded inside image_size above, so "entry lies inside an X segment's
+    // file-backed bytes" strictly implies it. Mutation-tested — deleting the
+    // range test changed nothing, which is what a redundant check looks like.
+    uint64 entry = load64(buf + H_ENTRY)
+    uint64 entry_ok = 0
+    si = 0
+    while si < nseg {
+        uint64 s2 = buf + segoff + si * S_ENTSZ
+        if (load32(s2 + S_FLAGS) & ARX_SEG_X) != 0 {
+            uint64 m2 = load64(s2 + S_MEMOFF)
+            uint64 f2 = load64(s2 + S_FILESZ)
+            if entry >= m2 {
+                if entry < m2 + f2 { entry_ok = 1 }
+            }
+        }
+        si = si + 1
+    }
+    if entry_ok == 0 { return ar_set_err(E_ARX_ENTRY) }
+
+    // 7. Integrity, before anything is allocated on the strength of this file.
+    if arx_checksum(buf, len) != load64(buf + H_CKSUM) { return ar_set_err(E_ARX_CHECKSUM) }
+
+    // 7a. AUTHENTICITY, WHICH THE CHECKSUM ABOVE IS NOT. FNV-1a catches a
+    // truncated file; anybody who can edit the container can recompute it in the
+    // same pass.
+    //
+    // A SIGNATURE THAT IS PRESENT MUST VERIFY. An absent one is a policy
+    // question and belongs to the caller -- an isolated program may reasonably
+    // be unsigned, a module may not -- but a signature that is present and wrong
+    // is tampering, and there is no reading of that which ends in "load it
+    // anyway".
+    arx_sig_present = 0
+    if sigfound != 0 {
+        if sigsize != ARX_SIG_SIZE { return ar_set_err(E_ARX_SIG_RANGE) }
+        if range_ok(sigoff, sigsize, len) == 0 { return ar_set_err(E_ARX_SIG_RANGE) }
+        // LAST, AND EXACTLY LAST. The signature covers [0, sigoff); bytes after
+        // it would be inside the file and outside the signature, which is the
+        // whole trick this rule exists to refuse.
+        if sigoff + sigsize != len { return ar_set_err(E_ARX_SIG_RANGE) }
+        // A build with no verifier must not report a signed file as verified.
+        if arx_sig_fn == 0 { return ar_set_err(E_ARX_SIG_BAD) }
+        // ONE NORMALISATION, USED BY BOTH. The checksum is computed over the file
+        // with these eight bytes zeroed, and it is stored INSIDE the region the
+        // signature covers -- so signing the bytes as they lie would be circular:
+        // the checksum would cover the signature and the signature would cover
+        // the checksum. Zeroing the field for the signature too breaks the cycle
+        // and costs no rule a reader does not already know. Done here rather than
+        // in the verifier because the header layout is this file's to know.
+        uint64 saved_ck = load64(buf + H_CKSUM)
+        store64(buf + H_CKSUM, 0)
+        uint64 r = call_ptr(arx_sig_fn, buf, sigoff, buf + sigoff, buf + sigoff + ARX_SIG_KEYID)
+        store64(buf + H_CKSUM, saved_ck)
+        if r == 2 { return ar_set_err(E_ARX_SIG_UNKNOWN) }
+        if r != 1 { return ar_set_err(E_ARX_SIG_BAD) }
+        arx_sig_present = 1
+    }
+    // WHETHER AN UNSIGNED CONTAINER MAY BE *TRUSTED* IS NOT THIS FILE'S CALL.
+    // This one parses and validates; core/module.kr decides, because that is
+    // where a container stops being bytes and becomes kernel-privileged code.
+    // arx_sig_present_v() is how it asks.
+
+    // 7.5. Can this machine actually ENTER it? Everything above validates the
+    // container against its own declared architecture and is host-independent;
+    // this is the one question that is not. Refused after validation and before
+    // allocation: after, so a foreign container still reports a precise format
+    // error when it has one (and so arxtest can cover the arm64 rules from an
+    // x86_64 kernel); before, so nothing is committed on behalf of an image
+    // that will never run.
+    if arch != arx_host_arch() { return ar_set_err(E_ARX_ARCH) }
+
+    // 8. The allocation must be bounded BEFORE the call, not after. alloc never
+    // returns 0 -- it hlt-loops via ar_heap_oom -- so "allocate, then refuse on
+    // failure" is unreachable code and the machine would simply hang. The size
+    // cap above is the first guard; this is the second.
+    // PAGE OWNERSHIP, NOT JUST BYTE FIT.
+    //
+    // ar_mm_protect works in whole 4 KiB pages, so the last page it touches is
+    // the one holding base + memsz - 1. When base + image_size is not
+    // page-aligned that page runs past this block into whatever the allocator
+    // placed next -- and protecting a segment then changes a NEIGHBOUR's
+    // permissions: seg0 R-X strips its write bit, seg1 RW marks it no-execute.
+    //
+    // NOT the cause of any failure seen so far, and worth being honest about:
+    // this was written as a hypothesis for the ring3-before-arxtest ordering
+    // bug, and it turned out not to be it -- the addresses came back identical
+    // with and without the rounding, and the real cause was the exit thunk's
+    // block being swept (see ring3_thunk_blk in core/arxsvc.kr). It is kept
+    // because the hazard it describes is real and currently unreachable only by
+    // arithmetic: every producer here emits align 4096, and the allocator hands
+    // back page-aligned blocks, so base + image_size lands on a page boundary
+    // anyway. Change either and the last page becomes shared.
+    //
+    // Same class as giving the exit thunk a page of its own (8d0cd0c).
+    uint64 image_pages = (image_size + 4095) & 0xFFFFFFFFFFFFF000
+    if image_pages < image_size { return ar_set_err(E_ARX_IMAGE_SIZE) }
+    uint64 need = image_pages + align
+    if need < image_size { return ar_set_err(E_ARX_IMAGE_SIZE) }   // paranoia: cannot wrap given the cap
+    if need > arena_largest_free() { return ar_set_err(E_ARX_NO_HEAP) }
+
+    // 9. No aligned-alloc primitive exists (ar_heap hands back 16-byte-aligned
+    // blocks), so over-allocate and round up. The slack is included above.
+    // FROM THE ARENA, not the kernel heap. A ring-3 program cannot execute an
+    // image it cannot read, so an image in supervisor-only memory is a
+    // first-boot failure rather than a latent one.
+    //
+    // arena_alloc RETURNS 0 on failure where alloc() halts the machine, so the
+    // result is checked. The pre-check above is not enough on its own: it
+    // reports the largest free block, and fragmentation can still refuse a
+    // request that fits the total.
+    // A MODULE GOES IN KERNEL MEMORY, NOT THE ARENA, and that is not a
+    // preference. The arena is mapped for the unprivileged level -- that is
+    // what it is for -- so a module placed there would be code running at
+    // kernel privilege that any program can rewrite while it runs. The kernel
+    // heap is not user-mapped, so a module in it is unreachable from EL0 and
+    // ring 3 by the page tables, the same argument that puts programs in the
+    // arena rather than here.
+    uint64 raw = 0
+    if arx_want_module != 0 {
+        // SUPPLIED BY THE EMBEDDER, like arena_alloc and arx_host_arch, and it
+        // has to be. This file is imported by six bare-metal witnesses that
+        // have no kernel heap at all -- reaching for `alloc` here made every
+        // one of them fail to build the moment this branch became reachable,
+        // with "alloc is not available on bare metal". The embedder knows what
+        // its kernel memory is; arx.kr does not, and should not.
+        //
+        // MUST RETURN 0 ON REFUSAL rather than halting, which is the opposite
+        // of what the kernel's own alloc() does -- so the embedder's
+        // implementation is where the budget is checked.
+        raw = arx_mod_alloc(need)
+        if raw == 0 { return ar_set_err(E_MOD_NO_HEAP) }
+    } else {
+        raw = arena_alloc(need)
+    }
+    if raw == 0 { return ar_set_err(E_ARX_NO_HEAP) }
+    uint64 base = (raw + align - 1) & ~(align - 1)
+
+    // 10. Zero the WHOLE image first. Any byte no segment covers is then
+    // deterministically zero rather than whatever the free list last held --
+    // which, with reclamation, is likely another subsystem's data.
+    memset(base, 0, image_size)
+    si = 0
+    while si < nseg {
+        uint64 s3 = buf + segoff + si * S_ENTSZ
+        uint64 fsz = load64(s3 + S_FILESZ)
+        if fsz != 0 {
+            memcpy(base + load64(s3 + S_MEMOFF), buf + load64(s3 + S_FILEOFF), fsz)
+        }
+        si = si + 1
+    }
+
+    // 10b. PER-SEGMENT PERMISSIONS. The flags have been in this format since
+    // Stage 1 and were documented as "recorded, not enforced (no MMU)"; the MMU
+    // stopped being the reason once the kernel could split a 2 MiB page, and
+    // the producer stopped being the reason at KernRift 4313e27, which emits
+    // code and statics as separate R-X and RW segments.
+    //
+    // ORDER MATTERS: after memset and memcpy, because the loader writes the
+    // image through these very pages and a read-only text segment would
+    // otherwise refuse its own contents. (It would not today -- CR0.WP is
+    // clear, so ring 0 ignores read-only -- but relying on that would make the
+    // loader break the day WP is set, for a reason nobody would look for here.)
+    //
+    // ON arm64 IT IS NOT PRUDENCE, IT IS REQUIRED. AArch64 has no "EL0
+    // read-only, EL1 read-write" encoding at all: AP=0b11 is read-only for BOTH
+    // levels, so a text segment protected before it is written cannot be written
+    // by the kernel either. The same asymmetry is why arx_release restores RW
+    // before arena_free -- a page left read-only is a page the allocator's own
+    // free list cannot be written into, and that hung a machine at EL1 with no
+    // report during the arm64 bring-up of these very flags.
+    //
+    // A segment's last page is partial, and its permissions cover the whole
+    // page. That is why the exit thunk owns a page outright: without it, a
+    // program's RW data segment could mark the page holding the thunk
+    // no-execute and break the next program's exit.
+    // NO ALIGNMENT ESCAPE HATCH HERE ANY MORE. This used to skip the whole loop
+    // when align < 4096, on the reasoning that sub-page segments cannot be
+    // protected without touching a neighbour's page -- true, but the conclusion
+    // was wrong: it loaded the image anyway, unprotected. The header check now
+    // refuses such an image outright, so by this point align >= 4096 and every
+    // segment is protectable.
+    uint64 sp = 0
+    while sp < nseg {
+        uint64 s4 = buf + segoff + sp * S_ENTSZ
+        uint64 sfl = load32(s4 + S_FLAGS)
+        // THE RETURN IS CHECKED, because it is 0 exactly when pt_alloc has no
+        // page table left -- and the note on pt_alloc argues that cannot happen
+        // from a construction proof, not from a check. A construction proof is
+        // only as good as its premises, and this is the site where a broken
+        // premise stops being theoretical: the call quietly does nothing, the
+        // segment keeps the surrounding 2 MiB page's RWX, and the image runs
+        // unprotected with no diagnostic. That is the same fail-open shape the
+        // sub-page alignment guard was changed to refuse, so it is refused here
+        // too rather than logged and continued.
+        // REFUSED, AND DELIBERATELY NOT RECORDED. The first version of this
+        // check raised `rec_event(5, E_ARENA_EXHAUSTED, <address>)` alongside
+        // the refusal, and that was wrong three ways at once: kind 5's table
+        // entry says its argument is a requested SIZE IN BYTES and it was
+        // handed a virtual address; the event named 242 while the function
+        // returned 167, so a reader comparing the ring against errno would see
+        // two different accounts of one failure; and the path is unreachable by
+        // the very construction proof used one commit earlier to decline
+        // instrumenting the NIC. "An event that cannot fire is worse than no
+        // event" was my own ruling, and I then added one.
+        //
+        // The REFUSAL stays, because a guard and an event are not the same
+        // claim. A guard says what happens if the impossible happens; an event
+        // asserts that something is being observed, and an observation of a
+        // condition that cannot occur is a false claim in a forensic log. If
+        // pt_alloc ever does exhaust here, the loader refuses and errno says
+        // so -- which is the fail-closed behaviour, and enough.
+        if ar_mm_protect(base + load64(s4 + S_MEMOFF), load64(s4 + S_MEMSZ),
+                         sfl & ARX_SEG_W, sfl & ARX_SEG_X) == 0 {
+            return ar_set_err(E_ARX_NO_HEAP)
+        }
+        sp = sp + 1
+    }
+    arx_prot_base = base
+    arx_prot_len = image_size
+
+    // 10c. THE LOADER JUST WROTE INSTRUCTIONS AND IS ABOUT TO JUMP TO THEM.
+    //
+    // On AArch64 the instruction cache is NOT coherent with the data cache. The
+    // memcpy above lands in dirty D-cache lines; an instruction fetch does not
+    // snoop them, so the CPU can fetch whatever DRAM held before -- which, at a
+    // fixed arena address across runs, is the PREVIOUS load of the same
+    // program. The result is not a crash but a compiler that is subtly, and
+    // reproducibly, the wrong program.
+    //
+    // FOUND ON THE HANDSET AND INVISIBLE EVERYWHERE ELSE, which is why it took
+    // a self-compile to surface. x86_64 keeps its I-cache coherent in hardware,
+    // so the x86 hook is honestly a no-op. QEMU's arm64 TCG has no caches to be
+    // incoherent, so tools/krc-on-arm64.sh --self passed throughout. Only a real
+    // Cortex-A55 can tell the difference, and it did: krc self-compiling on
+    // begonia died with its own "struct size overflow (max 65535)" at a byte-
+    // identical arena peak on every run, while the same container and the same
+    // input compiled clean under both QEMU and qemu-user.
+    //
+    // THE WHOLE IMAGE, not just the executable segments. A segment map is the
+    // producer's claim about the file; the bytes that were written are what the
+    // caches hold, and image_size is exactly the span memset and memcpy touched.
+    ar_mm_sync_icache(base, image_size)
+
+    arx_image_base = raw
+    arx_image_flags = hflags
+    return base + entry
+}
+
+// Read `path` from ArFS and load it. Returns the entry address, or 0 with
+// ar_errno set. Propagates the filesystem's own code unchanged on a read
+// failure -- rule 5: the shell surfaces codes, it does not invent them.
+fn arx_load(uint64 base_dir, uint64 path) -> uint64 {
+    uint64 ino = fs_resolve(base_dir, path)
+    if ino == 0 { return 0 }
+    u8[24] st_arr
+    uint64 st = st_arr
+    if fs_stat(ino, st) == 0 { return 0 }
+    if load64(st) != 1 { return ar_set_err(E_NOT_FILE) }
+    uint64 len = load64(st + 8)
+    if len < ARX_HDR_MIN { return ar_set_err(E_ARX_TOO_SMALL) }
+    // fs_stat's size is trusted (it is ours, not the file's content), so this
+    // allocation is not attacker-controlled the way image_size is.
+    uint64 buf = alloc(len)
+    uint64 got = fs_read(ino, 0, buf, len)
+    if got != len { dealloc(buf); return 0 }
+    uint64 e = arx_load_image(buf, len)
+    dealloc(buf)
+    return e
+}
+
+// ---------------------------------------------------------------------------
+// arxtest — permanent self-check for the loader.
+//
+// Fixtures are built HERE, in RAM, written through ArFS and loaded back, so
+// Stage 1 needs no KernRift changes and the format can still move cheaply.
+//
+// What the happy-path payload proves, precisely: the image is validated,
+// allocated, copied, entered, and its return value arrives. It is
+// `mov rax, 0x5EED; ret` -- it contains NO rip-relative reference, so a green
+// arxtest must NOT be read as validating position independence. That is proved
+// when krc --emit=arx produces a real program.
+// ---------------------------------------------------------------------------
+
+fn x_assert(uint64 cond, uint64 label) -> uint64 {
+    if cond != 0 { return 1 }
+    puts("ARXTEST FAIL: ")
+    putsn(label)
+    return 0
+}
+
+// Build a valid single-segment container into `buf`, returning its total
+// length. Payload sits right after a 64 B header + one 24 B table entry + one
+// 40 B segment entry = 128 B.
+static uint64 AXP_OFF = 128
+fn arx_fixture(uint64 buf) -> uint64 {
+    uint64 paylen = 8
+    uint64 total = AXP_OFF + paylen
+    memset(buf, 0, total)
+    // mov eax, 0x00005EED ; ret   (zero-arg -> u64, matching call_ptr's rule)
+    store8(buf + AXP_OFF + 0, 0xB8)
+    store8(buf + AXP_OFF + 1, 0xED)
+    store8(buf + AXP_OFF + 2, 0x5E)
+    store8(buf + AXP_OFF + 3, 0x00)
+    store8(buf + AXP_OFF + 4, 0x00)
+    store8(buf + AXP_OFF + 5, 0xC3)
+    store32(buf + H_MAGIC, ARX_MAGIC)
+    store16(buf + H_VERSION, ARX_VERSION)
+    store16(buf + H_HDRSIZE, 64)
+    store16(buf + H_ARCH, ARX_ARCH_X86_64)
+    store16(buf + H_FLAGS, ARX_FLAG_PIC)
+    store32(buf + H_TABCOUNT, 1)
+    store64(buf + H_TABOFF, 64)
+    store64(buf + H_ENTRY, 0)
+    store64(buf + H_IMGSIZE, 4096)
+    store64(buf + H_ALIGN, 4096)
+    store64(buf + H_RESERVED, 0)
+    // table[0] = SEGMENT, MANDATORY
+    store32(buf + 64 + T_KIND, ARX_KIND_SEGMENT)
+    store32(buf + 64 + T_FLAGS, ARX_TFLAG_MANDATORY)
+    store64(buf + 64 + T_OFF, 88)
+    store64(buf + 64 + T_SIZE, S_ENTSZ)
+    // segment[0]: the payload, R+X, loaded at image offset 0
+    store64(buf + 88 + S_FILEOFF, AXP_OFF)
+    store64(buf + 88 + S_MEMOFF, 0)
+    store64(buf + 88 + S_FILESZ, paylen)
+    store64(buf + 88 + S_MEMSZ, paylen)
+    store32(buf + 88 + S_FLAGS, 1 + ARX_SEG_X)
+    store32(buf + 88 + S_ALIGN, 0)
+    store64(buf + H_CKSUM, 0)
+    store64(buf + H_CKSUM, arx_checksum(buf, total))
+    return total
+}
+
+// Every rejection row: rebuild a pristine fixture, corrupt exactly one thing,
+// and require that specific code. Rebuilding each time is what keeps a row from
+// passing because of damage an earlier row left behind.
+fn arx_reject(uint64 buf, uint64 off, uint64 width, uint64 val, uint64 code, uint64 label) -> uint64 {
+    uint64 m = 0
+    uint64 n = arx_fixture(buf)
+    if width == 2 { store16(buf + off, val) }
+    if width == 4 { store32(buf + off, val) }
+    if width == 8 { store64(buf + off, val) }
+    // Re-checksum so the row tests ITS OWN condition rather than tripping the
+    // checksum first -- except for the checksum row, which passes width 0.
+    if width != 0 {
+        store64(buf + H_CKSUM, 0)
+        store64(buf + H_CKSUM, arx_checksum(buf, n))
+    }
+    ar_set_err(0xDEAD)
+    uint64 r = arx_load_image(buf, n)
+    uint64 ok = 1
+    if x_assert(r == 0, label) == 0 { ok = 0 }
+    if x_assert(ar_errno() == code, label) == 0 { ok = 0 }
+    return ok
+}
+
+// RUN A LOADED PAYLOAD UNPRIVILEGED. Every one of these was `call_ptr(entry)`,
+// which enters the image at CPL 0.
+//
+// That is not merely old-fashioned, it is INCOMPATIBLE WITH SMEP. Loaded images
+// live in the arena, the arena is user-accessible by construction, and SMEP
+// makes a CPL-0 instruction fetch from a user page a fault. Measured before the
+// conversion, with CR4.SMEP set: `EXCEPTION 14 (#PF) err=0x11 rip=0x2101000` --
+// bit 0 present, bit 4 instruction fetch, supervisor -- at the first of these
+// call sites. The design note claiming SMEP "costs nothing; the kernel never
+// does [execute arena pages]" was simply wrong about this tree.
+//
+// The privilege level is incidental to what these rows test -- they are loader
+// assertions, about whether the bytes landed where the header said -- so the
+// conversion changes nothing they measure. A payload that RETURNS still yields
+// its value: ring3_run pushes an exit thunk as the return address.
+// arx_run_payload LIVES IN THE ARCH HALVES, not here: arch/x86_64/arxsvc_x86.kr
+// enters through ring 3, arch/arm64/arxsvc_a64.kr through svc_run_program. The
+// choice is not a preference, it is which mechanism the machine has -- see
+// those files.
+
+fn arxtest() -> uint64 {
+    uint64 ok = 1
+    uint64 buf = alloc(512)
+
+    // -- happy path, in memory
+    uint64 n = arx_fixture(buf)
+    ar_set_err(0xDEAD)
+    uint64 entry = arx_load_image(buf, n)
+    if x_assert(entry, "load-ok") == 0 { ok = 0 }
+    if x_assert(ar_errno() == 0xDEAD, "load-ok-sets-no-code") == 0 { ok = 0 }
+    if entry != 0 {
+        if x_assert(arx_run_payload(entry, 0) == 0x5EED, "payload-returns-value") == 0 { ok = 0 }
+        if x_assert((entry & 4095) == 0, "entry-is-align-honoured") == 0 { ok = 0 }
+        arx_release()
+    }
+
+    // -- every rejection, one code each
+    if arx_reject(buf, H_MAGIC, 4, 0xDEADBEEF, E_ARX_MAGIC, "reject-magic") == 0 { ok = 0 }
+    if arx_reject(buf, H_VERSION, 2, 2, E_ARX_VERSION, "reject-version") == 0 { ok = 0 }
+    if arx_reject(buf, H_HDRSIZE, 2, 32, E_ARX_HDRSIZE, "reject-hdrsize-small") == 0 { ok = 0 }
+    if arx_reject(buf, H_HDRSIZE, 2, 4096, E_ARX_HDRSIZE, "reject-hdrsize-past-eof") == 0 { ok = 0 }
+    // arm64 is a KNOWN arch, so this container is well-formed and is refused
+    // only because this kernel is x86_64 -- it reaches step 7.5, having passed
+    // magic, tables, segments, entry and checksum on the way. An arch the
+    // format does not define is a different failure and gets a different code.
+    if arx_reject(buf, H_ARCH, 2, ARX_ARCH_ARM64, E_ARX_ARCH, "reject-arch-foreign") == 0 { ok = 0 }
+    if arx_reject(buf, H_ARCH, 2, 3, E_ARX_ARCH_UNKNOWN, "reject-arch-unknown-high") == 0 { ok = 0 }
+    if arx_reject(buf, H_ARCH, 2, 0, E_ARX_ARCH_UNKNOWN, "reject-arch-unknown-zero") == 0 { ok = 0 }
+    if arx_reject(buf, H_FLAGS, 2, 0, E_ARX_NOT_PIC, "reject-not-pic") == 0 { ok = 0 }
+    if arx_reject(buf, H_RESERVED, 8, 1, E_ARX_RESERVED, "reject-reserved") == 0 { ok = 0 }
+    // BIT 3 is not a bit this loader knows. Ignoring an unknown bit is how a
+    // Stage 1 loader would silently mis-run a services program; refusing is the
+    // fence. This row used to set bit 2 and expect the same code -- bit 2 is
+    // MODULE now, so the file became a well-formed module offered to the
+    // program path, which is a different refusal with its own code. Both are
+    // kept: an unknown bit and a known bit meaning the wrong thing are
+    // different mistakes and send a reader to different places.
+    if arx_reject(buf, H_FLAGS, 2, 9, E_ARX_FLAGS_UNKNOWN, "reject-unknown-flag-bits") == 0 { ok = 0 }
+    if arx_reject(buf, H_FLAGS, 2, 5, E_MOD_IS_MODULE, "reject-module-offered-as-program") == 0 { ok = 0 }
+    if arx_reject(buf, H_ALIGN, 8, 4095, E_ARX_ALIGN, "reject-align-not-pow2") == 0 { ok = 0 }
+    if arx_reject(buf, H_ALIGN, 8, 8, E_ARX_ALIGN, "reject-align-too-small") == 0 { ok = 0 }
+    // W^X FAILING CLOSED, and this row is the whole reason the check moved out
+    // of the arm64 branch. 2048 is a legal power of two and comfortably above
+    // the allocator's 16-byte granularity, so it passed every other alignment
+    // check -- and then the loader SKIPPED per-segment protection and ran the
+    // image as one RWX blob. A container asking for permissions the loader
+    // cannot express must be refused, not quietly downgraded to none: a
+    // security control whose weakest input selects its weakest enforcement is
+    // failing in the wrong direction. Measured: with the old fail-open branch
+    // restored, this image loads and runs.
+    if arx_reject(buf, H_ALIGN, 8, 2048, E_ARX_ALIGN_PAGE, "reject-align-sub-page-x86") == 0 { ok = 0 }
+
+    // -- the arm64 page-alignment rule, and the proof it is about ARCH
+    //
+    // Two rows that differ in ONE field. Both declare align 2048: a legal power
+    // of two, comfortably above the allocator's 16, and fine for x86_64 whose
+    // RIP-relative addressing is byte-granular. Only the arm64 one is refused,
+    // and only because ADRP resolves a 4 KiB page.
+    //
+    // The second row is what stops the first from being vacuous. Without it,
+    // "align 2048 is rejected" would be equally consistent with a blanket
+    // 4096 minimum that happens to break every x86_64 program declaring less --
+    // a rule the fixture, which uses 4096, would never have caught.
+    uint64 m = arx_fixture(buf)
+    store16(buf + H_ARCH, ARX_ARCH_ARM64)
+    store64(buf + H_ALIGN, 2048)
+    store64(buf + H_CKSUM, 0)
+    store64(buf + H_CKSUM, arx_checksum(buf, m))
+    ar_set_err(0xDEAD)
+    if x_assert(arx_load_image(buf, m) == 0, "reject-arm64-align-subpage") == 0 { ok = 0 }
+    if x_assert(ar_errno() == E_ARX_ALIGN_PAGE, "reject-arm64-align-subpage-code") == 0 { ok = 0 }
+
+    // THIS ROW USED TO ASSERT THE OPPOSITE, and that is worth recording rather
+    // than quietly rewriting. It pinned `x86-align-subpage-still-loads` and
+    // `x86-align-subpage-runs`: a 2048-aligned container was expected to load
+    // and execute on x86_64, because the loader skipped per-segment protection
+    // for images it could not protect. So the tree had a passing test asserting
+    // that W^X silently switches itself off for the weakest input -- the
+    // insecure behaviour was not an oversight in the code, it was pinned by the
+    // suite, which is the harder version of the same problem.
+    //
+    // A container asking for permissions the loader cannot express is refused
+    // now. 2048 is a legal power of two, well above the allocator's 16-byte
+    // granularity, and passes every other alignment check, so this is the exact
+    // input the old branch let through.
+    if arx_reject(buf, H_IMGSIZE, 8, 0, E_ARX_IMAGE_SIZE, "reject-image-zero") == 0 { ok = 0 }
+    if arx_reject(buf, H_IMGSIZE, 8, ARX_MAX_IMAGE + 1, E_ARX_IMAGE_SIZE, "reject-image-too-big") == 0 { ok = 0 }
+    if arx_reject(buf, H_TABCOUNT, 4, 0, E_ARX_TABLE_COUNT, "reject-tabcount-zero") == 0 { ok = 0 }
+    if arx_reject(buf, H_TABCOUNT, 4, 33, E_ARX_TABLE_COUNT, "reject-tabcount-cap") == 0 { ok = 0 }
+    if arx_reject(buf, H_TABOFF, 8, 4096, E_ARX_TABLE_RANGE, "reject-taboff-past-eof") == 0 { ok = 0 }
+    if arx_reject(buf, H_ENTRY, 8, 4096, E_ARX_ENTRY, "reject-entry-past-image") == 0 { ok = 0 }
+    if arx_reject(buf, H_ENTRY, 8, 100, E_ARX_ENTRY, "reject-entry-outside-x-seg") == 0 { ok = 0 }
+    // Clearing MANDATORY as well as changing the kind is the point: with the
+    // flag left set this would be an unknown-mandatory refusal (158) and would
+    // never reach the "no segment table" check at all.
+    m = arx_fixture(buf)
+    store32(buf + 64 + T_KIND, 99)
+    store32(buf + 64 + T_FLAGS, 0)
+    store64(buf + H_CKSUM, 0)
+    store64(buf + H_CKSUM, arx_checksum(buf, m))
+    ar_set_err(0xDEAD)
+    if x_assert(arx_load_image(buf, m) == 0, "reject-no-segment-table") == 0 { ok = 0 }
+    if x_assert(ar_errno() == E_ARX_SEG_TABLE, "reject-no-segment-table-code") == 0 { ok = 0 }
+    if arx_reject(buf, 88 + S_ALIGN, 4, 4096, E_ARX_SEG_ALIGN, "reject-seg-align-reserved") == 0 { ok = 0 }
+    if arx_reject(buf, 88 + S_MEMSZ, 8, 4, E_ARX_SEG_FILESZ, "reject-filesz-gt-memsz") == 0 { ok = 0 }
+    if arx_reject(buf, 88 + S_MEMOFF, 8, 4090, E_ARX_SEG_MEM_RANGE, "reject-seg-past-image") == 0 { ok = 0 }
+    if arx_reject(buf, 64 + T_SIZE, 8, 41, E_ARX_SEG_TABLE, "reject-segtable-misaligned") == 0 { ok = 0 }
+    if arx_reject(buf, 64 + T_SIZE, 8, 0, E_ARX_SEG_COUNT, "reject-zero-segments") == 0 { ok = 0 }
+
+    // -- THE OVERFLOW ROWS. These are the reason range_ok is two lines. Each of
+    // these passes a naive `off > limit - size` check, because limit - size
+    // wraps when size > limit, and would then memcpy an astronomical length.
+    //
+    // Mutation signature, measured: deleting range_ok's `size > limit` line does
+    // NOT produce an ARXTEST FAIL label -- the kernel dies mid-memcpy and the
+    // serial transcript simply stops after "arxtest", taking two later checks
+    // down with it. Do not "fix" that by looking for a label; the death IS the
+    // corruption this check exists to prevent, and a row that could still print
+    // afterwards would mean the memcpy never happened.
+    if arx_reject(buf, 88 + S_FILESZ, 8, 0x8000000000000000, E_ARX_SEG_FILESZ, "reject-filesz-huge") == 0 { ok = 0 }
+    m = arx_fixture(buf)
+    store64(buf + 88 + S_FILESZ, 0x8000000000000000)
+    store64(buf + 88 + S_MEMSZ,  0x8000000000000000)
+    store64(buf + H_CKSUM, 0)
+    store64(buf + H_CKSUM, arx_checksum(buf, m))
+    ar_set_err(0xDEAD)
+    if x_assert(arx_load_image(buf, m) == 0, "reject-size-gt-limit") == 0 { ok = 0 }
+    if x_assert(ar_errno() == E_ARX_SEG_FILE_RANGE, "reject-size-gt-limit-code") == 0 { ok = 0 }
+
+    // -- an unknown table is fatal only when MANDATORY. This pair IS the
+    // extension mechanism: get either half wrong and a later-stage file is
+    // either always rejected or silently mis-loaded.
+    m = arx_fixture(buf)
+    store32(buf + 64 + T_KIND, 4)                      // pretend RELOC
+    store32(buf + 64 + T_FLAGS, ARX_TFLAG_MANDATORY)
+    store64(buf + H_CKSUM, 0)
+    store64(buf + H_CKSUM, arx_checksum(buf, m))
+    ar_set_err(0xDEAD)
+    if x_assert(arx_load_image(buf, m) == 0, "reject-unknown-mandatory") == 0 { ok = 0 }
+    if x_assert(ar_errno() == E_ARX_TABLE_UNKNOWN, "reject-unknown-mandatory-code") == 0 { ok = 0 }
+
+    // -- the checksum row passes width 0 so it is NOT re-checksummed.
+    m = arx_fixture(buf)
+    store64(buf + H_CKSUM, load64(buf + H_CKSUM) + 1)
+    ar_set_err(0xDEAD)
+    if x_assert(arx_load_image(buf, m) == 0, "reject-checksum") == 0 { ok = 0 }
+    if x_assert(ar_errno() == E_ARX_CHECKSUM, "reject-checksum-code") == 0 { ok = 0 }
+
+    // -- a file too short to hold a header, checked before any field is read.
+    m = arx_fixture(buf)
+    ar_set_err(0xDEAD)
+    if x_assert(arx_load_image(buf, 63) == 0, "reject-too-small") == 0 { ok = 0 }
+    if x_assert(ar_errno() == E_ARX_TOO_SMALL, "reject-too-small-code") == 0 { ok = 0 }
+
+    dealloc(buf)
+
+    // -- end to end THROUGH ArFS, which is the real delivery path.
+    uint64 fbuf = alloc(512)
+    uint64 flen = arx_fixture(fbuf)
+    uint64 ino = fs_create(1, "/hello.arx")
+    if x_assert(ino, "fs-fixture-create") == 0 { ok = 0 }
+    if ino != 0 {
+        if x_assert(fs_write(ino, 0, fbuf, flen) == flen, "fs-fixture-write") == 0 { ok = 0 }
+        ar_set_err(0xDEAD)
+        uint64 fe = arx_load(1, "/hello.arx")
+        if x_assert(fe, "fs-load") == 0 { ok = 0 }
+        if fe != 0 {
+            if x_assert(arx_run_payload(fe, 0) == 0x5EED, "fs-payload-returns-value") == 0 { ok = 0 }
+            arx_release()
+        }
+        // A directory is not a program.
+        ar_set_err(0xDEAD)
+        if x_assert(arx_load(1, "/") == 0, "fs-load-dir-refused") == 0 { ok = 0 }
+        if x_assert(ar_errno() == E_NOT_FILE, "fs-load-dir-code") == 0 { ok = 0 }
+        // A missing file propagates the FS's own code; the loader invents none.
+        ar_set_err(0xDEAD)
+        if x_assert(arx_load(1, "/nope.arx") == 0, "fs-load-missing-refused") == 0 { ok = 0 }
+        if x_assert(ar_errno() == E_NOENT, "fs-load-missing-propagates-60") == 0 { ok = 0 }
+    }
+    dealloc(fbuf)
+
+    // -- The allocator's rounding-overflow boundary. Not an ARX condition, but
+    // arxtest is the only self-check that already reaches kernel.kr's heap
+    // helpers, and this guard is what stops a huge request becoming a 16-byte
+    // block. Only the PREDICATE is exercised: alloc's response is ar_heap_oom(),
+    // which hlt-loops, so calling alloc with these values would hang the gate
+    // rather than fail it.
+    if x_assert(ar_heap_size_overflows(0xFFFFFFFFFFFFFFFF), "heap-overflow-max") == 0 { ok = 0 }
+    if x_assert(ar_heap_size_overflows(0xFFFFFFFFFFFFFFF1), "heap-overflow-first-bad") == 0 { ok = 0 }
+    // The exact boundary: +15 lands on 0xFFFF...FF and does NOT wrap, so this
+    // is a normal doomed allocation, not an overflow. Off-by-one here would
+    // either miss the bug or reject a legitimate (if hopeless) size.
+    if x_assert(ar_heap_size_overflows(0xFFFFFFFFFFFFFFF0) == 0, "heap-overflow-boundary-ok") == 0 { ok = 0 }
+    if x_assert(ar_heap_size_overflows(4096) == 0, "heap-overflow-normal-ok") == 0 { ok = 0 }
+
+    // -- END TO END with a REAL krc-produced container. Everything above uses
+    // fixtures this file built, which proves the loader against its own idea of
+    // the format; this proves it against the COMPILER's, and it is the only row
+    // that exercises rip-relative fidelity. The program writes a static and
+    // calls another function, so a right answer needs both to survive being
+    // loaded at an address the compiler never saw.
+    uint64 ebuf = alloc(ARX_E2E_LEN)
+    arx_e2e_build(ebuf)
+    uint64 eino = fs_create(1, "/e2e.arx")
+    if x_assert(eino, "e2e-create") == 0 { ok = 0 }
+    if eino != 0 {
+        if x_assert(fs_write(eino, 0, ebuf, ARX_E2E_LEN) == ARX_E2E_LEN, "e2e-write") == 0 { ok = 0 }
+        ar_set_err(0xDEAD)
+        uint64 ee = arx_load(1, "/e2e.arx")
+        if x_assert(ee, "e2e-load") == 0 { ok = 0 }
+        if ee != 0 {
+            // The value is 0x5EED (written to a static, read back) plus 0x1234
+            // (returned by a second function). A rip-relative miss would give a
+            // wrong sum or fault; it cannot give this number by accident.
+            // Mutation signatures, both measured. Changing the expected value
+            // reddens THIS label. Removing the loader's segment copy does not:
+            // the image is then all zeros, executing them faults, and the run
+            // dies with EXCEPTION 13 at rip=0 -- so the gate goes red two
+            // checks later instead. Do not "fix" that into a label; the fault
+            // is the proof that these bytes, and not a coincidence, are what
+            // ran.
+            if x_assert(arx_run_payload(ee, 0) == ARX_E2E_EXPECT, "e2e-rip-relative-result") == 0 { ok = 0 }
+            arx_release()
+        }
+        if x_assert(fs_unlink(1, "/e2e.arx"), "e2e-cleanup") == 0 { ok = 0 }
+    }
+    dealloc(ebuf)
+
+    // -- STAGE 1.5: a program that calls BACK into the kernel. Everything above
+    // runs a program that only computes; this one does console output, file I/O
+    // and allocation through the services table, using nothing but
+    // @builtin_override -- the same mechanism krc will use.
+    uint64 SVCIN = "the quick brown fox jumps over the lazy dog 0123456789"
+    uint64 svin = fs_create(1, "/svc_in.txt")
+    if x_assert(svin, "svc-input-create") == 0 { ok = 0 }
+    uint64 svlen = cstr_len(SVCIN)
+    if x_assert(fs_write(svin, 0, SVCIN, svlen) == svlen, "svc-input-write") == 0 { ok = 0 }
+
+    uint64 svbuf = alloc(ARX_SVC_LEN)
+    arx_svc_build(svbuf)
+    uint64 svfile = fs_create(1, "/svc.arx")
+    if x_assert(svfile, "svc-arx-create") == 0 { ok = 0 }
+    if x_assert(fs_write(svfile, 0, svbuf, ARX_SVC_LEN) == ARX_SVC_LEN, "svc-arx-write") == 0 { ok = 0 }
+
+    ar_set_err(0xDEAD)
+    uint64 sventry = arx_load(1, "/svc.arx")
+    if x_assert(sventry, "svc-load") == 0 { ok = 0 }
+    // The flag must have survived the patch, or the launcher would make the
+    // wrong call_ptr shape and the program would read a garbage table pointer.
+    if x_assert((arx_last_flags() & ARX_FLAG_SERVICES) != 0, "svc-wants-services-flag") == 0 { ok = 0 }
+    if sventry != 0 {
+        uint64 svrc = arx_run_payload(sventry, svc_table_ptr())
+        // A wrong value NAMES the broken service: 48879/48880 are the shim's
+        // version checks, 3841-3849 each identify one failed call.
+        if x_assert(svrc == ARX_SVC_EXPECT, "svc-program-result") == 0 {
+            ok = 0
+            puts("  (svc returned "); print(svrc); putsn(")")
+        }
+        arx_release()
+        svc_handles_reset()
+    }
+    // The program's output file, written entirely through services, must match
+    // the input the kernel put there.
+    uint64 svout = fs_resolve(1, "/svc_out.txt")
+    if x_assert(svout, "svc-output-exists") == 0 { ok = 0 }
+    if svout != 0 {
+        uint64 svchk = alloc(128)
+        if x_assert(fs_read(svout, 0, svchk, svlen) == svlen, "svc-output-read") == 0 { ok = 0 }
+        uint64 svmis = 0
+        uint64 svi = 0
+        while svi < svlen {
+            if load8(svchk + svi) != load8(SVCIN + svi) { svmis = 1 }
+            svi = svi + 1
+        }
+        if x_assert(svmis == 0, "svc-output-matches-input") == 0 { ok = 0 }
+        dealloc(svchk)
+    }
+    dealloc(svbuf)
+    if x_assert(fs_unlink(1, "/svc.arx"), "svc-cleanup-arx") == 0 { ok = 0 }
+    if x_assert(fs_unlink(1, "/svc_in.txt"), "svc-cleanup-in") == 0 { ok = 0 }
+    if x_assert(fs_unlink(1, "/svc_out.txt"), "svc-cleanup-out") == 0 { ok = 0 }
+
+    // -- proc_exit: the program leaves from several frames deep on its own
+    // stack and the launcher comes back on the kernel stack with the value.
+    // A plain return cannot fake this -- those frames are simply abandoned.
+    uint64 exbuf = alloc(ARX_EXIT_LEN)
+    arx_exit_build(exbuf)
+    uint64 exfile = fs_create(1, "/exit.arx")
+    if x_assert(exfile, "exit-arx-create") == 0 { ok = 0 }
+    if x_assert(fs_write(exfile, 0, exbuf, ARX_EXIT_LEN) == ARX_EXIT_LEN, "exit-arx-write") == 0 { ok = 0 }
+    uint64 exentry = arx_load(1, "/exit.arx")
+    if x_assert(exentry, "exit-load") == 0 { ok = 0 }
+    if exentry != 0 {
+        uint64 exrc = arx_run_payload(exentry, svc_table_ptr())
+        // 1 would mean proc_exit RETURNED to the program instead of unwinding.
+        if x_assert(exrc == ARX_EXIT_EXPECT, "exit-unwinds-to-launcher") == 0 {
+            ok = 0
+            puts("  (exit returned "); print(exrc); putsn(")")
+        }
+        arx_release()
+        svc_handles_reset()
+    }
+    dealloc(exbuf)
+    if x_assert(fs_unlink(1, "/exit.arx"), "exit-cleanup") == 0 { ok = 0 }
+
+    // Clean up after ourselves. Unlike fstest/errtest this does NOT reformat --
+    // it only creates one file -- so it needs no root-only refusal (144); but
+    // leaving /hello.arx behind would perturb any later assertion that lists or
+    // counts the root directory.
+    if ino != 0 {
+        if x_assert(fs_unlink(1, "/hello.arx"), "fs-fixture-cleanup") == 0 { ok = 0 }
+    }
+
+    if ok != 0 { putsn("ARXTEST OK") } else { putsn("ARXTEST FAIL") }
+    return ok
+}

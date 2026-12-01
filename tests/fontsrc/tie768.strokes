@@ -1,0 +1,17 @@
+# tie768: em 768, pen 64 = 2.0 px at 24 px, so the snap targets are pixel BOUNDARIES
+# there, and the source coordinates scale to exactly k*256+128 (80 -> 640, 208 -> 1664):
+# a TIE at a boundary target, which must snap toward +infinity. That cannot happen at
+# em 1000. At 24 px the correct output is `l` left bearing 2 and `-` top 7 (row H5.4-tie).
+# Valid only under --partial.
+font "Tie Face"
+em 768
+metrics bottom -192 descender -160 xheight 384 cap 528 ascender 568 top 736
+pen 64 round round
+
+glyph U+006C adv 200           # l
+  stroke M 80 0 L 80 568
+end
+
+glyph U+002D adv 300           # -
+  stroke M 60 208 L 240 208
+end

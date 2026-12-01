@@ -1,0 +1,65 @@
+ApexRift
+Copyright (c) 2025–2026 Panteleimon-Panagiotis ("Pantelis") Christou
+
+ApexRift is licensed under the GNU General Public License, version 3 only
+(GPL-3.0-only). The full text is in LICENSE. LICENSE-EXCEPTION states that
+programs using ApexRift only through its system-call or ARX service interface
+are not derivative works of it.
+
+Every source file carries an SPDX-License-Identifier line, except files whose
+bytes are pinned (vendored copies, generated output, fixtures); those are
+listed with their licence in .reuse/dep5. Licence texts are in LICENSES/.
+
+Parts of ApexRift are licensed under the Apache License, Version 2.0 instead
+(LICENSES/Apache-2.0.txt). They are:
+
+1. KernRift-derived files.
+   std/ holds copies of files from KernRift's standard library, byte-identical
+   to the pinned KernRift commit (ci/KERNRIFT_PIN) or deliberately forked from
+   it (std/alloc.kr, std/gzip.kr, std/net.kr, std/time.kr). They keep
+   KernRift's licence and notice:
+
+       KernRift
+       Copyright (c) 2025–2026 Panteleimon-Panagiotis ("Pantelis") Christou
+
+       This product includes software developed by Panteleimon-Panagiotis Christou.
+
+       Licensed under the Apache License, Version 2.0 (the "License");
+       you may not use this file except in compliance with the License.
+       You may obtain a copy of the License at
+
+           http://www.apache.org/licenses/LICENSE-2.0
+
+   The forked files carry modifications made for ApexRift.
+
+2. The app toolkit: std/ui.kr, and the trap layers std/ui_trap_x86.kr and
+   std/ui_trap_a64.kr that tools/build-app.sh links into every app with it,
+   so that apps may be distributed under any licence.
+
+   The program-side system-call shims tools/krc_shim.kr,
+   tools/krc_shim_a64.kr and tools/rt_shim.kr, which are appended to a
+   program's source so it runs on ApexRift, are Apache-2.0 for the same
+   reason; the on-device compiler images krc.arx and kr.arx built from them
+   and KernRift's compiler are therefore Apache-2.0 throughout.
+
+3. The Apex Sans font is licensed under the Apache License, Version 2.0: its
+   source tools/fonts/apexsans.strokes, the generator tools/fontgen*.kr, the
+   generated tables std/font_data_{16,24,32}.kr, and the renderer
+   std/font_aa.kr.
+
+Third-party material:
+
+- roots/isrg-root-x1.pem and roots/isrg-root-x2.pem are the ISRG Root X1 and
+  ISRG Root X2 certificates of the Internet Security Research Group (Let's
+  Encrypt), included unmodified as trust anchors, as published at
+  https://letsencrypt.org/certificates/. crypto/ca_roots.kr is generated from
+  them.
+- tools/tls_hs_vectors.py holds TLS 1.3 handshake values extracted
+  mechanically from RFC 8448 (Copyright (c) IETF Trust and the persons
+  identified as the document authors), used as test vectors. Other tests quote
+  published test vectors from RFCs and NIST in the same way.
+
+Not included: phone boot images are never distributed. Building one for the
+Redmi Note 8 Pro ("begonia") needs the vendor touch-screen firmware and parts
+of the stock boot image, which are proprietary and are read from the user's
+own phone files at build time; see README.md.

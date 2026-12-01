@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// mt65xx_spi.kr — MediaTek SPI master, polled FIFO mode.
+//
+// Ported from phone-os-project's kernel/spi.kr. The same IP appears across
+// mt6739/mt6765/mt6785 in its "enhance_timing" generation; the base address is a
+// parameter so one driver serves every controller on the SoC. On begonia the touch
+// controller hangs off SPI5 at 0x11019000, pads A on GPIO 35-38.
+//
+// POLLED, FIFO ONLY, 32 BYTES PER TRANSFER. No DMA and no interrupts: this runs
+// during bring-up with interrupts masked and no vectors installed, so an IRQ-driven
+// design would have nowhere to go. The 32-byte ceiling is what forces the firmware
+// download to be chunked later.
+//
+// Register map (all 32-bit):
+//   0x00 CFG0     CS_HOLD[15:0] | CS_SETUP[31:16]        (adjust-mode layout)
+//   0x04 CFG1     CS_IDLE[7:0] | PACKET_LOOP[15:8] | PACKET_LENGTH[25:16] | TICK_DLY[31:29]
+//   0x10 TX_DATA  FIFO push, 32-bit packed little-endian
+//   0x14 RX_DATA  FIFO pop
+//   0x18 CMD      see below
+//   0x1C STATUS0  bit 0 = transfer done
+//   0x24 PAD_SEL  which physical pad set (SPI5 pads A = 0)
+//   0x28 CFG2     SCK_HIGH[15:0] | SCK_LOW[31:16]        (enhance-timing)
+//
+// CMD bits: 0 ACT, 1 RESUME, 2 RST, 4 PAUSE_EN, 5 DEASSERT, 7 CS_POL, 8 CPHA,
+//           9 CPOL, 10 RX_DMA, 11 TX_DMA, 12 TXMSBF, 13 RXMSBF, 14 TX_ENDIAN,
+//           15 RX_ENDIAN, 16 FINISH_IE, 17 PAUSE_IE
+
+static uint64 SPI_CFG0    = 0x00
+static uint64 SPI_CFG1    = 0x04
+static uint64 SPI_TX_DATA = 0x10
+static uint64 SPI_RX_DATA = 0x14
+static uint64 SPI_CMD     = 0x18
+static uint64 SPI_STATUS0 = 0x1C
+static uint64 SPI_PAD_SEL = 0x24
+static uint64 SPI_CFG2    = 0x28
+
+fn spi_set_pad(uint64 base, uint64 pad_index) {
+    store32(base + SPI_PAD_SEL, pad_index)
+}
+
+// Soft reset, then mode 0 / MSB-first / FIFO / polled.
+//
+// DEASSERT (bit 5) IS DELIBERATELY LEFT CLEAR. The obvious choice for one-shot
+// transfers is to set it so CS drops at the end of each packet, and the upstream
+// driver did that at first. MIUI's own chip_config for this touch controller has
+// `deassert_mode = false` (spi-mt65xx.c), and matching MIUI exactly is what made
+// the chip answer -- so this follows the working configuration rather than the
+// reasonable-sounding one.
+fn spi_init(uint64 base) {
+    uint64 cmd = load32(base + SPI_CMD)
+    store32(base + SPI_CMD, bit_set(cmd, 2))        // CMD.RST = 1
+    store32(base + SPI_CMD, bit_clear(cmd, 2))      // CMD.RST = 0
+
+    uint64 c = 0
+    c = bit_set(c, 12)                              // TXMSBF
+    c = bit_set(c, 13)                              // RXMSBF
+    // CPHA/CPOL = 0 (mode 0); endian = 0 (host is little-endian);
+    // TX/RX_DMA = 0 (FIFO); FINISH_IE/PAUSE_IE = 0 (we poll STATUS0).
+    store32(base + SPI_CMD, c)
+
+    store32(base + SPI_CFG1, 0x0000000F)            // CS_IDLE = 15, rest per-xfer
+    spi_set_pad(base, 0)                            // SPI5 pads A -> GPIO 35-38
+}
+
+// SCK = parent_clk / div. CFG2 holds high and low half-periods.
+fn spi_set_speed(uint64 base, uint64 div) {
+    uint64 sck = ((div + 1) >> 1) - 1
+    uint64 cs_time = (sck * 2) + 1                  // roughly two SCK periods
+    store32(base + SPI_CFG2, (sck & 0xFFFF) | ((sck & 0xFFFF) << 16))
+    store32(base + SPI_CFG0, (cs_time & 0xFFFF) | ((cs_time & 0xFFFF) << 16))
+}
+
+// Wait for STATUS0.done. Returns 1 on completion, 0 on timeout.
+//
+// BOUNDED, because the alternative on this machine is a dark screen forever. A
+// controller whose clock is still gated never sets this bit, and that is a
+// configuration mistake we want reported rather than hung on.
+// BOUNDED IN TIME, NOT IN ITERATIONS. The bound used to be 200000 passes of a
+// loop containing an 8-nop pause, which is a wall-clock timeout only if the
+// core's speed never changes. Enabling the instruction cache made the core
+// roughly thirty times faster and shortened this timeout by the same factor --
+// so transfers that had always completed in time started being abandoned, and
+// the retries showed up as a touch bring-up phase of 62 seconds.
+//
+// 200 ms is generous for a FIFO transfer of at most 32 bytes and is the same
+// order as the old bound was in practice. The fast path is unchanged: the
+// status register is read before any waiting at all.
+fn spi_wait_done(uint64 base) -> uint64 {
+    if (load32(base + SPI_STATUS0) & 1) != 0 { return 1 }
+    uint64 hz = a64_cntfrq()
+    if hz == 0 {
+        // No time base: fall back to the old iteration bound rather than
+        // spinning forever on a machine that cannot measure.
+        uint64 spins = 0
+        while spins < 200000 {
+            if (load32(base + SPI_STATUS0) & 1) != 0 { return 1 }
+            spins = spins + 1
+        }
+        return 0
+    }
+    uint64 limit = (200000 * hz) / 1000000
+    uint64 t0 = a64_cntvct()
+    while a64_cntvct() - t0 < limit {
+        if (load32(base + SPI_STATUS0) & 1) != 0 { return 1 }
+    }
+    return 0
+}
+
+// Push n bytes (1..32) from buf into TX_DATA as packed 32-bit words. A trailing
+// partial word is assembled byte-by-byte and zero-padded.
+fn spi_fifo_push(uint64 base, uint64 buf, uint64 n) {
+    uint64 i = 0
+    while (i + 4) <= n {
+        store32(base + SPI_TX_DATA, load32(buf + i))
+        i = i + 4
+    }
+    if i < n {
+        uint64 w = 0
+        uint64 j = 0
+        while (i + j) < n {
+            w = w | ((load8(buf + i + j) & 0xFF) << (j * 8))
+            j = j + 1
+        }
+        store32(base + SPI_TX_DATA, w)
+    }
+}
+
+// Pop n bytes from RX_DATA into buf. The final word is truncated rather than
+// written whole, so this never scribbles past buf[n-1].
+fn spi_fifo_pop(uint64 base, uint64 buf, uint64 n) {
+    uint64 i = 0
+    while (i + 4) <= n {
+        store32(buf + i, load32(base + SPI_RX_DATA))
+        i = i + 4
+    }
+    if i < n {
+        uint64 w = load32(base + SPI_RX_DATA)
+        uint64 j = 0
+        while (i + j) < n {
+            store8(buf + i + j, (w >> (j * 8)) & 0xFF)
+            j = j + 1
+        }
+    }
+}
+
+// One full-duplex transfer of up to 32 bytes. rx_buf may equal tx_buf.
+// Returns 1 on success, 0 on timeout.
+fn spi_xfer(uint64 base, uint64 tx_buf, uint64 len, uint64 rx_buf) -> uint64 {
+    if len == 0 { return 1 }
+    if len > 32 { return 0 }                        // the FIFO ceiling, stated
+
+    uint64 cfg1 = load32(base + SPI_CFG1)
+    cfg1 = bit_insert(cfg1, 16, 10, len - 1)        // PACKET_LENGTH = len-1
+    cfg1 = bit_insert(cfg1, 8, 8, 0)                // PACKET_LOOP = 0, one packet
+    store32(base + SPI_CFG1, cfg1)
+
+    spi_fifo_push(base, tx_buf, len)
+
+    store32(base + SPI_STATUS0, 0xFFFFFFFF)         // write-1-to-clear
+    store32(base + SPI_CMD, bit_set(load32(base + SPI_CMD), 0))   // CMD.ACT
+
+    if spi_wait_done(base) == 0 { return 0 }
+
+    spi_fifo_pop(base, rx_buf, len)
+    return 1
+}

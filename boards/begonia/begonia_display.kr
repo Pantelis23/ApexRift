@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// begonia_display.kr — now that we know the code runs, find the panel.
+//
+// WHAT IS ALREADY SETTLED. begonia_probe.kr spun for a few seconds and then called
+// PSCI SYSTEM_RESET, and the handset reboot-cycled. That is proof the CPU executes
+// our image: LK jumps to it, our code runs, firmware honours the smc. So the three
+// earlier "stuck on the Redmi splash" results were never a boot problem, and all
+// the device-tree work was answering a question that was not the blocker.
+//
+// WHAT IS NOT SETTLED is why nothing we write appears. Two candidates, and this
+// image is built to survive either:
+//
+//   1. THE WRITES DO NOT REACH MEMORY. phone-os-project's notes record watchdog
+//      pets that "weren't effective ... writes coalesced in L1", and its working
+//      configuration mapped the framebuffer as Device-nGnRE through its own page
+//      tables. If the bootloader handed over with the D-cache enabled, our pixels
+//      are sitting in a cache line and the display controller never sees them.
+//   2. THE ADDRESS IS WRONG. The arm64 boot protocol actually REQUIRES entry with
+//      MMU and D-cache off, in which case candidate 1 cannot be true and the
+//      framebuffer simply is not where we think.
+//
+// So: turn the D-cache off first (a no-op if it was already off, which is the
+// protocol-conformant case), then paint two candidate addresses in two different
+// colours, then hold.
+//
+// IT HOLDS RATHER THAN RESETTING, and it pets the watchdog while holding. The
+// previous probe had to reset to be heard, which cost a boot loop and a manual
+// recovery; this one has the panel as its output, so a reset would only destroy
+// the evidence. Petting is what phone-os-project's `flat_toprgu_pet_hold` did to
+// stay alive on the splash indefinitely.
+
+// The device-tree reader is imported rather than reimplemented: it is the one
+// piece of this that is actually verified (test-fdt.sh, 17/17 mutants killed).
+// Imports must precede every declaration in this language or they are silently
+// ignored, so it goes here.
+import "../../arch/arm64/fdt.kr"
+
+// --- what the screen will say -------------------------------------------------
+//
+// TEAL   at the top: the address the device tree published is live.
+// ORANGE at the top: the hardcoded fallback is live.
+// Nothing: neither is, and the writes-vs-address question above is still open --
+//          but the phone holding rather than resetting will itself tell us the
+//          watchdog write landed, which answers candidate 1 on its own.
+static uint64 COL_DTB      = 0x0000C0C0
+static uint64 COL_FALLBACK = 0x00FF8000
+
+static uint64 FB_FALLBACK  = 0x7E605000
+static uint64 FB_SCANOUT   = 0x269C50
+static uint64 FB_BYTES     = 0x17E8000        // vramSize: ~2.5 screens
+
+static uint64 TOPRGU_MODE    = 0x10007000
+static uint64 TOPRGU_RESTART = 0x10007008
+static uint64 TOPRGU_KEY     = 0x22000000
+static uint64 TOPRGU_PET     = 0x1971
+
+// Turn the D-cache off, so stores go to memory instead of sitting in a cache line
+// the display controller cannot see.
+//
+// ONLY SCTLR_EL1.C, DELIBERATELY NOT .M. Clearing the MMU bit would be the
+// stronger move -- with stage 1 disabled every access is Device-nGnRnE and
+// unquestionably reaches memory -- but it is only safe if the bootloader's
+// mapping is flat. If LK left a non-identity map, clearing M changes the meaning
+// of every address in flight, including this function's own return address, and
+// the result is a dead phone with no diagnosis. Clearing C is safe under either
+// mapping and fixes the coalescing candidate on its own.
+//
+// The words: krc has mrs/msr for sctlr_el1 but no `bic` (nor `and` with an
+// immediate -- docs/KERNRIFT_GAPS.md G18), so the mask is a raw word. All three
+// verified with llvm-mc:
+//   mrs x16, sctlr_el1        D5381010
+//   and x16, x16, #~4         927DFA10   (bic x16, x16, #4)
+//   msr sctlr_el1, x16        D5181010
+// x16 is IP0, the architectural scratch register, so borrowing it between two
+// adjacent instructions cannot disturb anything the compiler is keeping live.
+fn dcache_off() {
+    asm {
+        "mrs x16, sctlr_el1";
+        "bic x16, x16, #4";
+        "msr sctlr_el1, x16";
+        "dsb sy";
+        "isb"
+    } clobbers(x16)
+}
+
+fn fill(uint64 base, uint64 bytes, uint64 color) {
+    uint64 words = bytes / 4
+    uint64 i = 0
+    while i < words {
+        store32(base + i * 4, color)
+        i = i + 1
+    }
+}
+
+fn main() -> uint64 {
+    // 1. Make stores visible before making any.
+    dcache_off()
+
+    // 2. Stop the watchdog. If this write lands the phone holds forever; if it
+    //    does not, the reset at 30-45s is itself the measurement.
+    store32(TOPRGU_MODE, TOPRGU_KEY)
+    asm { "dsb sy" }
+
+    // 3. Paint the fallback address. Unconditional and first, because it is the
+    //    one that was actually calibrated on this panel -- the scanout offset
+    //    0x269C50 was found by drawing a ruler and reading off where column zero
+    //    landed, and that measurement is worth more than any inference here.
+    fill(FB_FALLBACK - FB_SCANOUT, FB_BYTES, COL_FALLBACK)
+    asm { "dsb sy" }
+
+    // 4. Then the device tree's answer, if it has one and it differs. Painted
+    //    second and in a different colour so that whichever address is live is
+    //    named by what appears -- and if BOTH are live and equal, orange simply
+    //    loses to teal, which is still unambiguous.
+    uint64 dtb = fdt_scan_model(0x40000000, 0x50000000, "xiaomi,begonia")
+    if dtb != 0 {
+        uint64 lo = fdt_u32(dtb, "chosen", "atag,videolfb-fb_base_l", 0)
+        uint64 hi = fdt_u32(dtb, "chosen", "atag,videolfb-fb_base_h", 0)
+        if lo != 0 {
+            uint64 cand = (hi << 32) | lo
+            if cand != FB_FALLBACK {
+                if cand > FB_SCANOUT {
+                    fill(cand - FB_SCANOUT, FB_BYTES, COL_DTB)
+                    asm { "dsb sy" }
+                }
+            }
+        }
+    }
+
+    // 5. Hold, feeding the watchdog. Both belts: the disable above should make
+    //    this unnecessary, and if the disable did not land this is what keeps the
+    //    phone on screen long enough to be photographed instead of rebooting.
+    while 1 {
+        store32(TOPRGU_RESTART, TOPRGU_PET)
+    }
+    return 0
+}

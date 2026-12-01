@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arch/x86_64/x86_wdt_esb.kr -- the Intel 6300ESB watchdog, so a hung kernel
+// resets the machine instead of sitting there.
+//
+// WHY x86_64 NEEDS ONE NOW. begonia's automatic staged boot is safe because a
+// staged kernel that hangs is reset by the SoC watchdog and the flashed kernel
+// comes back, sees the jump latch, and refuses to try again. x86_64 had no
+// watchdog at all -- memory's note on the fault injectors says so -- so the same
+// loader here would turn one bad staged image into a machine that needs a hand
+// on the reset button. That is a recoverable failure, but it is not the one the
+// loader claims.
+//
+// WHICH DEVICE. QEMU emulates two: ib700 (ISA, one I/O port, a fixed 30 s ladder)
+// and i6300esb (PCI 8086:25AB, MMIO, programmable preloads, two stages). The
+// 6300ESB is also a real southbridge part, so this is not a QEMU-only driver.
+//
+// THE REGISTER SEQUENCE, from QEMU's hw/watchdog/wdt_i6300esb.c and Linux's
+// drivers/watchdog/i6300esb.c, which agree:
+//
+//   config 0x60 (16-bit)  ESB_CONFIG: bits 1:0 interrupt type (3 = none),
+//                         bit 2 clock scale (0 = 1 kHz), bit 5 REBOOT --
+//                         CLEAR means stage 2 expiry resets the machine
+//   config 0x68 (8-bit)   ESB_LOCK: bit 1 enable, bit 0 lock (sticky until reset)
+//   BAR0 + 0x00 (32-bit)  stage 1 preload, 20 bits
+//   BAR0 + 0x04 (32-bit)  stage 2 preload, 20 bits
+//   BAR0 + 0x0C (16-bit)  reload: bit 8 restarts stage 1, bit 9 clears the
+//                         "last reset was the watchdog" flag
+//
+// EVERY write to BAR0 must be preceded by writing 0x80 then 0x86 to the reload
+// register; the device ignores a write that is not. At the 1 kHz scale a preload
+// counts milliseconds (QEMU: preload << 15 ticks of 30 ns = 0.98 ms), and the
+// machine resets when stage 1 AND stage 2 have both run out without a reload.
+//
+// THE LOCK BIT IS NEVER SET. Lock makes enable sticky until a hardware reset, and
+// the staged kernel must be able to stop the watchdog it inherited once it
+// reaches its shell -- that is the entire success path.
+
+static uint64 ESB_VENDOR = 0x8086
+static uint64 ESB_DEVICE = 0x25AB
+static uint64 ESB_CONFIG = 0x60
+static uint64 ESB_LOCK   = 0x68
+static uint64 ESB_RELOAD = 0x0C
+static uint64 ESB_ENABLE = 2
+static uint64 ESB_RELOAD_BIT = 256        // bit 8
+static uint64 ESB_TIMEOUT_BIT = 512       // bit 9
+static uint64 ESB_PRELOAD_MAX = 0xFFFFF   // 20 bits
+
+static uint64 esb_present = 0
+static uint64 esb_bar = 0
+static uint64 esb_bus = 0
+static uint64 esb_slot = 0
+static uint64 esb_func = 0
+
+fn esb_is_present() -> uint64 { return esb_present }
+fn esb_bar_of() -> uint64 { return esb_bar }
+
+// Find it in the PCI inventory and enable memory decoding. Returns 1 if there is
+// a 6300ESB this driver can program. Configures but does NOT enable it.
+fn esb_probe() -> uint64 {
+    esb_present = 0
+    uint64 i = 0
+    uint64 found = DEV_MAX
+    while i < dev_count() {
+        if dev_vendor(i) == ESB_VENDOR {
+            if dev_device(i) == ESB_DEVICE { found = i  i = dev_count() }
+        }
+        i = i + 1
+    }
+    if found >= DEV_MAX { return 0 }
+    uint64 bdf = dev_bdf(found)
+    esb_bus = pci_bdf_bus(bdf)
+    esb_slot = pci_bdf_dev(bdf)
+    esb_func = pci_bdf_fn(bdf)
+    if pci_bar_is_io(esb_bus, esb_slot, esb_func, 0) != 0 { return 0 }
+    uint64 bar = pci_bar(esb_bus, esb_slot, esb_func, 0)
+    if bar == 0 { return 0 }
+    // The identity map stops at 4 GiB, as for the e1000.
+    if bar >= 0x100000000 { return 0 }
+    uint64 cmd = pci_config_read16(esb_bus, esb_slot, esb_func, PCI_COMMAND)
+    pci_config_write16(esb_bus, esb_slot, esb_func, PCI_COMMAND, cmd | PCI_COMMAND_MEMORY)
+    esb_bar = bar
+    // No interrupt, 1 kHz, reboot on expiry (bit 5 clear).
+    pci_config_write16(esb_bus, esb_slot, esb_func, ESB_CONFIG, 3)
+    esb_present = 1
+    return 1
+}
+
+fn esb_unlock() {
+    store16(esb_bar + ESB_RELOAD, 0x80)
+    store16(esb_bar + ESB_RELOAD, 0x86)
+}
+
+fn esb_enabled() -> uint64 {
+    if esb_present == 0 { return 0 }
+    return (pci_config_read8(esb_bus, esb_slot, esb_func, ESB_LOCK) & ESB_ENABLE) >> 1
+}
+
+// Arm it: the machine resets `ms` milliseconds after the last reload, split
+// evenly between the two stages. Returns 0 if there is no watchdog or the
+// request does not fit the preload register.
+fn esb_arm(uint64 ms) -> uint64 {
+    if esb_present == 0 { return 0 }
+    uint64 half = ms / 2
+    if half == 0 { return 0 }
+    if half > ESB_PRELOAD_MAX { return 0 }
+    esb_unlock()
+    store32(esb_bar + 0x00, half)
+    esb_unlock()
+    store32(esb_bar + 0x04, half)
+    esb_unlock()
+    store16(esb_bar + ESB_RELOAD, ESB_RELOAD_BIT | ESB_TIMEOUT_BIT)
+    pci_config_write8(esb_bus, esb_slot, esb_func, ESB_LOCK, ESB_ENABLE)
+    return esb_enabled()
+}
+
+fn esb_pet() {
+    if esb_present == 0 { return }
+    esb_unlock()
+    store16(esb_bar + ESB_RELOAD, ESB_RELOAD_BIT)
+}
+
+// Returns 1 when the watchdog reads back disabled.
+fn esb_stop() -> uint64 {
+    if esb_present == 0 { return 1 }
+    esb_pet()
+    pci_config_write8(esb_bus, esb_slot, esb_func, ESB_LOCK, 0)
+    if esb_enabled() == 0 { return 1 }
+    return 0
+}

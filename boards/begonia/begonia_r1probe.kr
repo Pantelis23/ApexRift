@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// begonia_r1probe.kr — answers R1, R2 and R6 in one flash cycle.
+//
+// v3 RESETS ITSELF, because v1 and v2 tested the wrong event. Holding the power
+// button until the screen dies is a PMIC power-OFF: the rails drop, DRAM loses
+// self-refresh, and nothing in it survives -- which is also why both regions
+// read back all-ones afterwards, that being the signature of DRAM freshly
+// power-cycled and re-initialised rather than of a boot-chain write. v2 proved
+// the store reaches DRAM and then tested it against the one event no DRAM can
+// survive.
+//
+// What the crash record needs is a WARM reset: ApexRift faults, the machine
+// resets, the next boot reads the record, and the rails never drop. That is
+// exactly what §2.2's evidence was -- /proc/last_kmsg surviving Android's own
+// reboot. So this version writes the pattern, shows it, waits long enough to be
+// read and to be escaped from, and then calls PSCI SYSTEM_RESET on itself. The
+// boot counter climbing across those self-resets IS the answer to R1, with no
+// human in the loop and no power cycle anywhere near it.
+//
+// TO ESCAPE THE LOOP: the delay below is deliberately long. Hold Volume-Down +
+// Power during it to reach fastboot.
+//
+// REVISED after the first flash. v1 could not distinguish the two answers that
+// matter, and reported the same screen for both: it printed the boot counter
+// from a REGISTER (`n + 1`) rather than reading it back, so a store that never
+// landed still displayed 0001, and it used `dsb sy` alone -- a barrier, which
+// orders accesses and does NOT push a dirty line out of a write-back cache. A
+// forced reset then discards the line and DRAM never saw the write. Both faults
+// produce "boot count 0001, pattern absent" forever, which is exactly what the
+// handset showed across a normal boot and a power-held reset.
+//
+// v2 fixes both and adds the control v1 lacked: a dump of our OWN IMAGE at
+// 0x40080000. That memory certainly holds our code, so if it reads back as
+// ff.. then reads are broken and every other row is meaningless -- and if it
+// reads real bytes, the ff.. at 0x4D000000 is a fact about that region rather
+// than about the probe.
+//
+// THREE OPEN RISKS, ONE BOOT. The persistent-storage design puts ApexRift's
+// crash record at 0x4D040000, inside the DRAM the MediaTek boot chain leaves
+// alone across a reboot. That address rests on measured RETENTION and on
+// UNMEASURED absence of writers, which are not the same claim: /proc/last_kmsg
+// proves the region survives, and also shows MediaTek writing a hw_status word
+// into the ram_console header at 0x4D000000. If anything writes at 0x4D040000
+// then REC_MAGIC is clobbered on every boot and WARM detection silently never
+// works -- a failure that looks exactly like "the record subsystem has a bug"
+// and would be found only after the whole thing is built on top of it.
+//
+//   R1  does the boot chain write at 0x4D040000?
+//   R2  does DRAM retention survive a FORCED reset, not just a clean reboot?
+//   R6  did LK leave the UFS controller running, or must we bring up the PHY?
+//
+// R6 rides along because it costs two register reads and the flash cycle is the
+// expensive part. HCS is 0x30. It is 0x3C in one widely-copied header, which is
+// UECDL -- a UIC error counter that reads plausibly and means nothing here.
+//
+// THE PANEL IS THE ONLY OUTPUT. No serial pads without opening the case, and the
+// preloader scrubs every cross-boot log slot on this device, so anything not on
+// the screen when you look at it is gone. Alpha must be 0xFF in every colour or
+// LK's overlay composites the pixel away -- see begonia.kr.
+//
+// WHAT TO DO WITH IT. Boot once: it reports what was there and leaves a pattern.
+// Boot again: "PATTERN SURVIVED" answers R1. Long-press to force a PMIC reset
+// and boot a third time: still surviving answers R2. Restore stock afterwards
+// with the backup taken before flashing.
+import "../../arch/arm64/mmu_arm64.kr"
+import "begonia_heap.kr"
+import "../../std/cstr.kr"
+import "../../arch/arm64/fdt.kr"
+import "../../std/fb.kr"
+import "../../std/font.kr"
+import "mtk_bits.kr"
+import "mt6785_gpio.kr"
+import "board_begonia.kr"
+
+// board_begonia.kr's watchdog-custody gate calls this on the first pet it
+// refuses; this probe has no record, no journal and no health module, so there
+// is nothing here to report to and the empty body IS the answer.
+//
+// IT IS INSURANCE, NOT A BUILD REQUIREMENT -- MEASURED, because the plan said
+// otherwise. krc drops an unreachable function, and this probe calls
+// begonia_wdt_disable() and never begonia_wdt_pet(), so today the file compiles
+// without this line. Add one pet anywhere below and it does not:
+// `boards/begonia/board_begonia.kr:340: error: undefined function
+// 'wdt_custody_starved'`. Keeping the stub costs a line and means the first pet
+// somebody adds to this probe is a pet and not a broken arm64 gate.
+fn wdt_custody_starved(uint64 span) { }
+
+static uint64 R1_IMAGE      = 0x40080000   // our own load address -- the read control
+static uint64 R1_RAMCONSOLE = 0x4D000000
+static uint64 R1_CANDIDATE  = 0x4D040000
+// "R1PRPROB" read as a little-endian u64. A literal rather than anything
+// derived: this value has to be recognisable in a hex dump by eye.
+static uint64 R1_PATTERN    = 0x5231505250524F42
+static uint64 UFSHCI_BASE   = 0x11270000
+static uint64 UFSHCI_HCS    = 0x30
+static uint64 UFSHCI_HCE    = 0x34
+
+static uint64 R1_FG   = 0xFFE0E0E0
+static uint64 R1_OK   = 0xFF40FF40
+static uint64 R1_BAD  = 0xFFFF4040
+static uint64 R1_BG   = 0xFF202060
+static uint64 R1_CELL_W = 16
+static uint64 R1_CELL_H = 18
+
+static uint64 r1_fb  = 0
+static uint64 r1_row = 0
+
+fn r1_line(uint64 s, uint64 color) {
+    if r1_fb == 0 { return }
+    fb_text(r1_fb, R1_CELL_W, R1_CELL_H + r1_row * R1_CELL_H, s, color)
+    r1_row = r1_row + 1
+}
+
+fn r1_kv(uint64 label, uint64 v, uint64 digits, uint64 color) {
+    u8[32] kvbuf
+    uint64 b = kvbuf
+    r1_line(label, R1_FG)
+    cstr_u64_hex(b, 32, v, digits)
+    fb_text(r1_fb, R1_CELL_W * 22, R1_CELL_H * r1_row, b, color)
+}
+
+// One 16-byte row of memory as hex, so the FIRST boot records what was already
+// there. Without this the probe can only say whether OUR pattern survived, and
+// "absent" would not distinguish "the boot chain wrote here" from "this is the
+// first boot" -- the two answers R1 has to separate.
+fn r1_dump16(uint64 label, uint64 addr) {
+    u8[64] dbuf
+    uint64 b = dbuf
+    uint64 i = 0
+    uint64 o = 0
+    while i < 16 {
+        uint64 v = load8(addr + i)
+        cstr_u64_hex(b + o, 3, v, 2)
+        o = o + 2
+        i = i + 1
+    }
+    store8(b + o, 0)
+    r1_line(label, R1_FG)
+    fb_text(r1_fb, R1_CELL_W * 14, R1_CELL_H * r1_row, b, R1_FG)
+}
+
+// Copied verbatim from begonia_where.kr, not re-derived: SMC #0 with x0 =
+// 0x84000009 is PSCI SYSTEM_RESET. A firmware call, not an MMIO store -- no
+// device, no cache behaviour, nothing that could fail for a reason unrelated to
+// the question being asked.
+// psci_system_reset and spin_units used to be duplicated here. They live in
+// board_begonia.kr now, which this file already imports -- one definition, two
+// callers. See that file for why the reset is PSCI and not a power-button hold.
+
+fn main() -> uint64 {
+    // ORDER COPIED FROM begonia.kr AND NOT IMPROVISED. LK hands over at EL2 with
+    // VHE under its own mapping, where the framebuffer is not usable as memory;
+    // mmu_setup() installs our translation regime and is what makes a store to
+    // the panel arrive at all. It must also precede the watchdog write, because
+    // TOPRGU at 0x10007000 only has a defined destination once L1[0] maps the
+    // peripheral gigabyte -- earlier versions of that file wrote it first and
+    // could not have worked.
+    irq_mask_all()
+    mmu_setup()
+    begonia_wdt_disable()
+    begonia_early_paint(R1_BG)
+
+    r1_fb = fb_init(begonia_fb_base_static(), BEGONIA_FB_W, BEGONIA_FB_H,
+                    begonia_fb_stride(), BEGONIA_FB_BPP)
+    if font_init() == 0 {
+        fb_rect(r1_fb, 0, 0, 400, 40, R1_BAD)
+        while 1 { }
+    }
+
+    r1_line("ApexRift R1/R2/R6 probe v2", R1_FG)
+
+    // R6 FIRST, because it is two register reads and it was scrolling out of
+    // sight below. HCE bit 0 = controller enabled; HCS bit 0 (DP) = device
+    // attached, link up.
+    r1_kv("UFSHCI HCE", load32(UFSHCI_BASE + UFSHCI_HCE), 8, R1_FG)
+    r1_kv("UFSHCI HCS", load32(UFSHCI_BASE + UFSHCI_HCS), 8, R1_FG)
+
+    // 1. THE READ CONTROL, and v1's missing piece. 0x40080000 is where LK loaded
+    //    THIS IMAGE, so those bytes are our own code and cannot be ff unless the
+    //    read itself is broken. Any other row that reads ff is only meaningful
+    //    once this one does not.
+    r1_dump16("image@40080000", R1_IMAGE)
+    r1_dump16("ramconsole", R1_RAMCONSOLE)
+    r1_dump16("candidate", R1_CANDIDATE)
+
+    // 2. R1: did our pattern from the previous boot survive?
+    uint64 survived = 0
+    if load64(R1_CANDIDATE) == R1_PATTERN { survived = 1 }
+    if survived != 0 {
+        r1_line("PATTERN SURVIVED -- 0x4D040000 is ours", R1_OK)
+    } else {
+        r1_line("pattern absent (first boot, or overwritten)", R1_BAD)
+    }
+
+    // 3. Leave it for the next boot, with a counter. The counter is what turns
+    //    a second boot into evidence: "survived" on its own could be a pattern
+    //    this same boot wrote moments earlier.
+    uint64 n = 0
+    if survived != 0 { n = load64(R1_CANDIDATE + 8) }
+    store64(R1_CANDIDATE, R1_PATTERN)
+    store64(R1_CANDIDATE + 8, n + 1)
+
+    // CLEAN THE LINE OUT TO DRAM, which v1 did not do. This region is mapped
+    // Normal write-back, so the two stores above sit in a dirty cache line;
+    // `dsb sy` orders them but does not evict them, and a forced reset throws
+    // the cache away with the write still in it. `dc cvac` is what makes the
+    // bytes exist in DRAM -- and the crash record this probe exists for needs
+    // the same treatment, which is the finding, not the workaround.
+    mmu_dc_cvac(R1_CANDIDATE)
+    asm { "dsb sy" }
+
+    // READ BACK FROM MEMORY, not from the register we just computed. v1 printed
+    // `n + 1` and so reported a plausible number even when nothing was written.
+    // These two rows are the ones that separate "the store never landed" from
+    // "the store landed and did not survive".
+    r1_kv("wrote pattern", load64(R1_CANDIDATE), 16, R1_FG)
+    r1_kv("read-back count", load64(R1_CANDIDATE + 8), 4, R1_OK)
+
+    r1_line("PSCI SYSTEM_RESET in ~20s -- warm, rails stay up", R1_FG)
+    r1_line("count climbing across resets answers R1", R1_FG)
+    r1_line("VolDown+Power during the wait for fastboot", R1_OK)
+
+    // Long enough to read the screen and to catch fastboot between resets. The
+    // loop is the experiment: each pass writes count+1 and resets, so the number
+    // on screen is how many warm resets the pattern has survived.
+    spin_units(20)
+    psci_system_reset()
+    while 1 { }
+    return 0
+}

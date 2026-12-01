@@ -1,0 +1,1266 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// der.kr — DER, and just enough X.509 to find a public key and a validity window.
+//
+// The Ed25519 pin in std/tls_client.kr finds a key by searching for a constant 12-byte
+// prefix, and its header says plainly that this is not parsing. That works because the key
+// it finds must then equal a pinned value, so the worst a bad search can do is fail. It does
+// NOT extend: an RSA or ECDSA SubjectPublicKeyInfo has no fixed-length shape to search for,
+// and reaching a public site means reading the structure properly.
+//
+// DER IS A FORMAT WITH ONE ENCODING PER VALUE, and that is the only reason it can be parsed
+// safely by something this small. BER allows indefinite lengths, non-minimal lengths and
+// constructed strings; DER forbids all three. A parser that accepts them is not being
+// lenient -- it is accepting two byte strings that mean the same thing, which is how one
+// implementation's "this certificate is for example.com" becomes another's "this one is
+// for evil.com". So every rule DER states is enforced here and the refusals are the point:
+//
+//   * INDEFINITE LENGTH (0x80) is refused. It has no place in DER and its terminator is a
+//     pair of zero bytes that a careless parser will find inside any nested value.
+//   * NON-MINIMAL LENGTHS are refused. 0x81 0x05 encodes 5 in two bytes where one would do,
+//     so a value can be written several ways and two parsers can disagree about where it
+//     ends while both think they are right.
+//   * A VALUE MUST FIT INSIDE ITS PARENT. Checked at every level, because the outer length
+//     is the only thing standing between a nested length field and the rest of memory.
+//
+// This file reads. It does not verify signatures and it does not build chains -- see the
+// trust staging in docs/CRYPTO.md for what is deliberately absent.
+
+// No error code of its own: this file RETURNS ZERO and the caller names the failure,
+// because "malformed" means something different to a TLS handshake (225) than it would
+// to a trust store or a file. docs/ERRORS.md 224 is retired for that reason.
+
+static uint64 DER_SEQUENCE    = 0x30
+static uint64 DER_INTEGER     = 0x02
+static uint64 DER_BITSTRING   = 0x03
+static uint64 DER_OID         = 0x06
+static uint64 DER_UTCTIME     = 0x17
+static uint64 DER_GENTIME     = 0x18
+static uint64 DER_CTX0        = 0xA0        // [0] EXPLICIT, the version in a TBSCertificate
+
+// A parsed TLV. Flat, with named offsets, because a reader that returns four out-parameters
+// is a reader whose callers pass them in the wrong order.
+const u64 TLV_TAG  = 0
+const u64 TLV_VAL  = 8                      // pointer to the contents
+const u64 TLV_LEN  = 16                     // length of the contents
+const u64 TLV_NEXT = 24                     // pointer just past the whole TLV
+static uint64 TLV_SIZE = 32
+
+// Read one TLV at `p`, which must lie within [p, end). Returns 1, or 0 if the encoding is
+// not valid DER or does not fit.
+fn der_read(uint64 p, uint64 end, uint64 out) -> uint64 {
+    if (p + 2) > end { return 0 }
+    uint64 tag = load8(p)
+    // High-tag-number form: a tag of 31 means the number continues in following bytes.
+    // Nothing in a certificate needs one, and accepting them would mean accepting tags this
+    // code cannot name.
+    if (tag & 0x1F) == 0x1F { return 0 }
+
+    uint64 lb = load8(p + 1)
+    uint64 len = 0
+    uint64 hdr = 2
+    if lb < 0x80 {
+        len = lb
+    } else {
+        if lb == 0x80 { return 0 }              // indefinite: not DER
+        uint64 n = lb & 0x7F
+        if n > 3 { return 0 }                   // no certificate field needs 2^24 bytes
+        if (p + 2 + n) > end { return 0 }
+        uint64 i = 0
+        while i < n {
+            len = (len << 8) | load8(p + 2 + i)
+            i = i + 1
+        }
+        // MINIMALITY. A length below 128 must use the short form, and a multi-byte length
+        // must not have a leading zero byte -- otherwise the same number has several
+        // encodings and two parsers can disagree about where a value ends.
+        if len < 0x80 { return 0 }
+        if n == 2 { if len < 0x100 { return 0 } }
+        if n == 3 { if len < 0x10000 { return 0 } }
+        hdr = 2 + n
+    }
+
+    if (p + hdr + len) > end { return 0 }
+    store64(out + TLV_TAG, tag)
+    store64(out + TLV_VAL, p + hdr)
+    store64(out + TLV_LEN, len)
+    store64(out + TLV_NEXT, p + hdr + len)
+    return 1
+}
+
+// Read one TLV and require a particular tag.
+fn der_expect(uint64 p, uint64 end, uint64 tag, uint64 out) -> uint64 {
+    if der_read(p, end, out) == 0 { return 0 }
+    if load64(out + TLV_TAG) != tag { return 0 }
+    return 1
+}
+
+// Skip the TLV at `p`, returning a pointer just past it, or 0.
+fn der_skip(uint64 p, uint64 end) -> uint64 {
+    u8[32] t
+    uint64 pt = t
+    if der_read(p, end, pt) == 0 { return 0 }
+    return load64(pt + TLV_NEXT)
+}
+
+// --- X.509 ------------------------------------------------------------------------
+//
+//   Certificate ::= SEQUENCE {
+//       tbsCertificate       TBSCertificate,
+//       signatureAlgorithm   AlgorithmIdentifier,
+//       signatureValue       BIT STRING }
+//
+//   TBSCertificate ::= SEQUENCE {
+//       version         [0] EXPLICIT Version DEFAULT v1,     -- optional!
+//       serialNumber        CertificateSerialNumber,
+//       signature           AlgorithmIdentifier,
+//       issuer              Name,
+//       validity            Validity,
+//       subject             Name,
+//       subjectPublicKeyInfo SubjectPublicKeyInfo,
+//       ... }
+//
+// THE VERSION FIELD IS OPTIONAL, and that is the trap: a v1 certificate has no [0] and every
+// field after it sits one position earlier. Counting positions instead of checking the tag
+// reads the serial number as the version and the SPKI as the subject -- on a minority of
+// certificates, which is the worst possible distribution for a bug.
+
+// The bytes of the TBSCertificate, which are what a signature over this certificate covers.
+// Returned as the whole TLV including its header, because that is what gets hashed.
+fn x509_tbs(uint64 cert, uint64 clen, uint64 out_ptr, uint64 out_len) -> uint64 {
+    uint64 end = cert + clen
+    u8[32] outer
+    uint64 po = outer
+    if der_expect(cert, end, DER_SEQUENCE, po) == 0 { return 0 }
+    // The outer SEQUENCE must span the whole certificate: trailing bytes after it mean this
+    // is not one certificate, and choosing to ignore them is choosing which one to parse.
+    if load64(po + TLV_NEXT) != end { return 0 }
+
+    uint64 inner = load64(po + TLV_VAL)
+    uint64 iend = inner + load64(po + TLV_LEN)
+    u8[32] tbs
+    uint64 pt = tbs
+    if der_expect(inner, iend, DER_SEQUENCE, pt) == 0 { return 0 }
+    store64(out_ptr, inner)
+    store64(out_len, load64(pt + TLV_NEXT) - inner)
+    return 1
+}
+
+// Walk into the TBSCertificate and stop at the field named by `want`:
+//   0 serialNumber, 1 signature, 2 issuer, 3 validity, 4 subject, 5 subjectPublicKeyInfo
+// Writes the field's TLV into `out`. Returns 1, or 0.
+fn x509_tbs_field(uint64 cert, uint64 clen, uint64 want, uint64 out) -> uint64 {
+    u64[1] tp
+    u64[1] tl
+    uint64 ptp = tp
+    uint64 ptl = tl
+    if x509_tbs(cert, clen, ptp, ptl) == 0 { return 0 }
+
+    u8[32] tbs
+    uint64 pt = tbs
+    uint64 tend = load64(ptp) + load64(ptl)
+    if der_expect(load64(ptp), tend, DER_SEQUENCE, pt) == 0 { return 0 }
+    uint64 p = load64(pt + TLV_VAL)
+    uint64 end = p + load64(pt + TLV_LEN)
+
+    // The optional [0] version. Checked by TAG, not by position.
+    u8[32] f
+    uint64 pf = f
+    if der_read(p, end, pf) == 0 { return 0 }
+    if load64(pf + TLV_TAG) == DER_CTX0 { p = load64(pf + TLV_NEXT) }
+
+    uint64 i = 0
+    while i <= want {
+        if der_read(p, end, pf) == 0 { return 0 }
+        if i == want {
+            uint64 j = 0
+            while j < TLV_SIZE { store8(out + j, load8(pf + j)); j = j + 1 }
+            return 1
+        }
+        p = load64(pf + TLV_NEXT)
+        i = i + 1
+    }
+    return 0
+}
+
+// The SubjectPublicKeyInfo, as a whole TLV including its header. That is what gets pinned:
+// hashing the SPKI rather than the raw key means one pin format for every algorithm, and it
+// covers the algorithm identifier too -- so the same key bytes under a different algorithm
+// are a different pin, which is the point.
+fn x509_spki(uint64 cert, uint64 clen, uint64 out_ptr, uint64 out_len) -> uint64 {
+    u8[32] f
+    uint64 pf = f
+    if x509_tbs_field(cert, clen, 5, pf) == 0 { return 0 }
+    if load64(pf + TLV_TAG) != DER_SEQUENCE { return 0 }
+    uint64 val = load64(pf + TLV_VAL)
+    store64(out_ptr, val - 0)
+    // Recover the header length from the distance between the value and the next TLV.
+    uint64 total = load64(pf + TLV_NEXT) - val
+    uint64 hdr = 2
+    if total >= 0x80 { hdr = 3 }
+    if total >= 0x100 { hdr = 4 }
+    if total >= 0x10000 { hdr = 5 }
+    store64(out_ptr, val - hdr)
+    store64(out_len, total + hdr)
+    return 1
+}
+
+fn x509_spki_hash(uint64 cert, uint64 clen, uint64 out32) -> uint64 {
+    u64[1] sp
+    u64[1] sl
+    uint64 psp = sp
+    uint64 psl = sl
+    if x509_spki(cert, clen, psp, psl) == 0 { return 0 }
+    sha256_hash(load64(psp), load64(psl), out32)
+    return 1
+}
+
+// The algorithm OID inside the SPKI, as a TLV. Ed25519 is 1.3.101.112 (06 03 2B 65 70),
+// RSA is 1.2.840.113549.1.1.1, ECDSA is 1.2.840.10045.2.1 with the curve as a parameter.
+fn x509_spki_alg(uint64 cert, uint64 clen, uint64 out) -> uint64 {
+    u8[32] f
+    uint64 pf = f
+    if x509_tbs_field(cert, clen, 5, pf) == 0 { return 0 }
+    uint64 p = load64(pf + TLV_VAL)
+    uint64 end = p + load64(pf + TLV_LEN)
+    u8[32] alg
+    uint64 pa = alg
+    if der_expect(p, end, DER_SEQUENCE, pa) == 0 { return 0 }
+    uint64 ap = load64(pa + TLV_VAL)
+    uint64 aend = ap + load64(pa + TLV_LEN)
+    return der_expect(ap, aend, DER_OID, out)
+}
+
+// The AlgorithmIdentifier's PARAMETERS, as a TLV. For an EC key this is the curve's OID and
+// it is not optional reading: 1.2.840.10045.2.1 says "some prime-field curve", and the whole
+// difference between P-256 and P-384 lives here. Treating a P-384 key as P-256 would read 65
+// of its 97 bytes as a point and verify signatures against a curve nobody signed on.
+//
+// Returns 0 when there are no parameters at all, which is the correct shape for Ed25519 and
+// the wrong shape for EC -- the caller decides which it wanted.
+fn x509_spki_alg_params(uint64 cert, uint64 clen, uint64 out) -> uint64 {
+    u8[32] f
+    uint64 pf = f
+    if x509_tbs_field(cert, clen, 5, pf) == 0 { return 0 }
+    uint64 p = load64(pf + TLV_VAL)
+    uint64 end = p + load64(pf + TLV_LEN)
+    u8[32] alg
+    uint64 pa = alg
+    if der_expect(p, end, DER_SEQUENCE, pa) == 0 { return 0 }
+    uint64 ap = load64(pa + TLV_VAL)
+    uint64 aend = ap + load64(pa + TLV_LEN)
+    u8[32] oid
+    uint64 po = oid
+    if der_expect(ap, aend, DER_OID, po) == 0 { return 0 }
+    uint64 after = load64(po + TLV_NEXT)
+    if after >= aend { return 0 }               // absent, as in an Ed25519 SPKI
+    return der_read(after, aend, out)
+}
+
+// The raw public key bits. A BIT STRING whose first content byte counts UNUSED BITS, which
+// must be zero for a key -- and which is not part of the key. Returning the BIT STRING's
+// contents unshifted is an off-by-one that puts a 0x00 at the front of every key.
+fn x509_pubkey_bits(uint64 cert, uint64 clen, uint64 out_ptr, uint64 out_len) -> uint64 {
+    u8[32] f
+    uint64 pf = f
+    if x509_tbs_field(cert, clen, 5, pf) == 0 { return 0 }
+    uint64 p = load64(pf + TLV_VAL)
+    uint64 end = p + load64(pf + TLV_LEN)
+    uint64 after = der_skip(p, end)             // past the AlgorithmIdentifier
+    if after == 0 { return 0 }
+    u8[32] bs
+    uint64 pb = bs
+    if der_expect(after, end, DER_BITSTRING, pb) == 0 { return 0 }
+    uint64 blen = load64(pb + TLV_LEN)
+    if blen < 1 { return 0 }
+    if load8(load64(pb + TLV_VAL)) != 0 { return 0 }
+    store64(out_ptr, load64(pb + TLV_VAL) + 1)
+    store64(out_len, blen - 1)
+    return 1
+}
+
+// --- time ---------------------------------------------------------------------------
+
+fn der_digit(uint64 c) -> uint64 {
+    if c < 48 { return 0xFF }
+    if c > 57 { return 0xFF }
+    return c - 48
+}
+
+fn der_two(uint64 p) -> uint64 {
+    uint64 a = der_digit(load8(p))
+    uint64 b = der_digit(load8(p + 1))
+    if a == 0xFF { return 0xFF }
+    if b == 0xFF { return 0xFF }
+    return a * 10 + b
+}
+
+// An X.509 time, as Unix seconds. Returns 0 on anything that is not one.
+//
+// TWO ENCODINGS, and RFC 5280 says which to use where: UTCTime through 2049 and
+// GeneralizedTime from 2050. THE TWO-DIGIT YEAR IS A SLIDING WINDOW -- 5280 s4.1.2.5.1 says
+// 50-99 means 19xx and 00-49 means 20xx. Reading it as 20xx always makes a certificate that
+// expired in 1998 look valid until 2098, which is the exact direction a mistake must not go.
+//
+// Both forms are required to end in Z, with no fractional seconds and no offset. Accepting
+// a local time would mean accepting a validity window whose meaning depends on where the
+// issuer was sitting.
+// Days in a month, with the Gregorian leap rule. Used to reject a date that does not exist
+// rather than let the era arithmetic roll it forward into one that does.
+fn x509_days_in_month(uint64 year, uint64 mon) -> uint64 {
+    if mon == 1 { return 31 }
+    if mon == 2 {
+        if (year & 3) != 0 { return 28 }
+        if (year % 100) != 0 { return 29 }
+        if (year % 400) != 0 { return 28 }
+        return 29
+    }
+    if mon == 3 { return 31 }
+    if mon == 4 { return 30 }
+    if mon == 5 { return 31 }
+    if mon == 6 { return 30 }
+    if mon == 7 { return 31 }
+    if mon == 8 { return 31 }
+    if mon == 9 { return 30 }
+    if mon == 10 { return 31 }
+    if mon == 11 { return 30 }
+    return 31
+}
+
+fn x509_time(uint64 tlv) -> uint64 {
+    uint64 tag = load64(tlv + TLV_TAG)
+    uint64 p = load64(tlv + TLV_VAL)
+    uint64 n = load64(tlv + TLV_LEN)
+    uint64 year = 0
+    // `dpos`, not `at`: `at` is a RESERVED WORD here, and the parse error it produces
+    // points at the FOLLOWING line. Third time in this tree.
+    uint64 dpos = 0
+
+    if tag == DER_UTCTIME {
+        if n != 13 { return 0 }
+        uint64 yy = der_two(p)
+        if yy == 0xFF { return 0 }
+        if yy >= 50 { year = 1900 + yy } else { year = 2000 + yy }
+        dpos = 2
+    } else {
+        if tag != DER_GENTIME { return 0 }
+        if n != 15 { return 0 }
+        uint64 c = der_two(p)
+        uint64 y = der_two(p + 2)
+        if c == 0xFF { return 0 }
+        if y == 0xFF { return 0 }
+        year = c * 100 + y
+        dpos = 4
+    }
+    if load8(p + n - 1) != 90 { return 0 }          // 'Z'
+
+    uint64 mon = der_two(p + dpos)
+    uint64 day = der_two(p + dpos + 2)
+    uint64 hh = der_two(p + dpos + 4)
+    uint64 mm = der_two(p + dpos + 6)
+    uint64 ss = der_two(p + dpos + 8)
+    if mon == 0xFF { return 0 }
+    if day == 0xFF { return 0 }
+    if hh == 0xFF { return 0 }
+    if mm == 0xFF { return 0 }
+    if ss == 0xFF { return 0 }
+    if mon < 1 { return 0 }
+    if mon > 12 { return 0 }
+    if day < 1 { return 0 }
+    // AGAINST THE MONTH, not against 31. A bare `day <= 31` accepts 30 February, and the
+    // era arithmetic below does not reject it -- it rolls forward, so `notAfter` of
+    // 300230000000Z becomes the 2nd of March and the certificate outlives its own encoding
+    // by two days. Every conformant verifier rejects the certificate outright, so this was
+    // also a difference of opinion about what the bytes mean.
+    if day > x509_days_in_month(year, mon) { return 0 }
+    if hh > 23 { return 0 }
+    if mm > 59 { return 0 }
+    if ss > 60 { return 0 }
+    if year < 1970 { return 0 }
+    return civil_unix(year, mon, day, hh, mm, ss)
+}
+
+// The validity window, as two Unix times. NOT ENFORCED anywhere yet, and deliberately so:
+// under the pinned-key trust model of stage 1 a date decides nothing, and wiring a check
+// that cannot be the thing keeping anyone safe would suggest it was. Parsed and exposed now
+// because stage 3 needs it and because the parsing is where the mistakes live.
+fn x509_validity(uint64 cert, uint64 clen, uint64 out_nb, uint64 out_na) -> uint64 {
+    u8[32] f
+    uint64 pf = f
+    if x509_tbs_field(cert, clen, 3, pf) == 0 { return 0 }
+    if load64(pf + TLV_TAG) != DER_SEQUENCE { return 0 }
+    uint64 p = load64(pf + TLV_VAL)
+    uint64 end = p + load64(pf + TLV_LEN)
+
+    u8[32] t1
+    u8[32] t2
+    uint64 p1 = t1
+    uint64 p2 = t2
+    if der_read(p, end, p1) == 0 { return 0 }
+    if der_read(load64(p1 + TLV_NEXT), end, p2) == 0 { return 0 }
+    uint64 nb = x509_time(p1)
+    uint64 na = x509_time(p2)
+    if nb == 0 { return 0 }
+    if na == 0 { return 0 }
+    // A window that ends before it starts is not a window. No honest issuer produces one,
+    // and a parser that accepts it has no idea which end it is comparing against.
+    if na < nb { return 0 }
+    store64(out_nb, nb)
+    store64(out_na, na)
+    return 1
+}
+
+// --- extensions -----------------------------------------------------------------------
+//
+//   Extensions  ::= SEQUENCE OF Extension
+//   Extension   ::= SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE,
+//                              extnValue OCTET STRING }
+//
+// The extensions sit in [3] EXPLICIT at the end of the TBSCertificate, and they are found by
+// TAG rather than by counting: [1] issuerUniqueID and [2] subjectUniqueID are both optional
+// and both legal, so position 6 is not reliably the extensions.
+//
+// THE `critical` FLAG IS A DEFAULT-FALSE BOOLEAN, which in DER means it is ABSENT when
+// false -- DER forbids encoding a DEFAULT value. A parser that expects three fields per
+// extension reads the OCTET STRING as the boolean on every non-critical extension there is.
+
+static uint64 DER_BOOLEAN     = 0x01
+static uint64 DER_OCTETSTRING = 0x04
+static uint64 DER_CTX3        = 0xA3        // [3] EXPLICIT Extensions
+
+// The SEQUENCE OF Extension, as a TLV.
+//
+// THREE RETURN VALUES: 1 read it, 0 the certificate is malformed, 2 there are none -- which
+// is legal, a v1 certificate has no extensions at all.
+//
+// Two of those used to be one. Returning 0 for both "absent" and "unparseable" let
+// x509_exts_ok below map a MALFORMED extensions block to "nothing critical, carry on" --
+// the same absent-means-permissive shape as the keyUsage bug this file already carries a
+// note about. It was not reachable, because every caller also looked up an extension on the
+// same certificate and failed closed when that lookup failed; but that is an invariant
+// spread across three call sites and nobody wrote it down.
+fn x509_extensions(uint64 cert, uint64 clen, uint64 out) -> uint64 {
+    u64[1] tp
+    u64[1] tl
+    uint64 ptp = tp
+    uint64 ptl = tl
+    if x509_tbs(cert, clen, ptp, ptl) == 0 { return 0 }
+    u8[32] tbs
+    uint64 pt = tbs
+    uint64 tend = load64(ptp) + load64(ptl)
+    if der_expect(load64(ptp), tend, DER_SEQUENCE, pt) == 0 { return 0 }
+    uint64 p = load64(pt + TLV_VAL)
+    uint64 end = p + load64(pt + TLV_LEN)
+
+    // Walk every TLV of the TBSCertificate looking for [3]. Cheaper and safer than counting
+    // fields, and it is the only way that survives the two optional unique-id fields.
+    u8[32] f
+    uint64 pf = f
+    while p < end {
+        if der_read(p, end, pf) == 0 { return 0 }
+        if load64(pf + TLV_TAG) == DER_CTX3 {
+            // [3] is EXPLICIT: it wraps the SEQUENCE, it is not the SEQUENCE.
+            return der_expect(load64(pf + TLV_VAL),
+                              load64(pf + TLV_VAL) + load64(pf + TLV_LEN), DER_SEQUENCE, out)
+        }
+        p = load64(pf + TLV_NEXT)
+    }
+    return 2
+}
+
+// Find one extension by OID. Writes the extnValue's CONTENTS (inside the OCTET STRING) and
+// its criticality. Returns 1 if found.
+fn x509_ext_find(uint64 cert, uint64 clen, uint64 oid, uint64 oidlen,
+                 uint64 out_ptr, uint64 out_len, uint64 out_crit) -> uint64 {
+    u8[32] exts
+    uint64 pe = exts
+    // A lookup treats absent and malformed alike -- either way the extension is not there.
+    // The distinction matters to x509_exts_ok, which is deciding whether to TRUST the
+    // certificate rather than whether one field is present.
+    if x509_extensions(cert, clen, pe) != 1 { return 0 }
+    uint64 p = load64(pe + TLV_VAL)
+    uint64 end = p + load64(pe + TLV_LEN)
+
+    u8[32] one
+    u8[32] fld
+    uint64 po = one
+    uint64 pf = fld
+    while p < end {
+        if der_expect(p, end, DER_SEQUENCE, po) == 0 { return 0 }
+        uint64 q = load64(po + TLV_VAL)
+        uint64 qend = q + load64(po + TLV_LEN)
+        if der_expect(q, qend, DER_OID, pf) == 0 { return 0 }
+        uint64 this_oid = load64(pf + TLV_VAL)
+        uint64 this_len = load64(pf + TLV_LEN)
+        q = load64(pf + TLV_NEXT)
+
+        uint64 crit = 0
+        if der_read(q, qend, pf) == 0 { return 0 }
+        if load64(pf + TLV_TAG) == DER_BOOLEAN {
+            // DER says TRUE is 0xFF exactly, and a DEFAULT FALSE must be absent rather than
+            // encoded -- so a boolean that is present and not 0xFF is not DER.
+            if load64(pf + TLV_LEN) != 1 { return 0 }
+            if load8(load64(pf + TLV_VAL)) != 0xFF { return 0 }
+            crit = 1
+            q = load64(pf + TLV_NEXT)
+            if der_read(q, qend, pf) == 0 { return 0 }
+        }
+        if load64(pf + TLV_TAG) != DER_OCTETSTRING { return 0 }
+        if load64(pf + TLV_NEXT) != qend { return 0 }   // nothing after extnValue
+
+        if this_len == oidlen {
+            uint64 i = 0
+            uint64 same = 1
+            while i < oidlen {
+                if load8(this_oid + i) != load8(oid + i) { same = 0 }
+                i = i + 1
+            }
+            if same == 1 {
+                store64(out_ptr, load64(pf + TLV_VAL))
+                store64(out_len, load64(pf + TLV_LEN))
+                store64(out_crit, crit)
+                return 1
+            }
+        }
+        p = load64(po + TLV_NEXT)
+    }
+    return 0
+}
+
+// The four extension OIDs this tree understands, as bytes.
+fn x509_oid_basic_constraints() -> uint64 { return "\x55\x1d\x13" }   // 2.5.29.19
+fn x509_oid_key_usage() -> uint64         { return "\x55\x1d\x0f" }   // 2.5.29.15
+fn x509_oid_subject_alt_name() -> uint64  { return "\x55\x1d\x11" }   // 2.5.29.17
+fn x509_oid_ext_key_usage() -> uint64     { return "\x55\x1d\x25" }   // 2.5.29.37
+
+// Two rules about the extension block as a whole, RFC 5280 s4.2 and s4.1.2.9.
+//
+// FIRST: a certificate carrying a CRITICAL extension the verifier does not recognise MUST be
+// rejected. THIS IS A REFUSAL WE WILL FEEL. nameConstraints (2.5.29.30) is critical by rule
+// and appears on real intermediates; a chain through one is refused here rather than
+// validated while ignoring the constraint that limits what that CA may issue for. Ignoring
+// it would be the worse bug -- silently -- so the restriction is deliberate.
+//
+// "Recognised" means the verifier ACTS on it, not that it can name it. extendedKeyUsage used
+// to be on this list while nothing read its contents, which made a critical EKU pass the
+// gate and then be ignored -- exactly the hazard the paragraph above describes, for the
+// sibling constraint. It is only listed now because x509_eku_server_auth enforces it.
+//
+// SECOND: an extension may appear at most once. Nothing here rejected a repeat, and
+// x509_ext_find returns the FIRST match while this walk sees every copy -- so the two
+// disagreed about the same certificate, which is how one verifier ends up reading a
+// different basicConstraints than another.
+fn x509_exts_ok(uint64 cert, uint64 clen) -> uint64 {
+    u8[32] exts
+    uint64 pe = exts
+    uint64 got = x509_extensions(cert, clen, pe)
+    if got == 2 { return 1 }                                // none at all: nothing to check
+    if got == 0 { return 0 }                                // present and unreadable: refuse
+    uint64 p = load64(pe + TLV_VAL)
+    uint64 end = p + load64(pe + TLV_LEN)
+
+    u8[32] one
+    u8[32] fld
+    uint64 po = one
+    uint64 pf = fld
+    while p < end {
+        if der_expect(p, end, DER_SEQUENCE, po) == 0 { return 0 }
+        uint64 q = load64(po + TLV_VAL)
+        uint64 qend = q + load64(po + TLV_LEN)
+        if der_expect(q, qend, DER_OID, pf) == 0 { return 0 }
+        uint64 this_oid = load64(pf + TLV_VAL)
+        uint64 this_len = load64(pf + TLV_LEN)
+        q = load64(pf + TLV_NEXT)
+        if der_read(q, qend, pf) == 0 { return 0 }
+        if load64(pf + TLV_TAG) == DER_BOOLEAN {
+            if load64(pf + TLV_LEN) != 1 { return 0 }
+            if load8(load64(pf + TLV_VAL)) == 0xFF {
+                if this_len != 3 { return 0 }
+                uint64 known = 0
+                if der_oid_eq(this_oid, 3, x509_oid_basic_constraints()) == 1 { known = 1 }
+                if der_oid_eq(this_oid, 3, x509_oid_key_usage()) == 1 { known = 1 }
+                if der_oid_eq(this_oid, 3, x509_oid_subject_alt_name()) == 1 { known = 1 }
+                if der_oid_eq(this_oid, 3, x509_oid_ext_key_usage()) == 1 { known = 1 }
+                // RECOGNISED ONLY BECAUSE crypto/chain.kr NOW ENFORCES IT. Adding an OID
+                // here without an enforcer would be strictly worse than refusing: a chain
+                // carrying constraints would stop being rejected and start being accepted
+                // with the constraints ignored, which is the one outcome the critical flag
+                // exists to prevent.
+                if der_oid_eq(this_oid, 3, x509_oid_name_constraints()) == 1 { known = 1 }
+                if known == 0 { return 0 }
+            }
+        }
+        // AT MOST ONE OF EACH. Quadratic over a handful of extensions, which is nothing, and
+        // it closes the gap between this walk and x509_ext_find's first-match lookup.
+        uint64 dupp = load64(pe + TLV_VAL)
+        while dupp < p {
+            u8[32] prev
+            u8[32] pfld
+            uint64 pv = prev
+            uint64 ppf = pfld
+            if der_expect(dupp, end, DER_SEQUENCE, pv) == 0 { return 0 }
+            uint64 dq = load64(pv + TLV_VAL)
+            if der_expect(dq, dq + load64(pv + TLV_LEN), DER_OID, ppf) == 0 { return 0 }
+            if load64(ppf + TLV_LEN) == this_len {
+                if der_oid_eq(load64(ppf + TLV_VAL), this_len, this_oid) == 1 { return 0 }
+            }
+            dupp = load64(pv + TLV_NEXT)
+        }
+        p = load64(po + TLV_NEXT)
+    }
+    return 1
+}
+
+// --- nameConstraints (RFC 5280 s4.2.1.10) ------------------------------------------------
+//
+// A CA certificate may limit what its subordinates are allowed to be called. It is the
+// mechanism that makes a delegated intermediate safe to hand out: "this sub-CA may issue for
+// *.example.com and nothing else". The extension is CRITICAL by rule, which is why chains
+// carrying it were refused outright here until now -- x509_exts_ok refuses any critical
+// extension it does not know, and refusing was the correct behaviour for a verifier that
+// could not evaluate it.
+//
+//   NameConstraints ::= SEQUENCE { permittedSubtrees [0] GeneralSubtrees OPTIONAL,
+//                                  excludedSubtrees  [1] GeneralSubtrees OPTIONAL }
+//   GeneralSubtrees  ::= SEQUENCE SIZE (1..MAX) OF GeneralSubtree
+//   GeneralSubtree   ::= SEQUENCE { base GeneralName,
+//                                   minimum [0] BaseDistance DEFAULT 0,
+//                                   maximum [1] BaseDistance OPTIONAL }
+//
+// TWO GENERALNAME TYPES ARE EVALUATED: dNSName [2] and iPAddress [7]. Everything else --
+// rfc822Name, directoryName, URI, otherName -- makes the whole chain fail rather than being
+// skipped, and the direction of that decision is the entire safety argument. A constraint
+// this code cannot evaluate is a limit somebody relied on; treating it as absent would
+// convert "this sub-CA may only issue for example.com" into "this sub-CA may issue for
+// anything", which is precisely the authority the extension exists to withhold.
+//
+// The consequence for the other side is the opposite and is also safe: because every
+// SURVIVING constraint set contains only dNSName and iPAddress entries, a subordinate's
+// rfc822Name is provably unconstrained -- RFC 5280 applies constraints per name type, and a
+// type with no entries in permittedSubtrees is not restricted. So names of other types in a
+// subordinate are skipped, and that is a proof rather than a shortcut.
+static uint64 GN_DNS = 0x82                     // [2] IMPLICIT IA5String
+static uint64 GN_IP  = 0x87                     // [7] IMPLICIT OCTET STRING
+static uint64 NC_SUB_PERMITTED = 0xA0           // [0] constructed
+static uint64 NC_SUB_EXCLUDED  = 0xA1           // [1] constructed
+
+fn x509_oid_name_constraints() -> uint64 { return "\x55\x1d\x1e" }   // 2.5.29.30
+
+// Locate the extension's value. 1 = present and written to out_ptr/out_len, 0 = absent.
+fn x509_name_constraints(uint64 cert, uint64 clen, uint64 out_ptr, uint64 out_len) -> uint64 {
+    u64[1] vc
+    uint64 pvc = vc
+    return x509_ext_find(cert, clen, x509_oid_name_constraints(), 3, out_ptr, out_len, pvc)
+}
+
+// Find one GeneralSubtrees block inside the extension value. Returns 1 and writes the
+// contents range, 0 if that half is absent, 0xFFFFFFFF if the extension is malformed.
+//
+// A malformed answer is deliberately distinct from an absent one: "there are no excluded
+// subtrees" and "this extension does not parse" must not both read as "nothing to enforce".
+fn nc_subtrees(uint64 ncv, uint64 nclen, uint64 want, uint64 out_p, uint64 out_end) -> uint64 {
+    u8[32] sq
+    uint64 ps = sq
+    uint64 end = ncv + nclen
+    if der_expect(ncv, end, DER_SEQUENCE, ps) == 0 { return 0xFFFFFFFF }
+    if load64(ps + TLV_NEXT) != end { return 0xFFFFFFFF }
+    uint64 p = load64(ps + TLV_VAL)
+    uint64 pend = p + load64(ps + TLV_LEN)
+    // AT LEAST ONE HALF MUST BE PRESENT. An extension that constrains nothing is
+    // non-conforming, and a CA that emits one has not said what it meant to say.
+    if p == pend { return 0xFFFFFFFF }
+    u8[32] one
+    uint64 po = one
+    uint64 seen_p = 0
+    uint64 seen_e = 0
+    uint64 got = 0
+    while p < pend {
+        if der_read(p, pend, po) == 0 { return 0xFFFFFFFF }
+        uint64 t = load64(po + TLV_TAG)
+        // ORDER AND UNIQUENESS. DER puts [0] before [1] and neither may repeat; a second
+        // copy of either is a certificate whose meaning depends on which one a parser reads.
+        if t == NC_SUB_PERMITTED {
+            if seen_p != 0 { return 0xFFFFFFFF }
+            if seen_e != 0 { return 0xFFFFFFFF }
+            seen_p = 1
+        } else {
+            if t == NC_SUB_EXCLUDED {
+                if seen_e != 0 { return 0xFFFFFFFF }
+                seen_e = 1
+            } else { return 0xFFFFFFFF }
+        }
+        if load64(po + TLV_LEN) == 0 { return 0xFFFFFFFF }   // SIZE (1..MAX)
+        if t == want {
+            store64(out_p, load64(po + TLV_VAL))
+            store64(out_end, load64(po + TLV_VAL) + load64(po + TLV_LEN))
+            got = 1
+        }
+        p = load64(po + TLV_NEXT)
+    }
+    if p != pend { return 0xFFFFFFFF }
+    return got
+}
+
+// Step to the next GeneralSubtree's base name. Writes the base TLV into `out` and returns 1;
+// 0 at the end of the block; 0xFFFFFFFF on anything malformed.
+//
+// minimum AND maximum ARE REFUSED RATHER THAN IGNORED. RFC 5280 says minimum MUST be zero
+// and maximum MUST be absent, and DER forbids encoding a DEFAULT value at all -- so any
+// appearance of either is a certificate outside the profile. Ignoring them would silently
+// widen a constraint whose author wrote something deliberate.
+fn nc_next_base(uint64 p, uint64 end, uint64 out, uint64 out_next) -> uint64 {
+    if p >= end { return 0 }
+    u8[32] st
+    uint64 pst = st
+    if der_expect(p, end, DER_SEQUENCE, pst) == 0 { return 0xFFFFFFFF }
+    uint64 q = load64(pst + TLV_VAL)
+    uint64 qend = q + load64(pst + TLV_LEN)
+    if der_read(q, qend, out) == 0 { return 0xFFFFFFFF }
+    if load64(out + TLV_NEXT) != qend { return 0xFFFFFFFF }   // minimum/maximum present
+    store64(out_next, load64(pst + TLV_NEXT))
+    return 1
+}
+
+// Is one dNSName inside one dNSName constraint? RFC 5280 s4.2.1.10:
+//
+//   "a constraint of the form host.example.com is satisfied by both host.example.com and
+//    my.host.example.com; it is NOT satisfied by myhost.example.com"
+//
+// so the match is either exact, or the name ends with the constraint preceded by a dot. An
+// EMPTY constraint matches everything, which the RFC states explicitly and which is the one
+// case where a zero-length base is meaningful rather than malformed.
+//
+// This is NOT dns_name_match. That one answers "does this certificate name cover the host I
+// asked for" and implements RFC 6125 wildcards; this answers "is this certificate name
+// inside the region a CA was permitted", where a wildcard has no meaning at all and a
+// leading dot in the constraint is not special.
+fn nc_dns_within(uint64 name, uint64 nlen, uint64 base, uint64 blen) -> uint64 {
+    if blen == 0 { return 1 }
+    if nlen < blen { return 0 }
+    uint64 off = nlen - blen
+    uint64 i = 0
+    while i < blen {
+        if dns_lower(load8(name + off + i)) != dns_lower(load8(base + i)) { return 0 }
+        i = i + 1
+    }
+    if off == 0 { return 1 }
+    // The character before the suffix must be a dot, or `evilexample.com` would sit inside
+    // a constraint for `example.com` -- the exact mistake the RFC calls out.
+    if load8(name + off - 1) != 46 { return 0 }
+    return 1
+}
+
+// Is one iPAddress inside one iPAddress constraint? The constraint is an address followed by
+// a mask of the same width, so 8 bytes for IPv4 and 32 for IPv6; the name is a bare address.
+// A width mismatch is not a match rather than an error: a v6 name is simply outside every v4
+// subtree, which is what per-type constraint logic already means.
+fn nc_ip_within(uint64 addr, uint64 alen, uint64 base, uint64 blen) -> uint64 {
+    if blen != alen * 2 { return 0 }
+    uint64 i = 0
+    while i < alen {
+        uint64 m = load8(base + alen + i)
+        if (load8(addr + i) & m) != (load8(base + i) & m) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// Validate one GeneralSubtrees block and count what is in it.
+// 0 = fine, 1 = malformed, 2 = a name type this build cannot evaluate.
+fn nc_block_scan(uint64 p, uint64 end, uint64 out_ndns, uint64 out_nip) -> uint64 {
+    u8[32] bs
+    u64[1] nx
+    uint64 pb = bs
+    uint64 pn = nx
+    uint64 ndns = 0
+    uint64 nip = 0
+    uint64 q = p
+    while q < end {
+        uint64 r = nc_next_base(q, end, pb, pn)
+        if r == 0xFFFFFFFF { return 1 }
+        if r == 0 { q = end }
+        else {
+            uint64 t = load64(pb + TLV_TAG)
+            if t == GN_DNS { ndns = ndns + 1 }
+            else {
+                if t == GN_IP {
+                    // 8 bytes is v4 + mask, 32 is v6 + mask. Any other width is not an
+                    // address this can reason about, and a constraint it cannot reason
+                    // about is one it must not treat as absent.
+                    uint64 bl = load64(pb + TLV_LEN)
+                    if bl != 8 { if bl != 32 { return 2 } }
+                    nip = nip + 1
+                } else { return 2 }
+            }
+            q = load64(pn)
+        }
+    }
+    store64(out_ndns, ndns)
+    store64(out_nip, nip)
+    return 0
+}
+
+// Does any entry of `tag` in this block cover the name? The block must already have passed
+// nc_block_scan, so nothing here can be malformed.
+fn nc_block_match(uint64 p, uint64 end, uint64 tag, uint64 name, uint64 nlen) -> uint64 {
+    u8[32] bs
+    u64[1] nx
+    uint64 pb = bs
+    uint64 pn = nx
+    uint64 q = p
+    while q < end {
+        uint64 r = nc_next_base(q, end, pb, pn)
+        if r != 1 { return 0 }
+        if load64(pb + TLV_TAG) == tag {
+            uint64 bv = load64(pb + TLV_VAL)
+            uint64 bl = load64(pb + TLV_LEN)
+            if tag == GN_DNS {
+                if nc_dns_within(name, nlen, bv, bl) == 1 { return 1 }
+            } else {
+                if nc_ip_within(name, nlen, bv, bl) == 1 { return 1 }
+            }
+        }
+        q = load64(pn)
+    }
+    return 0
+}
+
+// Apply one issuer's nameConstraints to one subordinate certificate.
+//
+//   0 = nothing to enforce, or enforced and satisfied
+//   1 = the extension is malformed
+//   2 = it constrains a name type this build cannot evaluate
+//   3 = a subordinate name is inside an excludedSubtree
+//   4 = a subordinate name is outside every permittedSubtree of its type
+//
+// THE WILDCARD RULE IS THE SUBTLE ONE. A leaf may be named `*.example.com`, which stands for
+// a whole label's worth of names at once. Against permittedSubtrees that is still decidable:
+// every name the wildcard can produce lies under `example.com`, so testing `example.com` is
+// exactly right and is neither stricter nor looser than testing them all. Against
+// excludedSubtrees it is NOT decidable this way -- `*.foo.com` can produce `bar.foo.com`, so
+// a chain excluding `bar.foo.com` must not accept it, and yet the wildcard's stripped form
+// `foo.com` is not inside that exclusion. Rather than guess, a wildcard meeting any excluded
+// dNSName is refused as unevaluable.
+fn x509_nc_verify(uint64 issuer, uint64 ilen, uint64 sub, uint64 slen) -> uint64 {
+    u64[1] ncp
+    u64[1] ncl
+    uint64 pncp = ncp
+    uint64 pncl = ncl
+    if x509_name_constraints(issuer, ilen, pncp, pncl) == 0 { return 0 }
+    uint64 ncv = load64(pncp)
+    uint64 nclen = load64(pncl)
+
+    u64[1] pp
+    u64[1] pe
+    u64[1] xp
+    u64[1] xe
+    uint64 ppp = pp
+    uint64 ppe = pe
+    uint64 pxp = xp
+    uint64 pxe = xe
+    uint64 gotp = nc_subtrees(ncv, nclen, NC_SUB_PERMITTED, ppp, ppe)
+    if gotp == 0xFFFFFFFF { return 1 }
+    uint64 gotx = nc_subtrees(ncv, nclen, NC_SUB_EXCLUDED, pxp, pxe)
+    if gotx == 0xFFFFFFFF { return 1 }
+
+    u64[1] pdns
+    u64[1] pip
+    u64[1] xdns
+    u64[1] xip
+    uint64 ppdns = pdns
+    uint64 ppip = pip
+    uint64 pxdns = xdns
+    uint64 pxip = xip
+    store64(ppdns, 0)  store64(ppip, 0)  store64(pxdns, 0)  store64(pxip, 0)
+    if gotp == 1 {
+        uint64 sc = nc_block_scan(load64(ppp), load64(ppe), ppdns, ppip)
+        if sc != 0 { return sc }
+    }
+    if gotx == 1 {
+        uint64 sc2 = nc_block_scan(load64(pxp), load64(pxe), pxdns, pxip)
+        if sc2 != 0 { return sc2 }
+    }
+
+    // The subordinate's names. No SAN at all means there is nothing of a constrained type to
+    // check -- this verifier never reads the Common Name for identity, so there is no second
+    // place a hostname could hide.
+    u64[1] vp
+    u64[1] vl
+    u64[1] vc
+    uint64 pvp = vp
+    uint64 pvl = vl
+    uint64 pvc = vc
+    if x509_ext_find(sub, slen, x509_oid_subject_alt_name(), 3, pvp, pvl, pvc) == 0 { return 0 }
+    uint64 p = load64(pvp)
+    uint64 end = p + load64(pvl)
+    u8[32] sq
+    uint64 ps = sq
+    if der_expect(p, end, DER_SEQUENCE, ps) == 0 { return 1 }
+    if load64(ps + TLV_NEXT) != end { return 1 }
+    uint64 q = load64(ps + TLV_VAL)
+    uint64 qend = q + load64(ps + TLV_LEN)
+
+    u8[32] gn
+    uint64 pg = gn
+    while q < qend {
+        if der_read(q, qend, pg) == 0 { return 1 }
+        uint64 t = load64(pg + TLV_TAG)
+        uint64 nv = load64(pg + TLV_VAL)
+        uint64 nl = load64(pg + TLV_LEN)
+        if t == GN_DNS {
+            if load64(pxdns) != 0 {
+                if nl > 1 { if load8(nv) == 42 { return 2 } }   // '*' with exclusions: see above
+            }
+            // Strip a leading `*.` so the wildcard is tested as the region it spans.
+            if nl > 1 {
+                if load8(nv) == 42 {
+                    if load8(nv + 1) != 46 { return 1 }
+                    nv = nv + 2
+                    nl = nl - 2
+                }
+            }
+            if load64(pxdns) != 0 {
+                if nc_block_match(load64(pxp), load64(pxe), GN_DNS, nv, nl) == 1 { return 3 }
+            }
+            if load64(ppdns) != 0 {
+                if nc_block_match(load64(ppp), load64(ppe), GN_DNS, nv, nl) == 0 { return 4 }
+            }
+        }
+        if t == GN_IP {
+            if load64(pxip) != 0 {
+                if nc_block_match(load64(pxp), load64(pxe), GN_IP, nv, nl) == 1 { return 3 }
+            }
+            if load64(ppip) != 0 {
+                if nc_block_match(load64(ppp), load64(ppe), GN_IP, nv, nl) == 0 { return 4 }
+            }
+        }
+        q = load64(pg + TLV_NEXT)
+    }
+    return 0
+}
+
+fn der_oid_eq(uint64 a, uint64 alen, uint64 b) -> uint64 {
+    uint64 i = 0
+    while i < alen {
+        if load8(a + i) != load8(b + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// basicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }
+//
+// Writes 1/0 for cA and the path length, or 0xFFFFFFFF when there is no constraint. Returns
+// 0 when the extension is absent -- which is NOT the same as cA false, and the caller must
+// keep them apart: a leaf has no basicConstraints and an issuer without one is not a CA.
+fn x509_basic_constraints(uint64 cert, uint64 clen, uint64 out_ca, uint64 out_pathlen) -> uint64 {
+    u64[1] vp
+    u64[1] vl
+    u64[1] vc
+    uint64 pvp = vp
+    uint64 pvl = vl
+    uint64 pvc = vc
+    if x509_ext_find(cert, clen, x509_oid_basic_constraints(), 3, pvp, pvl, pvc) == 0 { return 0 }
+    uint64 p = load64(pvp)
+    uint64 end = p + load64(pvl)
+    u8[32] sq
+    uint64 ps = sq
+    if der_expect(p, end, DER_SEQUENCE, ps) == 0 { return 0 }
+    if load64(ps + TLV_NEXT) != end { return 0 }
+    uint64 q = load64(ps + TLV_VAL)
+    uint64 qend = q + load64(ps + TLV_LEN)
+    store64(out_ca, 0)
+    store64(out_pathlen, 0xFFFFFFFF)
+    if q == qend { return 1 }                       // empty SEQUENCE: cA false, no path len
+
+    u8[32] f
+    uint64 pf = f
+    if der_read(q, qend, pf) == 0 { return 0 }
+    if load64(pf + TLV_TAG) == DER_BOOLEAN {
+        if load64(pf + TLV_LEN) != 1 { return 0 }
+        if load8(load64(pf + TLV_VAL)) != 0xFF { return 0 }
+        store64(out_ca, 1)
+        q = load64(pf + TLV_NEXT)
+        if q == qend { return 1 }
+        if der_read(q, qend, pf) == 0 { return 0 }
+    }
+    if load64(pf + TLV_TAG) != DER_INTEGER { return 0 }
+    if load64(pf + TLV_NEXT) != qend { return 0 }
+    uint64 il = load64(pf + TLV_LEN)
+    if il == 0 { return 0 }
+    if il > 2 { return 0 }                          // a path length of 65536 is not a limit
+    uint64 v = 0
+    uint64 i = 0
+    while i < il { v = (v << 8) | load8(load64(pf + TLV_VAL) + i); i = i + 1 }
+    store64(out_pathlen, v)
+    return 1
+}
+
+// keyUsage ::= BIT STRING. Bit 5 is keyCertSign, counting from the MOST significant bit of
+// the first content byte -- BIT STRING numbering runs the other way from the usual, and a
+// verifier that reads bit 5 as 0x20 of the byte is testing digitalSignature instead.
+//
+// THREE RETURN VALUES, not two: 1 read it, 0 it is present and unusable, 2 it is ABSENT.
+// Collapsing the last two is a real hole and this tree had it. python-cryptography will
+// happily emit a keyUsage with no bits set -- `03 01 00`, a BIT STRING whose only content
+// byte is the unused-bit count -- and the first version returned 0 for that, which the
+// caller read as "absent, therefore unrestricted". A CA that explicitly grants NO usages was
+// accepted as one that grants every usage. RFC 5280 s4.2.1.3 requires at least one bit to be
+// set when the extension appears, so an empty one is refused rather than interpreted.
+fn x509_key_usage(uint64 cert, uint64 clen, uint64 out_bits) -> uint64 {
+    u64[1] vp
+    u64[1] vl
+    u64[1] vc
+    uint64 pvp = vp
+    uint64 pvl = vl
+    uint64 pvc = vc
+    if x509_ext_find(cert, clen, x509_oid_key_usage(), 3, pvp, pvl, pvc) == 0 { return 2 }
+    uint64 p = load64(pvp)
+    uint64 end = p + load64(pvl)
+    u8[32] bs
+    uint64 pb = bs
+    if der_expect(p, end, DER_BITSTRING, pb) == 0 { return 0 }
+    if load64(pb + TLV_NEXT) != end { return 0 }
+    uint64 bl = load64(pb + TLV_LEN)
+    if bl < 2 { return 0 }
+    uint64 unused = load8(load64(pb + TLV_VAL))
+    if unused > 7 { return 0 }
+    // Up to sixteen bits, left aligned, which covers every usage RFC 5280 defines.
+    uint64 bits = load8(load64(pb + TLV_VAL) + 1) << 8
+    if bl > 2 { bits = bits | load8(load64(pb + TLV_VAL) + 2) }
+    store64(out_bits, bits)
+    return 1
+}
+
+// id-kp-serverAuth, and the wildcard that means "any purpose".
+fn x509_oid_server_auth() -> uint64 { return "\x2b\x06\x01\x05\x05\x07\x03\x01" }
+fn x509_oid_any_eku() -> uint64     { return "\x55\x1d\x25\x00" }
+
+// May this certificate be used to authenticate a TLS SERVER? RFC 5280 s4.2.1.12.
+//
+//     ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId
+//
+// Returns 1 permitted, 0 forbidden, 2 the extension is absent (so unrestricted).
+//
+// THIS EXTENSION WAS BEING NAMED AND NOT READ. Its OID sat in the recognised-critical list
+// while nothing looked at its contents, which is worse than not knowing it: a CRITICAL EKU
+// passed the unknown-critical gate and was then ignored. Two things followed. A sub-CA
+// technically constrained AWAY from server authentication -- the whole point of handing out
+// a constrained delegation -- signed for any host and validated. And a leaf issued for
+// clientAuth or code signing was accepted for TLS, as long as its SAN matched.
+//
+// anyExtendedKeyUsage is honoured because RFC 5280 defines it to mean exactly that; a CA
+// that writes it has declined to constrain the certificate.
+fn x509_eku_server_auth(uint64 cert, uint64 clen) -> uint64 {
+    u64[1] vp
+    u64[1] vl
+    u64[1] vc
+    uint64 pvp = vp
+    uint64 pvl = vl
+    uint64 pvc = vc
+    if x509_ext_find(cert, clen, x509_oid_ext_key_usage(), 3, pvp, pvl, pvc) == 0 { return 2 }
+    uint64 p = load64(pvp)
+    uint64 end = p + load64(pvl)
+    u8[32] sq
+    uint64 ps = sq
+    if der_expect(p, end, DER_SEQUENCE, ps) == 0 { return 0 }
+    if load64(ps + TLV_NEXT) != end { return 0 }
+    uint64 q = load64(ps + TLV_VAL)
+    uint64 qend = q + load64(ps + TLV_LEN)
+    // An EMPTY list permits nothing. The ASN.1 says SIZE (1..MAX), so it is also not legal,
+    // and reading it as "no constraints" would be the absent-means-permissive mistake again.
+    if q == qend { return 0 }
+    u8[32] oid
+    uint64 po = oid
+    while q < qend {
+        if der_expect(q, qend, DER_OID, po) == 0 { return 0 }
+        if load64(po + TLV_LEN) == 8 {
+            if der_oid_eq(load64(po + TLV_VAL), 8, x509_oid_server_auth()) == 1 { return 1 }
+        }
+        if load64(po + TLV_LEN) == 4 {
+            if der_oid_eq(load64(po + TLV_VAL), 4, x509_oid_any_eku()) == 1 { return 1 }
+        }
+        q = load64(po + TLV_NEXT)
+    }
+    return 0
+}
+
+// May this key sign a TLS 1.3 CertificateVerify? Bit 0, digitalSignature.
+//
+// The leaf's own keyUsage was never looked at -- x509_can_sign_certs is asked only of
+// ISSUERS. In TLS 1.3 the leaf signs the transcript, so digitalSignature is the bit that
+// authorises what it is about to do. Absent means unrestricted, as everywhere else.
+fn x509_can_sign_handshake(uint64 cert, uint64 clen) -> uint64 {
+    u64[1] bits
+    uint64 pb = bits
+    uint64 r = x509_key_usage(cert, clen, pb)
+    if r == 2 { return 1 }
+    if r == 0 { return 0 }
+    if (load64(pb) & 0x8000) != 0 { return 1 }      // bit 0, the top of the 16
+    return 0
+}
+
+fn x509_can_sign_certs(uint64 cert, uint64 clen) -> uint64 {
+    u64[1] bits
+    uint64 pb = bits
+    uint64 r = x509_key_usage(cert, clen, pb)
+    // ABSENT means unrestricted, RFC 5280 s4.2.1.3. Reading an absent extension as "no
+    // usages" would refuse every certificate that omits it, which many roots do.
+    if r == 2 { return 1 }
+    // PRESENT AND UNUSABLE is the opposite of absent, and must not fall through to it.
+    if r == 0 { return 0 }
+    if (load64(pb) & 0x0400) != 0 { return 1 }      // bit 5, counting from the top of 16
+    return 0
+}
+
+// --- names -----------------------------------------------------------------------------
+
+// The contents of a named TBSCertificate field, for comparing an issuer against a subject.
+// Chain building needs that comparison and nothing else about names: RFC 5280 defines a
+// canonical form for matching, and every implementation in practice compares the encoded
+// bytes, with the SIGNATURE as the real check. A name that matches but cannot sign fails at
+// the next step; a name that differs by encoding and would have verified is a chain nobody
+// builds, because the issuer wrote both certificates.
+fn x509_field_bytes(uint64 cert, uint64 clen, uint64 want,
+                    uint64 out_ptr, uint64 out_len) -> uint64 {
+    u8[32] f
+    uint64 pf = f
+    if x509_tbs_field(cert, clen, want, pf) == 0 { return 0 }
+    store64(out_ptr, load64(pf + TLV_VAL))
+    store64(out_len, load64(pf + TLV_LEN))
+    return 1
+}
+
+fn x509_issuer_is(uint64 child, uint64 clen, uint64 parent, uint64 plen) -> uint64 {
+    u64[1] ip
+    u64[1] il
+    u64[1] sp
+    u64[1] sl
+    uint64 pip = ip
+    uint64 pil = il
+    uint64 psp = sp
+    uint64 psl = sl
+    if x509_field_bytes(child, clen, 2, pip, pil) == 0 { return 0 }      // issuer
+    if x509_field_bytes(parent, plen, 4, psp, psl) == 0 { return 0 }     // subject
+    if load64(pil) != load64(psl) { return 0 }
+    uint64 i = 0
+    while i < load64(pil) {
+        if load8(load64(pip) + i) != load8(load64(psp) + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn dns_lower(uint64 c) -> uint64 {
+    if c >= 65 { if c <= 90 { return c + 32 } }
+    return c
+}
+
+// One dNSName against one hostname, RFC 6125 s6.4.
+//
+// CASE-INSENSITIVE, and ASCII-only: a certificate for an internationalised name carries it
+// in A-label form (xn--...), which is ASCII, so there is nothing here that needs Unicode.
+//
+// THE WILDCARD RULES ARE NARROW ON PURPOSE:
+//
+//   * only the LEFTMOST label may be a wildcard, and it must be the WHOLE label. `*.a.com`
+//     is a wildcard; `f*.a.com` is not one this accepts. Partial wildcards are permitted by
+//     a strict reading of RFC 6125 and are refused by every browser, because they turn a
+//     certificate for `f*.a.com` into one for `foo.a.com` and `fbank.a.com` alike.
+//   * a wildcard matches EXACTLY ONE label. `*.a.com` covers `x.a.com` and not `y.x.a.com`,
+//     which is the difference between one delegation and a whole subtree.
+//   * a wildcard does NOT match the bare domain: `*.a.com` is not `a.com`.
+//   * there must be at least two labels after the wildcard, so `*.com` matches nothing.
+fn dns_name_match(uint64 name, uint64 nlen, uint64 host, uint64 hlen) -> uint64 {
+    if nlen == 0 { return 0 }
+    if hlen == 0 { return 0 }
+    // AN EMBEDDED NUL IS A REFUSAL, not a terminator. "evil.com\0good.com" is the classic
+    // shape: a verifier that stops at the NUL sees one name and everything downstream that
+    // handles length-counted bytes sees another.
+    uint64 i = 0
+    while i < nlen {
+        if load8(name + i) == 0 { return 0 }
+        i = i + 1
+    }
+
+    if load8(name) == 42 {                          // '*'
+        if nlen < 2 { return 0 }
+        if load8(name + 1) != 46 { return 0 }       // the wildcard must be the whole label
+        // The suffix, including its leading dot, must appear at the end of the host, and
+        // what precedes it must be exactly one non-empty label.
+        uint64 suffix = name + 1
+        uint64 slen = nlen - 1
+        if hlen <= slen { return 0 }                // no room for a label before it
+        uint64 dots = 0
+        i = 0
+        while i < slen {
+            if load8(suffix + i) == 46 { dots = dots + 1 }
+            i = i + 1
+        }
+        if dots < 2 { return 0 }                    // `*.com` covers a whole registry
+        uint64 off = hlen - slen
+        i = 0
+        while i < slen {
+            if dns_lower(load8(suffix + i)) != dns_lower(load8(host + off + i)) { return 0 }
+            i = i + 1
+        }
+        // Exactly one label in front, containing no dot of its own. It cannot be EMPTY:
+        // off is hlen - slen and the `hlen <= slen` test above already returned, so off is
+        // at least one. An explicit off == 0 check here is unreachable, and mutation
+        // testing says so -- it was written, proved dead, and removed.
+        i = 0
+        while i < off {
+            if load8(host + i) == 46 { return 0 }
+            i = i + 1
+        }
+        return 1
+    }
+
+    if nlen != hlen { return 0 }
+    i = 0
+    while i < nlen {
+        if dns_lower(load8(name + i)) != dns_lower(load8(host + i)) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// Does the certificate's subjectAltName cover this host?
+//
+// SAN ONLY. The Common Name is not consulted, and that is a security decision rather than a
+// simplification: CN is an unstructured display field, RFC 6125 s6.4.4 deprecated its use
+// for identity, and browsers stopped honouring it because a CA that vets SANs while treating
+// CN as free text issues certificates that mean one thing to it and another to a client.
+// A certificate with no SAN matches nothing here, however well its CN reads.
+fn x509_san_match(uint64 cert, uint64 clen, uint64 host, uint64 hlen) -> uint64 {
+    u64[1] vp
+    u64[1] vl
+    u64[1] vc
+    uint64 pvp = vp
+    uint64 pvl = vl
+    uint64 pvc = vc
+    if x509_ext_find(cert, clen, x509_oid_subject_alt_name(), 3, pvp, pvl, pvc) == 0 { return 0 }
+    uint64 p = load64(pvp)
+    uint64 end = p + load64(pvl)
+    u8[32] sq
+    uint64 ps = sq
+    if der_expect(p, end, DER_SEQUENCE, ps) == 0 { return 0 }
+    if load64(ps + TLV_NEXT) != end { return 0 }
+    uint64 q = load64(ps + TLV_VAL)
+    uint64 qend = q + load64(ps + TLV_LEN)
+
+    u8[32] gn
+    uint64 pg = gn
+    while q < qend {
+        if der_read(q, qend, pg) == 0 { return 0 }
+        // [2] IMPLICIT IA5String is a dNSName. The other GeneralName choices -- rfc822Name,
+        // iPAddress, uniformResourceIdentifier -- are skipped rather than refused: a
+        // certificate may legitimately carry them alongside the name we want.
+        if load64(pg + TLV_TAG) == 0x82 {
+            if dns_name_match(load64(pg + TLV_VAL), load64(pg + TLV_LEN), host, hlen) == 1 {
+                return 1
+            }
+        }
+        q = load64(pg + TLV_NEXT)
+    }
+    return 0
+}

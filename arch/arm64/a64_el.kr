@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arch/arm64/a64_el.kr -- which exception level is this code running at?
+//
+// A FILE OF ITS OWN FOR ONE QUESTION, because two files need the answer and
+// neither should depend on the other. arch/arm64/mmu_arm64.kr needs it to
+// decide which translation regime to configure; arch/arm64/a64_vectors.kr needs
+// it to decide which VBAR to install and which ESR to read. Putting it in
+// either would make the other import a module it has no other business with.
+//
+// WHY THE QUESTION IS NOT RHETORICAL. On the Redmi Note 8 Pro, LK hands over at
+// EL2 with HCR_EL2.E2H = 0 -- no VHE, so no redirection of the EL1 encodings.
+// Every EL1 system register is still readable and writable from there and NONE
+// of them is in effect. mmu_arm64.kr configured the EL1 regime for weeks: every
+// write succeeded, every read back agreed, and translation was never on. Under
+// QEMU virt the same code enters at EL1 and works. One line of measurement
+// separates those two worlds, and this is it.
+//
+// CurrentEL holds the level in bits [3:2]; bits [1:0] are RES0.
+
+// KernRift could not read a system register into a variable when this was
+// written (the pin has accepted arm64 `out()` constraints since e10f4f9 --
+// a64_gic.kr uses them), so the value is stored to memory from asm and loaded
+// back -- the same detour arch/arm64/a64_sysreg.kr documents at length. This file owns its own scratch rather than sharing one,
+// because it is called from inside a fault handler and from the middle of MMU
+// bring-up, and a shared slot is a slot two callers can be inside at once.
+static u8[16] A64_EL_SCRATCH
+
+// dst arrives in x0 and is consumed entirely by the asm word, so it keeps its
+// full name -- see a64_sysreg.kr's note on a64_st_cntvct for why the unused-
+// argument underscore would be actively wrong here.
+fn a64_st_currentel(uint64 dst) {
+    asm {
+        "mrs x1, currentel";
+        "str x1, [x0]"
+    } clobbers(x1)
+}
+
+fn a64_current_el() -> uint64 {
+    a64_st_currentel(A64_EL_SCRATCH)
+    return (load64(A64_EL_SCRATCH) >> 2) & 3
+}
+
+// As a string, because the only formatter a fault report can rely on from its
+// entry is put_hex -- which renders 1 as "0x0000000000000001". An exception
+// level is a single digit and should read like one.
+fn a64_el_str() -> uint64 {
+    if a64_current_el() == 0 { return "0" }
+    if a64_current_el() == 1 { return "1" }
+    if a64_current_el() == 2 { return "2" }
+    return "3"
+}
+
+// So a report can name the register it actually read: ESR_EL1 and ESR_EL2 are
+// different registers, and a report that claims one while reading the other is
+// worse than no report.
+fn a64_el_tag() -> uint64 {
+    if a64_current_el() == 3 { return "_EL3" }
+    if a64_current_el() == 2 { return "_EL2" }
+    return "_EL1"
+}
+
+// --- a delay measured in TIME, not in loop iterations -----------------------
+//
+// WHY THIS EXISTS, AND IT IS NOT A TIDY-UP. begonia's drivers waited with
+// short_spin(N) -- a `nop` loop with the counts tuned against real silicon
+// during bring-up. That is a delay calibrated in INSTRUCTIONS, and the moment
+// the instruction cache was enabled every one of them collapsed.
+//
+// Measured: with the MMU and both caches on, the touch bring-up phase went from
+// 0.55 s to 62 s -- a hundredfold WORSE while every other phase got faster --
+// because the reset pulse and the settle waits were now too short for the chip
+// to register and the whole firmware download retried. Everything else on the
+// handset sped up by 30x; the delays sped up with it, which is exactly what a
+// delay must not do.
+//
+// CNTVCT_EL0 is a fixed-frequency counter (13 MHz on this SoC, read from
+// CNTFRQ_EL0 rather than assumed) and is unaffected by caches, by clock gating
+// and by how fast the core happens to be running.
+//
+// ITS OWN SCRATCH SLOTS. arch/arm64/a64_sysreg.kr offers rdtsc()/timer_hz()
+// already, but they halt if a64_sysreg_init has not run -- and these delays are
+// called during the earliest bring-up, before it has. A delay that halts the
+// machine is worse than one that is slightly wrong.
+static u8[16] A64_DELAY_SCRATCH
+
+fn a64_st_cntvct_d(uint64 dst) {
+    asm {
+        "mrs x1, cntvct_el0";
+        "str x1, [x0]"
+    } clobbers(x1)
+}
+fn a64_st_cntfrq_d(uint64 dst) {
+    asm {
+        "mrs x1, cntfrq_el0";
+        "str x1, [x0]"
+    } clobbers(x1)
+}
+
+fn a64_cntvct() -> uint64 {
+    a64_st_cntvct_d(A64_DELAY_SCRATCH)
+    return load64(A64_DELAY_SCRATCH)
+}
+fn a64_cntfrq() -> uint64 {
+    a64_st_cntfrq_d(A64_DELAY_SCRATCH + 8)
+    return load64(A64_DELAY_SCRATCH + 8)
+}
+
+// FALLS BACK TO A NOP LOOP IF THERE IS NO TIME BASE. CNTFRQ_EL0 reading 0 means
+// the firmware never programmed it, which is legal and does happen. The
+// fallback is the old behaviour and is wrong in the same way it was always
+// wrong -- but a driver that waits badly is recoverable and one that waits
+// forever is not.
+fn a64_delay_us(uint64 us) {
+    uint64 hz = a64_cntfrq()
+    if hz == 0 {
+        uint64 i = 0
+        while i < us * 20 { asm { "nop" }  i = i + 1 }
+        return
+    }
+    // ticks = us * hz / 1000000, in that order: hz/1000000 is 13 on this SoC and
+    // truncating first would round every delay down by the remainder.
+    uint64 ticks = (us * hz) / 1000000
+    uint64 t0 = a64_cntvct()
+    while a64_cntvct() - t0 < ticks { }
+}

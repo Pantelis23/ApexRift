@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/hostsys.kr -- Linux system calls for the host tools in this directory.
+//
+// WHY THIS EXISTS. The tools that talk to the handset need things KernRift's
+// convenience builtins do not cover: `open` with O_NONBLOCK, `ioctl` to put a
+// tty in raw mode, and CLOCK_REALTIME for a log stamp. `file_open`'s mode
+// argument is 0 or 1 and there is no ioctl builtin, so the tools were written
+// in Python for years.
+//
+// THE MECHANISM IS `syscall_raw`, A FIRST-CLASS BUILTIN, and this file's first
+// version did not use it. It went through inline asm instead -- which krc
+// rejects for `syscall`, so it went through raw hex, which on x86_64 is one
+// byte per token and silently truncates a wider one; the resulting `cmovs` ate
+// the following `ret` and segfaulted. On top of that, `syscall` destroys rcx and
+// r11 while KernRift's `clobbers(...)` clause is documented as advisory and
+// saves nothing, so correctness rested on the register allocator not using
+// either -- a property of today's compiler, not a promise. A whole disassembling
+// checker existed to guard that bet.
+//
+// None of it was necessary. `syscall_raw(nr, a1..a6)` is documented in
+// KernRift's LANGUAGE.md alongside the builtin syscall-number tables, is used
+// by its own B-tree tutorial for exactly this purpose, and krc owns the
+// lowering: nr in rax and args in rdi/rsi/rdx/r10/r8/r9 on x86_64, nr in x8 and
+// args in x0..x5 on arm64. No asm, no raw hex, no register bet, and it is
+// portable across architectures where the asm version could never have been.
+//
+// The lesson is not about this file. Reaching for inline asm before reading the
+// builtin list produced ~150 lines of workaround and a checker to guard it,
+// where one documented call did the job.
+
+import "../std/io.kr"
+
+// --- syscall numbers --------------------------------------------------------
+//
+// LINUX x86_64 ONLY, AND IT SAYS SO RATHER THAN GUESSING. arm64 Linux numbers
+// every one of these differently (openat 56 and no `open` at all, ioctl 29,
+// write 64, clock_gettime 113), so a table that pretended to be portable would
+// be six untested constants pointed at the kernel. get_arch_id() is a compile-
+// time builtin -- 1 is Linux x86_64 -- so h_supported() lets a caller refuse
+// loudly on any other target instead of issuing whatever syscall those numbers
+// happen to name there.
+static uint64 SYS_READ          = 0
+static uint64 SYS_WRITE         = 1
+static uint64 SYS_OPEN          = 2
+static uint64 SYS_CLOSE         = 3
+static uint64 SYS_IOCTL         = 16
+static uint64 SYS_NANOSLEEP     = 35
+static uint64 SYS_CLOCK_GETTIME = 228
+static uint64 SYS_EXIT_GROUP    = 231
+static uint64 SYS_UNLINK        = 87
+static uint64 SYS_ACCESS        = 21
+
+fn h_supported() -> uint64 {
+    if get_arch_id() == 1 { return 1 }
+    return 0
+}
+
+// open(2) flags
+static uint64 O_WRONLY   = 1
+static uint64 O_RDWR     = 2
+static uint64 O_CREAT    = 64
+static uint64 O_TRUNC    = 512
+static uint64 O_APPEND   = 1024
+static uint64 O_NONBLOCK = 2048
+static uint64 O_NOCTTY   = 256
+
+static uint64 CLOCK_REALTIME  = 0
+static uint64 CLOCK_MONOTONIC = 1
+
+// Linux returns -errno in the range [-4095, -1]; unsigned, that is the top of
+// the address space, which no valid fd, length or pointer can be. std/io.kr's
+// is_errno/get_errno already encode that convention -- these are the names the
+// rest of this directory reads better with, not a second implementation.
+fn h_is_err(uint64 r) -> uint64 { return is_errno(r) }
+fn h_errno(uint64 r) -> uint64 { return get_errno(r) }
+
+fn h_open(uint64 path, uint64 flags, uint64 mode) -> uint64 {
+    return syscall_raw(SYS_OPEN, path, flags, mode, 0, 0, 0)
+}
+
+fn h_close(uint64 fd) -> uint64 {
+    return syscall_raw(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+}
+
+fn h_read(uint64 fd, uint64 buf, uint64 n) -> uint64 {
+    return syscall_raw(SYS_READ, fd, buf, n, 0, 0, 0)
+}
+
+fn h_write(uint64 fd, uint64 buf, uint64 n) -> uint64 {
+    return syscall_raw(SYS_WRITE, fd, buf, n, 0, 0, 0)
+}
+
+// A SHORT WRITE IS NOT AN ERROR AND MUST NOT BE TREATED AS ONE. write(2) may
+// accept fewer bytes than offered, and a caller that ignores that loses the tail
+// silently -- the defect that hid six unsent commands in the Python tool this
+// directory replaced. Returns the count actually written so the caller can tell.
+fn h_write_all(uint64 fd, uint64 buf, uint64 n) -> uint64 {
+    uint64 off = 0
+    uint64 spins = 0
+    while off < n {
+        uint64 w = h_write(fd, buf + off, n - off)
+        if h_is_err(w) != 0 { return off }
+        if w == 0 {
+            spins = spins + 1
+            if spins > 1000 { return off }
+        } else {
+            spins = 0
+            off = off + w
+        }
+    }
+    return off
+}
+
+// Used to make a test start from a known state. A caller that needs the file
+// gone must check the result: "already absent" (-ENOENT) and "removed" are
+// different answers, and only one of them means the path was ever there.
+fn h_unlink(uint64 path) -> uint64 {
+    return syscall_raw(SYS_UNLINK, path, 0, 0, 0, 0, 0)
+}
+
+// DOES THE PATH EXIST, WITHOUT OPENING IT -- and the distinction is not
+// pedantic on a tty. Opening a CDC-ACM port is what makes the host's cdc_acm
+// driver submit its IN URBs; the device's entire buffered backlog is then
+// delivered to that descriptor, and closing it THROWS THE BACKLOG AWAY. A
+// probe written as open-then-close therefore destroys exactly the output the
+// caller was about to read. That is trap 2 in tools/krconsole.kr's header, and
+// this function exists because the first version of that tool walked into it:
+// every capture lost the phone's whole boot log and showed only the tail.
+//
+// F_OK is 0: ask whether the path exists, not whether it is readable.
+fn h_exists(uint64 path) -> uint64 {
+    if h_is_err(syscall_raw(SYS_ACCESS, path, 0, 0, 0, 0, 0)) != 0 { return 0 }
+    return 1
+}
+
+fn h_ioctl(uint64 fd, uint64 req, uint64 arg) -> uint64 {
+    return syscall_raw(SYS_IOCTL, fd, req, arg, 0, 0, 0)
+}
+
+// struct timespec is two 64-bit words on x86_64: seconds, then nanoseconds.
+static u8[16] H_TS
+static u8[16] H_TS2
+
+fn h_sleep_ms(uint64 ms) {
+    store64(H_TS, ms / 1000)
+    store64(H_TS + 8, (ms % 1000) * 1000000)
+    syscall_raw(SYS_NANOSLEEP, H_TS, 0, 0, 0, 0, 0)
+}
+
+// Milliseconds on CLOCK_MONOTONIC, from the `time_ns()` builtin rather than a
+// raw clock_gettime: krc already lowers it to exactly that, on every target.
+// Monotonic and not realtime, because a capture window measured against a clock
+// that can step backwards over NTP is a window that can never end.
+fn h_mono_ms() -> uint64 { return time_ns() / 1000000 }
+
+// Seconds on CLOCK_REALTIME -- a Unix timestamp, for stamping a log entry. This
+// one has no builtin: `time_ns()` is deliberately monotonic, and a monotonic
+// reading is meaningless as a date.
+fn h_epoch_secs() -> uint64 {
+    syscall_raw(SYS_CLOCK_GETTIME, CLOCK_REALTIME, H_TS2, 0, 0, 0, 0)
+    return load64(H_TS2)
+}
+
+fn h_exit(uint64 code) { syscall_raw(SYS_EXIT_GROUP, code, 0, 0, 0, 0, 0) }
+
+// --- termios ----------------------------------------------------------------
+//
+// struct termios, as the KERNEL defines it (not glibc's): four 32-bit flag
+// words, then c_line, then 19 c_cc bytes.
+//
+//   0  c_iflag   4  c_oflag   8  c_cflag  12  c_lflag  16  c_line  17  c_cc[19]
+static uint64 TCGETS = 0x5401
+static uint64 TCSETS = 0x5402
+static uint64 T_IFLAG = 0
+static uint64 T_OFLAG = 4
+static uint64 T_CFLAG = 8
+static uint64 T_LFLAG = 12
+static uint64 T_CC    = 17
+static uint64 VTIME   = 5
+static uint64 VMIN    = 6
+
+static u8[64] H_TIO
+
+// Exactly the flags the Python reader cleared and set, and no others. Every one
+// of them is there for a measured reason recorded in docs/USB.md; this is a
+// translation, not a redesign.
+//
+//   iflag: IXON 0x400, IXOFF 0x1000, ICRNL 0x100, INLCR 0x40, IGNCR 0x80,
+//          ISTRIP 0x20, BRKINT 0x2  -> clear 0x15E2
+//   oflag: OPOST 0x1                -> clear
+//   cflag: CLOCAL 0x800, CREAD 0x80 -> set
+//   lflag: ECHO 0x8, ECHONL 0x40, ICANON 0x2, ISIG 0x1, IEXTEN 0x8000
+//                                   -> clear 0x804B
+//   c_cc:  VMIN = 0, VTIME = 0      -> a read returns what is there, at once
+fn h_tty_raw(uint64 fd) -> uint64 {
+    uint64 r = h_ioctl(fd, TCGETS, H_TIO)
+    if h_is_err(r) != 0 { return 0 }
+    store32(H_TIO + T_IFLAG, load32(H_TIO + T_IFLAG) & 0xFFFFEA1D)
+    store32(H_TIO + T_OFLAG, load32(H_TIO + T_OFLAG) & 0xFFFFFFFE)
+    // CLOCAL|CREAD IN, AND CRTSCTS OUT -- and the second half is not optional.
+    //
+    // 0x880 is CLOCAL (0x800) plus CREAD (0x80). CRTSCTS is bit 31, and this
+    // line used only to OR: whatever hardware flow control the tty already had
+    // was inherited untouched. TERMIOS SETTINGS PERSIST ON A TTY DEVICE BETWEEN
+    // OPENS, so once anything had set CRTSCTS -- another tool, a stray stty, a
+    // driver default -- every krconsole after it inherited a port whose every
+    // write() blocks forever waiting for a CTS that a CDC-ACM device never
+    // asserts.
+    //
+    // MEASURED ON 2026-09-24 WITH usbmon, after most of a day spent blaming the
+    // handset. The capture showed the host asserting DTR, submitting sixteen
+    // bulk IN URBs, and then closing 64 ms later with every one of them
+    // cancelled -- and NOT ONE bulk OUT transfer in the whole trace. kc_send
+    // was retrying a write that could never complete until its timeout ran out.
+    // The device had been sitting there the whole time with nothing to answer.
+    //
+    // It survives everything that looks like it should clear it -- phone
+    // reboots, flashes, re-enumeration, even reloading cdc_acm -- because it is
+    // a property of the tty on THIS side, which is what made it look like a
+    // failure of the hardware at the other end.
+    store32(H_TIO + T_CFLAG, (load32(H_TIO + T_CFLAG) | 0x880) & 0x7FFFFFFF)
+    store32(H_TIO + T_LFLAG, load32(H_TIO + T_LFLAG) & 0xFFFF7FB4)
+    store8(H_TIO + T_CC + VMIN, 0)
+    store8(H_TIO + T_CC + VTIME, 0)
+    r = h_ioctl(fd, TCSETS, H_TIO)
+    if h_is_err(r) != 0 { return 0 }
+    return 1
+}
+
+// --- the rest of the filesystem, for tools that keep state -------------------
+//
+// `arsh` keeps an identity key and a list of machines under ~/.config/arsh, and
+// doing that correctly needs four calls this file did not have: a directory to
+// create, a mode to set, a mode to READ -- so that a key file other accounts
+// can read is refused rather than quietly used -- and a rename, so a new config
+// replaces the old one in one step with no window where the file on disk is
+// half written.
+//
+// STILL LINUX x86_64 ONLY, and these numbers are as architecture-specific as
+// the ones above: arm64 has no `stat`, no `rename` and no `mkdir` at all, only
+// the *at forms. h_supported() already covers the whole file.
+static uint64 SYS_STAT   = 4
+static uint64 SYS_RENAME = 82
+static uint64 SYS_MKDIR  = 83
+static uint64 SYS_CHMOD  = 90
+
+fn h_mkdir(uint64 path, uint64 mode) -> uint64 {
+    return syscall_raw(SYS_MKDIR, path, mode, 0, 0, 0, 0)
+}
+
+fn h_chmod(uint64 path, uint64 mode) -> uint64 {
+    return syscall_raw(SYS_CHMOD, path, mode, 0, 0, 0, 0)
+}
+
+fn h_rename(uint64 from, uint64 to) -> uint64 {
+    return syscall_raw(SYS_RENAME, from, to, 0, 0, 0, 0)
+}
+
+// st_mode, which on x86_64 lives 24 bytes into `struct stat` as a 32-bit field.
+// The buffer is 144 bytes because that is what the kernel writes, not because
+// this reads that much.
+//
+// THE RESULT IS EITHER A MODE OR AN ERRNO and the caller must ask which with
+// h_is_err. That is safe to distinguish here for the reason the header gives
+// about -errno: a real st_mode is a small number and an error is at the top of
+// the address space, so the two ranges cannot meet.
+static u8[144] h_statbuf
+
+fn h_stat_mode(uint64 path) -> uint64 {
+    uint64 r = syscall_raw(SYS_STAT, path, h_statbuf, 0, 0, 0, 0)
+    if h_is_err(r) != 0 { return r }
+    return load32(h_statbuf + 24)
+}
+
+// Filled by krc's entry stub on a hosted target, exactly as cli_argc and
+// cli_argv are, and left at zero if nothing declares it. Measured rather than
+// assumed: a program that declares this static and prints the first entry does
+// print the environment.
+//
+// @shared BECAUSE KernRift's std/args.kr DECLARES IT TOO (it forwards the real
+// environment to exec_process children), and a program that imports both --
+// tools/arshcli.kr does -- would otherwise be refused as a duplicate static.
+// Both declarations name the one variable the entry stub fills; that is the
+// intent, and @shared on every declaration is how the compiler is told so.
+@shared static uint64 cli_envp = 0
+
+// getenv(3) with no libc. The environment is a NULL-terminated array of
+// "NAME=VALUE" pointers.
+//
+// IT MATCHES "NAME=" AND NOT A PREFIX OF THE NAME. Searching for "HOME" alone
+// finds "HOMEBREW_PREFIX" first on any machine that has one, and hands back a
+// path that is not the home directory -- the kind of bug that works everywhere
+// it is written and fails on somebody else's laptop.
+//
+// THE STRING WORK IS SPELLED OUT RATHER THAN IMPORTED. std/cstr.kr would do it
+// in a line, but this file is imported by tools that already carry KernRift's
+// own copy of cstr.kr from ci/.krc, and two copies of the same function names
+// do not link. Twelve lines is the cheaper side of that trade.
+fn h_getenv(uint64 name) -> uint64 {
+    if cli_envp == 0 { return 0 }
+    uint64 nl = 0
+    while load8(name + nl) != 0 { nl = nl + 1 }
+    uint64 i = 0
+    while 1 != 0 {
+        uint64 e = load64(cli_envp + i * 8)
+        if e == 0 { return 0 }
+        uint64 j = 0
+        while j < nl {
+            if load8(e + j) != load8(name + j) { break }
+            j = j + 1
+        }
+        if j == nl { if load8(e + nl) == 61 { return e + nl + 1 } }
+        i = i + 1
+    }
+    return 0
+}
+
+// --- a terminal we can edit a line on ----------------------------------------
+//
+// h_tty_raw above is for a SERIAL PORT: it sets CLOCAL and CREAD, clears
+// CRTSCTS, and asks for VMIN 0 so a read returns whatever has arrived. None of
+// that suits the terminal a person is typing at, which wants one byte at a
+// time, blocking, with the kernel's line discipline out of the way.
+//
+// AND IT SAVES NOTHING, which is the part that matters here. Putting somebody's
+// own terminal into raw mode without keeping the old settings means any exit
+// that misses the restore leaves them with a shell that does not echo. So the
+// save is separate, explicit, and in its own buffer -- H_TIO is scratch that
+// h_tty_edit itself overwrites.
+static u8[64] H_TIO_SAVE
+
+fn h_tty_is(uint64 fd) -> uint64 {
+    if h_is_err(h_ioctl(fd, TCGETS, H_TIO)) != 0 { return 0 }
+    return 1
+}
+
+fn h_tty_save(uint64 fd) -> uint64 {
+    if h_is_err(h_ioctl(fd, TCGETS, H_TIO_SAVE)) != 0 { return 0 }
+    return 1
+}
+
+fn h_tty_restore(uint64 fd) -> uint64 {
+    if h_is_err(h_ioctl(fd, TCSETS, H_TIO_SAVE)) != 0 { return 0 }
+    return 1
+}
+
+// ICANON, ECHO, ISIG and IEXTEN off (0x800B), IXON off (0x400) so ^S and ^Q
+// arrive as keys rather than freezing the terminal, and one byte per read.
+//
+// OPOST IS LEFT ON deliberately: the editor writes "\n" and lets the line
+// discipline turn it into CR LF, exactly as every other line this program
+// prints. Turning it off would mean every existing ac_line in the binary
+// suddenly needed a carriage return of its own.
+fn h_tty_edit(uint64 fd) -> uint64 {
+    if h_is_err(h_ioctl(fd, TCGETS, H_TIO)) != 0 { return 0 }
+    store32(H_TIO + T_LFLAG, load32(H_TIO + T_LFLAG) & 0xFFFF7FF4)
+    store32(H_TIO + T_IFLAG, load32(H_TIO + T_IFLAG) & 0xFFFFFBFF)
+    store8(H_TIO + T_CC + VMIN, 1)
+    store8(H_TIO + T_CC + VTIME, 0)
+    if h_is_err(h_ioctl(fd, TCSETS, H_TIO)) != 0 { return 0 }
+    return 1
+}

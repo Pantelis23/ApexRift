@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arm64_heap.kr — heap facts for arm64_selftest.kr, in their own file.
+//
+// SEPARATE ONLY BECAUSE OF SCOPING, not design. blockdev_ram.kr sizes its
+// ramdisk from `ar_heap_len`, which is a STATIC rather than a function, and a
+// static must be declared before use. Imports in this language must precede
+// every declaration in a file, so the harness cannot define it above its own
+// `import "blockdev_ram.kr"` -- it has to arrive through an earlier import.
+//
+// The address is fixed rather than a static array: QEMU virt has RAM from
+// 0x40000000, the image sits at 0x40080000 and the stack at 0x40800000, so this
+// region is clear of both. A `static u8[16MiB]` would instead put 16 MB of
+// zeroes in the image file.
+static uint64 A64_HEAP_BASE = 0x41000000
+static uint64 A64_HEAP_LEN  = 16777216         // 16 MiB (16 * 1024 * 1024 folds too -- see docs/KERNRIFT_GAPS.md G7)
+static uint64 ar_heap_len   = 16777216         // must equal A64_HEAP_LEN
+static uint64 a64_bump      = 0
+
+// arfs.kr stamps mtimes from the kernel's timer tick. There is no timer in this
+// harness, so it stays 0 and every mtime is 0. Fine for the tests -- none of
+// them assert on time -- and stated so a future one does not quietly rely on
+// mtimes advancing here.
+static uint64 tick_count = 0

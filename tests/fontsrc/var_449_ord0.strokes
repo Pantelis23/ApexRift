@@ -1,0 +1,5 @@
+# E449 line 4
+font "Test Face"
+em 1000
+metrics bottom -250 descender -300 xheight 500 cap 700 ascender 740 top 960
+pen 90 round round

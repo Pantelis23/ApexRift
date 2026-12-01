@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tests/fixtures/a64emu_smoke.kr — one image, two emulators, byte-identical output.
+//
+// THE POINT IS THE COMPARISON, NOT THE ARITHMETIC. This is built once with
+// `--emit=image --arch=arm64` and run under BOTH qemu-system-aarch64 and
+// tools/a64emu. QEMU is the reference; if the two transcripts differ, the
+// interpreter is wrong. That is a much stronger check than any assertion this
+// file could make about itself, because it compares against an implementation
+// that was not written by the same person on the same day.
+//
+// EVERY ROW PRINTS ITS ANSWER RATHER THAN PASS OR FAIL. A row that decided for
+// itself would agree with a broken interpreter whenever the interpreter broke
+// the comparison as well as the value. Printing the number leaves the judging to
+// `cmp`, which cannot be fooled that way.
+//
+// WHAT IT EXERCISES, chosen to cover the decoder's easy places to get wrong:
+// carry and overflow on subtraction (the classic interpreter bug), the
+// difference between XZR and SP at register 31, sign-extension of a negative
+// immediate offset, and a taken and not-taken branch of each condition used.
+
+static uint64 UART = 0x09000000
+
+// A VALUE THE COMPILER CANNOT FOLD. Round-tripping through a static forces the
+// operand into a register at run time, so an expression using it survives into
+// the image as real instructions instead of a constant.
+static u8[16] OPQ
+fn opaque(uint64 v) -> uint64 {
+    store64(OPQ, v)
+    return load64(OPQ)
+}
+
+fn eputc(uint64 c) { store32(UART, c) }
+
+fn eputs(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 {
+        eputc(load8(s + i))
+        i = i + 1
+    }
+}
+
+static u8[32] NB
+fn eputu(uint64 v) {
+    // Decimal, most significant digit first, without a divide-by-ten table.
+    if v == 0 { eputc(48)  return }
+    uint64 n = 0
+    while v != 0 {
+        store8(NB + n, 48 + (v % 10))
+        v = v / 10
+        n = n + 1
+    }
+    while n != 0 {
+        n = n - 1
+        eputc(load8(NB + n))
+    }
+}
+
+fn row(uint64 name, uint64 v) {
+    eputs(name)
+    eputs(" ")
+    eputu(v)
+    eputs("\n")
+}
+
+fn main() -> uint64 {
+    eputs("A64EMU SMOKE\n")
+
+    // EVERY OPERAND COMES THROUGH `opaque`, AND THAT IS THE WHOLE POINT.
+    //
+    // The first version of this file wrote `row("mul", 6 * 7)`, which krc folds
+    // at compile time -- so the image contained the constant 42 and no multiply
+    // instruction at all. The row printed the right answer under both emulators
+    // while testing neither, and it was caught the only way such a thing is: by
+    // breaking a64emu's MADD on purpose and watching the comparison still pass.
+    //
+    // opaque() launders a value through memory the compiler cannot see through,
+    // so the arithmetic below survives into the image as instructions.
+    uint64 a = opaque(40)
+    uint64 b = opaque(2)
+    uint64 c = opaque(100)
+    uint64 d = opaque(58)
+    uint64 e = opaque(6)
+    uint64 f = opaque(7)
+    row("add", a + b)
+    row("sub", c - d)
+    row("mul", e * f)
+    row("div", opaque(294) / f)
+    row("mod", c % d)
+    // MSUB is how `%` is built (a - (a/b)*b), so the row above covers it; this
+    // one covers MADD with a non-zero accumulator.
+    row("madd", a * b + c)
+
+    // Shifts and masks: the operand-size question, asked where it shows.
+    row("shl", opaque(1) << opaque(20))
+    row("shr", opaque(0xF0000000) >> opaque(24))
+    row("and", opaque(0xFF00FF00) & opaque(0x0FF00FF0))
+    row("orr", opaque(0x0F0F0F0F) | opaque(0xF0F0F0F0))
+    row("eor", opaque(0xFFFF0000) ^ opaque(0x00FFFF00))
+
+    // Comparison, which is SUBS with the result discarded -- so this is really a
+    // test that the C and V flags come out right for a subtraction.
+    uint64 lt = 0
+    if opaque(3) < opaque(9) { lt = 1 }
+    row("lt", lt)
+    uint64 gt = 0
+    if opaque(9) > opaque(3) { gt = 1 }
+    row("gt", gt)
+    uint64 eq = 0
+    if opaque(42) == opaque(42) { eq = 1 }
+    row("eq", eq)
+    // Unsigned, where a borrow that set the carry backwards would flip it.
+    uint64 big = opaque(0xFFFFFFFFFFFFFFFF)
+    uint64 ugt = 0
+    if big > opaque(1) { ugt = 1 }
+    row("ugt", ugt)
+
+    // A loop, so branches are taken and not taken many times.
+    uint64 sum = 0
+    uint64 i = 0
+    while i < 100 {
+        sum = sum + i
+        i = i + 1
+    }
+    row("sum", sum)
+
+    // Calls and returns, which exercise the link register and the stack.
+    row("nest", nest3(5))
+
+    // Memory, at a stack address and through a pointer.
+    u8[64] buf
+    store64(buf, 0x0123456789ABCDEF)
+    row("ld64", load64(buf))
+    store32(buf + 8, 0xDEADBEEF)
+    row("ld32", load32(buf + 8))
+    store8(buf + 16, 200)
+    row("ld8", load8(buf + 16))
+
+    eputs("A64EMU DONE\n")
+    asm { "wfi" }
+    return 0
+}
+
+fn nest1(uint64 v) -> uint64 { return v + 1 }
+fn nest2(uint64 v) -> uint64 { return nest1(v) * 2 }
+fn nest3(uint64 v) -> uint64 { return nest2(v) + nest1(v) }

@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_pe.kr -- load a PE (`--emit=uefi`) image and enter it, for kexec.
+//
+// THE OTHER HALF OF UEFI KEXEC. A UEFI-booted kernel can already enter a
+// MULTIBOOT target: the trampoline in x86_kexec.kr brings its own GDT, leaves
+// long mode and jumps, and seven gate rows say so. What it could not do is
+// enter a PE -- which is the format the machine actually booted, the one that
+// keeps the GOP framebuffer, and the only one that exists on real UEFI
+// hardware where there is no `-kernel` to fall back to.
+//
+// AND IT IS THE EASIER DIRECTION, WHICH IS THE POINT. The multiboot handoff is
+// awkward precisely because the incoming entry is 32-BIT protected-mode code,
+// so the trampoline has to LEAVE long mode -- far return to a 32-bit segment,
+// CR0.PG off, EFER.LME off, CR4.PAE off -- and that is why it had to be
+// hand-assembled data rather than source. A PE's entry is ALREADY 64-BIT.
+// There is no mode transition here at all: place the sections, set a stack,
+// jump. The entire descent through compatibility mode simply does not happen.
+//
+// WHAT WAS ACTUALLY BLOCKING IT WAS NEVER THE JUMP. `--emit=uefi` enters at
+// ApexRift's UEFI entry, which calls GetMemoryMap, reads the ESP, and then
+// ExitBootServices -- and after a kexec there is no firmware left to ask,
+// because the kernel handing over already exited boot services. The incoming
+// image would try to exit them a second time with none to exit. The fix is
+// core/handoff.kr's boot record: the outgoing kernel answers those questions
+// itself, from a firmware it still had, and the incoming one adopts the
+// answers instead of asking. See uefi_adopt().
+//
+// THE IMAGE krc EMITS IS UNUSUALLY SIMPLE, and the loader checks that rather
+// than assuming it. Measured on a real BOOTX64.EFI: ImageBase 0,
+// SectionAlignment == FileAlignment == 0x1000, each section's VirtualAddress
+// EQUAL to its PointerToRawData, SizeOfImage equal to the file length, and no
+// relocation directory. A flat copy of the file would in fact be a correct
+// load today. It is not what this does: every one of those is a property of
+// the current producer, and a loader that depended on them would break
+// silently the first time one changed. Sections are placed where the headers
+// say, the image is zeroed first so gaps and BSS tails are right by
+// construction, and anything outside the shape below is REFUSED rather than
+// approximated.
+
+static uint64 E_PE_NOT_PE  = 371
+static uint64 E_PE_MACHINE = 372
+static uint64 E_PE_FORM    = 373
+static uint64 E_PE_FIT     = 374
+
+// WHERE IT GOES, AND WHY IT IS THE ADDRESS THE MULTIBOOT PATH ALREADY USES.
+// OVMF reports EfiConventionalMemory at 0x00100000..0x00800000 on every memory
+// size this project has measured, and firmware places the running image far
+// above it -- which is exactly why `kexec <multiboot> go` can copy to 0x400000
+// under UEFI and does. Reusing it keeps ONE assumption about this machine's low
+// memory instead of two, and it is the one already carried by a green gate row.
+//
+// THE CEILING IS THE REST OF THAT REGION. 0x800000 - 0x400000 is 4 MiB; an
+// image larger than that is refused rather than written past the end of the
+// only range known to be free. The current kernel is 1.66 MB.
+static uint64 PE_LOAD_AT  = 0x400000
+static uint64 PE_LOAD_MAX = 0x400000
+
+// AND THE STACK BELOW IT, at the address the multiboot build is linked to use
+// (`--stack-top=0x3F0000`). Same region, same evidence, and below the image so
+// a deep call cannot walk into it.
+static uint64 PE_STACK_TOP = 0x3F0000
+
+static uint64 pe_entry_rva = 0
+static uint64 pe_size_img  = 0
+static uint64 pe_nsec      = 0
+static uint64 pe_sectab    = 0
+static uint64 pe_size_hdr  = 0
+
+fn x86_pe_entry_rva() -> uint64 { return pe_entry_rva }
+fn x86_pe_size()      -> uint64 { return pe_size_img }
+fn x86_pe_sections()  -> uint64 { return pe_nsec }
+fn x86_pe_load_at()   -> uint64 { return PE_LOAD_AT }
+fn x86_pe_stack_top() -> uint64 { return PE_STACK_TOP }
+
+// Is this a PE at all? Cheap, total, and separate from the shape checks, so
+// `kexec` can tell "you handed me a multiboot image" from "you handed me a PE
+// this loader will not run". Those have completely different remedies.
+fn x86_pe_is_pe(uint64 img, uint64 len) -> uint64 {
+    if len < 512 { return 0 }
+    if load8(img) != 0x4D { return 0 }               // 'M'
+    if load8(img + 1) != 0x5A { return 0 }           // 'Z'
+    uint64 e = load32(img + 0x3C)
+    if e + 24 > len { return 0 }
+    if load32(img + e) != 0x00004550 { return 0 }    // "PE\0\0"
+    return 1
+}
+
+// Parse the headers into the statics above. Returns 1, or 0 with an errno.
+//
+// EVERY REFUSAL HERE IS A WAY TO PRODUCE A RUNNING MACHINE THAT IS WRONG
+// RATHER THAN A MACHINE THAT STOPPED, which is the class of failure this file
+// exists to avoid: the jump is one-way and the console does not come back, so
+// anything not checked before it is not checked at all.
+fn x86_pe_parse(uint64 img, uint64 len) -> uint64 {
+    pe_entry_rva = 0
+    pe_size_img = 0
+    pe_nsec = 0
+    pe_sectab = 0
+    pe_size_hdr = 0
+    if x86_pe_is_pe(img, len) == 0 { return ar_set_err(E_PE_NOT_PE) }
+
+    uint64 e = load32(img + 0x3C)
+    // COFF: Machine at +4, NumberOfSections at +6, SizeOfOptionalHeader at +20.
+    //
+    // THE MACHINE CHECK IS NOT A FORMALITY. A PE carries exactly ONE COFF
+    // Machine value, which is the permanent reason UEFI is single-architecture
+    // and the fat-image work stops at this boundary. An arm64 BOOTAA64.EFI is
+    // a perfectly well-formed PE; entering it here would execute A64
+    // instructions as x86-64 ones, and the first thing that happens is not a
+    // diagnosable fault.
+    uint64 mach = load16(img + e + 4)
+    if mach != 0x8664 { return ar_set_err(E_PE_MACHINE) }
+
+    uint64 nsec = load16(img + e + 6)
+    uint64 szopt = load16(img + e + 20)
+    if nsec == 0 { return ar_set_err(E_PE_FORM) }
+    if nsec > 64 { return ar_set_err(E_PE_FORM) }
+    uint64 o = e + 24
+    if o + szopt > len { return ar_set_err(E_PE_NOT_PE) }
+    // PE32+ only. A 32-bit PE has a different optional-header layout -- no
+    // 8-byte ImageBase -- so every offset below would be read from the wrong
+    // place and produce plausible nonsense rather than a refusal.
+    if load16(img + o) != 0x20B { return ar_set_err(E_PE_FORM) }
+    if szopt < 112 { return ar_set_err(E_PE_FORM) }
+
+    uint64 entry  = load32(img + o + 16)
+    uint64 base   = load64(img + o + 24)
+    uint64 salign = load32(img + o + 32)
+    uint64 szimg  = load32(img + o + 56)
+    uint64 szhdr  = load32(img + o + 60)
+
+    // PAGE-GRANULAR SECTIONS, because that is what "place it at PE_LOAD_AT" can
+    // honour. A SectionAlignment finer than a page would have two sections
+    // sharing one page with different intentions for it.
+    if salign != 0x1000 { return ar_set_err(E_PE_FORM) }
+    if szimg == 0 { return ar_set_err(E_PE_FORM) }
+    if szhdr > szimg { return ar_set_err(E_PE_FORM) }
+    if entry >= szimg { return ar_set_err(E_PE_FORM) }
+
+    // NO FIXUPS ARE APPLIED, SO NONE MAY BE NEEDED. The image krc emits has
+    // ImageBase 0 and no relocation directory, which is what makes it loadable
+    // at an address nothing linked it for. An image that DOES carry
+    // relocations is linked for its own ImageBase and would need every one of
+    // them rewritten; loading it here would leave every absolute reference
+    // pointing into whatever used to be at that address.
+    //
+    // DataDirectory[5] is the base-relocation table: PE32+ puts the directory
+    // at optional-header +112, so entry 5's size is at +152+4.
+    if szopt >= 160 {
+        if load32(img + o + 156) != 0 { return ar_set_err(E_PE_FORM) }
+    }
+    // An ImageBase this loader is not honouring is the same hazard stated the
+    // other way round, and it catches a producer that dropped its .reloc
+    // section without moving to position-independent code.
+    if base != 0 {
+        if base != PE_LOAD_AT { return ar_set_err(E_PE_FORM) }
+    }
+
+    if szimg > PE_LOAD_MAX { return ar_set_err(E_PE_FIT) }
+
+    uint64 st = o + szopt
+    if st + nsec * 40 > len { return ar_set_err(E_PE_FORM) }
+
+    // EVERY SECTION CHECKED BEFORE ONE BYTE IS WRITTEN. A loader that copied as
+    // it validated would have already overwritten 0x400000 when it found the
+    // section that made the image unusable -- and 0x400000 is where the
+    // multiboot path's target lives too.
+    uint64 i = 0
+    while i < nsec {
+        uint64 s = img + st + i * 40
+        uint64 vsz = load32(s + 8)
+        uint64 va  = load32(s + 12)
+        uint64 rsz = load32(s + 16)
+        uint64 pra = load32(s + 20)
+        uint64 span = vsz
+        if rsz > span { span = rsz }
+        if va + span > szimg { return ar_set_err(E_PE_FORM) }
+        // A section with raw data must have it inside the file. Checked as a
+        // sum rather than as two comparisons because either alone passes for a
+        // PointerToRawData near the end with a huge SizeOfRawData.
+        if rsz != 0 {
+            if pra + rsz > len { return ar_set_err(E_PE_FORM) }
+            if pra + rsz < pra { return ar_set_err(E_PE_FORM) }
+        }
+        i = i + 1
+    }
+
+    pe_entry_rva = entry
+    pe_size_img = szimg
+    pe_nsec = nsec
+    pe_sectab = st
+    pe_size_hdr = szhdr
+    return 1
+}
+
+// Place the parsed image at PE_LOAD_AT. x86_pe_parse must have returned 1.
+//
+// ZEROED FIRST, WHICH IS WHAT MAKES THE GAPS AND THE BSS RIGHT BY
+// CONSTRUCTION. A section whose VirtualSize exceeds its SizeOfRawData has a
+// tail that must read as zero -- that is where a PE puts what an ELF would
+// call .bss -- and the space between sections must too. Zeroing the whole
+// span once costs one pass and removes both as things to get right per
+// section. It also means a machine that has kexec'd before does not hand the
+// new kernel the PREVIOUS image's bytes in the gaps, which is the shape of bug
+// [[zeroed-memory-hides-bugs]] is about: only the run after a run shows it.
+fn x86_pe_place(uint64 img, uint64 dst) -> uint64 {
+    if pe_size_img == 0 { return 0 }
+    memset(dst, 0, pe_size_img)
+    // The headers themselves are part of the loaded image: the entry code has
+    // no need of them, but a PE is self-describing and something reading its
+    // own headers at ImageBase is entitled to find them.
+    uint64 i = 0
+    while i < pe_size_hdr {
+        store8(dst + i, load8(img + i))
+        i = i + 1
+    }
+    uint64 n = 0
+    while n < pe_nsec {
+        uint64 s = img + pe_sectab + n * 40
+        uint64 va  = load32(s + 12)
+        uint64 rsz = load32(s + 16)
+        uint64 pra = load32(s + 20)
+        uint64 j = 0
+        while j < rsz {
+            store8(dst + va + j, load8(img + pra + j))
+            j = j + 1
+        }
+        n = n + 1
+    }
+    return 1
+}
+
+// --- the entry stub ----------------------------------------------------------
+//
+// IT COPIES, AND THAT IS WHAT MAKES A SECOND KEXEC POSSIBLE. The first version
+// placed the image directly at PE_LOAD_AT from KernRift and jumped -- which
+// works exactly once. After one swap the running kernel IS at 0x400000, so
+// `memset(PE_LOAD_AT, ...)` wipes the code doing the wiping. Measured: the
+// second `kexec /bin/kernel.efi go` in one session parsed the headers, printed
+// them, and killed the machine mid-copy.
+//
+// So the image is BUILT ON THE HEAP -- zeroed, headers and sections placed, all
+// in KernRift where it is easy to get right -- and the stub does one flat
+// `rep movsb` into place from 22 MiB up, where nothing it copies can reach it.
+// That is the same division of labour x86_kexec.kr's trampoline uses, for the
+// same reason, and it is the reason a trampoline exists at all.
+//
+// FIFTY BYTES, AND NOT ONE OF THEM CHANGES A MODE. Compare x86_kexec.kr's 137,
+// most of which is leaving long mode: far return to a 32-bit segment, CR0.PG
+// off, EFER.LME off, CR4.PAE off. A PE entry is already 64-bit, the GDT in use
+// is already correct for it, and paging stays exactly as it is.
+//
+// IT IS STILL A BLOB TAKING ITS ARGUMENTS FROM MEMORY, for the reason that file
+// gives: `call_ptr` passes the SysV registers on a --emit=image build and the
+// Microsoft x64 ones on --emit=uefi, so a stub reading its arguments from
+// registers reads different things depending on how the kernel running it was
+// built. A memory block has no calling convention to get wrong.
+//
+// THE BYTES CAME FROM AN ASSEMBLER, NOT FROM ARITHMETIC IN A COMMENT.
+// `llvm-mc -triple=x86_64 --show-encoding`, and the packing into store64s was
+// machine-checked by reconstructing the byte string from the constants below
+// and comparing it to the assembler's:
+//
+//     cli                      fa
+//     movq 0x1600188, %rsp     48 8b 24 25 88 01 60 01
+//     movq 0x1600170, %rsi     48 8b 34 25 70 01 60 01
+//     movq 0x1600178, %rdi     48 8b 3c 25 78 01 60 01
+//     movq 0x1600180, %rcx     48 8b 0c 25 80 01 60 01
+//     cld                      fc
+//     rep movsb                f3 a4
+//     movq 0x1600190, %rax     48 8b 04 25 90 01 60 01
+//     xorl %ecx, %ecx          31 c9
+//     xorl %edx, %edx          31 d2
+//     jmpq *%rax               ff e0
+//
+// THE SIB BYTE IS THE WHOLE TRICK AND IS WORTH NAMING. In 64-bit mode a ModRM
+// of mod=00 rm=101 is RIP-RELATIVE, not absolute -- so the obvious encoding of
+// "load from this address" silently becomes "load from here plus this offset".
+// The 0x25 SIB (no base, no index) is how an absolute disp32 is spelled at all.
+// The same hazard bites the incoming MULTIBOOT stub's own lgdt from the other
+// side, where the plain form is correct because it runs in COMPATIBILITY mode.
+//
+// THE STACK IS SET BEFORE THE COPY AND IS BELOW THE DESTINATION. `rep movsb`
+// needs no stack, but the incoming kernel does, and 0x3F0000 is the address the
+// multiboot build is linked for -- the same region, already proven free, and
+// below 0x400000 so the copy cannot land on it.
+//
+// rcx AND rdx ARE ZEROED DELIBERATELY. They are the Microsoft x64 first two
+// arguments, which is where firmware would have put an ImageHandle and a
+// SystemTable. There is no firmware; passing zero means the incoming kernel's
+// uefi_detect() fails honestly rather than reading a stale table, and the boot
+// record is what tells it how it really came up.
+static uint64 PE_STUB_AT  = 0x16001A0
+static uint64 PE_PARAM_AT = 0x1600170
+
+fn x86_pe_stub_at()  -> uint64 { return PE_STUB_AT }
+fn x86_pe_param_at() -> uint64 { return PE_PARAM_AT }
+
+fn x86_pe_param(uint64 src, uint64 dst, uint64 len, uint64 stack, uint64 entry) {
+    store64(PE_PARAM_AT +  0, src)
+    store64(PE_PARAM_AT +  8, dst)
+    store64(PE_PARAM_AT + 16, len)
+    store64(PE_PARAM_AT + 24, stack)
+    store64(PE_PARAM_AT + 32, entry)
+}
+
+fn x86_pe_stub_build(uint64 t) -> uint64 {
+    // The displacements inside these bytes are absolute, so the blob is correct
+    // at PE_STUB_AT and nowhere else -- the same reason x86_kexec_tramp_build
+    // refuses any other base.
+    if t != PE_STUB_AT { return 0 }
+    store64(t +  0, 0x60018825248B48FA)   // cli; mov rsp, [0x1600188]
+    store64(t +  8, 0x60017025348B4801)   // mov rsi, [0x1600170]
+    store64(t + 16, 0x600178253C8B4801)   // mov rdi, [0x1600178]
+    store64(t + 24, 0x600180250C8B4801)   // mov rcx, [0x1600180]
+    store64(t + 32, 0x25048B48A4F3FC01)   // cld; rep movsb; mov rax,...
+    store64(t + 40, 0xD231C93101600190)   // ...[0x1600190]; xor ecx,ecx; xor edx,edx
+    store16(t + 48, 0xE0FF)               // jmp rax
+    return 1
+}

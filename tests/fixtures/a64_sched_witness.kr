@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_sched_witness.kr -- the kernel's run queue, on arm64, judged by QEMU.
+//
+// WHY THIS IS NOT COVERED BY tools/sched_check.kr. That runs on the build host
+// and is x86_64 only, because tools/hostsys.kr carries x86_64 syscall numbers.
+// core/sched.kr is built for the handset, where every lock acquisition inside
+// it lowers to an LDAXR/STLXR retry loop rather than a single x86 LOCK CMPXCHG
+// -- a different construction on a different memory model. A queue proved on
+// x86_64 is a queue that has not been proved where it will run.
+//
+// WHY THIS IS NOT COVERED BY `sched` ON THE HANDSET EITHER. That proves cores
+// really do pull from one queue, which is the property that matters, and it
+// cannot run anywhere but on the phone. This one runs on every gate, needs no
+// hardware, and is compared against QEMU byte for byte by tools/emu-vs-qemu.sh
+// -- so the arm64 lowering of everything the queue rests on is checked by an
+// implementation nobody here wrote, on every change, forever.
+//
+// THE ONE THING IT STILL CANNOT SEE is contention: one core claiming in
+// sequence passes against a lock that does nothing. That is the handset's job.
+// What it CAN see, and the host check cannot, is that the ordering the queue
+// depends on survives a weakly-ordered machine.
+
+import "../../std/uart_pl011.kr"
+import "../../std/cstr.kr"
+import "../../core/spin.kr"
+import "../../core/sched.kr"
+
+static u8[32] KNB
+static u8[8] KONEC
+fn putc(uint64 c) { store8(KONEC, c)  write(1, KONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+fn dec(uint64 v) { uint64 n = fmt_uint(KNB, v)  write(1, KNB, n) }
+@builtin_override
+fn print(uint64 v) -> uint64 { dec(v)  return 0 }
+
+static uint64 bad = 0
+fn row(uint64 name, uint64 got, uint64 want) {
+    if got == want { puts("PASS ") }
+    else { puts("FAIL ")  bad = bad + 1 }
+    puts(name)
+    puts(" got ")  dec(got)
+    puts(" want ") dec(want)
+    nl()
+}
+
+// A job body. Nothing here calls it; the queue carries an address and an
+// argument and does not care what they mean.
+fn kw_job(uint64 a) -> uint64 { return a * 3 }
+
+fn main() -> uint64 {
+    // NO uart init call, matching a64_spin_witness: importing std/uart_pl011.kr
+    // is what routes write(1, ...) to the PL011 in a freestanding image, and
+    // re-initialising it here would be a difference between this witness and
+    // every other one for no reason.
+    putsn("SCHED WITNESS")
+
+    // A. EMPTY. A pump loop that treats "empty" as "not idle" never terminates.
+    sched_init()
+    row("cap-64", sched_cap(), 64)
+    row("empty-queued", sched_queued_n(), 0)
+    row("empty-running", sched_running_n(), 0)
+    row("empty-idle", sched_idle(), 1)
+    row("claim-on-empty", sched_claim(1, 0), 0)
+    row("failed-claim-uncounted", sched_claims_n(), 0)
+    row("empty-consistent", sched_claims_are_unique(), 1)
+
+    // B. ONE JOB, END TO END. Ids are 1-based so 0 can mean "none".
+    uint64 j1 = sched_submit(fn_addr("kw_job"), 7, 0)
+    row("first-id-1", j1, 1)
+    row("submitted-QUEUED", sched_state(j1), 1)
+    row("arg-round-trip", sched_arg(j1), 7)
+    row("not-idle-when-queued", sched_idle(), 0)
+    row("claim-returns-id", sched_claim(5, 0), 1)
+    row("claimed-RUNNING", sched_state(j1), 2)
+    row("core-recorded", sched_core(j1), 5)
+    // The assertion the file is built around: with the lock gone, two cores
+    // reaching claim together both see slot 0 QUEUED and both get id 1.
+    row("no-second-claim", sched_claim(6, 0), 0)
+    row("one-claim-counted", sched_claims_n(), 1)
+    row("unique-claims", sched_claims_are_unique(), 1)
+    row("complete-RUNNING-ok", sched_complete(j1, 21, 99, 0), 1)
+    row("completed-DONE", sched_state(j1), 3)
+    row("result-round-trip", sched_result(j1), 21)
+    row("done-is-idle", sched_idle(), 1)
+    // Completing twice is refused: a secondary's block reports FIN == SEQ and
+    // goes on reporting it, so a harvest loop that reads twice sees the same
+    // finished job again.
+    row("complete-twice-refused", sched_complete(j1, 5, 5, 0), 0)
+    row("no-overwrite", sched_result(j1), 21)
+    row("release-DONE-ok", sched_release(j1, 0), 1)
+    row("released-FREE", sched_state(j1), 0)
+    row("release-FREE-refused", sched_release(j1, 0), 0)
+
+    // C. FIFO ACROSS A REUSED SLOT. This is the case a slot-index scan gets
+    //    wrong: the reused slot is the lowest index but the newest job.
+    sched_init()
+    uint64 a1 = sched_submit(fn_addr("kw_job"), 101, 0)
+    uint64 a2 = sched_submit(fn_addr("kw_job"), 102, 0)
+    uint64 a3 = sched_submit(fn_addr("kw_job"), 103, 0)
+    row("ids-1-2-3", a1 + a2 * 10 + a3 * 100, 321)
+    uint64 f1 = sched_claim(1, 0)
+    row("oldest-first", sched_arg(f1), 101)
+    sched_complete(f1, 0, 0, 0)
+    sched_release(f1, 0)
+    uint64 a4 = sched_submit(fn_addr("kw_job"), 104, 0)
+    row("slot-reused", a4, 1)
+    row("reused-seq-newer", sched_seq_of(a4) > sched_seq_of(a3), 1)
+    row("no-queue-jumping", sched_arg(sched_claim(2, 0)), 102)
+    row("then-the-third", sched_arg(sched_claim(3, 0)), 103)
+    row("reused-slot-last", sched_arg(sched_claim(4, 0)), 104)
+    row("four-jobs-four-claims", sched_claim(5, 0), 0)
+    row("unique-after-fifo", sched_claims_are_unique(), 1)
+
+    // D. THE BOUND REFUSES RATHER THAN OVERWRITES.
+    sched_init()
+    uint64 i = 0
+    uint64 idbad = 0
+    while i < 64 {
+        if sched_submit(fn_addr("kw_job"), 1000 + i, 0) != i + 1 { idbad = idbad + 1 }
+        i = i + 1
+    }
+    row("64-ids-in-order", idbad, 0)
+    row("65th-refused", sched_submit(fn_addr("kw_job"), 9999, 0), 0)
+    row("refusal-counted", sched_refused_n(), 1)
+    row("64th-intact", sched_arg(64), 1063)
+    row("first-intact", sched_arg(1), 1000)
+
+    // E. DRAINING 64 THROUGH 3 CORES, the shape a pump loop runs.
+    uint64 expect_arg = 1000
+    uint64 orderbad = 0
+    uint64 drained = 0
+    while sched_idle() == 0 {
+        uint64 id = sched_claim((drained % 3) + 1, 0)
+        if id == 0 { orderbad = orderbad + 1000  sched_init() }
+        else {
+            if sched_arg(id) != expect_arg { orderbad = orderbad + 1 }
+            expect_arg = expect_arg + 1
+            sched_complete(id, sched_arg(id) * 3, 1, 0)
+            sched_release(id, 0)
+            drained = drained + 1
+        }
+    }
+    row("drained-in-order", orderbad, 0)
+    row("all-64-drained", drained, 64)
+    row("64-releases", sched_released_n(), 64)
+    row("unique-after-drain", sched_claims_are_unique(), 1)
+    row("slots-came-back", sched_submit(fn_addr("kw_job"), 1, 0), 1)
+
+    // F. OUT-OF-RANGE IDS REFUSED, NOT WRAPPED. id 65 must not land on slot 0.
+    sched_init()
+    uint64 g1 = sched_submit(fn_addr("kw_job"), 55, 0)
+    sched_claim(1, 0)
+    row("complete-id-0", sched_complete(0, 1, 1, 0), 0)
+    row("complete-id-65", sched_complete(65, 1, 1, 0), 0)
+    row("real-job-untouched", sched_state(g1), 2)
+    row("result-not-written", sched_result(g1), 0)
+    row("state-id-65", sched_state(65), 0)
+    row("release-id-65", sched_release(65, 0), 0)
+
+    // G. THE LOCK IS GIVEN BACK. Every entry point above locks; a missing
+    //    unlock would hang rather than fail, so reaching here is most of the
+    //    proof. This pins the resting state so a lock left held by the LAST
+    //    call is caught too.
+    row("queue-lock-free-at-rest", spin_is_held(sched_lock_addr()), 0)
+
+    if bad == 0 { putsn("SCHED OK") }
+    else { puts("SCHED FAILURES ")  dec(bad)  nl() }
+    putsn("SCHED DONE")
+    return 0
+}

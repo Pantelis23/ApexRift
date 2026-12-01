@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/hostsys_witness.kr -- does tools/hostsys.kr actually reach the kernel?
+//
+// WHAT THIS REPLACED, AND WHY THE REPLACEMENT IS BETTER. hostsys.kr used to
+// issue `syscall` as raw hex through inline asm, and a checker disassembled the
+// emitted code to prove the hex still assembled to one `syscall` and that
+// nothing read rcx or r11 afterwards. Both questions vanished when the file
+// moved to the `syscall_raw` builtin: krc owns the lowering, so there is no
+// register bet and no hand-assembled instruction to verify.
+//
+// What is left to get wrong is the TABLE, and no static check can see it:
+// syscall 17 instead of 16 is a perfectly formed syscall. So this asks whether
+// the layer WORKS, against outcomes only the real kernel produces.
+//
+// EVERY ROW HERE EXISTS BECAUSE A MUTANT SURVIVED WITHOUT IT. The first version
+// had fifteen rows and tools/mutate_hostsys.sh killed only fourteen of twenty-
+// six mutations. What the survivors taught:
+//
+//   * `read` -> 17 survived, because 17 is pread64 and pread64(offset 0) returns
+//     the same bytes a first read would. A SECOND, SEQUENTIAL read tells them
+//     apart: pread64 does not advance the file offset, so it hands back the
+//     first half again.
+//   * `write` -> 18 survived for the mirror-image reason (pwrite64). Two
+//     sequential writes tell them apart: pwrite64(0) overwrites rather than
+//     appends.
+//   * `O_CREAT` -> 128 survived only because the test file was left behind by
+//     the PREVIOUS RUN, so the open needed no O_CREAT. A test that depends on
+//     its own leftovers is not a test; it unlinks first now.
+//   * `O_WRONLY` -> 2 survived because O_RDWR can also write. Proving a flag is
+//     write-ONLY needs a read that fails.
+//   * the short-write guard survived because no write in the test ever failed.
+//     h_write_all on a read-only descriptor must return 0, not the full count.
+//   * the errno predicate widened to half the address space survived because
+//     nothing here returns a value in the widened range. h_is_err is a pure
+//     function and can simply be asked about its boundaries.
+//   * TCGETS -> TCSETS survived, and all four termios masks were unobservable,
+//     because a regular file is not a tty. /dev/ptmx IS one, on every Linux, and
+//     its master accepts TCGETS/TCSETS with the changes sticking -- which makes
+//     h_tty_raw testable flag by flag with no handset attached.
+//
+// Every row prints PASS or FAIL and the process exits non-zero if any failed, so
+// tools/build-krconsole.sh can refuse a build that does not pass.
+
+import "hostsys.kr"
+import "../std/cstr.kr"
+
+static u8[512] W_BUF
+static u8[512] W_BUF2
+static u8[64]  W_TIO
+static u8[64]  W_NUM
+static uint64 w_fails = 0
+
+fn w_put(uint64 s) { h_write_all(1, s, cstr_len(s)) }
+
+fn w_row(uint64 ok, uint64 label) {
+    if ok != 0 { w_put("  PASS: ") }
+    else { w_put("  FAIL: ")  w_fails = w_fails + 1 }
+    w_put(label)
+    w_put("\n")
+}
+
+fn w_row_num(uint64 ok, uint64 label, uint64 v) {
+    if ok != 0 { w_put("  PASS: ") }
+    else { w_put("  FAIL: ")  w_fails = w_fails + 1 }
+    w_put(label)
+    w_put(" (")
+    cstr_u64_dec(W_NUM, 64, v)
+    w_put(W_NUM)
+    w_put(")\n")
+}
+
+fn w_path() -> uint64 { return "/tmp/.hostsys_witness.tmp" }
+
+// --- the pure predicates ----------------------------------------------------
+//
+// -errno occupies [-4095, -1], which unsigned is [0xFFFFFFFFFFFFF001,
+// 0xFFFFFFFFFFFFFFFF]. Both ends matter: 0xFFFFFFFFFFFFF000 is -4096 and is NOT
+// an error, and a predicate that fires on any value with the top bit set would
+// misread a high pointer as a failure.
+fn w_errno_rows() {
+    w_row(h_is_err(0) == 0,                       "h_is_err(0) is not an error")
+    w_row(h_is_err(18) == 0,                      "h_is_err(18) -- a byte count -- is not an error")
+    w_row(h_is_err(0x7FFFFFFFFFFFFFFF) == 0,      "h_is_err is not fooled by a large positive value")
+    w_row(h_is_err(0x8000000000000000) == 0,      "h_is_err is not fooled by the top bit alone")
+    w_row(h_is_err(0xFFFFFFFFFFFFF000) == 0,      "h_is_err(-4096) is outside the errno range")
+    w_row(h_is_err(0xFFFFFFFFFFFFF001) != 0,      "h_is_err(-4095) is the bottom of the errno range")
+    w_row(h_is_err(0xFFFFFFFFFFFFFFFF) != 0,      "h_is_err(-1) is an error")
+    w_row_num(h_errno(0xFFFFFFFFFFFFFFFE) == 2,   "h_errno(-2) is 2", h_errno(0xFFFFFFFFFFFFFFFE))
+    w_row_num(h_errno(18) == 0,                   "h_errno of a success is 0", h_errno(18))
+}
+
+// --- files ------------------------------------------------------------------
+fn w_file_rows() {
+    // START FROM NOTHING. The O_CREAT mutant survived on a file this test had
+    // left behind, so the state it depends on is created here, not inherited.
+    h_unlink(w_path())
+    uint64 gone = h_open(w_path(), 0, 0)
+    w_row(h_is_err(gone) != 0, "the test file is absent before the test creates it")
+
+    uint64 fd = h_open(w_path(), O_WRONLY | O_CREAT | O_TRUNC, 420)
+    w_row_num(h_is_err(fd) == 0, "open(O_WRONLY|O_CREAT) returns a descriptor", fd)
+
+    // WRITE-ONLY MEANS READING FAILS. O_RDWR would also let the writes below
+    // succeed, so this is the only row that distinguishes the two.
+    uint64 nope = h_read(fd, W_BUF, 8)
+    w_row_num(h_errno(nope) == 9, "reading an O_WRONLY descriptor gives EBADF", h_errno(nope))
+
+    // TWO SEQUENTIAL WRITES. pwrite64 with a zero offset would overwrite the
+    // first with the second and leave four bytes in the file, not eight.
+    uint64 w1 = h_write_all(fd, "AAAA", 4)
+    uint64 w2 = h_write_all(fd, "BBBB", 4)
+    w_row_num(w1 == 4, "the first write took 4 bytes", w1)
+    w_row_num(w2 == 4, "the second write took 4 bytes", w2)
+    h_close(fd)
+
+    fd = h_open(w_path(), 0, 0)
+    w_row_num(h_is_err(fd) == 0, "reopening for read succeeds", fd)
+    uint64 got = h_read(fd, W_BUF, 512)
+    store8(W_BUF + got, 0)
+    w_row_num(got == 8, "the file holds 8 bytes, so writes APPENDED", got)
+    w_row(cstr_eq(W_BUF, "AAAABBBB"), "and they are in order: AAAABBBB")
+    h_close(fd)
+
+    // TWO SEQUENTIAL READS. pread64 with a zero offset would return "AAAA"
+    // twice, because it does not advance the file offset.
+    fd = h_open(w_path(), 0, 0)
+    uint64 r1 = h_read(fd, W_BUF, 4)
+    uint64 r2 = h_read(fd, W_BUF2, 4)
+    store8(W_BUF + 4, 0)
+    store8(W_BUF2 + 4, 0)
+    w_row_num(r1 == 4, "the first read took 4 bytes", r1)
+    w_row_num(r2 == 4, "the second read took 4 bytes", r2)
+    w_row(cstr_eq(W_BUF, "AAAA"), "the first read got AAAA")
+    w_row(cstr_eq(W_BUF2, "BBBB"), "the second read got BBBB, so reads ADVANCE the offset")
+
+    // A FAILING WRITE MUST BE REPORTED AS SHORT. This descriptor is read-only,
+    // so every write attempt errors and h_write_all must say it moved nothing.
+    uint64 refused = h_write_all(fd, "XXXX", 4)
+    w_row_num(refused == 0, "h_write_all on a read-only fd reports 0, not 4", refused)
+
+    // IOCTL on a regular file: only the real ioctl path produces ENOTTY here.
+    uint64 io = h_ioctl(fd, TCGETS, W_TIO)
+    w_row_num(h_errno(io) == 25, "ioctl(TCGETS) on a regular file gives ENOTTY", h_errno(io))
+
+    w_row_num(h_errno(h_close(fd)) == 0, "close succeeds", 0)
+    uint64 dbl = h_close(fd)
+    w_row_num(h_errno(dbl) == 9, "closing twice gives EBADF, so close really closed", h_errno(dbl))
+
+    uint64 bad = h_open("/nonexistent/hostsys/witness", 0, 0)
+    w_row(h_is_err(bad) != 0, "a failed open is recognised as an error")
+    w_row_num(h_errno(bad) == 2, "and its errno is ENOENT", h_errno(bad))
+
+    // O_TRUNC, WHICH ONLY SHOWS ON A FILE THAT ALREADY HAS CONTENT. Every open
+    // above was of a file this test had just unlinked, so truncating and
+    // appending were indistinguishable and O_TRUNC -> O_APPEND survived. The
+    // property matters: kc_write_capture opens with O_TRUNC precisely so a
+    // short capture cannot leave the tail of a longer previous one behind.
+    // The file currently holds the 8 bytes AAAABBBB.
+    fd = h_open(w_path(), O_WRONLY | O_CREAT | O_TRUNC, 420)
+    w_row_num(h_is_err(fd) == 0, "reopening an 8-byte file with O_TRUNC", fd)
+    uint64 shortw = h_write_all(fd, "ZZ", 2)
+    w_row_num(shortw == 2, "writing 2 bytes over it", shortw)
+    h_close(fd)
+    fd = h_open(w_path(), 0, 0)
+    uint64 left = h_read(fd, W_BUF, 512)
+    store8(W_BUF + left, 0)
+    w_row_num(left == 2, "the file now holds 2 bytes -- O_TRUNC EMPTIED IT FIRST", left)
+    w_row(cstr_eq(W_BUF, "ZZ"), "and its content is ZZ, with no tail of the old 8")
+    h_close(fd)
+
+    // h_exists MUST NOT OPEN. There is no way to observe "did not open" from a
+    // regular file, so the two halves that CAN be checked are: it agrees with
+    // reality both ways round. The property that matters -- not opening -- is
+    // enforced by h_exists being a single access(2) with no descriptor in it,
+    // and by the comment on it saying why.
+    w_row(h_exists(w_path()) != 0, "h_exists finds a file that is there")
+    w_row(h_exists("/nonexistent/hostsys/witness") == 0, "and does not find one that is not")
+
+    w_row(h_is_err(h_unlink(w_path())) == 0, "unlink removes the test file")
+    w_row(h_exists(w_path()) == 0, "and h_exists agrees it is gone afterwards")
+}
+
+// --- termios, against a real tty -------------------------------------------
+//
+// /dev/ptmx hands out a pty MASTER, which is a tty: it accepts TCGETS and
+// TCSETS and the settings stick. So h_tty_raw can be run for real and every
+// flag it claims to change can be read back, with no handset and no serial port.
+fn w_tty_rows() {
+    uint64 fd = h_open("/dev/ptmx", O_RDWR | O_NOCTTY, 0)
+    if h_is_err(fd) != 0 {
+        w_row(0, "open /dev/ptmx -- no pty available, termios is UNVERIFIED")
+        return
+    }
+    w_row_num(1, "opened a /dev/ptmx master", fd)
+
+    uint64 before = h_ioctl(fd, TCGETS, W_TIO)
+    w_row_num(h_is_err(before) == 0, "TCGETS on a pty master succeeds", h_errno(before))
+    // A pty starts in canonical mode with echo on -- if it did not, the rows
+    // below would pass without h_tty_raw having done anything.
+    w_row(( load32(W_TIO + T_LFLAG) & 0x8 ) != 0, "the pty starts with ECHO ON, so clearing it is visible")
+    w_row(( load32(W_TIO + T_LFLAG) & 0x2 ) != 0, "and with ICANON ON")
+
+    w_row(h_tty_raw(fd) != 0, "h_tty_raw reports success")
+
+    uint64 after = h_ioctl(fd, TCGETS, W_TIO)
+    w_row_num(h_is_err(after) == 0, "TCGETS after h_tty_raw succeeds", h_errno(after))
+    uint64 ifl = load32(W_TIO + T_IFLAG)
+    uint64 ofl = load32(W_TIO + T_OFLAG)
+    uint64 cfl = load32(W_TIO + T_CFLAG)
+    uint64 lfl = load32(W_TIO + T_LFLAG)
+    w_row((ifl & 0x400) == 0,  "IXON is clear   -- no software flow control")
+    w_row((ifl & 0x1000) == 0, "IXOFF is clear")
+    w_row((ifl & 0x100) == 0,  "ICRNL is clear  -- CR is not turned into NL")
+    w_row((ifl & 0x40) == 0,   "INLCR is clear")
+    w_row((ifl & 0x80) == 0,   "IGNCR is clear  -- CR is not dropped")
+    w_row((ifl & 0x20) == 0,   "ISTRIP is clear -- the eighth bit survives")
+    w_row((ifl & 0x2) == 0,    "BRKINT is clear")
+    w_row((ofl & 0x1) == 0,    "OPOST is clear  -- output is not post-processed")
+    w_row((cfl & 0x800) != 0,  "CLOCAL is set   -- no waiting on carrier")
+    w_row((cfl & 0x80) != 0,   "CREAD is set    -- the receiver is enabled")
+    w_row((lfl & 0x8) == 0,    "ECHO is clear   -- THE ONE THAT CAUSED 170 PHANTOM RECEPTIONS")
+    w_row((lfl & 0x40) == 0,   "ECHONL is clear")
+    w_row((lfl & 0x2) == 0,    "ICANON is clear -- a read does not wait for a line")
+    w_row((lfl & 0x1) == 0,    "ISIG is clear   -- ^C is a byte, not a signal")
+    w_row((lfl & 0x8000) == 0, "IEXTEN is clear")
+    w_row_num(load8(W_TIO + T_CC + VMIN) == 0, "VMIN is 0 -- a read returns what is there",
+              load8(W_TIO + T_CC + VMIN))
+    w_row_num(load8(W_TIO + T_CC + VTIME) == 0, "VTIME is 0 -- and returns at once",
+              load8(W_TIO + T_CC + VTIME))
+    h_close(fd)
+}
+
+fn w_clock_rows() {
+    // Monotonic must advance BY ROUGHLY THE SLEEP. "advanced at all" would pass
+    // on a clock that is really a cycle counter, and an unconverted nanosecond
+    // reading would pass a lower bound while failing this upper one.
+    uint64 t0 = h_mono_ms()
+    h_sleep_ms(120)
+    uint64 dt = h_mono_ms() - t0
+    w_row_num(dt >= 110, "nanosleep(120ms) and the monotonic clock agree", dt)
+    w_row_num(dt < 2000, "and the clock is in milliseconds, not some other unit", dt)
+
+    // Realtime must be a plausible date. A zeroed reading fails the lower bound;
+    // a monotonic one (uptime seconds) fails it too.
+    uint64 now = h_epoch_secs()
+    w_row_num(now > 1704067200, "the realtime clock is after 2024", now)
+    w_row_num(now < 4102444800, "and before 2100", now)
+}
+
+fn main() {
+    w_put("=== hostsys witness ===\n")
+    w_row(h_supported(), "the build target is Linux x86_64 (get_arch_id() == 1)")
+    w_row(1, "write reaches stdout -- these lines are the proof")
+    w_errno_rows()
+    w_file_rows()
+    w_tty_rows()
+    w_clock_rows()
+    if w_fails == 0 {
+        w_put("=== hostsys witness: PASS ===\n")
+        h_exit(0)
+    }
+    w_put("=== hostsys witness: FAIL ===\n")
+    h_exit(1)
+}

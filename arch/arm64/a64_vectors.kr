@@ -1,0 +1,508 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import "a64_el.kr"
+
+// arch/arm64/a64_vectors.kr -- an AArch64 exception vector table, built at run
+// time, and the fault reporter behind it.
+//
+// WHAT THIS TREE HAS BEEN PAYING FOR ITS ABSENCE. Six files carry a comment
+// about not having vectors, and each one is a capability given up:
+//
+//   mmu_arm64.kr:171    VBAR points wherever the bootloader left it
+//   begonia_fbwrite.kr:6  a fault silently PARKS THE CPU
+//   mtu3.kr:891         the QMU done interrupt cannot be taken
+//   usb_cdc.kr:12       the controller's interrupt never arrives
+//   begonia.kr:2426     so the whole main loop polls
+//   a64_sysreg.kr:23    the crash record cannot decode ESR_EL1
+//
+// The last one is the worst. On the one machine in this project that cannot be
+// attached to a debugger, a fault produces NOTHING: no message, no record, no
+// reset -- the core stops and the panel keeps showing whatever it showed. Every
+// bug that reached that state had to be found by bisecting flashes.
+//
+// ---------------------------------------------------------------------------
+// WHY THE TABLE IS GENERATED AT RUN TIME RATHER THAN ASSEMBLED
+//
+// AArch64 wants 2 KB of naturally-aligned code: sixteen entries, 128 bytes
+// apart, and VBAR_EL1 holds the base with its low 11 bits RES0. Writing that in
+// KernRift means solving two problems the language does not solve:
+//
+//   * there is no alignment directive and no way to place a function at an
+//     address -- so the table cannot be a run of functions;
+//   * `@naked` IS accepted on a void function (measured -- it is rejected only
+//     on a value-returning one, which is what arch/arm64/a64_sysreg.kr's header
+//     records), but a naked body can only contain raw words, and a raw word
+//     cannot name a KernRift function. So a hand-written stub cannot branch to
+//     a handler.
+//
+// Generating the entries as DATA solves both at once. A static array oversized
+// by 2 KB always contains a 2 KB-aligned address, and `fn_addr("name")` yields a
+// handler's address at run time, so the branch offset can simply be computed.
+// The entries are instructions the CPU will fetch, so the region needs the same
+// cache maintenance any code-writing needs -- see a64_vec_sync_icache.
+//
+// EACH ENTRY IS TWO INSTRUCTIONS AND THAT IS DELIBERATE:
+//
+//     movz x0, #<index>        the entry number, which is the only thing the
+//                              hardware does NOT put in a register
+//     b     <handler>          a tail call: x0 is AAPCS64 argument 0
+//
+// So the handler is an ORDINARY KernRift function taking the index. It is
+// allowed to have a prologue and clobber registers because this path is FATAL:
+// it reports and halts, and nothing is resumed. Returning from an exception --
+// which is what SVC needs -- is the next stage and needs the interrupted
+// register state saved; that is why the trampoline area after the table exists
+// and is not used yet.
+// ---------------------------------------------------------------------------
+
+// 2048 for the table, 2048 of alignment slack, 2048 for the trampolines the
+// return path will need. A literal, because static initialisers do not const-
+// fold (docs/KERNRIFT_GAPS.md G7).
+static u8[6144] A64_VEC_STORE
+static uint64 a64_vec_base_addr = 0
+static uint64 a64_vec_installed = 0
+
+// Scratch for the store-then-load detour every sysreg read here needs.
+static u8[64] A64_VEC_SCRATCH
+
+// The 2 KB-aligned address inside the store. VBAR_EL1's low 11 bits are RES0,
+// so an unaligned base does not fail loudly -- the hardware simply ignores the
+// bits and vectors somewhere else entirely.
+fn a64_vec_base() -> uint64 {
+    return (A64_VEC_STORE + 2047) & 0xFFFFFFFFFFFFF800
+}
+
+// The 16 entries, in the order the architecture fixes them. The names are the
+// architecture's own, because a fault report that says "entry 4" instead of
+// "current EL with SPx, synchronous" makes the reader look the table up.
+//
+// RELATIVE TO THE CURRENT EL, NOT HARD-CODED TO EL1 -- which the first version
+// was, and it printed "EL1/SPx sync" for a fault taken at EL2. The architecture
+// numbers these groups by their relationship to the level the table serves
+// ("current" and "lower"), so spelling a level into them is wrong at every EL
+// but one. `cpu` prints which EL that is.
+fn a64_vec_name(uint64 i) -> uint64 {
+    if i == 0 { return "current EL, SP0, synchronous" }
+    if i == 1 { return "current EL, SP0, IRQ" }
+    if i == 2 { return "current EL, SP0, FIQ" }
+    if i == 3 { return "current EL, SP0, SError" }
+    if i == 4 { return "current EL, SPx, synchronous" }
+    if i == 5 { return "current EL, SPx, IRQ" }
+    if i == 6 { return "current EL, SPx, FIQ" }
+    if i == 7 { return "current EL, SPx, SError" }
+    if i == 8 { return "lower EL, AArch64, synchronous" }
+    if i == 9 { return "lower EL, AArch64, IRQ" }
+    if i == 10 { return "lower EL, AArch64, FIQ" }
+    if i == 11 { return "lower EL, AArch64, SError" }
+    if i == 12 { return "lower EL, AArch32, synchronous" }
+    if i == 13 { return "lower EL, AArch32, IRQ" }
+    if i == 14 { return "lower EL, AArch32, FIQ" }
+    if i == 15 { return "lower EL, AArch32, SError" }
+    return "?"
+}
+
+
+
+// --- instruction encoders ---------------------------------------------------
+//
+// Both were checked against `llvm-mc -triple=aarch64 -show-encoding` rather
+// than assembled by hand, for the same reason every raw word in this tree is:
+// krc does not arch-check raw hex, so a wrong encoding assembles happily and
+// executes as something else (docs/KERNRIFT_GAPS.md G3).
+//
+//     movz x0, #7   ->  0xD28000E0   =  0xD2800000 | (7 << 5) | 0
+//     b     .       ->  0x14000000   =  0x14000000 | imm26
+fn a64_enc_movz_x0(uint64 imm16) -> uint64 {
+    return 0xD2800000 | ((imm16 & 0xFFFF) << 5)
+}
+
+// B is PC-relative with a 26-bit signed word offset: +/-128 MB, which the
+// distance from a static array to a function in the same image never
+// approaches. The mask handles a negative offset without a signed shift --
+// arithmetic here is unsigned, and (to - from) wraps correctly modulo 2^64, so
+// >> 2 on the wrapped value gives the right low 26 bits either way.
+fn a64_enc_b(uint64 from, uint64 to) -> uint64 {
+    uint64 off = (to - from) >> 2
+    return 0x14000000 | (off & 0x03FFFFFF)
+}
+
+// --- the sysregs this file reads --------------------------------------------
+//
+// Same shape as arch/arm64/a64_sysreg.kr's primitives and for the same reason:
+// KernRift could not read a system register into a variable when this was
+// written (the pin accepts arm64 `out()` constraints since e10f4f9), so the
+// value is stored to memory from asm and loaded back. `dst` arrives in x0 and
+// is consumed entirely by the asm word, so it keeps its full name -- see that
+// file's note on a64_st_cntvct for why the underscore convention would be
+// actively wrong here.
+// THE SAME REGISTER AT TWO LEVELS, AND THE TREE HAD ONLY ONE OF THEM.
+//
+// This handset runs at EL2. Measured, after a deliberate load from 2^39 -- an
+// address outside the 39-bit VA space TCR_EL1.T0SZ configures, which cannot be
+// translated by any table -- came back without faulting, with SCTLR_EL1.M
+// reading 1. `CurrentEL` says 2.
+//
+// At EL2 the EL1 registers are all still READABLE AND WRITABLE and NONE of them
+// are in effect. Every write mmu_arm64.kr makes to TTBR0_EL1/TCR_EL1/SCTLR_EL1
+// succeeds and does nothing; reading them back agrees with what was written, so
+// the configuration looks perfect and is inert. The first version of this file
+// installed VBAR_EL1 and read it back correctly -- and no exception was ever
+// delivered to it, because the vector base in use at EL2 is VBAR_EL2.
+//
+// So every accessor below comes in pairs and the EL is chosen at run time. It
+// is not a portability nicety: on this board the EL1 half is the wrong half.
+fn a64_st_esr1(uint64 dst)  { asm { "mrs x1, esr_el1"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_elr1(uint64 dst)  { asm { "mrs x1, elr_el1"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_far1(uint64 dst)  { asm { "mrs x1, far_el1"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_spsr1(uint64 dst) { asm { "mrs x1, spsr_el1"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_vbar1(uint64 dst) { asm { "mrs x1, vbar_el1"; "str x1, [x0]" } clobbers(x1) }
+
+fn a64_st_esr2(uint64 dst)  { asm { "mrs x1, esr_el2"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_elr2(uint64 dst)  { asm { "mrs x1, elr_el2"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_far2(uint64 dst)  { asm { "mrs x1, far_el2"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_spsr2(uint64 dst) { asm { "mrs x1, spsr_el2"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_vbar2(uint64 dst) { asm { "mrs x1, vbar_el2"; "str x1, [x0]" } clobbers(x1) }
+
+fn a64_st_esr(uint64 dst) {
+    if a64_current_el() == 2 { a64_st_esr2(dst)  return }
+    a64_st_esr1(dst)
+}
+fn a64_st_elr(uint64 dst) {
+    if a64_current_el() == 2 { a64_st_elr2(dst)  return }
+    a64_st_elr1(dst)
+}
+fn a64_st_far(uint64 dst) {
+    if a64_current_el() == 2 { a64_st_far2(dst)  return }
+    a64_st_far1(dst)
+}
+fn a64_st_spsr(uint64 dst) {
+    if a64_current_el() == 2 { a64_st_spsr2(dst)  return }
+    a64_st_spsr1(dst)
+}
+fn a64_st_vbar(uint64 dst) {
+    if a64_current_el() == 2 { a64_st_vbar2(dst)  return }
+    a64_st_vbar1(dst)
+}
+
+// THE TRANSLATION REGIME, because "is the MMU actually on?" turned out not to
+// be answerable from anything this tree printed. A deliberate load from an
+// address whose L1 descriptor is zero came back as 0xFFFF... instead of
+// faulting on the handset, and the display working proves nothing either way --
+// with translation off, a physical access reaches the same framebuffer.
+fn a64_st_sctlr1(uint64 dst) { asm { "mrs x1, sctlr_el1"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_ttbr01(uint64 dst) { asm { "mrs x1, ttbr0_el1"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_tcr1(uint64 dst)   { asm { "mrs x1, tcr_el1"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_sctlr2(uint64 dst) { asm { "mrs x1, sctlr_el2"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_ttbr02(uint64 dst) { asm { "mrs x1, ttbr0_el2"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_tcr2(uint64 dst)   { asm { "mrs x1, tcr_el2"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_hcr2(uint64 dst)   { asm { "mrs x1, hcr_el2"; "str x1, [x0]" } clobbers(x1) }
+
+// The regime ACTUALLY IN EFFECT, not the one this tree happens to configure.
+fn a64_sctlr() -> uint64 {
+    if a64_current_el() == 2 { a64_st_sctlr2(A64_VEC_SCRATCH) }
+    else { a64_st_sctlr1(A64_VEC_SCRATCH) }
+    return load64(A64_VEC_SCRATCH)
+}
+fn a64_ttbr0() -> uint64 {
+    if a64_current_el() == 2 { a64_st_ttbr02(A64_VEC_SCRATCH) }
+    else { a64_st_ttbr01(A64_VEC_SCRATCH) }
+    return load64(A64_VEC_SCRATCH)
+}
+fn a64_tcr() -> uint64 {
+    if a64_current_el() == 2 { a64_st_tcr2(A64_VEC_SCRATCH) }
+    else { a64_st_tcr1(A64_VEC_SCRATCH) }
+    return load64(A64_VEC_SCRATCH)
+}
+fn a64_hcr() -> uint64 { a64_st_hcr2(A64_VEC_SCRATCH)  return load64(A64_VEC_SCRATCH) }
+
+// The EL1 regime as CONFIGURED, which at EL2 is a different thing from the one
+// in effect -- and telling them apart is the whole point of having both.
+fn a64_sctlr_el1() -> uint64 { a64_st_sctlr1(A64_VEC_SCRATCH)  return load64(A64_VEC_SCRATCH) }
+
+fn a64_mmu_on() -> uint64 { return a64_sctlr() & 1 }
+
+// VHE: with HCR_EL2.E2H set, EL1 register accesses at EL2 are REDIRECTED to the
+// EL2 ones and the EL1 configuration would be in effect after all. Reading it
+// is the difference between "the tables are inert" and "the tables are live
+// under another name", and those need opposite fixes.
+fn a64_e2h() -> uint64 {
+    if a64_current_el() != 2 { return 0 }
+    return (a64_hcr() >> 34) & 1
+}
+
+// v arrives in x0 and is written straight to VBAR_EL1, then ISB so the change
+// is in effect before the next instruction is fetched. Without the ISB an
+// exception taken immediately after could still use the old base.
+fn a64_ld_vbar1(uint64 v) {
+    asm {
+        "msr vbar_el1, x0";
+        "isb"
+    }
+}
+fn a64_ld_vbar2(uint64 v) {
+    asm {
+        "msr vbar_el2, x0";
+        "isb"
+    }
+}
+fn a64_ld_vbar(uint64 v) {
+    if a64_current_el() == 2 { a64_ld_vbar2(v)  return }
+    a64_ld_vbar1(v)
+}
+
+// CODE WRITTEN AS DATA IS NOT VISIBLE TO THE INSTRUCTION FETCHER until the
+// data cache is cleaned to the point of unification and the instruction cache
+// is invalidated. Under QEMU with the MMU off this is a no-op in practice and
+// the table would work without it -- which is exactly the trap: it would then
+// fail only on the handset, once, at the moment a fault was already being
+// handled. addr arrives in x0.
+//
+// The two cache-maintenance instructions are raw words because krc's arm64
+// assembler has no DC/IC mnemonics at all -- docs/KERNRIFT_GAPS.md G18. The
+// barriers it does have, and they are spelled as such.
+fn a64_dc_cvau(uint64 addr) { asm { "dc cvau, x0" } }
+fn a64_ic_ivau(uint64 addr) { asm { "ic ivau, x0" } }
+fn a64_dsb_ish()            { asm { "dsb ish" } }
+fn a64_isb()                { asm { "isb" } }
+
+// 64 bytes is the smallest line this has to care about; a smaller stride than
+// the real line size is redundant work, never incorrect, and reading CTR_EL0 to
+// find the true size would buy nothing on a 6 KB region.
+fn a64_vec_sync_icache(uint64 base, uint64 len) {
+    uint64 p = base
+    while p < base + len {
+        a64_dc_cvau(p)
+        p = p + 64
+    }
+    a64_dsb_ish()
+    p = base
+    while p < base + len {
+        a64_ic_ivau(p)
+        p = p + 64
+    }
+    a64_dsb_ish()
+    a64_isb()
+}
+
+// --- what the fault was -----------------------------------------------------
+//
+// ESR_EL1[31:26] is the exception class. This is the arm64 answer to
+// std/idt.kr's idt_mnemonic, which is the function arch/arm64/a64_sysreg.kr's
+// header names as the reason core/record.kr's READ half does not port: Intel
+// vector numbers and AArch64 exception classes are different things, so the
+// port needed a new reader rather than a translation. This is that reader.
+fn a64_ec_name(uint64 ec) -> uint64 {
+    if ec == 0x00 { return "unknown reason" }
+    if ec == 0x01 { return "trapped WFI/WFE" }
+    if ec == 0x07 { return "SIMD/FP access trapped" }
+    if ec == 0x0E { return "illegal execution state" }
+    if ec == 0x15 { return "SVC from AArch64" }
+    if ec == 0x18 { return "trapped MSR/MRS/system insn" }
+    if ec == 0x20 { return "instruction abort, lower EL" }
+    if ec == 0x21 { return "instruction abort, same EL" }
+    if ec == 0x22 { return "PC alignment fault" }
+    if ec == 0x24 { return "data abort, lower EL" }
+    if ec == 0x25 { return "data abort, same EL" }
+    if ec == 0x26 { return "SP alignment fault" }
+    if ec == 0x2C { return "trapped FP exception" }
+    if ec == 0x2F { return "SError" }
+    if ec == 0x30 { return "breakpoint, lower EL" }
+    if ec == 0x31 { return "breakpoint, same EL" }
+    if ec == 0x3C { return "BRK instruction" }
+    return "unclassified"
+}
+
+// A data or instruction abort's ISS names the actual cause in its low 6 bits.
+// "translation fault, level 3" is a different bug from "permission fault", and
+// on a machine with no debugger the difference is most of the diagnosis.
+fn a64_dfsc_name(uint64 iss) -> uint64 {
+    uint64 f = iss & 0x3F
+    if f == 0x00 { return "address size fault, level 0" }
+    if f == 0x01 { return "address size fault, level 1" }
+    if f == 0x02 { return "address size fault, level 2" }
+    if f == 0x03 { return "address size fault, level 3" }
+    if f == 0x04 { return "translation fault, level 0 (unmapped)" }
+    if f == 0x05 { return "translation fault, level 1 (unmapped)" }
+    if f == 0x06 { return "translation fault, level 2 (unmapped)" }
+    if f == 0x07 { return "translation fault, level 3 (unmapped)" }
+    if f == 0x09 { return "access flag fault, level 1" }
+    if f == 0x0A { return "access flag fault, level 2" }
+    if f == 0x0B { return "access flag fault, level 3" }
+    if f == 0x0D { return "permission fault, level 1" }
+    if f == 0x0E { return "permission fault, level 2" }
+    if f == 0x0F { return "permission fault, level 3" }
+    if f == 0x10 { return "external abort" }
+    if f == 0x21 { return "alignment fault" }
+    if f == 0x30 { return "TLB conflict abort" }
+    return "unspecified fault code"
+}
+
+// --- the fault record -------------------------------------------------------
+//
+// Statics rather than a stack frame, because the whole point is that this
+// survives to be read by something else -- a reporter, a `fault` shell command,
+// or eventually core/record.kr's ring. A fault handler that only prints is
+// useless on the boot path, where nothing is draining the console yet.
+static uint64 a64_f_seen  = 0      // how many exceptions have been taken
+static uint64 a64_f_idx   = 0      // which vector entry
+static uint64 a64_f_esr   = 0
+static uint64 a64_f_elr   = 0
+static uint64 a64_f_far   = 0
+static uint64 a64_f_spsr  = 0
+fn a64_fault_seen() -> uint64 { return a64_f_seen }
+fn a64_fault_idx() -> uint64  { return a64_f_idx }
+fn a64_fault_esr() -> uint64  { return a64_f_esr }
+fn a64_fault_elr() -> uint64  { return a64_f_elr }
+fn a64_fault_far() -> uint64  { return a64_f_far }
+fn a64_fault_spsr() -> uint64 { return a64_f_spsr }
+fn a64_fault_ec() -> uint64   { return (a64_f_esr >> 26) & 0x3F }
+fn a64_fault_iss() -> uint64  { return a64_f_esr & 0x1FFFFFF }
+
+
+// THE HANDLER. Reached by `b` from a vector entry with the entry index in x0,
+// which AAPCS64 makes argument 0 -- so this reads as an ordinary function and
+// is one.
+//
+// IT MUST NOT RETURN, and nothing here tries to. Returning would fall off the
+// end of a function that was never called, onto whatever the vector entry's
+// remaining 120 bytes contain. The caller of last resort is the halt at the
+// bottom.
+// SPLIT OUT OF a64_fault_entry so a caller that is NOT going to halt can still
+// report properly. arch/arm64/a64_svc.kr takes every synchronous exception from
+// EL0 through vector entry 8, including the ones that are not syscalls, and when
+// a program is running it kills the program instead of the machine -- but it
+// still has to say what happened, and a64_fault_report reads these statics.
+// Without this it printed the previous fault's registers, or zeroes.
+// a64_f_seen IS NOT TOUCHED HERE, and that is the fix for a bug this file grew
+// the moment capture got a second caller.
+//
+// The counter exists for one job: a64_fault_entry reports only when it is 1, so
+// a fault taken INSIDE the reporter records itself and stops instead of
+// re-entering forever. Incrementing it here made every EL0 program fault -- each
+// of which is caught, killed and survived -- spend that budget. Two programs
+// faulting was enough that a genuine KERNEL fault afterwards printed nothing at
+// all and parked in the loop below: a silent hang, which is the exact failure
+// this file was written to eliminate, reintroduced by the code that made
+// program faults survivable.
+fn a64_fault_capture(uint64 idx) {
+    a64_f_idx = idx
+    a64_st_esr(A64_VEC_SCRATCH)
+    a64_f_esr = load64(A64_VEC_SCRATCH)
+    a64_st_elr(A64_VEC_SCRATCH)
+    a64_f_elr = load64(A64_VEC_SCRATCH)
+    a64_st_far(A64_VEC_SCRATCH)
+    a64_f_far = load64(A64_VEC_SCRATCH)
+    a64_st_spsr(A64_VEC_SCRATCH)
+    a64_f_spsr = load64(A64_VEC_SCRATCH)
+}
+
+fn a64_fault_entry(uint64 idx) {
+    // Counted HERE, where a fault is fatal, not in capture -- see above.
+    a64_f_seen = a64_f_seen + 1
+    a64_fault_capture(idx)
+
+    // A SECOND FAULT INSIDE THE HANDLER IS THE FAILURE THAT LOOKS LIKE A HANG.
+    // The reporter below prints, and printing on the phone touches the
+    // framebuffer and the USB rings -- either of which could fault again and
+    // re-enter here forever, producing exactly the silent park this file exists
+    // to remove. So the report happens ONCE; a nested fault records itself and
+    // stops.
+    if a64_f_seen == 1 {
+        a64_fault_report()
+        a64_fault_halted()
+        // WHAT HAPPENS AFTER THE REPORT IS THE MACHINE'S BUSINESS, NOT THIS
+        // FILE'S. Under QEMU the report has already left through a synchronous
+        // UART and there is nothing to do. On the handset it is sitting in a
+        // USB ring that only drains when the main loop runs -- and the main
+        // loop is never running again -- so it has to be pushed out by hand,
+        // and the operator needs time to read the panel.
+        //
+        // Every entry that links this file must define the hook, the same
+        // contract puts/put_hex arrive by. An empty one is a perfectly good
+        // answer; a missing one is a link error, which is the right failure.
+        a64_fault_after_report()
+    }
+    loop { }
+}
+
+// Print it. `puts`/`put_hex` are the entry's, the same contract core/arfs.kr
+// and core/record.kr use -- so a fault names itself on whatever console that
+// entry has, and this file needs to know nothing about the machine.
+fn a64_fault_report() {
+    puts("\n*** EXCEPTION ***  ")
+    puts(a64_vec_name(a64_f_idx))
+    puts("  (at EL")  puts(a64_el_str())  puts(")")
+    puts("\n  ESR")  puts(a64_el_tag())  puts("  = ")  put_hex(a64_f_esr)
+    puts("  EC=")  put_hex(a64_fault_ec())
+    puts("  ")  puts(a64_ec_name(a64_fault_ec()))
+    uint64 ec = a64_fault_ec()
+    if ec == 0x20 { puts("\n  cause    = ")  puts(a64_dfsc_name(a64_fault_iss())) }
+    if ec == 0x21 { puts("\n  cause    = ")  puts(a64_dfsc_name(a64_fault_iss())) }
+    if ec == 0x24 { puts("\n  cause    = ")  puts(a64_dfsc_name(a64_fault_iss())) }
+    if ec == 0x25 { puts("\n  cause    = ")  puts(a64_dfsc_name(a64_fault_iss())) }
+    puts("\n  ELR")  puts(a64_el_tag())  puts("  = ")  put_hex(a64_f_elr)
+    puts("   <- the faulting instruction")
+    puts("\n  FAR")  puts(a64_el_tag())  puts("  = ")  put_hex(a64_f_far)
+    puts("   <- the address it touched")
+    puts("\n  SPSR") puts(a64_el_tag())  puts(" = ")  put_hex(a64_f_spsr)
+    // puts, NOT putc. This file's embedder contract is puts and put_hex and
+    // nothing else -- every entry that links it supplies exactly those two, and
+    // a64_vec_witness.kr does not define putc at all.
+    puts("\n")
+}
+
+// WHAT HAPPENED NEXT IS THE CALLER'S TO SAY, and it used to be baked into the
+// report above as "*** halted ***". That became a lie the moment a fault from
+// EL0 could kill one program and leave the machine running: the report claimed
+// the kernel had stopped, and then the next line of output arrived from a
+// kernel that plainly had not.
+fn a64_fault_halted() { puts("*** halted ***\n") }
+fn a64_fault_killed() { puts("*** program killed, kernel continues ***\n") }
+
+// --- installation -----------------------------------------------------------
+//
+// Returns the base it installed, or 0 if it refused. It refuses rather than
+// installing a table it cannot verify, because a wrong VBAR turns every future
+// fault into a jump to nowhere -- strictly worse than the silent park it
+// replaces.
+fn a64_vectors_init() -> uint64 {
+    if a64_vec_installed != 0 { return a64_vec_base_addr }
+    uint64 base = a64_vec_base()
+    if (base & 2047) != 0 { return 0 }
+
+    uint64 handler = fn_addr("a64_fault_entry")
+    if handler == 0 { return 0 }
+
+    uint64 i = 0
+    while i < 16 {
+        uint64 slot = base + i * 128
+        store32(slot, a64_enc_movz_x0(i))
+        store32(slot + 4, a64_enc_b(slot + 4, handler))
+        i = i + 1
+    }
+
+    a64_vec_sync_icache(base, 2048)
+    a64_ld_vbar(base)
+
+    // READ IT BACK. The write is `msr vbar_el1, x0` through a raw word, and a
+    // raw word is not arch-checked -- so "the register now holds what we
+    // wrote" is the only evidence the instruction was the one intended.
+    a64_st_vbar(A64_VEC_SCRATCH)
+    if load64(A64_VEC_SCRATCH) != base { return 0 }
+
+    a64_vec_base_addr = base
+    a64_vec_installed = 1
+    return base
+}
+
+fn a64_vectors_installed() -> uint64 { return a64_vec_installed }
+
+// Forget that a table is installed, so the next a64_vectors_init writes VBAR
+// again.
+//
+// NEEDED BY THE EL2 -> EL1 TRANSITION AND NOTHING ELSE TODAY. VBAR is banked
+// per exception level: a table installed from EL2 went into VBAR_EL2, and after
+// the drop the CPU reads VBAR_EL1, which holds whatever the bootloader left.
+// a64_vectors_init would return the cached base and install nothing, so a fault
+// after the drop would land wherever LK's table points -- which on this handset
+// is the failure mode the vector work exists to end.
+fn a64_vec_reset() { a64_vec_installed = 0 }

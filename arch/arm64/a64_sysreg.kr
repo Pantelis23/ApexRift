@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arch/arm64/a64_sysreg.kr — the primitives an arm64 core/record.kr calls,
+// with the same signatures std/x86.kr gives them: save_flags_cli,
+// restore_flags, rdtsc, and rec_persist.
+//
+// record.kr NOW CALLS THESE. The file used to open with a long explanation of
+// why it could not: core/record.kr:26 hard-coded `import "../std/x86.kr"`,
+// which fails to compile for arm64 ("unrecognized asm instruction 'out dx,
+// al'"), and there was no arch-selection mechanism. There still is no such
+// mechanism -- the fix was to delete the import rather than to choose between
+// two. record.kr imports NEITHER arch file and lets whichever ENTRY built it
+// supply these four names: std/x86.kr plus arch/x86_64/x86_cache.kr on x86_64
+// (kernel.kr), this file on arm64. std/pci_core.kr already used that split for
+// its transport. Importing both halves is a `redefinition of function` error,
+// which is the right failure: loud, named, and unmistakable.
+//
+// WHAT STILL DOES NOT PORT, and it is not the import. record.kr's fault-name
+// READER calls idt_mnemonic(), which lives only in std/idt.kr. That is a
+// LINKAGE requirement rather than a compile blocker -- idt_mnemonic() is pure
+// string-return logic with no asm and compiles clean for arm64 in isolation,
+// and krc2 does reachability-based codegen, so an arm64 entry that never calls
+// rec_dump_fault or rec_boot_banner links without it (measured: the witness
+// builds). The blocker is a design one. idt_mnemonic() renders Intel vector
+// mnemonics, and AArch64 reports faults as ESR_EL1 exception classes, so the
+// arm64 port needs a redesigned reader, not a straight translation. Until that
+// exists, arm64 entries use the WRITE and SURVIVAL half of the record --
+// rec_reserve, rec_init, rec_event, rec_state, rec_boot_seq -- and must not
+// call rec_dump_fault or rec_boot_banner. Filed as the remaining half of this
+// work; the write half is what the begonia carveout needed and is what the
+// handset measurement (see rec_persist below) validated.
+//
+// WHY THIS IS SHAPED SO BADLY. KernRift could not read an arm64 system
+// register into a variable when this file was written. Measured with krc2
+// --arch=arm64 at the time:
+//   * in/out asm constraints take x86 register names only -- "unknown
+//     inline-asm constraint register 'x0' (want rax rcx ...)";
+//   * @naked is rejected on a value-returning function, "may not return a value
+//     on all paths", before naked-ness is considered;
+//   * raw hex words assemble but leave the result unreachable.
+// So the value is stored TO MEMORY from asm and read back in KernRift. Filed
+// as a KernRift gap (KernRift repo docs/roadmap-next.md, R0): LANGUAGE.md:1057
+// documents arm64 in/out constraint registers that the compiler rejects, which
+// makes this a documentation/implementation mismatch, not only a missing
+// feature.
+//
+// THE FIRST OF THOSE IS FIXED AT THE PIN: since ci/KERNRIFT_PIN moved to
+// e10f4f9 the constraints accept x0-x30, and arch/arm64/a64_gic.kr reads its
+// registers with `out(x0 -> r)`. This file keeps the store-through-pointer
+// shape because tools/check_mmu_abi.py and the witnesses verify it as it is;
+// it is history now, not necessity. What DID change here with that pin: every
+// instruction the assembler has a mnemonic for is spelled as the mnemonic and
+// is therefore arch-checked. The raw words that remain are the ones it lacks,
+// each named beside its word and listed in docs/KERNRIFT_GAPS.md G18.
+//
+// THE x0/x1 BET, AND HOW IT DIFFERS FROM mmu_arm64.kr's. mmu_arm64.kr's raw
+// words are each ONE instruction that reads x0 once; its comment only needs
+// "x0 is not spilled before the first statement". These functions need MORE:
+// x0 live across TWO OR THREE raw asm statements in the same function, and x1
+// live from the first raw word to the last, within that same function. That is
+// not the same guarantee, and it is not given by the language -- it was
+// checked by disassembling the built witness image (`llvm-mc -disassemble`):
+// the instruction stream from each function's `sub sp, sp, #N` prologue to its
+// final raw word is exactly the words written here, with no spill or reuse of
+// x0 or x1 in between. tools/check_mmu_abi.py's TARGETS now has entries for the
+// x0 half of that check, but that script runs only from
+// tools/build-begonia-boot.sh (the phone image build) -- not from test.sh or
+// test-arm64.sh -- and only covers THIS file once something links it into that
+// image (Task 3; today those two entries print SKIP on the begonia build). The
+// x1 half is not automated anywhere and must be re-checked by hand if this
+// file changes.
+//
+// A SCRATCH ADDRESS SUPPLIED BY THE CALLER, NOT alloc(). An earlier version of
+// this file called alloc(16) in a64_sysreg_init; overruled in review, because
+// std/heap_bump.kr HALTS on an exhausted or uninitialised alloc, and the crash
+// recorder's fast path must not be able to hang the machine that is recording
+// a crash. The caller owns and passes the address instead. KernRift also has
+// no address-of for a static (`&slot` is a parse error), which is why a
+// scratch ADDRESS rather than a scratch VARIABLE is the shape here at all.
+//
+// TWO SLOTS, NOT ONE -- rdtsc and DAIF must not share, or a fault between a
+// store and its load would read the wrong one back.
+//
+// INIT IS MANDATORY AND CHECKED. a64_scratch defaults to 0, and every
+// primitive below stores or loads through it unconditionally, so a missed
+// a64_sysreg_init() call would write to address 0 and feed garbage back to the
+// caller. Guarded the way std/heap_bump.kr guards use-before-init: a zero
+// scratch address halts loudly, recording why, instead of silently corrupting
+// whatever address 0 happens to be.
+
+static uint64 a64_scratch = 0
+static uint64 a64_fail_reason = 0   // 1 = a primitive ran before a64_sysreg_init; readable post-halt
+
+fn a64_halt_uninit() {
+    a64_fail_reason = 1
+    loop { }
+}
+
+fn a64_sysreg_init(uint64 scratch) {
+    if scratch == 0 { a64_halt_uninit() }
+    a64_scratch = scratch
+}
+
+// dst arrives in x0. mrs into x1, then str x1,[x0]. The argument is consumed
+// entirely by the raw word rather than by any KernRift statement, so it keeps
+// its full name (not the `_dst` unused-argument convention): a future krc that
+// stops materialising an argument it sees no KernRift use for would leave x0
+// holding whatever it last held, and the underscore is exactly the signal that
+// would license that.
+fn a64_st_cntvct(uint64 dst) {
+    asm {
+        "mrs x1, cntvct_el0";
+        "str x1, [x0]"                       // F9000001, the word tools/check_mmu_abi.py looks for
+    } clobbers(x1)
+}
+
+// The timer's tick rate, so a duration in ticks can be turned into one in
+// seconds without assuming a frequency. MT6785 is widely 13 MHz, but "widely"
+// is not a measurement and this board has already punished one assumed
+// constant. Same x0/x1 contract as a64_st_cntvct above, and the same reason the
+// argument keeps its full name.
+fn a64_st_cntfrq(uint64 dst) {
+    asm {
+        "mrs x1, cntfrq_el0";
+        "str x1, [x0]"
+    } clobbers(x1)
+}
+
+// ---------------------------------------------------------------------------
+// FEATURE IDENTIFICATION. Ported code has to know what this core can actually
+// do, and the arm64 answer is a bank of read-only ID registers rather than
+// x86's CPUID leaf. The immediate customer is the random number generator:
+// core/rng.kr's entropy is RDRAND/RDSEED, which do not exist here, and the
+// arm64 replacement depends on whether this core implements ARMv8.5-RNG
+// (ID_AA64ISAR0_EL1[63:60] != 0, giving RNDR/RNDRRS). That is a question about
+// SILICON, and the standing rule on this project is to measure it on the
+// handset rather than infer it from a part number.
+//
+// Same x0/x1 contract as a64_st_cntvct, and the same `str x1, [x0]` word --
+// which is why tools/check_mmu_abi.py needs no new target for these: it
+// already verifies EVERY occurrence of that word in the image.
+//
+// THREE OF THESE FOUR READS ARE RAW WORDS, and one is not, and the split says
+// exactly what the pinned assembler's system-register table holds:
+// id_aa64isar0_el1 is in it (it went in with rndr, which needs it), while
+// midr_el1, id_aa64isar1_el1 and id_aa64pfr0_el1 are not, so `mrs x1, midr_el1`
+// is refused as an unknown system register. Those three stay as words verified
+// with `llvm-mc -triple=aarch64 -show-encoding`, not hand-assembled -- raw hex
+// is NOT arch-checked by krc, so a wrong word here would assemble happily and
+// execute as something else. Recorded in docs/KERNRIFT_GAPS.md G18.
+fn a64_st_midr(uint64 dst) {
+    asm {
+        "mrs x1, midr_el1";
+        "str x1, [x0]"
+    } clobbers(x1)
+}
+
+fn a64_st_isar0(uint64 dst) {
+    asm {
+        "mrs x1, id_aa64isar0_el1";
+        "str x1, [x0]"
+    } clobbers(x1)
+}
+
+// SIXTEEN BYTES IN ONE INSTRUCTION, for measuring what an uncached read costs
+// per TRANSACTION rather than per byte.
+//
+// dmabench found that Device-nGnRE and Normal NC read at ~22 ns/byte against
+// 3.4 for cacheable memory, so the penalty is being uncached rather than being
+// ordered -- and an 8-byte load at 1701 MHz works out near 300 cycles, which is
+// one serialized round trip to EMI, not a bandwidth limit. If that is right,
+// halving the number of transactions halves the time, and `ldp` is the cheapest
+// way to halve them. If it is wrong, this reads the same as two `ldr`s and the
+// idea is dead. Either way it is a measurement, not an argument.
+//
+// ONE ARGUMENT, because that is the bet the rest of this file already makes and
+// tools/check_mmu_abi.py already guards: x0 arrives holding the scratch pointer
+// and krc's prologue does not touch it. The scratch is three words -- [0] is
+// the source address going in, [8] and [16] receive the data.
+fn a64_ld16(uint64 _scratch) {
+    asm {
+        "ldr x1, [x0]";                      // the source address
+        "ldp x2, x3, [x1]";                  // sixteen bytes, one instruction
+        "stp x2, x3, [x0, #8]"
+    } clobbers(x1, x2, x3)
+}
+
+// SIXTEEN BYTES FROM ONE PLACE TO ANOTHER, for the receive path's copy.
+//
+// dmabench settled what this is for: an uncached read costs per TRANSACTION and
+// not per byte -- a load every 64 bytes costs the same as a load every 8 -- so
+// the only thing that makes the WiFi copy faster without touching a memory
+// attribute is fewer, wider accesses. One `ldp` of sixteen bytes measures 247.9
+// ns against 348.7 for the two 8-byte loads it replaces: 1.41x, because
+// Device-nGnRE will not gather the pair into one access but the two do overlap.
+//
+// x0 POINTS AT TWO WORDS: [0] the destination, [8] the source. One argument,
+// which is the bet the rest of this file makes and tools/check_mmu_abi.py
+// guards, and x0 is consumed entirely by the first instruction here.
+//
+// THE REGISTER NUMBERS ARE DELIBERATELY HIGH. `ldp x2, x3, [x1]` and its
+// neighbours are words krc emits in ordinary compiled code, and a target word
+// the compiler also writes by accident cannot identify the function it is
+// meant to guard -- that mistake cost a red gate an hour ago. x5 through x8 are
+// above anything the allocator reaches for in a three-instruction body.
+fn a64_cp16(uint64 _p) {
+    asm {
+        "ldp x5, x6, [x0]";                  // x5 = destination, x6 = source
+        "ldp x7, x8, [x6]";                  // sixteen bytes, one instruction
+        "stp x7, x8, [x5]"
+    } clobbers(x5, x6, x7, x8)
+}
+
+fn a64_st_isar1(uint64 dst) {
+    asm {
+        "mrs x1, id_aa64isar1_el1";
+        "str x1, [x0]"
+    } clobbers(x1)
+}
+
+fn a64_st_pfr0(uint64 dst) {
+    asm {
+        "mrs x1, id_aa64pfr0_el1";
+        "str x1, [x0]"
+    } clobbers(x1)
+}
+
+// MIDR_EL1: implementer[31:24], variant, architecture, partnum[15:4], revision.
+fn a64_midr() -> uint64 {
+    if a64_scratch == 0 { a64_halt_uninit() }
+    a64_st_midr(a64_scratch + 8)
+    return load64(a64_scratch + 8)
+}
+
+fn a64_isar0() -> uint64 {
+    if a64_scratch == 0 { a64_halt_uninit() }
+    a64_st_isar0(a64_scratch + 8)
+    return load64(a64_scratch + 8)
+}
+
+fn a64_isar1() -> uint64 {
+    if a64_scratch == 0 { a64_halt_uninit() }
+    a64_st_isar1(a64_scratch + 8)
+    return load64(a64_scratch + 8)
+}
+
+fn a64_pfr0() -> uint64 {
+    if a64_scratch == 0 { a64_halt_uninit() }
+    a64_st_pfr0(a64_scratch + 8)
+    return load64(a64_scratch + 8)
+}
+
+// ARMv8.5-RNG: RNDR and RNDRRS, the only architected entropy source on this
+// architecture. 0 means there is none and a seed must be built some other way.
+fn a64_has_rndr() -> uint64 {
+    if (a64_isar0() >> 60) != 0 { return 1 }
+    return 0
+}
+
+// The cryptographic extensions, which decide whether SHA-256 and AES have
+// instruction support or have to stay in software.
+fn a64_has_aes() -> uint64  { if ((a64_isar0() >> 4) & 15) != 0 { return 1 }  return 0 }
+fn a64_has_sha2() -> uint64 { if ((a64_isar0() >> 12) & 15) != 0 { return 1 } return 0 }
+fn a64_has_crc32() -> uint64 { if ((a64_isar0() >> 16) & 15) != 0 { return 1 } return 0 }
+
+// Reads DAIF WITHOUT masking. Used by a64_read_daif (a witness/test helper);
+// NOT used by save_flags_cli, which needs the mask to happen before the value
+// leaves the register -- see a64_st_daif_masked below.
+fn a64_st_daif(uint64 dst) {
+    asm {
+        "mrs x1, daif";
+        "str x1, [x0]"
+    } clobbers(x1)
+}
+
+// mrs, THEN mask, THEN store -- in that order, as three asm words with no
+// KernRift statement between them doing anything else. This is what makes
+// save_flags_cli reentrancy-safe. An earlier version read DAIF, stored it,
+// and masked afterwards (two KernRift statements apart from the mask): if a
+// timer IRQ landed between the store and the mask, its handler could call
+// save_flags_cli again, overwrite the SAME scratch slot with a DAIF that
+// already had I=1, and return -- after which the outer call's load64 would
+// read the handler's masked snapshot instead of its own, and the machine
+// would come back from that call with interrupts wrongly left off. Folding
+// the mask in here closes that window: by the time x1 is stored, IRQs are
+// already masked, so no IRQ can land between the store and anything else this
+// function does.
+//
+// An IRQ landing between the mrs and the daifset is harmless -- the exception
+// return restores x1, and the daifset has not run yet so nothing has left this
+// function's control. A nested FAULT (not a maskable IRQ -- daifset, #2 masks
+// I only, not synchronous exceptions) can still reach here and clobber the
+// shared scratch slot before either the mrs or the str completes; that case
+// is NOT covered by this file and is not maskable by anything in it.
+fn a64_st_daif_masked(uint64 dst) {
+    asm {
+        "mrs x1, daif";
+        "msr daifset, #2";
+        "str x1, [x0]"
+    } clobbers(x1)
+}
+
+// f arrives in x0 and is consumed entirely by the asm word -- see the note on
+// a64_st_cntvct's `dst` for why it is not named `_f`.
+fn a64_ld_daif(uint64 f) { asm { "msr daif, x0" } }   // D51B4220, the word tools/check_mmu_abi.py looks for
+
+fn a64_read_daif() -> uint64 {
+    if a64_scratch == 0 { a64_halt_uninit() }
+    a64_st_daif(a64_scratch)
+    return load64(a64_scratch)
+}
+
+// Same contract as std/x86.kr: report the old state, then mask -- atomically
+// with respect to a maskable IRQ (not a nested fault; see a64_st_daif_masked).
+fn save_flags_cli() -> uint64 {
+    if a64_scratch == 0 { a64_halt_uninit() }
+    a64_st_daif_masked(a64_scratch)
+    uint64 f = load64(a64_scratch)
+    return f
+}
+// NO INIT GUARD HERE, DELIBERATELY. Every other primitive in this file reads
+// or writes through a64_scratch and would corrupt address 0 -- or feed
+// garbage back to its caller -- if called before a64_sysreg_init. This one
+// does not: a64_ld_daif is `msr daif, x0`, which consumes f (already in x0
+// per AAPCS64) directly and never touches a64_scratch. Guarding it anyway
+// would turn a call that would have worked into a permanent hang, in the one
+// function whose entire job is restoring interrupts on a path that is
+// recording a crash -- the exact failure ruling R-6 removed alloc() to avoid.
+// Do NOT "restore consistency" by adding the guard back; it would be wrong,
+// not merely redundant. If a future edit makes this function touch
+// a64_scratch, the guard belongs back then, not before.
+fn restore_flags(uint64 f) {
+    a64_ld_daif(f)
+}
+
+fn rdtsc() -> uint64 {
+    if a64_scratch == 0 { a64_halt_uninit() }
+    a64_st_cntvct(a64_scratch + 8)
+    return load64(a64_scratch + 8)
+}
+
+// Ticks per second. Zero means the firmware never programmed CNTFRQ_EL0, which
+// is legal and does happen -- callers must treat 0 as "no time base" rather
+// than dividing by it.
+fn timer_hz() -> uint64 {
+    if a64_scratch == 0 { a64_halt_uninit() }
+    a64_st_cntfrq(a64_scratch + 8)
+    return load64(a64_scratch + 8)
+}
+
+// Clean the cache line holding `addr` to the point of coherency, and fence.
+//
+// THE FOURTH PRIMITIVE, and the one with the most direct evidence behind it.
+// The begonia carveout is mapped Normal write-back (mmu_arm64.kr maps
+// 0x40000000-0x7E000000 that way), so a record written with a barrier alone
+// sits in a DIRTY LINE, and a dirty line is dropped -- not flushed -- when the
+// SoC resets. Measured on the handset with begonia_r1probe.kr: the version that
+// used `dsb sy` only wrote a pattern that was absent after a PSCI warm reset,
+// and the version that added this cleaned line survived it, boot after boot.
+// The record's whole purpose is to be readable after the reset that a crash
+// causes, so this is not an optimisation detail; without it the region is
+// write-only.
+//
+// dsb sy AND NOT dmb: the wait is for the clean to COMPLETE, not merely to be
+// ordered against later accesses, and a reset can arrive in that window.
+//
+// SAME BYTES AS mmu_arm64.kr's mmu_dc_cvac, deliberately not shared. That file
+// is the MMU module and is imported only by entries that build page tables;
+// this file is what an arm64 core/record.kr imports, and record.kr must not
+// drag the MMU module in to get one instruction. If either encoding changes,
+// change both -- they are the same verified word followed by the same mnemonic:
+//     dc cvac, x0   D50B7A20   (no mnemonic in krc's assembler -- G18)
+//     dsb sy                   (spelled textually in both, since pin e10f4f9)
+//
+// NOT GATED BY ANY AUTOMATED ROW, and that is measured, not assumed. Replacing
+// this body with an empty one leaves test-arm64.sh fully green -- all eleven
+// witness rows, including the six that drive record.kr -- because QEMU does not
+// model a cache that drops dirty lines on reset, which is the only thing this
+// instruction defends against. The evidence for it is the handset run described
+// above and nothing in the suite. Do not read a green gate as permission to
+// delete it; the failure it prevents is invisible to every emulator here and
+// was only ever visible on the phone.
+//
+// `addr` arrives in x0 per AAPCS64 and is consumed by the raw word, so it is
+// not named `_addr` -- see a64_st_cntvct's `dst` for that argument.
+fn rec_persist(uint64 addr) {
+    asm {
+        "dc cvac, x0";                       // dc cvac, x0; checked by tools/check_mmu_abi.py
+        "dsb sy"
+    }
+}

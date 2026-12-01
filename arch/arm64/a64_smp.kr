@@ -1,0 +1,825 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_smp.kr -- start a second core, through PSCI CPU_ON.
+//
+// WHY THIS EXISTS, AND IT IS A PERFORMANCE FIX RATHER THAN A FEATURE. Measured
+// on begonia 2026-09-07: krc compiling its own 3.4 MB source under ApexRift
+// takes 8.98 s, against 2.76 s for the same compile on the same handset under
+// Android. `midr_el1` says most of why -- partnum 0xd05, a Cortex-A55.
+// begonia is 2x Cortex-A76 + 6x A55 and the core the bootloader hands us is a
+// LITTLE one. An A76 is roughly 2.5-3x the IPC of an A55 at a similar clock,
+// which is very nearly the whole gap.
+//
+// Nothing in this tree had ever called CPU_ON, so the big cores had never been
+// switched on at all. PSCI itself is known good here: SYSTEM_RESET goes through
+// the same secure monitor and is what the crash-record work resets with.
+//
+// THE SECONDARY ENTERS WITH THE MMU OFF. PSCI hands control at the caller's
+// exception level with translation disabled, so its stores go straight to DRAM
+// while the primary reads through enabled caches. That is a coherency problem,
+// not a theoretical one, and it is why the primary cleans the block before the
+// call and invalidates it before every read -- see a64_smp_seen below.
+
+import "a64_sysreg.kr"
+import "a64_pmu.kr"
+import "a64_el.kr"
+import "a64_el1.kr"
+import "a64_gic.kr"
+import "a64_vectors.kr"
+
+// ONE BLOCK AND ONE STACK PER SLOT, in a region the board names.
+//
+// The context id handed to CPU_ON is the slot's block address, and PSCI delivers
+// it in x0 at the entry point. The stub keeps x0 across everything it calls and
+// enters a64_smp_secondary_main with it as the argument, so a secondary never
+// reads a runtime-written global to find its block.
+//
+// THAT RULE IS THE LESSON OF THIS FILE'S FIRST VERSION. The block was a static
+// array with a pointer global beside it, and the secondary read that pointer
+// with its MMU and caches off: it saw whatever DRAM held, zero, stored its
+// identity to address 8, and died of an external abort before writing a byte.
+// The fix then was a literal block address. Carrying the address in x0 keeps the
+// property (nothing cached in the path) and lets there be more than one block.
+//
+// MORE THAN ONE IS THE POINT. With one block and one stack, a second started
+// core would share the first one's stack, which was survivable only while every
+// secondary parked forever. Cores that take work run concurrently, so each slot
+// owns its own:
+//
+//   stack of slot s   [region + s * 1 MiB, region + (s + 1) * 1 MiB)
+//   block of slot s   region + 8 MiB + s * 4 KiB
+//
+// Nine MiB and a little for eight slots. begonia's region is 0x41100000: the
+// boot core's stack grows down from 0x41000000 and the heap starts at
+// 0x42000000, so this sits in memory nothing else has claimed, and slot 7's
+// block page ends at 0x41908000. A board with another map calls
+// a64_smp_set_region first.
+static uint64 A64_SMP_REGION = 0x41100000
+static uint64 A64_SMP_SLOTS  = 8
+static u8[64] a64_smp_selfscratch
+
+fn a64_smp_set_region(uint64 base) { A64_SMP_REGION = base }
+fn a64_smp_block(uint64 slot) -> uint64 { return A64_SMP_REGION + 0x800000 + slot * 0x1000 }
+fn a64_smp_stack_top(uint64 slot) -> uint64 { return A64_SMP_REGION + (slot + 1) * 0x100000 }
+
+static uint64 SMP_STACK = 0     // in:  the stack top the secondary must adopt
+static uint64 SMP_MPIDR = 8     // out: which core actually answered
+static uint64 SMP_MIDR  = 16    // out: and what it is
+static uint64 SMP_FLAG  = 24    // out: 1 once the secondary reached KernRift
+static uint64 SMP_ITERS = 40    // in:  spin iterations for the core-speed probe
+static uint64 SMP_TICKS = 48    // out: 13 MHz counter ticks that spin took
+static uint64 SMP_DONE  = 64    // out: 1 once the spin above has finished
+// The PSCI status lands here. It USED TO LAND AT +40, which is SMP_ITERS -- so
+// a successful call wrote 0 over the iteration count and the secondary skipped
+// the very measurement it was started for, reporting 0 ticks with no error
+// anywhere. Named rather than written as a bare offset, which is what let two
+// fields share one slot in the first place.
+static uint64 SMP_PSCI  = 72
+// The primary's translation state, copied so the secondary can adopt it.
+static uint64 SMP_TTBR0 = 80
+static uint64 SMP_TCR   = 88
+static uint64 SMP_MAIR  = 96
+static uint64 SMP_SCTLR = 104
+static uint64 SMP_TRACE = 112   // out: how far the stub got, before any KernRift
+static uint64 SMP_CYC   = 120   // out: this core's OWN cycles for that spin
+// PMCR_EL0 AS THE SECONDARY READS IT BACK. Its cycle counter reports 0, and
+// there are two very different reasons that can happen: the write never took
+// (the PMU is powered down or the access is trapped-and-ignored), or it took
+// and the counter genuinely is not advancing. The readback separates them.
+static uint64 SMP_PMCR  = 128
+// WHAT THE SECONDARY SEES OF ITSELF, and the redistributor experiment.
+//
+// THE SECONDARY'S GIC CPU INTERFACE, which is how a posted job wakes it.
+// Each core has its own redistributor and its own ICC system registers, so the
+// boot core's GIC bring-up does nothing for this one: it finds its frame by its
+// own affinity, wakes it, and enables the wake-up SGI (SMP_SGI) itself.
+static uint64 SMP_ISR0  = 136   // out: ISR_EL1 on arrival (bit 6 F, 7 I, 8 A)
+static uint64 SMP_EL    = 144   // out: CurrentEL as the secondary reads it
+static uint64 SMP_SCTLR_RB = 152 // out: its SCTLR_EL1 after adopting ours
+static uint64 SMP_GICUP = 160   // out: 1 once its CPU interface takes the SGI
+static uint64 SMP_ISR1  = 168   // out: ISR_EL1 after that
+static uint64 SMP_WAKER = 176   // out: its GICR_WAKER after the wake (all-ones: no frame)
+static uint64 SMP_RDIST = 184   // in:  the redistributor array base
+static uint64 SMP_MAIN  = 192   // in:  a64_smp_secondary_main, entered by blr from the stub
+// THE WORK CHANNEL. The primary writes FN and ARG, then bumps SEQ and signals
+// an event; the secondary runs fn(arg) and writes RES and TICKS, and FIN = SEQ
+// last, so FIN catching up to SEQ means every other field is final.
+static uint64 SMP_WSEQ  = 200   // in:  bumped once per posted job
+static uint64 SMP_WFN   = 208   // in:  the function, by address
+static uint64 SMP_WARG  = 216   // in:  its one argument
+static uint64 SMP_WRES  = 224   // out: what it returned
+static uint64 SMP_WTICK = 232   // out: 13 MHz ticks it took, on that core
+static uint64 SMP_WFIN  = 240   // out: the SEQ of the last job finished
+static uint64 SMP_WSLEEP = 248  // out: how many times it waited in wfe
+// A FAULT ON A SECONDARY IS RECORDED HERE, not reported. The boot core's
+// handler prints and writes globals, and a second core entering it would race
+// the first; this core's own table stores what happened and parks.
+static uint64 SMP_FIDX  = 256   // out: the vector index + 1 (0 = no fault)
+static uint64 SMP_FESR  = 264   // out: ESR_EL1
+static uint64 SMP_FELR  = 272   // out: ELR_EL1, the instruction that faulted
+static uint64 SMP_FFAR  = 280   // out: FAR_EL1
+static uint64 SMP_VBARF = 288   // in:  the secondaries' vector table
+static uint64 SMP_WTAKEN = 296  // out: the SEQ of the job it last PICKED UP
+static uint64 SMP_BLOCK_LEN = 320
+
+// THE SPIN BOTH CORES RUN, and it is one function ON PURPOSE.
+//
+// It used to be written out separately on each side, and that made the
+// comparison meaningless: the two copies live in functions with different
+// register pressure, so the compiler kept the counter in a register on one and
+// spilled it to memory on the other. Adding two locals to the primary's caller
+// slowed ITS loop by 8x while the secondary's was untouched -- which read as
+// "secondary cores are six times slower" for as long as nobody looked. They are
+// not; on the same code an A55 secondary is slightly FASTER than the boot core.
+//
+// A cross-core measurement has to run identical instructions. This is how.
+fn a64_smp_spin(uint64 n) {
+    uint64 i = 0
+    loop {
+        if i >= n { break }
+        i = i + 1
+    }
+}
+
+fn a64_st_ttbr0_1(uint64 dst) { asm { "mrs x1, ttbr0_el1"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_tcr_1(uint64 dst)   { asm { "mrs x1, tcr_el1"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_mair_1(uint64 dst)  { asm { "mrs x1, mair_el1"; "str x1, [x0]" } clobbers(x1) }
+fn a64_st_sctlr_1(uint64 dst) { asm { "mrs x1, sctlr_el1"; "str x1, [x0]" } clobbers(x1) }
+
+fn a64_st_mpidr(uint64 dst) {
+    asm {
+        "mrs x1, mpidr_el1";
+        "str x1, [x0]"
+    } clobbers(x1)
+}
+
+// Affinity only -- MPIDR carries flags in the top bits (bit 31 RES1, bit 30 U,
+// bit 24 MT) that CPU_ON's target must not have. Aff0..Aff2 is what identifies
+// a core.
+fn a64_mpidr_masked(uint64 v) -> uint64 { return v & 0x00FFFFFF }
+
+fn a64_smp_self_mpidr() -> uint64 {
+    a64_st_mpidr(a64_smp_selfscratch)
+    return a64_mpidr_masked(load64(a64_smp_selfscratch))
+}
+
+// Clean, and clean+invalidate. The pair the coherency note above needs.
+fn a64_smp_clean(uint64 _addr) {
+    asm {
+        "dc cvac, x0";
+        "dsb sy"
+    }
+}
+fn a64_smp_inval(uint64 _addr) {
+    asm {
+        "dc civac, x0";
+        "dsb sy"
+    }
+}
+
+// PSCI CPU_ON, 64-bit calling convention: x0 = 0xC4000003, x1 = target MPIDR,
+// x2 = entry point, x3 = context id. The result comes back in x0 and is stored
+// through dst.
+//
+// THE ARGUMENTS GO IN THROUGH in(), NOT BY SHUFFLING x0-x3 BY HAND. The first
+// version moved its own parameters up one register inside the asm and parked
+// dst in x4 across the call -- two bets: that krc leaves the parameter
+// registers untouched until the first asm block (nothing in the KernRift asm
+// contract promises it), and that firmware preserves x4 across the SMC. SMCCC
+// 1.1+ firmware does; SMCCC 1.0 may return with x4-x17 clobbered, so dst was a
+// garbage pointer on such a platform. Now x4-x17 are declared clobbered, which
+// is the widest SMCCC 1.0 allows, and krc keeps dst in a callee-saved register.
+//
+// 0 = success, -2 = INVALID_PARAMETERS, -4 = ALREADY_ON, -9 = INTERNAL_FAILURE.
+//
+// TWO CONDUITS, BECAUSE THE PLATFORM CHOOSES. Firmware with an EL3 monitor
+// answers `smc` -- begonia does. QEMU's -M virt publishes PSCI over `hvc` when
+// the guest runs at EL1 with no EL3, so a tree that can only spell `smc` cannot
+// reach PSCI under emulation at all. That is why this file had no emulated home
+// until KernRift learned `hvc` (G19), and why every early iteration of it cost
+// a flash cycle.
+static uint64 a64_psci_hvc = 0
+fn a64_psci_use_hvc(uint64 on) { a64_psci_hvc = on }
+
+fn a64_psci_cpu_on_smc(uint64 mpidr, uint64 entry, uint64 ctx, uint64 dst) {
+    uint64 fid = 0xC4000003                  // CPU_ON, SMC64
+    uint64 r = 0
+    asm { "smc #0" } in(fid -> x0, mpidr -> x1, entry -> x2, ctx -> x3) out(x0 -> r)
+        clobbers(x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17)
+    store64(dst, r)
+}
+
+fn a64_psci_cpu_on_hvc(uint64 mpidr, uint64 entry, uint64 ctx, uint64 dst) {
+    uint64 fid = 0xC4000003
+    uint64 r = 0
+    asm { "hvc #0" } in(fid -> x0, mpidr -> x1, entry -> x2, ctx -> x3) out(x0 -> r)
+        clobbers(x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17)
+    store64(dst, r)
+}
+
+fn a64_psci_cpu_on(uint64 mpidr, uint64 entry, uint64 ctx, uint64 dst) {
+    if a64_psci_hvc != 0 { a64_psci_cpu_on_hvc(mpidr, entry, ctx, dst)  return }
+    a64_psci_cpu_on_smc(mpidr, entry, ctx, dst)
+}
+
+// What the secondary runs once it has a stack. Ordinary KernRift from here.
+//
+// It reports, runs the speed probe if one was asked for, and then takes work
+// through the channel below for as long as the machine runs.
+fn a64_st_isr(uint64 dst) { asm { "mrs x1, isr_el1"; "str x1, [x0]" } clobbers(x1) }
+static u8[16] a64_isr_scratch
+fn a64_isr_now() -> uint64 {
+    a64_st_isr(a64_isr_scratch)
+    return load64(a64_isr_scratch)
+}
+
+fn a64_smp_secondary_main(uint64 b) {
+    a64_st_mpidr(b + SMP_MPIDR)
+    a64_st_midr(b + SMP_MIDR)
+    a64_st_isr(b + SMP_ISR0)
+    a64_st_currentel(b + SMP_EL)
+    a64_st_sctlr_1(b + SMP_SCTLR_RB)
+    a64_smp_gic_up(b)
+    a64_st_isr(b + SMP_ISR1)
+
+    // HOW FAST IS THIS CORE, on the one clock both cores agree on. cntvct is
+    // the 13 MHz architectural counter and is identical everywhere, so ticks
+    // measured here are directly comparable with ticks measured on the primary
+    // -- no calibration, no assumed frequency.
+    //
+    // The stub has already put this core at EL1 with the primary's tables and
+    // caches on, so this measures the core. (It did not, for as long as PSCI's
+    // EL2 went unnoticed: the same loop ran 5x slower on an A55 and 299x on an
+    // A76.)
+    // ARRIVAL IS ANNOUNCED BEFORE THE WORK, and that split is not cosmetic:
+    // with one flag covering both, a primary polling for "did it start" was
+    // really waiting out the whole spin, gave up first, and reported a core
+    // that had in fact arrived as never having reported in. Measured exactly
+    // that way on an A76.
+    store64(b + SMP_FLAG, 1)
+    asm { "dsb sy" }
+
+    uint64 n = load64(b + SMP_ITERS)
+    if n != 0 {
+        // Cycles AND ticks over the same interval: ticks say how long it took,
+        // cycles say how fast this core ran while it did.
+        a64_pmu_enable(b + 56)
+        a64_st_pmcr(b + SMP_PMCR)
+        uint64 c0 = a64_pmu_cycles(b + 56)
+        a64_st_cntvct(b + 56)
+        uint64 t0 = load64(b + 56)
+        a64_smp_spin(n)
+        a64_st_cntvct(b + 56)
+        uint64 t1 = load64(b + 56)
+        uint64 c1 = a64_pmu_cycles(b + 56)
+        store64(b + SMP_TICKS, t1 - t0)
+        store64(b + SMP_CYC, c1 - c0)
+    }
+    store64(b + SMP_DONE, 1)
+    // CLEAN WHAT WE WROTE. Once this core's own MMU is on its stores are
+    // cacheable, so they land in ITS cache and not in DRAM -- and the primary,
+    // which invalidates before reading, then reads the DRAM copy and sees
+    // nothing. Measured exactly that way: TICKS happened to be visible because
+    // its line had been evicted, while DONE in the next line had not, so the
+    // benchmark completed and the primary reported that it never finished.
+    a64_smp_clean_block(b)
+    asm { "dsb sy" }
+    // A core whose GIC interface did not come up sits here too, in `wfi` that
+    // nothing will end: a64_smp_post refuses it by SMP_GICUP, so no job is ever
+    // posted to wait there.
+    a64_smp_work_loop(b)
+}
+
+// WAKE-UP SGI 1: a software-generated interrupt, Group 1, priority 0xA0 against
+// a 0xF0 mask -- the same choices a64_gic_init makes for the boot core's timer
+// and for the same reasons (Group 0 is an FIQ nothing handles; a priority not
+// below PMR is filtered). IRQs stay MASKED in PSTATE: the interrupt is never
+// taken, only used to end `wfi`, which a pending interrupt does whatever the
+// mask says. So no handler, and no vector, is involved.
+static uint64 SMP_SGI = 1
+fn a64_smp_gic_up(uint64 b) {
+    store64(b + SMP_WAKER, 0xFFFFFFFF)
+    // ITS OWN frame, found by its own affinity: a frame reads back zero while
+    // its core is powered down, so only the core itself can do this once up.
+    uint64 fr = a64_gic_find_redist(load64(b + SMP_RDIST), a64_my_affinity())
+    if fr == 0 { return }
+    store32(fr + 0x14, load32(fr + 0x14) & 0xFFFFFFFD)      // ProcessorSleep off
+    uint64 wk = 0
+    uint64 woke = 0
+    while wk < 1000000 {
+        if (load32(fr + 0x14) & 4) == 0 { woke = 1  wk = 1000000 }   // ChildrenAsleep clear
+        wk = wk + 1
+    }
+    store64(b + SMP_WAKER, load32(fr + 0x14))
+    if woke == 0 { return }
+    uint64 sgi = fr + 0x10000
+    store32(sgi + 0x0080, load32(sgi + 0x0080) | (1 << SMP_SGI))      // IGROUPR0: Group 1
+    store8(sgi + 0x0400 + SMP_SGI, 0xA0)                              // IPRIORITYR
+    store32(sgi + 0x0100, 1 << SMP_SGI)                               // ISENABLER0
+    a64_icc_sre_set(a64_icc_sre_get() | 1)
+    a64_gic_isb()
+    if (a64_icc_sre_get() & 1) == 0 { return }
+    a64_icc_pmr_set(0xF0)
+    a64_icc_bpr1_set(0)
+    a64_icc_grp1_set(1)
+    a64_gic_isb()
+    store64(b + SMP_GICUP, 1)
+}
+
+// TAKE WORK UNTIL THE MACHINE STOPS. One job at a time, in the order posted.
+//
+// THE CHECK COMES BEFORE THE WAIT, AND THE WAKE-UP IS AN INTERRUPT THAT STAYS
+// PENDING. The poster bumps SEQ and then raises SGI 1 at this core. If the bump
+// lands after this core read SEQ but before it reached `wfi`, the SGI is
+// already pending and `wfi` returns at once. It stays pending until this core
+// acknowledges it, so nothing about timing can lose it.
+//
+// THAT IS WHY IT IS NOT `sev`, WHICH IT WAS. The event version had the same
+// check-before-wait argument and still lost a wake-up on the handset: posted
+// jobs to both A76s together, and 0x700 took its job only after a second event
+// was sent a second later -- measured, with a taken-counter and a re-send
+// count. An event is a one-shot pulse into a register that a core entering or
+// leaving low-power WFE can miss; a pending interrupt is state at the GIC.
+// (QEMU's `wfe` merely yields, which is why the QEMU gate passed the event
+// version; its `wfi` really waits, so it holds this one to account.)
+//
+// WHAT A JOB MAY DO is narrower than what the boot core may do, and the
+// function posted is responsible for it: nothing here is SMP-safe except this
+// channel. No alloc (the heap has one bump pointer and no lock), no console, no
+// filesystem, no global written. Pure computation over memory the poster owns.
+fn a64_smp_work_loop(uint64 b) {
+    uint64 last = load64(b + SMP_WFIN)
+    uint64 sleeps = 0
+    loop {
+        uint64 seq = load64(b + SMP_WSEQ)
+        if seq != last {
+            // TAKEN IS NOT FINISHED. Without this a core that slept through a
+            // post and a core stuck inside a job look identical from outside:
+            // FIN behind SEQ and nothing else moving.
+            store64(b + SMP_WTAKEN, seq)
+            uint64 f = load64(b + SMP_WFN)
+            uint64 arg = load64(b + SMP_WARG)
+            uint64 t0 = a64_cntvct()
+            uint64 r = call_ptr(f, arg)
+            store64(b + SMP_WTICK, a64_cntvct() - t0)
+            store64(b + SMP_WRES, r)
+            // FIN LAST. The poster reads RES and TICK the moment FIN matches,
+            // so FIN written first would hand it the previous job's values for
+            // the few instructions in between. No test can force a read into
+            // that window: moving this store up survives tests/arm64_smp.kr,
+            // checked by mutation, and the order is kept by this comment.
+            store64(b + SMP_WFIN, seq)
+            last = seq
+        } else {
+            sleeps = sleeps + 1
+            store64(b + SMP_WSLEEP, sleeps)
+            asm { "wfi" }
+            // Acknowledge whatever ended the wait, so it is not pending the
+            // next time. 1020-1023 are special INTIDs (1023: nothing pending),
+            // which are not acknowledged and must not be EOId.
+            uint64 id = a64_icc_iar1()
+            if id < 1020 { a64_icc_eoir1(id) }
+        }
+    }
+}
+
+// DROP TO EL1 IF PSCI DELIVERED US AT EL2 -- WHICH IT DOES ON THIS HANDSET.
+//
+// THIS WAS THE 5x AND THE 299x. The primary calls CPU_ON from EL1, and the
+// assumption written into this file was that PSCI starts the new core "at the
+// caller's exception level". MediaTek's does not: measured with the secondary
+// storing CurrentEL, it arrives at EL2. At EL2 the SCTLR_EL1, TTBR0_EL1, TCR_EL1
+// and MAIR_EL1 the stub below adopts are INERT -- the EL2 regime uses its own
+// registers -- so every secondary ran with translation, the data cache and the
+// instruction cache all OFF, while its SCTLR_EL1 read back exactly the primary's
+// value and looked right. Caches-off at EL2 is precisely what the boot core
+// suffered before 2fddd3c (main loop 408 Hz -> 22136 Hz once fixed), and an A76's
+// deep pipeline pays far more for uncached fetches than an A55: 299x against 5x.
+//
+// It also re-explains the CPUECTLR_EL1 write that killed the core: that was an
+// access from EL2, governed by EL3's ACTLR, not the EL1 trap it was taken for.
+// The SMPEN hypothesis was built on a core running somewhere other than where
+// the code said it was.
+//
+// The same drop the boot core makes at entry (a64_el1.kr), for the same reasons.
+fn a64_smp_el_fix() {
+    if a64_current_el() == 2 { a64_drop_to_el1() }
+}
+
+// The entry point PSCI branches to. No prologue may run before SP exists, which
+// is exactly what @naked is for.
+//
+// x0 = context id = the slot's block, and x0 IS KEPT THE WHOLE WAY DOWN: onto
+// the stack across the one KernRift call, then in x0 as the argument of
+// a64_smp_secondary_main, which the stub enters through its address in the
+// block. KernRift calls clobber x0, and asm cannot name a KernRift function,
+// so both halves are needed.
+@naked
+fn a64_smp_entry() {
+    asm { "ldr x1, [x0]" }
+    asm { "mov sp, x1" }
+    // EL2 -> EL1 before anything below programs EL1 registers. a64_drop_to_el1
+    // copies SP into SP_EL1, so the saved block survives the eret with it.
+    asm { "stp x0, x0, [sp, #-16]!" }
+    a64_smp_el_fix()
+    asm { "ldp x0, x1, [sp], #16" }
+    // THIS CORE'S BLOCK, where its fault handler can find it without a global.
+    asm { "msr tpidr_el1, x0" }
+    // FP AND SIMD ON. CPACR_EL1 is per core and resets to trapping, and
+    // compiled code uses SIMD registers: the first real job posted to a started
+    // A55 (SHA-256) trapped with EC 0x07 and, with no vectors, spun silently.
+    // The boot core learned the same thing once, see a64_fp.kr.
+    asm { "movz x2, #0x30, lsl #16" }
+    asm { "msr cpacr_el1, x2" }
+    asm { "isb" }
+    // AND A VECTOR TABLE, so the next surprise is a recorded fault, not a hang.
+    asm { "ldr x2, [x0, #288]" }               // SMP_VBARF
+    asm { "msr vbar_el1, x2" }
+    asm { "isb" }
+    // A REGISTER-SCRATCH STUB, BECAUSE A KERNRIFT FUNCTION MAY NOT LEND OUT ITS
+    // REGISTERS: an earlier version used x0 as scratch inside a normal function
+    // and corrupted the caller's live local. Here x2 and x3 are scratch.
+    //
+    // (CPUECTLR_EL1 is not written here. Writing it once killed the core, and
+    // the reason given was an EL1 trap; the core was really at EL2, where EL3's
+    // ACTLR governs it. The SMPEN theory it was part of is withdrawn -- see
+    // a64_smp_el_fix above and docs/BENCHMARKS.md.)
+    asm { "movz x3, #0x00a1" }
+    asm { "str x3, [x0, #112]" }
+    // ADOPT THE PRIMARY'S TABLES. Same TTBR0, same TCR, same MAIR, then the
+    // primary's own SCTLR -- which already has M, C and I set, so this single
+    // write turns on translation, the data cache and the instruction cache
+    // together, against a map that is known to cover both this stack and this
+    // block (the primary reads and writes them through it).
+    asm { "ldr x2, [x0, #96]" }
+    asm { "msr mair_el1, x2" }
+    asm { "ldr x2, [x0, #88]" }
+    asm { "msr tcr_el1, x2" }
+    asm { "ldr x2, [x0, #80]" }
+    asm { "msr ttbr0_el1, x2" }
+    asm { "tlbi vmalle1" }
+    asm { "dsb sy" }
+    asm { "isb" }
+    asm { "ldr x2, [x0, #104]" }
+    asm { "msr sctlr_el1, x2" }
+    asm { "isb" }
+    asm { "movz x3, #0x00a2" }
+    asm { "str x3, [x0, #112]" }
+    asm { "ldr x2, [x0, #192]" }               // SMP_MAIN
+    asm { "blr x2" }                           // a64_smp_secondary_main(x0)
+    loop { asm { "wfe" } }
+}
+
+// EVERY LINE THE BLOCK OCCUPIES, not just the first: 320 bytes of fields on a
+// 64-byte-aligned base is five lines. The stub's first stores are made with
+// this core's caches off, which is what these are for.
+fn a64_smp_clean_block(uint64 b) {
+    a64_smp_clean(b)
+    a64_smp_clean(b + 64)
+    a64_smp_clean(b + 128)
+    a64_smp_clean(b + 192)
+    a64_smp_clean(b + 256)
+}
+fn a64_smp_inval_block(uint64 b) {
+    a64_smp_inval(b)
+    a64_smp_inval(b + 64)
+    a64_smp_inval(b + 128)
+    a64_smp_inval(b + 192)
+    a64_smp_inval(b + 256)
+}
+
+fn a64_smp_set_iters(uint64 slot, uint64 n) { store64(a64_smp_block(slot) + SMP_ITERS, n) }
+// The GICv3 redistributor ARRAY base (not a frame: each secondary finds its
+// own in it). Required before a64_smp_start -- a core with no way to be woken
+// cannot take work.
+static uint64 A64_SMP_RDIST = 0
+fn a64_smp_set_gic(uint64 rdist_array) { A64_SMP_RDIST = rdist_array }
+fn a64_smp_gic_is_up(uint64 slot) -> uint64 { return a64_smp_field(slot, SMP_GICUP) }
+fn a64_smp_field(uint64 slot, uint64 off) -> uint64 {
+    a64_smp_inval_block(a64_smp_block(slot))
+    return load64(a64_smp_block(slot) + off)
+}
+fn a64_smp_off_isr0() -> uint64 { return SMP_ISR0 }
+fn a64_smp_off_el() -> uint64 { return SMP_EL }
+fn a64_smp_off_sctlr() -> uint64 { return SMP_SCTLR_RB }
+fn a64_smp_off_isr1() -> uint64 { return SMP_ISR1 }
+fn a64_smp_off_waker() -> uint64 { return SMP_WAKER }
+fn a64_smp_bench_done(uint64 slot) -> uint64 { return a64_smp_field(slot, SMP_DONE) }
+fn a64_smp_trace(uint64 slot) -> uint64       { return a64_smp_field(slot, SMP_TRACE) }
+fn a64_smp_their_pmcr(uint64 slot) -> uint64  { return a64_smp_field(slot, SMP_PMCR) }
+fn a64_smp_their_cycles(uint64 slot) -> uint64 { return a64_smp_field(slot, SMP_CYC) }
+fn a64_smp_their_ticks(uint64 slot) -> uint64 { return a64_smp_field(slot, SMP_TICKS) }
+
+// Start `mpidr` in `slot`, on that slot's stack and block. Returns the PSCI
+// status; 0 is success, and success only means the monitor ACCEPTED the request.
+// Refuses a slot past the region with 0xFFFFFFFF, which PSCI never returns.
+// Refuses with 0xFFFFFFFB for an Aff0 of 16 or more, 0xFFFFFFFC if no
+// redistributor array was given (a64_smp_set_gic),
+// and 0xFFFFFFFD if the secondaries' vector table could not be built.
+// Refuses a slot that already has a core with 0xFFFFFFFE. PSCI would refuse
+// the core too (-4, ALREADY_ON), but only AFTER this function had zeroed the
+// block under a core that is running its work loop: its SEQ and FIN would no
+// longer match, and it would call the null FN. The record is this core's own
+// and not the block's FLAG, because DRAM outlives a warm reboot and a flag
+// from the last boot would refuse a core that is off.
+static uint64 a64_smp_started = 0
+static u8[64] A64_SMP_TARGETS          // the MPIDR started in each slot
+fn a64_smp_start(uint64 slot, uint64 mpidr) -> uint64 {
+    if slot >= A64_SMP_SLOTS { return 0xFFFFFFFF }
+    if ((a64_smp_started >> slot) & 1) != 0 { return 0xFFFFFFFE }
+    if A64_SMP_RDIST == 0 { return 0xFFFFFFFC }
+    if (mpidr & 0xFF) >= 16 { return 0xFFFFFFFB }       // no SGI can name it, see a64_smp_wake
+    uint64 b = a64_smp_block(slot)
+    uint64 keep_iters = load64(b + SMP_ITERS)
+    uint64 i = 0
+    while i < SMP_BLOCK_LEN { store64(b + i, 0)  i = i + 8 }
+    store64(b + SMP_ITERS, keep_iters)
+    store64(b + SMP_RDIST, A64_SMP_RDIST)
+    store64(b + SMP_STACK, a64_smp_stack_top(slot))
+    store64(b + SMP_MAIN, fn_addr("a64_smp_secondary_main"))
+    uint64 vb = a64_smp_vectors()
+    if vb == 0 { return 0xFFFFFFFD }
+    store64(b + SMP_VBARF, vb)
+    store64(b + SMP_ISR0, 0xDEAD)
+    store64(b + SMP_EL, 0xDEAD)
+    store64(b + SMP_SCTLR_RB, 0xDEAD)
+    store64(b + SMP_ISR1, 0xDEAD)
+    store64(b + SMP_WAKER, 0xDEAD)
+    // THE PRIMARY'S TRANSLATION STATE, so the secondary can turn its own MMU on
+    // with the same tables instead of running uncached.
+    //
+    // WHY IT MUST: a core started by PSCI has translation off, which makes
+    // every DATA access -- including its stack -- Device memory. A loop whose
+    // counter the compiler keeps in memory then runs at DRAM latency, and the
+    // measurement says nothing about the core.
+    a64_st_ttbr0_1(b + SMP_TTBR0)
+    a64_st_tcr_1(b + SMP_TCR)
+    a64_st_mair_1(b + SMP_MAIR)
+    a64_st_sctlr_1(b + SMP_SCTLR)
+    // BEFORE the call, so no dirty line of ours is sitting over the block when
+    // a core with no caches enabled starts writing into it.
+    a64_smp_clean_block(b)
+    a64_psci_cpu_on(mpidr, fn_addr("a64_smp_entry"), b, b + SMP_PSCI)
+    if load64(b + SMP_PSCI) == 0 {
+        a64_smp_started = a64_smp_started | (1 << slot)
+        store64(A64_SMP_TARGETS + slot * 8, mpidr)
+    }
+    return load64(b + SMP_PSCI)
+}
+fn a64_smp_slot_started(uint64 slot) -> uint64 { return (a64_smp_started >> slot) & 1 }
+
+// Has the secondary reported in? Invalidates first -- the value it wrote may
+// not have gone through this core's caches.
+fn a64_smp_seen(uint64 slot) -> uint64 { return a64_smp_field(slot, SMP_FLAG) }
+fn a64_smp_their_mpidr(uint64 slot) -> uint64 {
+    return a64_mpidr_masked(a64_smp_field(slot, SMP_MPIDR))
+}
+fn a64_smp_their_midr(uint64 slot) -> uint64 { return a64_smp_field(slot, SMP_MIDR) }
+
+// --- the work channel, primary side ---------------------------------------------
+
+// Hand `fn(arg)` to the core in `slot`. Returns 0; 1 if it is still running the
+// previous job -- one job at a time per core, and overwriting FN under a running
+// job would make RES belong to neither; 2 if that core's GIC interface never
+// came up, so nothing could wake it.
+fn a64_smp_post(uint64 slot, uint64 f, uint64 arg) -> uint64 {
+    uint64 b = a64_smp_block(slot)
+    if a64_smp_busy(slot) != 0 { return 1 }
+    if load64(b + SMP_GICUP) == 0 { return 2 }
+    store64(b + SMP_WFN, f)
+    store64(b + SMP_WARG, arg)
+    // SEQ LAST, then the interrupt. See a64_smp_work_loop for why this order,
+    // and an interrupt rather than an event, keep a job from being slept through.
+    store64(b + SMP_WSEQ, load64(b + SMP_WSEQ) + 1)
+    a64_smp_wake(slot)
+    return 0
+}
+
+// SGI 1 to the core in `slot`, through ICC_SGI1R_EL1 with IRM = 0: the target
+// is Aff3.Aff2.Aff1 plus a bitmap of Aff0 within that, so Aff0 must be below 16.
+fn a64_smp_wake(uint64 slot) {
+    uint64 m = load64(A64_SMP_TARGETS + slot * 8)
+    uint64 v = (((m >> 32) & 0xFF) << 48) | (((m >> 16) & 0xFF) << 32)
+             | (SMP_SGI << 24) | (((m >> 8) & 0xFF) << 16) | (1 << (m & 0xF))
+    a64_smp_sgi1r(v)
+}
+fn a64_smp_sgi1r(uint64 v) { asm { "msr icc_sgi1r_el1, x0" } in(v -> x0) }
+fn a64_smp_busy(uint64 slot) -> uint64 {
+    uint64 b = a64_smp_block(slot)
+    if load64(b + SMP_WFIN) != load64(b + SMP_WSEQ) { return 1 }
+    return 0
+}
+fn a64_smp_result(uint64 slot) -> uint64 { return load64(a64_smp_block(slot) + SMP_WRES) }
+fn a64_smp_job_ticks(uint64 slot) -> uint64 { return load64(a64_smp_block(slot) + SMP_WTICK) }
+fn a64_smp_jobs_done(uint64 slot) -> uint64 { return load64(a64_smp_block(slot) + SMP_WFIN) }
+fn a64_smp_sleeps(uint64 slot) -> uint64 { return load64(a64_smp_block(slot) + SMP_WSLEEP) }
+
+// --- faults on a secondary --------------------------------------------------------
+
+// ONE TABLE FOR EVERY SECONDARY: each entry loads its index and branches to
+// a64_smp_fault_entry, which finds the core's block through TPIDR_EL1. Built
+// once, by the boot core, before the first start.
+//
+// INSIDE THE IMAGE, NOT IN THE SLOT REGION. Each entry is a direct `b`, which
+// reaches +/-128 MiB. It was first placed after the last block, 0x48808000 under
+// QEMU against an image at 0x40080000: 134 MiB away, so the branch wrapped, and
+// the udf test core took the fault, jumped to garbage and faulted forever
+// without recording anything. On begonia the same placement is 25 MiB away and
+// would have worked, which is the worse kind of bug. A static cannot be that
+// far from the code that branches to it. 2 KiB of slack puts a 2 KiB-aligned
+// table inside the store, since VBAR_EL1's low 11 bits are RES0.
+static u8[4096] A64_SMP_VEC_STORE
+static uint64 a64_smp_vec_at = 0
+fn a64_smp_vectors() -> uint64 {
+    if a64_smp_vec_at != 0 { return a64_smp_vec_at }
+    uint64 base = (A64_SMP_VEC_STORE + 2047) & 0xFFFFFFFFFFFFF800
+    uint64 handler = fn_addr("a64_smp_fault_entry")
+    if handler == 0 { return 0 }
+    uint64 i = 0
+    while i < 16 {
+        uint64 slot = base + i * 128
+        store32(slot, a64_enc_movz_x0(i))
+        store32(slot + 4, a64_enc_b(slot + 4, handler))
+        i = i + 1
+    }
+    a64_vec_sync_icache(base, 2048)
+    a64_smp_vec_at = base
+    return base
+}
+
+fn a64_smp_st_tpidr1(uint64 dst) { asm { "mrs x1, tpidr_el1"; "str x1, [x0]" } clobbers(x1) }
+fn a64_smp_st_esr1(uint64 dst)   { asm { "mrs x1, esr_el1"; "str x1, [x0]" } clobbers(x1) }
+fn a64_smp_st_elr1(uint64 dst)   { asm { "mrs x1, elr_el1"; "str x1, [x0]" } clobbers(x1) }
+fn a64_smp_st_far1(uint64 dst)   { asm { "mrs x1, far_el1"; "str x1, [x0]" } clobbers(x1) }
+
+// On the faulting core. Records, and never returns: whatever it was running
+// cannot be resumed, and the work loop's FIN stays behind SEQ, so the poster
+// sees a core that is busy forever and a fault that says why.
+fn a64_smp_fault_entry(uint64 idx) {
+    u8[8] tp
+    a64_smp_st_tpidr1(tp)
+    uint64 b = load64(tp)
+    a64_smp_st_esr1(b + SMP_FESR)
+    a64_smp_st_elr1(b + SMP_FELR)
+    a64_smp_st_far1(b + SMP_FFAR)
+    store64(b + SMP_FIDX, idx + 1)
+    loop { asm { "wfe" } }
+}
+
+// 0 if the core in `slot` has not faulted, else the vector index + 1 (5 is a
+// synchronous exception from EL1 itself).
+fn a64_smp_fault_vector(uint64 slot) -> uint64 { return load64(a64_smp_block(slot) + SMP_FIDX) }
+fn a64_smp_fault_esr(uint64 slot) -> uint64 { return load64(a64_smp_block(slot) + SMP_FESR) }
+fn a64_smp_fault_elr(uint64 slot) -> uint64 { return load64(a64_smp_block(slot) + SMP_FELR) }
+fn a64_smp_fault_far(uint64 slot) -> uint64 { return load64(a64_smp_block(slot) + SMP_FFAR) }
+
+// The SEQ of the job the core in `slot` last picked up. Behind SEQ while busy
+// means it has not taken the job yet; equal means it is running it.
+fn a64_smp_taken(uint64 slot) -> uint64 { return load64(a64_smp_block(slot) + SMP_WTAKEN) }
+fn a64_smp_posted(uint64 slot) -> uint64 { return load64(a64_smp_block(slot) + SMP_WSEQ) }
+
+// --- a program on a secondary core ----------------------------------------------
+//
+// ONE PROGRAM, ON ONE CORE, WITH ITS KERNEL SERVICES FORWARDED TO THE BOOT CORE.
+//
+// Every service a program uses that touches kernel state -- the console, the
+// filesystem, the handle table, the arena -- is one global with no lock, and
+// making all of that SMP-safe is the scheduler's work, not this step's. So the
+// program runs on a secondary core and its SVCs for those services are posted
+// to a mailbox; the boot core, which is sitting in its launcher serving the
+// mailbox, USB and the watchdog, runs each one and wakes the core with the
+// answer. All kernel state is still touched by exactly one core.
+//
+// What this costs is a round trip per forwarded call: a cache-line write, a
+// poll on the boot core and an SGI back. What it buys is the program's own
+// instructions -- the part of a compile that is actually slow -- on the fast
+// core.
+
+// THE SECONDARY'S TABLE WHILE A PROGRAM RUNS. Entry 8 (lower EL, synchronous:
+// SVCs and program faults) and entry 9 (lower EL, IRQ) branch to the real
+// stubs, so a program's calls and faults take the same path they take on the
+// boot core. Every other entry records and parks, as a64_smp_vectors does: a
+// fault in the KERNEL on this core must not reach the boot core's reporter,
+// which prints. Like that table it lives in the image, within a branch's reach.
+static u8[4096] A64_SMP_VEC_EL0_STORE
+static uint64 a64_smp_vec_el0_at = 0
+fn a64_smp_vectors_el0() -> uint64 {
+    if a64_smp_vec_el0_at != 0 { return a64_smp_vec_el0_at }
+    if a64_svc_is_installed() == 0 { return 0 }
+    uint64 base = (A64_SMP_VEC_EL0_STORE + 2047) & 0xFFFFFFFFFFFFF800
+    uint64 handler = fn_addr("a64_smp_fault_entry")
+    uint64 i = 0
+    while i < 16 {
+        uint64 slot = base + i * 128
+        store32(slot, a64_enc_movz_x0(i))
+        store32(slot + 4, a64_enc_b(slot + 4, handler))
+        i = i + 1
+    }
+    // Bare branches, no index load: entry 8's x0 is the program's first
+    // argument (see a64_svc_install), and entry 9 must not disturb x0 either.
+    store32(base + 8 * 128, a64_enc_b(base + 8 * 128, a64_svc_stub()))
+    if a64_irq_is_installed() != 0 {
+        store32(base + 9 * 128, a64_enc_b(base + 9 * 128, a64_irq_stub_addr()))
+    }
+    a64_vec_sync_icache(base, 2048)
+    a64_smp_vec_el0_at = base
+    return base
+}
+
+fn a64_smp_ld_vbar1(uint64 v) {
+    asm {
+        "msr vbar_el1, x0";
+        "isb"
+    }
+}
+fn a64_smp_tlbi_all() {
+    asm {
+        "tlbi vmalle1";
+        "dsb sy";
+        "isb"
+    }
+}
+
+// THE MAILBOX. One call at a time, because one program runs at a time and it is
+// single-threaded. MB_STATE: 0 empty, 1 a call is waiting, 2 its answer is ready.
+static u8[64] A64_SMP_MB
+static uint64 MB_NR = 0
+static uint64 MB_A1 = 8
+static uint64 MB_A2 = 16
+static uint64 MB_A3 = 24
+static uint64 MB_RES = 32
+static uint64 MB_STATE = 40
+static uint64 MB_SLOT = 48
+static uint64 a64_smp_mb_calls = 0
+
+// On the program's core, called by the SVC dispatcher through a64_svc_forward.
+// The same check-before-wait as the work loop: the answer is written, THEN the
+// state, THEN the SGI, so a wake-up that lands before `wfi` is still pending.
+fn a64_smp_forward(uint64 nr, uint64 a1, uint64 a2, uint64 a3) -> uint64 {
+    uint64 m = A64_SMP_MB
+    store64(m + MB_A1, a1)
+    store64(m + MB_A2, a2)
+    store64(m + MB_A3, a3)
+    store64(m + MB_NR, nr)
+    store64(m + MB_STATE, 1)
+    loop {
+        if load64(m + MB_STATE) == 2 { break }
+        asm { "wfi" }
+        uint64 id = a64_icc_iar1()
+        if id < 1020 { a64_icc_eoir1(id) }
+    }
+    uint64 r = load64(m + MB_RES)
+    store64(m + MB_STATE, 0)
+    return r
+}
+
+// On the boot core: serve the waiting call, if there is one. Returns 1 if it
+// served one. The service runs HERE, on the core that owns what it touches.
+fn a64_smp_mb_serve() -> uint64 {
+    uint64 m = A64_SMP_MB
+    if load64(m + MB_STATE) != 1 { return 0 }
+    uint64 r = a64_svc_service(load64(m + MB_NR), load64(m + MB_A1),
+                               load64(m + MB_A2), load64(m + MB_A3))
+    store64(m + MB_RES, r)
+    store64(m + MB_STATE, 2)
+    a64_smp_mb_calls = a64_smp_mb_calls + 1
+    a64_smp_wake(load64(m + MB_SLOT))
+    return 1
+}
+fn a64_smp_mb_calls_v() -> uint64 { return a64_smp_mb_calls }
+
+// The job posted to the program's core. j+0 entry, j+8 its argument, j+16 the
+// program's stack top, j+24 the exit code (out).
+fn a64_smp_el0_job(uint64 j) -> uint64 {
+    // The boot core rewrote the arena's page permissions for this program and
+    // flushed ITS TLB. This core shares the tables and still holds whatever it
+    // translated for the last program.
+    a64_smp_tlbi_all()
+    a64_smp_ld_vbar1(a64_smp_vectors_el0())
+    uint64 r = a64_el0_run(load64(j), load64(j + 16), load64(j + 8))
+    store64(j + 24, r)
+    a64_smp_ld_vbar1(a64_smp_vectors())
+    return r
+}
+
+// Boot core: prepare to run a program on the core in `slot`. Everything a
+// secondary cannot build safely for itself is built here first -- the SVC gate,
+// the exit thunk, the table above -- and the forwarding hook and the tick guard
+// are raised. Returns 0 on success, or a refusal code.
+fn a64_smp_prog_begin(uint64 slot) -> uint64 {
+    if a64_smp_slot_started(slot) == 0 { return 1 }
+    if a64_smp_gic_is_up(slot) == 0 { return 2 }
+    if a64_smp_busy(slot) != 0 { return 3 }
+    if a64_svc_install() == 0 { return 4 }
+    if a64_el0_thunk() == 0 { return 5 }
+    if a64_smp_vectors_el0() == 0 { return 6 }
+    store64(A64_SMP_MB + MB_STATE, 0)
+    store64(A64_SMP_MB + MB_SLOT, slot)
+    a64_smp_mb_calls = 0
+    prog_remote_set(1)
+    a64_svc_set_forward(fn_addr("a64_smp_forward"))
+    return 0
+}
+fn a64_smp_prog_end() {
+    a64_svc_set_forward(0)
+    prog_remote_set(0)
+}

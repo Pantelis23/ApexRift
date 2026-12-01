@@ -1,0 +1,16 @@
+# neg_narrow: pen 70, so a stem is 2 pixels at 32 px: SHORTER than the pen-90 profile
+# (3 3 3) with the same leading levels, while 24 px matches (3 3). font_check
+# `quality` must refuse the 32 px stems and accept the 24 px ones, so a run that only
+# differs by being shorter cannot pass (row H5.4-neg). Valid only under --partial.
+font "Narrow Face"
+em 1000
+metrics bottom -250 descender -210 xheight 500 cap 700 ascender 740 top 960
+pen 70 round round
+
+glyph U+006C adv 260
+  stroke M 90 0 L 90 740
+end
+
+glyph U+002D adv 380
+  stroke M 80 250 L 300 250
+end

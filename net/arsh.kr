@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arsh.kr -- ARSH, a remote shell transport of our own.
+//
+// THE NAME IS PROVISIONAL. ARSH follows ARX (our container) and ArFS (our
+// filesystem); if a better one turns up, this file is the only place it is
+// spelled.
+//
+// WHY NOT SSH-ON-THE-WIRE. The user's decision, 2026-09-08: our own protocol
+// and our own clients, because KernRift emits elfexe, macho, pe and android
+// from one source -- so a client that runs everywhere costs one build, not
+// four ports. Interoperating with OpenSSH is an explicit MAYBE for later, and
+// that is why every primitive below is one SSH also uses: curve25519 for the
+// exchange, ed25519 for host keys, chacha20-poly1305 for records. Adding SSH's
+// framing over these later is work; replacing the cryptography would not be.
+//
+// WHAT IS DELIBERATELY NOT HERE. No channels, no multiplexing, no
+// port-forwarding, no authentication of the CLIENT. This is the transport: two
+// ends agree a key, prove which server they are talking to, and exchange
+// authenticated records. A shell on top of it is the next piece, and a SERVER
+// is the piece after that -- which waits on process isolation, because a remote
+// shell into one flat address space with no process model is not a boundary.
+//
+// EVERY PRIMITIVE IS ALREADY GATE-VERIFIED against an outside witness
+// (RFC vectors, OpenSSL, python-cryptography). What is new here is the framing,
+// the transcript and the key schedule, so that is what the self-test attacks.
+
+// NO IMPORTS, following crypto/aead.kr and crypto/tls_record.kr: KernRift has
+// no directory-wide compilation, so a library file that imports its own
+// dependencies fixes their order for every entry point that includes it.
+// Whatever includes this must already have x25519, ed25519, hkdf, aead,
+// sha256, std/mem (memcmp/memcpy/memset) and core/rng (rng_bytes).
+
+// Byte equality, local because std/mem.kr is not in the kernel's import set and
+// the convention here is a local loop (crypto/tls_handshake.kr has its own).
+// Returns 1 when equal, which is the opposite of memcmp -- named `eq` so the
+// two can never be confused at a call site.
+//
+// NOT CONSTANT TIME, AND IT DOES NOT NEED TO BE: the only thing compared with
+// it is a HOST PUBLIC KEY, which is public by definition. Nothing secret goes
+// through here; the authenticator tag is compared inside aead_open.
+fn arsh_eq(uint64 a, uint64 b, uint64 len) -> uint64 {
+    uint64 i = 0
+    while i < len {
+        if load8(a + i) != load8(b + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// The version string goes into the transcript hash, so a peer that changes it
+// cannot be talked to by accident -- the signature simply fails to verify
+// rather than the two sides half-agreeing on a format.
+fn arsh_version() -> uint64 { return "ARSH-0" }
+fn arsh_version_len() -> uint64 { return 6 }
+
+// Context: the two directional keys, the two sequence numbers, and the session
+// id. Caller-provided storage, like sha256's ctx, so this works in the kernel
+// and in a hosted client without either owning an allocator.
+static uint64 ARSH_CTX_SIZE = 112
+fn arsh_ctx_size() -> uint64 { return ARSH_CTX_SIZE }
+
+static uint64 ARSH_C2S_KEY = 0     // 32
+static uint64 ARSH_S2C_KEY = 32    // 32
+static uint64 ARSH_C2S_SEQ = 64    // 8
+static uint64 ARSH_S2C_SEQ = 72    // 8
+static uint64 ARSH_SESSION = 80    // 32, the exchange hash
+
+fn arsh_session_id(uint64 ctx) -> uint64 { return ctx + ARSH_SESSION }
+
+// The reply a server sends: its ephemeral public key, its host public key, and
+// a signature over the exchange hash. 128 bytes, fixed.
+static uint64 ARSH_REPLY_LEN = 128
+fn arsh_reply_len() -> uint64 { return ARSH_REPLY_LEN }
+
+// THE EXCHANGE HASH BINDS EVERYTHING THAT MATTERS. Version, both ephemeral
+// keys, the host key, and the shared secret. Signing it is what stops a
+// man-in-the-middle from substituting its own ephemeral key: the signature
+// covers a value only the real holder of the private host key could have signed
+// AND that only the two ends of this exchange could have computed.
+//
+// The shared secret is included, which is what makes the signature specific to
+// this session rather than replayable across sessions.
+fn arsh_hash(uint64 out32, uint64 c_epk32, uint64 s_epk32,
+             uint64 host_pk32, uint64 shared32) {
+    u8[112] hctx_arr
+    uint64 hctx = hctx_arr
+    sha256_init(hctx)
+    sha256_update(hctx, arsh_version(), arsh_version_len())
+    sha256_update(hctx, c_epk32, 32)
+    sha256_update(hctx, s_epk32, 32)
+    sha256_update(hctx, host_pk32, 32)
+    sha256_update(hctx, shared32, 32)
+    sha256_final(hctx, out32)
+}
+
+// TWO KEYS, ONE PER DIRECTION, and never the same one both ways: with a single
+// key the two directions share a nonce space, and a repeated nonce under
+// chacha20-poly1305 loses both confidentiality and the authenticator. The
+// labels are what separate them.
+fn arsh_derive(uint64 ctx, uint64 hash32, uint64 shared32) {
+    u8[32] prk_arr
+    uint64 prk = prk_arr
+    // The exchange hash is the salt: it is fresh per session and known to both.
+    hkdf_extract(hash32, 32, shared32, 32, prk)
+    hkdf_expand(prk, "arsh0 c2s", 9, ctx + ARSH_C2S_KEY, 32)
+    hkdf_expand(prk, "arsh0 s2c", 9, ctx + ARSH_S2C_KEY, 32)
+    store64(ctx + ARSH_C2S_SEQ, 0)
+    store64(ctx + ARSH_S2C_SEQ, 0)
+    uint64 si = 0
+    while si < 32 { store8(ctx + ARSH_SESSION + si, load8(hash32 + si))  si = si + 1 }
+}
+
+// Client, step one: an ephemeral keypair. The secret stays with the caller.
+fn arsh_client_init(uint64 eph_sk32, uint64 out_epk32) -> uint64 {
+    if rng_bytes(eph_sk32, 32) == 0 { return 0 }
+    x25519_public(out_epk32, eph_sk32)
+    return 1
+}
+
+// Server: given the client's ephemeral key, build the reply and the context.
+//
+// REJECTS A ZERO SHARED SECRET. x25519 with a small-order point yields all
+// zeroes, and a peer that sends one is either broken or trying to force a known
+// key. RFC 7748 makes the check optional; this is not the place to take the
+// option.
+fn arsh_server_accept(uint64 ctx, uint64 host_sk32, uint64 c_epk32,
+                      uint64 out_reply) -> uint64 {
+    u8[32] esk_arr
+    u8[32] shared_arr
+    u8[32] hash_arr
+    uint64 esk = esk_arr
+    uint64 shared = shared_arr
+    uint64 hash = hash_arr
+    if rng_bytes(esk, 32) == 0 { return 0 }
+    x25519_public(out_reply, esk)                    // server ephemeral, +0
+    x25519_scalarmult(shared, esk, c_epk32)
+    if x25519_is_zero(shared) != 0 { return 0 }
+    ed_publickey(out_reply + 32, host_sk32)          // host public key, +32
+    arsh_hash(hash, c_epk32, out_reply, out_reply + 32, shared)
+    ed_sign(out_reply + 64, host_sk32, hash, 32)     // signature, +64
+    arsh_derive(ctx, hash, shared)
+    return 1
+}
+
+// Client: verify the reply against a PINNED host key and derive the context.
+//
+// PINNING IS THE WHOLE TRUST MODEL, and it is deliberate rather than a
+// shortcut. SSH's known_hosts is pinning; it needs no certificate authority, no
+// chain walk, and no clock. It is stage 1 of the same staging TLS trust follows
+// in this tree, and the honest one to ship first.
+//
+// A caller with no pin yet must decide out-of-band whether to accept the key it
+// is shown -- this function will not do it for them, because a "pin whatever
+// arrives" default is not pinning.
+fn arsh_client_finish(uint64 ctx, uint64 eph_sk32, uint64 c_epk32,
+                      uint64 reply, uint64 pinned_pk32) -> uint64 {
+    u8[32] shared_arr
+    u8[32] hash_arr
+    uint64 shared = shared_arr
+    uint64 hash = hash_arr
+    // The host key must be the one we pinned, checked BEFORE the signature: a
+    // signature that verifies under an unexpected key proves only that someone
+    // else holds a key, which is not the question being asked.
+    if arsh_eq(reply + 32, pinned_pk32, 32) == 0 { return 0 }
+    x25519_scalarmult(shared, eph_sk32, reply)
+    if x25519_is_zero(shared) != 0 { return 0 }
+    arsh_hash(hash, c_epk32, reply, reply + 32, shared)
+    if ed_verify(reply + 32, hash, 32, reply + 64) == 0 { return 0 }
+    arsh_derive(ctx, hash, shared)
+    return 1
+}
+
+// --- records -----------------------------------------------------------------
+//
+// [u32 big-endian plaintext length][ciphertext][16-byte tag]
+//
+// THE LENGTH IS AUTHENTICATED, not merely present: it is the AAD, so an
+// attacker cannot change how much a receiver expects to read without the tag
+// failing. A length outside the record is the classic way to turn a parser into
+// a read primitive.
+static uint64 ARSH_MAX_RECORD = 65536
+fn arsh_max_record() -> uint64 { return ARSH_MAX_RECORD }
+fn arsh_overhead() -> uint64 { return 20 }          // 4 length + 16 tag
+
+// The nonce is the sequence number, and it is NEVER reused: 12 bytes, four
+// zeros then the counter big-endian. A counter that wrapped would repeat a
+// nonce, so seal refuses past 2^64-1 rather than wrapping quietly.
+fn arsh_nonce(uint64 out12, uint64 seq) {
+    uint64 z = 0
+    while z < 12 { store8(out12 + z, 0)  z = z + 1 }
+    store8(out12 + 4,  (seq >> 56) & 255)
+    store8(out12 + 5,  (seq >> 48) & 255)
+    store8(out12 + 6,  (seq >> 40) & 255)
+    store8(out12 + 7,  (seq >> 32) & 255)
+    store8(out12 + 8,  (seq >> 24) & 255)
+    store8(out12 + 9,  (seq >> 16) & 255)
+    store8(out12 + 10, (seq >> 8) & 255)
+    store8(out12 + 11, seq & 255)
+}
+
+fn arsh_key_for(uint64 ctx, uint64 from_client) -> uint64 {
+    if from_client != 0 { return ctx + ARSH_C2S_KEY }
+    return ctx + ARSH_S2C_KEY
+}
+fn arsh_seq_for(uint64 ctx, uint64 from_client) -> uint64 {
+    if from_client != 0 { return ctx + ARSH_C2S_SEQ }
+    return ctx + ARSH_S2C_SEQ
+}
+
+// Returns the record length written, or 0.
+fn arsh_seal(uint64 ctx, uint64 from_client, uint64 pt, uint64 ptlen,
+             uint64 out, uint64 outcap) -> uint64 {
+    if ptlen > ARSH_MAX_RECORD { return 0 }
+    if outcap < ptlen + 20 { return 0 }
+    uint64 seqp = arsh_seq_for(ctx, from_client)
+    uint64 seq = load64(seqp)
+    if seq == 0xFFFFFFFFFFFFFFFF { return 0 }
+    store8(out + 0, (ptlen >> 24) & 255)
+    store8(out + 1, (ptlen >> 16) & 255)
+    store8(out + 2, (ptlen >> 8) & 255)
+    store8(out + 3, ptlen & 255)
+    u8[12] nonce_arr
+    uint64 nonce = nonce_arr
+    arsh_nonce(nonce, seq)
+    if aead_seal(arsh_key_for(ctx, from_client), nonce, out, 4,
+                 pt, ptlen, out + 4, out + 4 + ptlen) == 0 { return 0 }
+    store64(seqp, seq + 1)
+    return ptlen + 20
+}
+
+// Returns the plaintext length, or 0. The sequence number advances ONLY on
+// success, so a rejected record does not consume a nonce and desynchronise a
+// connection that was merely attacked.
+fn arsh_open(uint64 ctx, uint64 from_client, uint64 rec, uint64 reclen,
+             uint64 out, uint64 outcap) -> uint64 {
+    if reclen < 20 { return 0 }
+    uint64 ptlen = (load8(rec) << 24) | (load8(rec + 1) << 16)
+                 | (load8(rec + 2) << 8) | load8(rec + 3)
+    if ptlen > ARSH_MAX_RECORD { return 0 }
+    // The declared length must match the record we were actually handed, or a
+    // short read becomes a decrypt over adjacent memory.
+    if reclen != ptlen + 20 { return 0 }
+    if outcap < ptlen { return 0 }
+    uint64 seqp = arsh_seq_for(ctx, from_client)
+    uint64 seq = load64(seqp)
+    u8[12] nonce_arr
+    uint64 nonce = nonce_arr
+    arsh_nonce(nonce, seq)
+    if aead_open(arsh_key_for(ctx, from_client), nonce, rec, 4,
+                 rec + 4, ptlen, rec + 4 + ptlen, out) == 0 { return 0 }
+    store64(seqp, seq + 1)
+    return ptlen
+}
+
+// --- the channel layer, one byte wide ----------------------------------------
+//
+// A record's plaintext carries an OPCODE first, then its payload. One byte, and
+// it exists for a reason a length field cannot cover: `arsh_open` returns the
+// plaintext length or 0, so a legal zero-length record and a refused one are
+// the same return value. Anything that wanted to say "no more data" inside the
+// encrypted stream had nowhere to put it.
+//
+// It also buys what a bare TCP FIN cannot express. A connection that simply
+// ends is indistinguishable from one an attacker cut, and a receiver that reads
+// EOF as a clean finish accepts a truncated session as a complete one. A CLOSE
+// record is authenticated like every other record, so a peer that sees EOF
+// WITHOUT one knows it was cut. This is the same hole TLS closes with
+// close_notify, and for the same reason.
+//
+// FLAT, NOT NESTED. An earlier note here said the shell channel would frame
+// itself INSIDE a DATA payload, so the transport kept two opcodes and the
+// application had its own. That was rejected on writing it: a second one-byte
+// tag inside the first buys nothing while there is one application, and it
+// makes every payload offset two bytes deep for no gain. SSH does not nest
+// either -- CHANNEL_DATA and CHANNEL_EXTENDED_DATA are peers at the message
+// level, which is exactly the shape below.
+//
+// DIRECTION IS NOT A CONVENTION HERE, IT IS THE ENCODING. DATA needs no
+// stdin/stdout tag because the record already says which way it went: from the
+// client it IS stdin, from the server it IS stdout. That is SSH's arrangement
+// and it is why only stderr needs an opcode of its own. The three one-way
+// opcodes are REFUSED in the wrong direction rather than ignored: a client that
+// accepted EXEC would run whatever a server asked it to.
+fn arsh_ch_data() -> uint64     { return 1 }  // both ways: stdin / stdout
+fn arsh_ch_close() -> uint64    { return 2 }  // both ways: no more data from me
+fn arsh_ch_stderr() -> uint64   { return 3 }  // server -> client only
+fn arsh_ch_exit() -> uint64     { return 4 }  // server -> client only, 1 byte
+fn arsh_ch_exec() -> uint64     { return 5 }  // client -> server only, the command
+fn arsh_ch_exec_pty() -> uint64 { return 6 }  // the same, on a terminal
+fn arsh_ch_winch() -> uint64    { return 7 }  // client -> server, 4 bytes
+fn arsh_ch_auth() -> uint64     { return 8 }  // client -> server, 96 bytes
+// PUT: a file push, client -> server only, and only AFTER auth like every other
+// client op. The first PUT record is a 16-byte header [u64 len][u64 fnv], both
+// little-endian; the records after it are raw file bytes until `len` of them
+// have arrived. It carries no filename: where the bytes land is the server's
+// decision (begonia sends them to the upload staging buffer, the same place the
+// USB `upload` fills), so the wire cannot name a destination and nothing here
+// widens past what USB already offers. Running the result still takes a
+// separate shell command (`runup`, `kstage`), exactly as an uploaded image
+// does -- the push lands bytes, it never runs them.
+fn arsh_ch_put() -> uint64      { return 9 }  // client -> server, header then data
+fn arsh_ch_put_hdr_len() -> uint64 { return 16 }  // [u64 len][u64 fnv], little-endian
+
+// --- AUTH: which client is this, and may it be here? --------------------------
+//
+// THE TRANSPORT PROVED THE SERVER TO THE CLIENT AND NOT THE OTHER WAY. The
+// handshake signs the exchange hash with the HOST key, so a client knows it is
+// talking to the machine it pinned. Nothing establishes who the client is,
+// which was exactly right while the only server ran on Linux and was isolated
+// by Linux -- and is not right for a server on a handset whose shell is the
+// kernel's own.
+//
+// SO ONE RECORD, FIRST, BEFORE ANYTHING ELSE IS HONOURED. 32 bytes of client
+// public key and a 64-byte signature. A server that requires auth refuses every
+// other opcode until it has one it accepts.
+//
+// WHAT IS SIGNED IS THE SESSION ID, and that choice is the whole security of
+// it. The session id is the exchange hash: it binds the protocol version, both
+// ephemeral public keys, the host key and the shared secret, and it is
+// different for every connection because the ephemerals are. So a signature
+// over it cannot be replayed into another session -- there is no other session
+// with this value -- and it cannot be solicited by an impostor server, because
+// an impostor cannot produce the host signature the client already checked
+// before sending this.
+//
+// A DOMAIN STRING IN FRONT OF IT, because the host key already signs the same
+// 32 bytes during the handshake. Without a prefix the two signatures would be
+// over identical messages, and a signature made for one purpose would be valid
+// for the other -- a client's auth could be replayed as a host key's handshake
+// signature by anyone who saw it. The two prefixes make them different
+// messages, which is the standard remedy and costs nine bytes.
+fn arsh_auth_domain() -> uint64 { return "ARSH-AUTH" }
+fn arsh_auth_domain_len() -> uint64 { return 9 }
+fn arsh_auth_len() -> uint64 { return 96 }        // 32 key + 64 signature
+fn arsh_auth_msg_len() -> uint64 { return 41 }    // 9 domain + 32 session
+
+// Build the bytes an auth signature covers: the domain then the session id.
+// ONE BUILDER FOR BOTH SIDES, so a signer and a verifier cannot disagree about
+// what was signed -- which is the failure that makes an authentication scheme
+// silently accept nothing or silently accept everything.
+fn arsh_auth_msg(uint64 out41, uint64 ctx) {
+    uint64 i = 0
+    while i < arsh_auth_domain_len() {
+        store8(out41 + i, load8(arsh_auth_domain() + i))
+        i = i + 1
+    }
+    i = 0
+    while i < 32 {
+        store8(out41 + arsh_auth_domain_len() + i, load8(arsh_session_id(ctx) + i))
+        i = i + 1
+    }
+}
+
+// The payload a client sends. Returns its length.
+fn arsh_auth_make(uint64 out96, uint64 client_sk32, uint64 client_pk32, uint64 ctx) -> uint64 {
+    u8[41] m_arr
+    uint64 m = m_arr
+    arsh_auth_msg(m, ctx)
+    uint64 i = 0
+    while i < 32 { store8(out96 + i, load8(client_pk32 + i))  i = i + 1 }
+    ed_sign(out96 + 32, client_sk32, m, arsh_auth_msg_len())
+    return arsh_auth_len()
+}
+
+// Does this payload carry a signature by the key it names, over THIS session?
+//
+// IT DOES NOT DECIDE WHETHER THE KEY IS ALLOWED. That is a policy question with
+// a different answer on every machine, and a function that answered both would
+// invite a caller to check one and believe it had checked the other. This
+// returns "the holder of this key signed this session"; the caller then asks
+// its own trust set about the key, which is at out96 + 0.
+fn arsh_auth_check(uint64 in96, uint64 len, uint64 ctx) -> uint64 {
+    if len != arsh_auth_len() { return 0 }
+    u8[41] m_arr
+    uint64 m = m_arr
+    arsh_auth_msg(m, ctx)
+    return ed_verify(in96, m, arsh_auth_msg_len(), in96 + 32)
+}
+fn arsh_auth_key(uint64 in96) -> uint64 { return in96 }
+
+// EXEC AND EXEC_PTY ARE TWO OPCODES AND NOT A FLAG, which is the distinction
+// `ssh host cmd` and `ssh host` make and for the same reasons. On a pty there
+// is ONE stream, not three: the kernel's line discipline merges the program's
+// stderr into the terminal exactly as it does at a real console, so STDERR
+// records never appear in a pty session and the far end echoes what is typed.
+// Off a pty the three streams stay separate and nothing echoes. A caller has to
+// know which it asked for, so it is in the request rather than inferred.
+//
+// Is this opcode legal from the side that sent it? `from_client` matches the
+// argument of the same name on arsh_seal/arsh_open.
+fn arsh_ch_allowed(uint64 op, uint64 from_client) -> uint64 {
+    if op == 1 { return 1 }
+    if op == 2 { return 1 }
+    if from_client != 0 {
+        if op == 5 { return 1 }
+        if op == 6 { return 1 }
+        if op == 7 { return 1 }
+        if op == 8 { return 1 }
+        if op == 9 { return 1 }
+        return 0
+    }
+    if op == 3 { return 1 }
+    if op == 4 { return 1 }
+    return 0
+}
+
+// A window size, four bytes big-endian: rows then columns.
+//
+// A PTY WITH NO SIZE IS A BROKEN TERMINAL, not a minimal one. The kernel
+// defaults a fresh pty to 0x0, and `ls` then refuses to columnate, `less`
+// paginates to nothing and anything full-screen draws off the edge. So the
+// server applies a default at spawn and the client may correct it at any time.
+fn arsh_winch_rows(uint64 p) -> uint64 { return (load8(p) << 8) | load8(p + 1) }
+fn arsh_winch_cols(uint64 p) -> uint64 { return (load8(p + 2) << 8) | load8(p + 3) }
+fn arsh_winch_put(uint64 p, uint64 rows, uint64 cols) {
+    store8(p + 0, (rows >> 8) & 255)
+    store8(p + 1, rows & 255)
+    store8(p + 2, (cols >> 8) & 255)
+    store8(p + 3, cols & 255)
+}
+
+// The exit status of a program, in one byte, using the shell's own convention:
+// a signal N is reported as 128 + N. One byte rather than two because that is
+// what every caller of a shell already knows how to read, and because the
+// alternative -- a status word straight out of wait4 -- is a Linux encoding
+// that has no business on the wire of a protocol two kernels speak.
+fn arsh_exit_byte(uint64 wait_status) -> uint64 {
+    if (wait_status & 127) == 0 { return (wait_status >> 8) & 255 }
+    return 128 + (wait_status & 127)
+}

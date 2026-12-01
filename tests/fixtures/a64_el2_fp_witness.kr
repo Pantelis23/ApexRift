@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_el2_fp_witness.kr -- begonia's cold-boot FP path, entered at EL2.
+//
+// WHY THIS EXISTS (krc-repin re-review R-5). Since KernRift 23ee9d8 the arm64
+// entry stub enables FP before main runs: at EL1 by setting CPACR_EL1.FPEN, at
+// EL2 by opening CPTR_EL2 -- and at EL2 it does NOT touch CPACR_EL1. So on an
+// EL1 entry (every other arm64 row in this tree, and a64emu, which starts every
+// machine at EL1) a64_fp_enable() has become redundant: delete the call and
+// tests/fixtures/arm64_fp_witness.kr still prints FPWITNESS OK. On begonia's
+// cold path it is not redundant. LK enters at EL2, main drops to EL1, and the
+// first FP instruction at EL1 traps unless a64_fp_enable() has set
+// CPACR_EL1.FPEN.
+//
+// This fixture is that path: QEMU `-M virt,virtualization=on` enters it at EL2,
+// it drops to EL1 the way begonia's main does, enables FP, and computes. It is
+// also the only ApexRift run of the stub's EL2 branch outside the handset.
+// test-arm64.sh runs it, and runs a copy with the a64_fp_enable() call deleted,
+// which must NOT reach EL2FP OK.
+import "../../std/uart_pl011.kr"
+import "../../arch/arm64/a64_el.kr"
+import "../../arch/arm64/a64_el1.kr"
+import "../../arch/arm64/a64_fp.kr"
+
+fn say(uint64 m) { write(1, m, str_len(m)) }
+
+fn say_el(uint64 el) {
+    if el == 1 { say("EL1\n") return }
+    if el == 2 { say("EL2\n") return }
+    if el == 3 { say("EL3\n") return }
+    say("EL?\n")
+}
+
+fn fp_arith() -> uint64 {
+    f64 a = 1.5
+    f64 b = 2.25
+    f64 c = a * b + a
+    return f64_to_int(c)
+}
+
+fn main() -> uint64 {
+    pl011_init()
+    say("el2-fp: entered at ")
+    say_el(a64_current_el())
+    if a64_current_el() == 2 { a64_drop_to_el1() }
+    say("el2-fp: now at ")
+    say_el(a64_current_el())
+
+    a64_fp_enable()
+
+    say("el2-fp: about to touch the FPU\n")
+    uint64 i = fp_arith()
+    if i == 4 { say("EL2FP OK\n") } else { say("EL2FP WRONG\n") }
+
+    while 1 { }
+    return 0
+}

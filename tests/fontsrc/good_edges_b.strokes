@@ -1,0 +1,8 @@
+# edges B: em 256, top - bottom exactly 2 em (validates ok)
+font "B"
+em 256
+metrics bottom -100 descender -50 xheight 100 cap 200 ascender 300 top 412
+pen 6 round round
+glyph U+0041 adv 512
+  dot 100 100
+end

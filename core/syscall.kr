@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// syscall.kr — the int 0x80 trap gate.
+//
+// Stage 1a of docs/ISOLATION.md. The twelve services stay exactly as they are;
+// this adds a second way to reach them that does not hand the program a table
+// of kernel function pointers. The program still runs in ring 0, so this is not
+// yet a security boundary -- it is the entry path ring 3 will need.
+//
+// The gate is DPL 3 and IST 1 from the start. Both are no-ops today (nothing
+// runs in ring 3, and an IST switch from ring 0 just moves us to another
+// kernel stack) and both are exactly what Stage 1b needs, so getting them wrong
+// now is cheaper to find than later.
+
+static uint64 SYS_VECTOR = 0x80
+static uint64 IDT_TYPE_INT_DPL3 = 0xEE      // P|DPL=3|interrupt gate
+
+// Frame offsets, from the rsp the stub leaves after its 15 pushes. The push
+// order is copied verbatim from irq0_stub (kernel.kr:1831-1845) -- including
+// the count, because 15 is what makes the stack SysV-aligned at the call, per
+// the note there and the commit that removed a padding push to achieve it.
+static uint64 SF_R10 = 40                   // syscall argument 4
+static uint64 SF_RDI = 72                   // argument 1
+static uint64 SF_RSI = 80                   // argument 2
+static uint64 SF_RDX = 88                   // argument 3
+static uint64 SF_RAX = 112                  // the syscall number
+
+// The CPU's own frame sits ABOVE the 15 pushes: RIP 120, CS 128, RFLAGS 136,
+// RSP 144, SS 152. CS is the only field here that the kernel cannot infer from
+// anywhere else, and it is the one that answers "did this really come from ring
+// 3" -- `cs & 3` is the caller's CPL, written by the CPU at the moment of the
+// trap and not by anything this kernel can get wrong.
+static uint64 SF_CS  = 128
+
+// Proof that the TSS and its IST1 entry are real, recorded on every entry.
+//
+// There is no `str` and no `sgdt` in the assembler, so "the TSS loaded" has no
+// direct assertion available. This is the behavioural one: if IST1 is wired,
+// the CPU switched rsp into ist1_stack before pushing anything, so the frame
+// address lands inside it. A TSS with a garbage base, or IST 0 in the gate,
+// puts the frame on the caller's stack instead and this reads 0.
+//
+// sys_calls_user is the same kind of evidence for the privilege drop. "I called
+// ring3_run" is a statement about the kernel's intent; this is a count of traps
+// the CPU itself stamped CPL 3. A program that was launched unprivileged and
+// then did all its work through some other path would leave this at zero.
+static uint64 sys_calls = 0
+static uint64 sys_calls_user = 0
+static uint64 sys_on_ist = 0
+
+fn sys_ist_used() -> uint64 { return sys_on_ist }
+fn sys_call_count() -> uint64 { return sys_calls }
+fn sys_user_call_count() -> uint64 { return sys_calls_user }
+
+fn sys_frame_on_ist(uint64 frame) -> uint64 {
+    if frame < ist1_stack { return 0 }
+    if frame >= ist1_stack + 16384 { return 0 }
+    return 1
+}
+
+// Number 0 is reserved and refused, so a zeroed rax fails loudly instead of
+// performing whatever happens to be first. Unknown numbers return the same
+// sentinel rather than 0, because 0 is a legitimate result for several of these.
+static uint64 SYS_EBADCALL = 0xFFFFFFFFFFFFFFFF
+
+// A WRAPPER, BECAUSE THE BODY HAS THIRTEEN RETURNS. The timer must not preempt a
+// program while the kernel is working on its behalf -- a kill mid fs_write
+// abandons the volume bitmap half-updated -- so the whole dispatch is bracketed.
+// Doing that inline would mean a svc_service_leave() before each of thirteen
+// returns, and the one that got forgotten would be invisible.
+//
+// ONE OF THOSE RETURNS NEVER RETURNS. Service 9 is proc_exit, which unwinds to
+// the launcher and never comes back here, so leave() is not reached and the
+// count stays raised. That is why svc_save_ksp ZEROES it at every launch rather
+// than trusting the balance: a program that exits through the trap, or dies of a
+// fault, must not leave the next one unpreemptible.
+fn sys_dispatch(uint64 frame) -> uint64 {
+    svc_service_enter()
+    uint64 r = sys_dispatch_body(frame)
+    svc_service_leave()
+    return r
+}
+
+fn sys_dispatch_body(uint64 frame) -> uint64 {
+    sys_calls = sys_calls + 1
+    if sys_frame_on_ist(frame) != 0 { sys_on_ist = 1 }
+
+    if (load64(frame + SF_CS) & 3) == 3 { sys_calls_user = sys_calls_user + 1 }
+
+    uint64 n  = load64(frame + SF_RAX)
+    uint64 a1 = load64(frame + SF_RDI)
+    uint64 a2 = load64(frame + SF_RSI)
+    uint64 a3 = load64(frame + SF_RDX)
+
+    if n == 1  { return svc_con_write(a1, a2) }
+    if n == 2  { return svc_f_open(a1, a2) }
+    if n == 3  { return svc_f_read(a1, a2, a3) }
+    if n == 4  { return svc_f_write(a1, a2, a3) }
+    if n == 5  { return svc_f_close(a1) }
+    if n == 6  { return svc_f_size(a1) }
+    if n == 7  { return svc_mem_alloc(a1) }
+    if n == 8  { return svc_mem_free(a1) }
+    if n == 9  { return svc_proc_exit(a1) }
+    if n == 10 { return svc_cmdline() }
+    if n == 11 { return svc_time_ns() }
+    if n == 12 { return svc_progname() }
+    // NOT RECORDED IN THE CRASH RING, and the reason belongs here rather than
+    // in a review file. Every other refusal the record instruments is the
+    // kernel declining to do something a program asked for with a bad POINTER
+    // -- a confused-deputy attempt, worth evidence. An unknown syscall NUMBER
+    // is a program calling something that does not exist: the sentinel below
+    // already tells the caller, it cannot corrupt anything, and a ring-3 loop
+    // over `int 0x80` with a junk rax would fill the ring with thousands of
+    // identical entries and bury a real fault under them. That last part is the
+    // deciding one -- a refusal an unprivileged program can emit at will is a
+    // denial-of-service against the record, not a diagnostic.
+    return SYS_EBADCALL
+}
+
+// The entry stub.
+//
+// A copy of irq0_stub's shape, and deliberately so: that pattern is the only
+// @naked push/call/pop/iretq sequence in this tree that is known to survive the
+// compiler. The note at kernel.kr:1826-1828 warns that it assumes KernRift emits
+// nothing in a @naked body but the call and its return capture -- so this body
+// holds exactly ONE local and makes exactly ONE call, which is inside the
+// envelope isr_common already validates.
+//
+// THE RETURN VALUE IS NEVER POPPED. sys_dispatch leaves it in rax, and the
+// assembler has no store-to-memory form to write it back over the saved rax
+// slot -- so instead rax is simply not restored, and the final `pop rcx`
+// discards the saved value. rcx is therefore clobbered across a syscall, which
+// is what SYSCALL does architecturally anyway, so the ABI is unchanged if we
+// ever migrate.
+@naked
+fn syscall_stub() {
+    asm { "push rax" }
+    asm { "push rbx" }
+    asm { "push rcx" }
+    asm { "push rdx" }
+    asm { "push rsi" }
+    asm { "push rdi" }
+    asm { "push rbp" }
+    asm { "push r8" }
+    asm { "push r9" }
+    asm { "push r10" }
+    asm { "push r11" }
+    asm { "push r12" }
+    asm { "push r13" }
+    asm { "push r14" }
+    asm { "push r15" }
+    uint64 frame = 0
+    asm { "mov rax, rsp" } out(rax -> frame)
+    sys_dispatch(frame)
+    asm { "pop r15" }
+    asm { "pop r14" }
+    asm { "pop r13" }
+    asm { "pop r12" }
+    asm { "pop r11" }
+    asm { "pop r10" }
+    asm { "pop r9" }
+    asm { "pop r8" }
+    asm { "pop rbp" }
+    asm { "pop rdi" }
+    asm { "pop rsi" }
+    asm { "pop rdx" }
+    asm { "pop rcx" }
+    asm { "pop rbx" }
+    asm { "pop rcx" }          // discards the saved rax; rax carries the result
+    asm { "iretq" }
+}
+
+fn syscall_init() {
+    idt_set_gate(SYS_VECTOR, fn_addr("syscall_stub"), SEL_KCODE, 1, IDT_TYPE_INT_DPL3)
+}
+
+// --- the SYSCALL fast path ----------------------------------------------------
+//
+// The same twelve services reached without an IDT lookup and without the CPU
+// writing an exception frame to memory. `int 0x80` stays exactly as it is: this
+// is a second door, and the ABI is unchanged because the trap path already
+// clobbers rcx for the same reason SYSCALL does (see syscall_stub's note).
+//
+// WHAT MAKES THIS AWKWARD, and it is worth stating before the code rather than
+// discovering it in the middle: SYSCALL leaves NO FREE REGISTER and does NOT
+// SWITCH STACKS. rcx holds the return RIP, r11 the flags, rax the number, and
+// rdi/rsi/rdx/r10/r8/r9 the arguments -- nothing is spare. The kernel arrives
+// still on the CALLER'S stack, which it must not trust and must not push to.
+// The trap gate has none of this trouble: the CPU loads rsp from the TSS's IST1
+// entry before the first byte of the handler runs.
+//
+// So the entry needs somewhere to put rsp that is reachable with no register to
+// spare, which is exactly what segment-relative addressing is for. GS-relative
+// absolute moves had to be added to KernRift for it (`swapgs` was assemblable
+// and useless alone -- it swaps the base and nothing could address through it).
+//
+// THE GDT ALREADY SUITS BOTH INSTRUCTIONS, checked rather than assumed. SYSCALL
+// takes CS from STAR[47:32] and SS from that +8; SYSRET (64-bit) takes CS from
+// STAR[63:48] +16 and SS from that +8, forcing RPL 3 on both. With this tree's
+// layout -- null, KCODE 0x08, KDATA 0x10, UDATA 0x18, UCODE 0x20 -- a STAR of
+// 0x0010_0008_0000_0000 gives kernel 0x08/0x10 and user 0x23/0x1B, which are
+// SEL_KCODE, SEL_KDATA, SEL_UCODE and SEL_UDATA exactly. Nothing had to move.
+static uint64 MSR_STAR    = 0xC0000081
+static uint64 MSR_LSTAR   = 0xC0000082
+static uint64 MSR_SFMASK  = 0xC0000084
+static uint64 MSR_GSBASE  = 0xC0000101
+static uint64 MSR_KGSBASE = 0xC0000102
+static uint64 EFER_SCE    = 0x1
+
+// The per-CPU block the entry addresses through GS. Offsets, not addresses --
+// which is the whole reason GS is used: the displacement in the instruction is
+// a small literal, and KERNEL_GS_BASE supplies the rest.
+//
+//    0  scratch: the caller's rsp, parked for the two instructions it takes to
+//       get onto a kernel stack
+//    8  the kernel stack to switch to
+//   16  the SS to record in the synthesised frame
+//   24  the CS to record in the synthesised frame
+//
+// THERE IS NO rax SCRATCH ANY MORE. The first version needed one to carry each
+// selector from here onto the stack; `push gs:[...]` pushes the memory operand
+// directly, so nothing is borrowed and the slot went away with the borrowing.
+static u8[64] SYS_PERCPU
+static uint64 SYS_PC_USERSP = 0
+static uint64 SYS_PC_KSP    = 8
+static uint64 SYS_PC_SS     = 16
+static uint64 SYS_PC_CS     = 24
+
+static uint64 sysfast_on = 0
+fn sysfast_enabled() -> uint64 { return sysfast_on }
+// The two MSRs a reader would otherwise have to take on trust. Read BACK from
+// the hardware rather than echoed from what was written, which is the same
+// discipline nx_init applies to EFER.
+fn sysfast_star() -> uint64  { return rdmsr(MSR_STAR) }
+fn sysfast_lstar() -> uint64 { return rdmsr(MSR_LSTAR) }
+
+// CPUID 0x80000001 EDX bit 11. Long mode implies it on every 64-bit part that
+// exists, but "implies" is not "checked", and the read-back below is the same
+// discipline nx_init uses: asking is not the same as it being on.
+fn sysfast_supported() -> uint64 { return (cpuid_edx(0x80000001) >> 11) & 1 }
+
+// THE ENTRY STUB. Its shape is syscall_stub's -- one local, one call -- because
+// that is the envelope @naked is known to survive here, and the comment on
+// syscall_stub explains why straying from it is how a @naked body breaks.
+//
+// IT SYNTHESISES THE TRAP GATE'S FRAME rather than giving sys_dispatch a second
+// layout to understand. Five pushes put SS, RSP, RFLAGS, CS and RIP exactly
+// where the CPU would have written them, so the fifteen register pushes below
+// land at the same offsets and SF_RAX, SF_RDI, SF_CS and the IST check all mean
+// what they already meant. One dispatcher, one frame shape, and no branch
+// anywhere asking which door a call came through.
+//
+// THE CS IT PUSHES IS A REAL SELECTOR AND NOT A CONSTANT 3. sys_dispatch counts
+// a call as coming from user mode by `cs & 3`, and SYSRET will load exactly
+// SEL_UCODE from STAR -- so the frame says what the return will actually do.
+@naked
+fn syscall_fast_stub() {
+    asm { "swapgs" }
+    asm { "mov gs:[0], rsp" }
+    asm { "mov rsp, gs:[8]" }
+    // THE FRAME IS BUILT WITHOUT BORROWING A REGISTER, which is the whole
+    // reason `push gs:[...]` was added to the assembler. The first version
+    // parked rax in the per-CPU block, loaded each selector through it and
+    // fetched rax back -- five instructions and a slot spent on the borrowing,
+    // in the one place on the machine where no register is free. Pushing the
+    // memory operand directly costs one instruction per field and leaves every
+    // incoming register exactly as SYSCALL delivered it.
+    asm { "push gs:[16]" }             // SS
+    asm { "push gs:[0]" }              // the caller's RSP
+    asm { "push r11" }                 // RFLAGS, as SYSCALL left them
+    asm { "push gs:[24]" }             // CS
+    asm { "push rcx" }                 // RIP, as SYSCALL left it
+    asm { "push rax" }
+    asm { "push rbx" }
+    asm { "push rcx" }
+    asm { "push rdx" }
+    asm { "push rsi" }
+    asm { "push rdi" }
+    asm { "push rbp" }
+    asm { "push r8" }
+    asm { "push r9" }
+    asm { "push r10" }
+    asm { "push r11" }
+    asm { "push r12" }
+    asm { "push r13" }
+    asm { "push r14" }
+    asm { "push r15" }
+    uint64 frame = 0
+    asm { "mov rax, rsp" } out(rax -> frame)
+    sys_dispatch(frame)
+    asm { "pop r15" }
+    asm { "pop r14" }
+    asm { "pop r13" }
+    asm { "pop r12" }
+    asm { "pop r11" }
+    asm { "pop r10" }
+    asm { "pop r9" }
+    asm { "pop r8" }
+    asm { "pop rbp" }
+    asm { "pop rdi" }
+    asm { "pop rsi" }
+    asm { "pop rdx" }
+    asm { "pop rcx" }
+    asm { "pop rbx" }
+    asm { "pop rcx" }                  // discards the saved rax; rax is the result
+    // THE FRAME IS UNWOUND INTO THE REGISTERS SYSRET READS. rcx and r11 are the
+    // two the instruction takes, and they are also the two the ABI already
+    // declares clobbered -- so nothing the caller keeps is being spent here.
+    asm { "pop rcx" }                  // RIP
+    asm { "pop r11" }                  // CS, discarded: SYSRET takes CS from STAR
+    asm { "pop r11" }                  // RFLAGS
+    asm { "pop rsp" }                  // the caller's stack, last
+    asm { "swapgs" }
+    asm { "sysretq" }
+}
+
+// PUT GS BACK, BY WRITING BOTH MSRs RATHER THAN BALANCING A swapgs.
+//
+// THE BUG THIS FIXES, which the second run of any fast-path program produced:
+// svc_proc_exit NEVER RETURNS. It unwinds to the launcher, so when a program
+// exits THROUGH this door the stub's closing `swapgs` is never executed and GS
+// is left swapped -- the kernel holding the per-CPU base, KERNEL_GS_BASE
+// holding the user's 0. The next entry's `swapgs` then hands the stub a GS base
+// of 0, `mov gs:[0], rsp` writes to address zero, and the machine resets.
+// Measured: `ring3fast` twice in one session rebooted on the second, which is
+// how the junk-argument pass found it.
+//
+// COUNTING IS THE WRONG FIX, and svc_save_ksp already says why about a
+// different resource: "ZEROED AT EVERY LAUNCH, not decremented back to zero...
+// Trusting the balance would leave the count raised and the NEXT program
+// unpreemptible -- a hang that only appears after some earlier program exited
+// normally, which is the worst kind to chase." A swapgs whose partner may or
+// may not run is exactly that shape. Writing both MSRs is independent of how
+// the last program ended, and of how many times anything swapped.
+//
+// AT THE START OF A LAUNCH rather than after one, so a program begins from a
+// known state whatever happened before it -- including a fault kill, which
+// unwinds the same way.
+fn sysfast_gs_reset() {
+    if sysfast_on == 0 { return }
+    wrmsr(MSR_GSBASE, 0)
+    wrmsr(MSR_KGSBASE, SYS_PERCPU)
+}
+
+// ENABLE IT, OR LEAVE THE TRAP GATE AS THE ONLY DOOR. Every failure here
+// returns 0 with sysfast_on clear, and the caller keeps using `int 0x80` --
+// which is why this is safe to call unconditionally: a machine that cannot do
+// SYSCALL loses nothing it had.
+fn sysfast_init() -> uint64 {
+    sysfast_on = 0
+    if sysfast_supported() == 0 { return 0 }
+
+    // THE SAME STACK THE TRAP GATE USES, deliberately. sys_frame_on_ist() is
+    // instrumentation that proves the TSS's IST1 entry is real, and pointing
+    // the fast path at a different stack would quietly turn that check into a
+    // statement about which door was used. Syscalls do not nest here --
+    // svc_service_enter holds off preemption for the whole dispatch -- so one
+    // stack serves both.
+    store64(SYS_PERCPU + SYS_PC_KSP, ist1_stack + 16384)
+    store64(SYS_PERCPU + SYS_PC_SS, SEL_UDATA)
+    store64(SYS_PERCPU + SYS_PC_CS, SEL_UCODE)
+    wrmsr(MSR_KGSBASE, SYS_PERCPU)
+
+    // Kernel CS 0x08 (SS becomes 0x10); SYSRET base 0x10 (CS 0x23, SS 0x1B).
+    wrmsr(MSR_STAR, (0x10 << 48) | (0x08 << 32))
+    wrmsr(MSR_LSTAR, fn_addr("syscall_fast_stub"))
+
+    // BITS SET HERE ARE CLEARED IN RFLAGS ON ENTRY, and IF is the one that
+    // matters: the trap gate is an INTERRUPT gate, so it arrives with
+    // interrupts off, and a fast path that did not would run the same
+    // dispatcher under a different assumption. DF for the SysV rule that string
+    // operations start forward, AC so a SMAP-enabled kernel is not entered with
+    // user access already permitted, TF so a single-stepping debugger does not
+    // step into kernel text, NT and RF because a stale one changes what IRET
+    // does later.
+    wrmsr(MSR_SFMASK, 0x47700)
+
+    wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_SCE)
+    if (rdmsr(MSR_EFER) & EFER_SCE) == 0 { return 0 }
+    sysfast_on = 1
+    return 1
+}
+
+// THERE IS NO KERNEL-SIDE sysfast_call1, AND THAT IS NOT AN OVERSIGHT.
+//
+// sys_call1 exists so the trap gate could be exercised before anything ran in
+// ring 3, and the same trick DOES NOT WORK HERE. `syscall` from ring 0 is legal
+// and assembles fine -- but SYSRET does not return to the caller's privilege
+// level the way IRET does. It returns to RING 3, unconditionally, taking CS
+// from STAR. So a kernel that calls through this door arrives back in user mode
+// executing kernel text, and the next instruction fetch is a #PF.
+//
+// MEASURED RATHER THAN REASONED: the first attempt did exactly this and died
+// with `EXCEPTION 14 (#PF) err=0x15 rip=0x410309`. 0x15 is P | U/S | I/D -- an
+// instruction fetch, from user mode, against a page that is present and
+// supervisor-only. The error code names the whole story.
+//
+// So the fast path is exercised where it is actually used: from ring 3, by
+// `ring3fast` (kernel.kr), whose program makes a call that RETURNS before it
+// exits -- because svc_proc_exit never comes back, and a test that only ever
+// exited would prove the entry and say nothing about SYSRET.
+
+// Issue a syscall from kernel code. Exists so Stage 1a can be tested end to end
+// before anything runs in ring 3 -- the same instruction a program will use.
+fn sys_call1(uint64 n, uint64 a1) -> uint64 {
+    uint64 r = 0
+    asm { "int 0x80" } in(n -> rax, a1 -> rdi) out(rax -> r) clobbers(rcx)
+    return r
+}
+fn sys_call2(uint64 n, uint64 a1, uint64 a2) -> uint64 {
+    uint64 r = 0
+    asm { "int 0x80" } in(n -> rax, a1 -> rdi, a2 -> rsi) out(rax -> r) clobbers(rcx)
+    return r
+}

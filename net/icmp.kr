@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// icmp.kr — echo request and echo reply. `ping`, and nothing else yet.
+//
+// ApexRift both ASKS and ANSWERS here, which is a first: every protocol before
+// this one only asked. Answering an echo means something on the link can now
+// establish that ApexRift is alive without ApexRift having initiated anything.
+
+static uint64 ICMP_ECHO_REPLY   = 0
+static uint64 ICMP_ECHO_REQUEST = 8
+static uint64 ICMP_HDR_LEN      = 8
+
+static uint64 E_ICMP_NO_REPLY = 192
+
+// Our identifier for outgoing echoes. Fixed rather than random because there is
+// no entropy source yet worth calling one -- see the RNG note in docs/NETWORK.md
+// about what has to exist before anything here can claim to be unpredictable.
+static uint64 ICMP_ID = 0x4152        // 'AR'
+
+static uint64 icmp_seq_next  = 1
+static uint64 icmp_echoes_answered = 0
+fn icmp_answered_count() -> uint64 { return icmp_echoes_answered }
+
+// The reply we are waiting for, if any.
+//
+// `icmp_match` is set ONLY by a reply whose identifier and sequence both agree
+// with the outstanding request. Keeping it separate from icmp_got_seq is what
+// makes the rule testable: a reply that is recorded but does not match leaves
+// the flag alone, and a synthesised frame can demonstrate that without any
+// timing at all.
+static uint64 icmp_wait_seq = 0
+static uint64 icmp_match    = 0
+static uint64 icmp_got_seq  = 0
+static uint64 icmp_got_from = 0
+static uint64 icmp_got_len  = 0
+fn icmp_matched() -> uint64  { return icmp_match }
+fn icmp_wanted() -> uint64   { return icmp_wait_seq }
+fn icmp_reply_from() -> uint64 { return icmp_got_from }
+fn icmp_last_seq() -> uint64 { return icmp_got_seq }
+// For the self-test: clear what was last recorded, so a case can assert that a
+// frame did NOT register rather than only that some frame did.
+fn icmp_forget() {
+    icmp_got_seq = 0
+    icmp_got_from = 0
+    icmp_got_len = 0
+    icmp_match = 0
+}
+fn icmp_reply_len() -> uint64  { return icmp_got_len }
+
+// ICMP's checksum covers the whole message, header and payload, and is computed
+// with its own field zeroed -- the same two traps as the IP header checksum, on
+// a different range. Sharing ip_checksum() rather than writing a second one is
+// deliberate: two implementations of the same fold is two chances to get the
+// end-around carry wrong.
+fn icmp_build(uint64 m, uint64 kind, uint64 id, uint64 seq, uint64 payload, uint64 plen) {
+    store8(m + 0, kind)
+    store8(m + 1, 0)                    // code
+    net_put16(m + 2, 0)                 // checksum zero while summing
+    net_put16(m + 4, id)
+    net_put16(m + 6, seq)
+    if plen != 0 { memcpy(m + ICMP_HDR_LEN, payload, plen) }
+    net_put16(m + 2, ip_checksum(m, ICMP_HDR_LEN + plen))
+}
+
+// One echo request, then wait for its reply. Returns 1 on an answer.
+//
+// THE SEQUENCE NUMBER IS CHECKED, and it has to be. Without it the second ping
+// of a session is satisfied by the first one's reply still sitting in the ring,
+// and every ping after the first reports a round trip that never happened. The
+// receive path has already demonstrated this exact failure with ARP -- a stale
+// reply for the previous question, accepted as the answer to this one.
+fn icmp_echo(uint64 dst, uint64 timeout_ticks) -> uint64 {
+    uint64 seq = icmp_seq_next
+    icmp_seq_next = (icmp_seq_next + 1) & 0xFFFF
+    icmp_wait_seq = seq
+    icmp_match = 0
+
+    // A 32-byte payload of recognisable bytes, so a capture shows what came back
+    // is what went out.
+    uint64 PLEN = 32
+    uint64 pay = alloc(PLEN)
+    if pay == 0 { return 0 }
+    uint64 i = 0
+    while i < PLEN { store8(pay + i, 97 + (i % 26)); i = i + 1 }
+
+    uint64 m = alloc(ICMP_HDR_LEN + PLEN)
+    if m == 0 { dealloc(pay); return 0 }
+    icmp_build(m, ICMP_ECHO_REQUEST, ICMP_ID, seq, pay, PLEN)
+
+    uint64 sent = ip_send(dst, IP_PROTO_ICMP, m, ICMP_HDR_LEN + PLEN)
+    dealloc(m)
+    dealloc(pay)
+    if sent == 0 { return 0 }
+
+    uint64 buf = alloc(2048)
+    if buf == 0 { return 0 }
+    uint64 t0 = sys_ticks()
+    uint64 spins = 0
+    while 1 == 1 {
+        net_poll(buf, 2048)
+        if icmp_match != 0 {
+            dealloc(buf)
+            return 1
+        }
+        spins = spins + 1
+        if spins > ARP_SPIN_CAP { break }
+        if (sys_ticks() - t0) >= timeout_ticks { break }
+    }
+    dealloc(buf)
+    return ar_set_err(E_ICMP_NO_REPLY)
+}
+
+// Everything that arrives as IP protocol 1.
+fn icmp_handle(uint64 src, uint64 m, uint64 len) -> uint64 {
+    if len < ICMP_HDR_LEN { return 0 }
+    // Same trick as the IP header: a correct message sums to zero over its whole
+    // length, so the field does not have to be zeroed first.
+    if ip_checksum(m, len) != 0 { return 0 }
+    uint64 kind = load8(m + 0)
+    uint64 id   = net_get16(m + 4)
+    uint64 seq  = net_get16(m + 6)
+
+    if kind == ICMP_ECHO_REQUEST {
+        // Answer it. An echo reply carries the request's identifier, sequence
+        // and payload back unchanged -- the sender uses all three to match, so
+        // regenerating any of them turns a reply into a non-answer.
+        uint64 plen = len - ICMP_HDR_LEN
+        uint64 r = alloc(len)
+        if r == 0 { return 0 }
+        icmp_build(r, ICMP_ECHO_REPLY, id, seq, m + ICMP_HDR_LEN, plen)
+        if ip_send(src, IP_PROTO_ICMP, r, len) != 0 {
+            icmp_echoes_answered = icmp_echoes_answered + 1
+        }
+        dealloc(r)
+        return 1
+    }
+    if kind == ICMP_ECHO_REPLY {
+        // Ours only. An echo reply to somebody else is a frame we may see on a
+        // shared link and must not count as our own round trip.
+        if id == ICMP_ID {
+            icmp_got_seq  = seq
+            icmp_got_from = src
+            icmp_got_len  = len
+            // THE SEQUENCE MUST AGREE. Without this the second request of a
+            // session is satisfied by the first one's late reply, and every
+            // round trip after the first is a time that was never measured.
+            // The ARP path has already demonstrated exactly this failure.
+            if seq == icmp_wait_seq { icmp_match = 1 }
+        }
+        return 1
+    }
+    return 1
+}

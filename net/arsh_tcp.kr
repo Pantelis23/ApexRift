@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arsh_tcp.kr — ARSH bound to net/tcp.kr, client side.
+//
+// net/arsh.kr is deliberately transport-free: it knows how to build a handshake
+// and seal a record and nothing about where the bytes go. That is what let
+// tools/arshcli.kr compile the same protocol for Linux against Berkeley
+// sockets. This file is the other binding, onto ApexRift's own TCP, and it
+// prints nothing -- exactly the division net/http.kr keeps from `cmd_get`, so
+// each architecture's shell can report in its own words.
+//
+// READS TRACK THEIR OWN CURSOR, because net/tcp.kr's receive buffer is
+// CUMULATIVE: tcp_rx_len is everything that has arrived since the connection
+// opened and no call consumes from it. `tcp_wait(at_rx_pos + n, ...)` is the
+// same idiom crypto/tls_conn.kr uses with tls_rx_pos, and for the same reason:
+// a record boundary is not a TCP read boundary, and a reader that assumed
+// otherwise would decrypt over whatever else happened to be in flight.
+//
+// ONE CONNECTION AT A TIME, in statics rather than on the heap. net/tcp.kr is
+// itself a single-connection stack -- one set of sequence numbers, one receive
+// buffer -- so a second ARSH session would have nowhere to live even if this
+// file allocated. The statics make that limit visible instead of implied.
+//
+// THE RECORD CAP IS 8192 AND NOT arsh_max_record(). The protocol permits 64 KiB
+// and a shell channel does not need it; three 64 KiB buffers would be 192 KiB of
+// kernel BSS for a payload that is almost always a line of text. A peer that
+// sends more is refused by name (E_ARSH_RECORD_LONG) rather than truncated,
+// because a truncated record is a decrypt over the wrong bytes and fails
+// authentication in a way that reads as corruption.
+
+// 315-327 — see docs/ERRORS.md.
+static uint64 E_ARSH_CONNECT     = 315
+static uint64 E_ARSH_ENTROPY     = 316
+static uint64 E_ARSH_SEND        = 317
+static uint64 E_ARSH_NO_REPLY    = 318
+static uint64 E_ARSH_HOST_KEY    = 319
+static uint64 E_ARSH_HANDSHAKE   = 320
+static uint64 E_ARSH_NOT_LIVE    = 321
+static uint64 E_ARSH_RECORD_LONG = 322
+static uint64 E_ARSH_TRUNCATED   = 323
+static uint64 E_ARSH_REFUSED     = 324
+static uint64 E_ARSH_SEAL        = 325
+static uint64 E_ARSH_OPCODE      = 326
+static uint64 E_ARSH_NO_EXIT     = 327
+
+// Ticks, matching net/http.kr's budget for the same reasons: long enough for a
+// round trip across a slow link, short enough that a dead peer does not hold
+// the shell.
+static uint64 ARSH_T_TIMEOUT = 500
+
+static uint64 AT_CAP = 8192              // literal: `static` init does not fold
+static u8[8192] at_wire
+static u8[8192] at_pt
+static u8[8192] at_tx
+static u8[112]  at_ctx
+static u8[128]  at_reply
+static u8[32]   at_esk
+static u8[32]   at_cepk
+static u8[72]   at_hex                   // 64 digits, a NUL, and slack
+static u8[2048] at_pump                  // net_poll's frame scratch
+
+static uint64 at_rx_pos      = 0
+static uint64 at_live        = 0
+static uint64 at_sent_close  = 0
+static uint64 at_opcode      = 0
+static uint64 at_payload_len = 0
+
+fn arsh_tcp_cap() -> uint64         { return AT_CAP }
+fn arsh_tcp_is_live() -> uint64     { return at_live }
+fn arsh_tcp_ctx() -> uint64         { return at_ctx }
+fn arsh_tcp_session() -> uint64     { return arsh_session_id(at_ctx) }
+fn arsh_tcp_opcode() -> uint64      { return at_opcode }
+fn arsh_tcp_payload() -> uint64     { return at_pt + 1 }
+fn arsh_tcp_payload_len() -> uint64 { return at_payload_len }
+fn arsh_tcp_host_key() -> uint64    { return at_reply + 32 }
+
+// --- hex, for a pinned key on a command line ---------------------------------
+fn arsh_hex_val(uint64 c) -> uint64 {
+    if c >= 48 { if c <= 57  { return c - 48 } }
+    if c >= 97 { if c <= 102 { return c - 87 } }
+    if c >= 65 { if c <= 70  { return c - 55 } }
+    return 256
+}
+// EXACTLY n*2 digits, no more and no fewer. A short key zero-padded to length
+// is a key of the wrong strength that still pins something, which is worse than
+// a refusal because it looks like it worked.
+fn arsh_hex_parse(uint64 s, uint64 out, uint64 n) -> uint64 {
+    uint64 len = 0
+    while load8(s + len) != 0 { len = len + 1 }
+    if len != n * 2 { return 0 }
+    uint64 i = 0
+    while i < n {
+        uint64 hi = arsh_hex_val(load8(s + i * 2))
+        uint64 lo = arsh_hex_val(load8(s + i * 2 + 1))
+        if hi > 15 { return 0 }
+        if lo > 15 { return 0 }
+        store8(out + i, (hi << 4) | lo)
+        i = i + 1
+    }
+    return 1
+}
+// The same, for bytes that are NOT NUL-terminated -- a line inside a file read
+// in one go. SEPARATE RATHER THAN A FLAG: the terminated form's length check is
+// what turns a short key into a refusal instead of a read past the end, and
+// threading a length through it would weaken that for every existing caller.
+// The caller here has already established that exactly 64 digits are present.
+fn arsh_hex_parse_n(uint64 s, uint64 out, uint64 n) -> uint64 {
+    uint64 i = 0
+    while i < n {
+        uint64 hi = arsh_hex_val(load8(s + i * 2))
+        uint64 lo = arsh_hex_val(load8(s + i * 2 + 1))
+        if hi > 15 { return 0 }
+        if lo > 15 { return 0 }
+        store8(out + i, (hi << 4) | lo)
+        i = i + 1
+    }
+    return 1
+}
+
+// A NUL-terminated lowercase rendering, in a static this file owns. Returns the
+// string so a caller can hand it straight to puts.
+fn arsh_hex_str(uint64 buf, uint64 n) -> uint64 {
+    uint64 cap = 35
+    if n > cap { n = cap }
+    uint64 i = 0
+    while i < n {
+        uint64 b = load8(buf + i)
+        uint64 hi = (b >> 4) & 15
+        uint64 lo = b & 15
+        if hi < 10 { store8(at_hex + i * 2, 48 + hi) }
+        if hi > 9  { store8(at_hex + i * 2, 87 + hi) }
+        if lo < 10 { store8(at_hex + i * 2 + 1, 48 + lo) }
+        if lo > 9  { store8(at_hex + i * 2 + 1, 87 + lo) }
+        i = i + 1
+    }
+    store8(at_hex + n * 2, 0)
+    return at_hex
+}
+
+// --- the wire -----------------------------------------------------------------
+fn arsh_tcp_read_exact(uint64 dst, uint64 n) -> uint64 {
+    uint64 want = at_rx_pos + n
+    if tcp_wait(want, ARSH_T_TIMEOUT) < want { return 0 }
+    uint64 base = tcp_rx_base()
+    uint64 i = 0
+    while i < n { store8(dst + i, load8(base + at_rx_pos + i))  i = i + 1 }
+    at_rx_pos = at_rx_pos + n
+    return 1
+}
+
+// Connect, handshake, and check the host key against the pin. Every failure
+// leaves the connection CLOSED and at_live at 0: a half-open session with no
+// keys is the state from which a later send would go out in the clear.
+fn arsh_tcp_connect(uint64 ip, uint64 port, uint64 pinned_pk) -> uint64 {
+    at_live = 0
+    at_rx_pos = 0
+    at_opcode = 0
+    at_payload_len = 0
+    at_sent_close = 0
+    if tcp_connect(ip, port, ARSH_T_TIMEOUT) == 0 { return ar_set_err(E_ARSH_CONNECT) }
+    if arsh_client_init(at_esk, at_cepk) == 0 {
+        tcp_close(100)
+        return ar_set_err(E_ARSH_ENTROPY)
+    }
+    if tcp_send(at_cepk, 32, ARSH_T_TIMEOUT) == 0 {
+        tcp_close(100)
+        return ar_set_err(E_ARSH_SEND)
+    }
+    if arsh_tcp_read_exact(at_reply, arsh_reply_len()) == 0 {
+        tcp_close(100)
+        return ar_set_err(E_ARSH_NO_REPLY)
+    }
+    // THE PIN IS CHECKED HERE AS WELL AS INSIDE arsh_client_finish, and the two
+    // failures get different codes on purpose. A host key that is not the pinned
+    // one means the peer is not who it claims -- ssh's changed-host-key warning,
+    // and a person has to decide. A signature that does not verify, or a
+    // degenerate shared secret, means a broken or hostile peer that does hold
+    // the right key, which is a different problem with a different remedy.
+    // arshcli collapsed both into one message once and a mutation that swapped
+    // the ephemeral on the wire was duly reported as a host-key mismatch.
+    if arsh_eq(at_reply + 32, pinned_pk, 32) == 0 {
+        tcp_close(100)
+        return ar_set_err(E_ARSH_HOST_KEY)
+    }
+    if arsh_client_finish(at_ctx, at_esk, at_cepk, at_reply, pinned_pk) == 0 {
+        tcp_close(100)
+        return ar_set_err(E_ARSH_HANDSHAKE)
+    }
+    at_live = 1
+    return 1
+}
+
+// Frame one payload under an opcode and put the record on the wire.
+fn arsh_tcp_send(uint64 opcode, uint64 buf, uint64 len) -> uint64 {
+    if at_live == 0 { return ar_set_err(E_ARSH_NOT_LIVE) }
+    // THE SEALED RECORD MUST FIT, not just the plaintext: 1 opcode byte, 4
+    // length bytes and a 16-byte tag ride along. Bounded here rather than left
+    // to arsh_seal's own outcap check, which would refuse the same payload
+    // under E_ARSH_SEAL -- a code that means the sequence number is exhausted or
+    // the protocol maximum was passed, neither of which is true of a payload
+    // that is merely bigger than this binding's buffer.
+    if len + 21 > AT_CAP { return ar_set_err(E_ARSH_RECORD_LONG) }
+    store8(at_tx, opcode)
+    uint64 i = 0
+    while i < len { store8(at_tx + 1 + i, load8(buf + i))  i = i + 1 }
+    uint64 out = arsh_seal(at_ctx, 1, at_tx, len + 1, at_wire, AT_CAP)
+    if out == 0 { return ar_set_err(E_ARSH_SEAL) }
+    if tcp_send(at_wire, out, ARSH_T_TIMEOUT) == 0 { return ar_set_err(E_ARSH_SEND) }
+    // Remembered so arsh_tcp_close does not send a SECOND one. A caller that
+    // ends its own input -- which is what a client with nothing to type does
+    // immediately after EXEC -- has already said everything CLOSE says.
+    if opcode == arsh_ch_close() { at_sent_close = 1 }
+    return 1
+}
+
+// One record in, WITHOUT WAITING. Three outcomes, which is why this returns
+// three values rather than the usual 1/0: 1 a record is ready and
+// arsh_tcp_opcode()/payload()/payload_len() describe it, 0 nothing has arrived
+// yet and the caller should come back, 2 the session is over and ar_errno()
+// says why.
+//
+// THE THREE-WAY RETURN IS THE WHOLE POINT OF THIS FUNCTION. An interactive
+// session has to watch the console AND the socket, and neither may be waited on
+// to the exclusion of the other: a blocking receive makes a shell that cannot
+// be typed into until the far end says something first.
+//
+// A LENGTH THAT DOES NOT FIT IS REFUSED BEFORE ANYTHING IS COPIED. The length
+// prefix is authenticated -- it is the AAD -- but authentication happens after
+// the bytes are in the buffer, so a declared length larger than the buffer has
+// to be caught by size alone or it becomes a write past the end.
+//
+// THE BUFFER IS DRAINED BEFORE EOF IS DECLARED. A peer that sends its last
+// records and closes in the same breath leaves both in the receive buffer, and
+// checking the FIN first would throw the answer away with the connection.
+fn arsh_tcp_try_recv() -> uint64 {
+    if at_live == 0 { ar_set_err(E_ARSH_NOT_LIVE)  return 2 }
+    at_opcode = 0
+    at_payload_len = 0
+    net_poll(at_pump, 2048)
+    tcp_tick()
+    uint64 have = tcp_total_rx() - at_rx_pos
+    if have < 4 {
+        if tcp_state_of() == TCP_CLOSED { ar_set_err(E_ARSH_TRUNCATED)  return 2 }
+        if tcp_saw_fin() != 0 { ar_set_err(E_ARSH_TRUNCATED)  return 2 }
+        return 0
+    }
+    uint64 base = tcp_rx_base() + at_rx_pos
+    uint64 ptlen = (load8(base + 0) << 24) | (load8(base + 1) << 16)
+                 | (load8(base + 2) << 8)  |  load8(base + 3)
+    if ptlen == 0 { ar_set_err(E_ARSH_REFUSED)  return 2 }
+    if ptlen + 20 > AT_CAP { ar_set_err(E_ARSH_RECORD_LONG)  return 2 }
+    if have < ptlen + 20 {
+        // A record that will never complete, because the sender is gone.
+        if tcp_state_of() == TCP_CLOSED { ar_set_err(E_ARSH_TRUNCATED)  return 2 }
+        if tcp_saw_fin() != 0 { ar_set_err(E_ARSH_TRUNCATED)  return 2 }
+        return 0
+    }
+    uint64 i = 0
+    while i < ptlen + 20 { store8(at_wire + i, load8(base + i))  i = i + 1 }
+    at_rx_pos = at_rx_pos + ptlen + 20
+    uint64 n = arsh_open(at_ctx, 0, at_wire, ptlen + 20, at_pt, AT_CAP)
+    if n == 0 { ar_set_err(E_ARSH_REFUSED)  return 2 }
+    at_opcode = load8(at_pt)
+    at_payload_len = n - 1
+    // THE DIRECTION IS ENFORCED, not assumed. This binding is a CLIENT, so
+    // every record it opens came from a server -- and EXEC is a thing only a
+    // client may send. A client that acted on one would run whatever the far
+    // end asked it to, which inverts the entire point of a remote shell.
+    if arsh_ch_allowed(at_opcode, 0) == 0 { ar_set_err(E_ARSH_OPCODE)  return 2 }
+    return 1
+}
+
+// The blocking form, built ON the polling one so there is one parser rather
+// than two that have to be kept in step.
+fn arsh_tcp_recv() -> uint64 {
+    uint64 t0 = sys_ticks()
+    while 1 == 1 {
+        uint64 r = arsh_tcp_try_recv()
+        if r == 1 { return 1 }
+        if r == 2 { return 0 }
+        if (sys_ticks() - t0) >= ARSH_T_TIMEOUT { return ar_set_err(E_ARSH_TRUNCATED) }
+    }
+    return 0
+}
+
+// An authenticated close, then the FIN. The order matters: a peer that saw the
+// FIN without the CLOSE record cannot tell a finished session from a cut one,
+// which is the whole reason the opcode exists.
+fn arsh_tcp_close() -> uint64 {
+    if at_live == 0 {
+        tcp_close(100)
+        return 1
+    }
+    uint64 ok = 1
+    if at_sent_close == 0 { ok = arsh_tcp_send(arsh_ch_close(), at_tx, 0) }
+    at_live = 0
+    tcp_close(100)
+    return ok
+}

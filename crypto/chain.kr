@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// chain.kr — X.509 path validation: from a leaf, up through intermediates, to a trusted root.
+//
+// STAGE 3 OF THE TRUST STAGING. Stages 1 and 2 pinned a key: trust was a hash the operator
+// put in a file, and everything else about the certificate was decoration. This is the other
+// model -- trust delegated to a root, which means the certificate's CONTENTS finally decide
+// something, and every field that was previously parsed for its own sake now has to be
+// enforced.
+//
+// WHAT A PIN MADE IRRELEVANT AND THIS DOES NOT:
+//
+//   * THE DATES. Under a pin, an expired certificate carries the same key it always did. Under
+//     a chain, expiry is the only thing that ends a compromised certificate's life, so it is
+//     a refusal -- and it needs a clock that cannot be talked backwards, which is why
+//     ar_unix_now() has a build-date floor and returns 0 rather than guessing.
+//   * THE NAME. A pin is per-host by construction. A root will sign for anybody, so the
+//     leaf's subjectAltName is what ties this certificate to the host being visited, and
+//     nothing else does.
+//   * WHO MAY SIGN. A pin has no notion of a CA. Here, any certificate in the chain that
+//     issues another must say so: basicConstraints cA TRUE, keyUsage permitting keyCertSign,
+//     and a pathLenConstraint that still has room. Without those checks, a leaf certificate
+//     for one host signs a certificate for any other -- which is exactly what the 2008
+//     "any certificate is a CA" bugs were.
+//
+// THE CHAIN THE SERVER SENDS IS A HINT, NOT A PATH. RFC 8446 s4.4.2 asks for an ordered list
+// and permits it to be wrong; this builds its own path by matching issuer to subject and
+// verifying signatures, so a shuffled, padded, or partly-irrelevant list either still works
+// or fails honestly. A verifier that walks the list in order trusts the peer to hand it the
+// answer.
+
+static uint64 CHAIN_MAX_DEPTH = 8
+
+// The signature algorithms this file can check. Certificate signatures are not the same
+// population as handshake signatures: PKCS#1 v1.5 is banned in CertificateVerify and is what
+// most of the web PKI's certificates are signed with.
+fn chain_oid_rsa_sha256() -> uint64 { return "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b" }
+fn chain_oid_ecdsa_sha256() -> uint64 { return "\x2a\x86\x48\xce\x3d\x04\x03\x02" }
+// 1.2.840.10045.4.3.3. THE SAME EIGHT BYTES AS SHA-256 EXCEPT THE LAST, which is why the
+// branch below cannot dispatch on the OID's LENGTH the way the Ed25519 and RSA ones do.
+fn chain_oid_ecdsa_sha384() -> uint64 { return "\x2a\x86\x48\xce\x3d\x04\x03\x03" }
+fn chain_oid_ed25519() -> uint64 { return "\x2b\x65\x70" }
+
+// The outer Certificate is SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }.
+// This reaches past the TBS to the second and third.
+fn x509_sig_parts(uint64 cert, uint64 clen, uint64 alg_out,
+                  uint64 out_sig, uint64 out_siglen) -> uint64 {
+    uint64 end = cert + clen
+    u8[32] outer
+    uint64 po = outer
+    if der_expect(cert, end, DER_SEQUENCE, po) == 0 { return 0 }
+    uint64 p = load64(po + TLV_VAL)
+    uint64 iend = p + load64(po + TLV_LEN)
+
+    uint64 after_tbs = der_skip(p, iend)
+    if after_tbs == 0 { return 0 }
+    u8[32] alg
+    uint64 pa = alg
+    if der_expect(after_tbs, iend, DER_SEQUENCE, pa) == 0 { return 0 }
+    uint64 ap = load64(pa + TLV_VAL)
+    uint64 aend = ap + load64(pa + TLV_LEN)
+    if der_expect(ap, aend, DER_OID, alg_out) == 0 { return 0 }
+
+    u8[32] bs
+    uint64 pb = bs
+    if der_expect(load64(pa + TLV_NEXT), iend, DER_BITSTRING, pb) == 0 { return 0 }
+    if load64(pb + TLV_NEXT) != iend { return 0 }
+    uint64 blen = load64(pb + TLV_LEN)
+    if blen < 2 { return 0 }
+    // The first content byte counts UNUSED BITS and is not part of the signature. A
+    // signature one byte longer than it should be verifies against nothing.
+    if load8(load64(pb + TLV_VAL)) != 0 { return 0 }
+    store64(out_sig, load64(pb + TLV_VAL) + 1)
+    store64(out_siglen, blen - 1)
+    return 1
+}
+
+// RFC 5280 s4.1.1.2: the outer signatureAlgorithm MUST equal the inner
+// tbsCertificate.signature. They are two copies of one fact, and only one of them is covered
+// by the signature -- so a verifier that reads the OUTER one is reading a field the attacker
+// can edit freely. Comparing them is what makes reading either of them safe.
+fn x509_sig_algs_agree(uint64 cert, uint64 clen) -> uint64 {
+    u8[32] outer_alg
+    u8[32] inner
+    uint64 poa = outer_alg
+    uint64 pin = inner
+    u64[1] sp
+    u64[1] sl
+    if x509_sig_parts(cert, clen, poa, sp, sl) == 0 { return 0 }
+    if x509_tbs_field(cert, clen, 1, pin) == 0 { return 0 }      // tbs.signature
+    if load64(pin + TLV_TAG) != DER_SEQUENCE { return 0 }
+    u8[32] ioid
+    uint64 pio = ioid
+    uint64 ip = load64(pin + TLV_VAL)
+    if der_expect(ip, ip + load64(pin + TLV_LEN), DER_OID, pio) == 0 { return 0 }
+    if load64(pio + TLV_LEN) != load64(poa + TLV_LEN) { return 0 }
+    uint64 i = 0
+    while i < load64(pio + TLV_LEN) {
+        if load8(load64(pio + TLV_VAL) + i) != load8(load64(poa + TLV_VAL) + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// Verify `cert`'s signature with `issuer`'s public key. Returns 1 only if it checks out.
+fn x509_verify_by(uint64 cert, uint64 clen, uint64 issuer, uint64 ilen) -> uint64 {
+    if x509_sig_algs_agree(cert, clen) == 0 { return 0 }
+
+    u8[32] alg
+    uint64 pa = alg
+    u64[2] sigout
+    uint64 psig = sigout
+    uint64 psl = sigout + 8
+    if x509_sig_parts(cert, clen, pa, psig, psl) == 0 { return 0 }
+
+    u64[2] tbsout
+    uint64 ptp = tbsout
+    uint64 ptl = tbsout + 8
+    if x509_tbs(cert, clen, ptp, ptl) == 0 { return 0 }
+
+    // The issuer's key, read out of ITS SubjectPublicKeyInfo.
+    u8[32] kalg
+    uint64 pk = kalg
+    if x509_spki_alg(issuer, ilen, pk) == 0 { return 0 }
+    u64[2] kout
+    uint64 pkb = kout
+    uint64 pkl = kout + 8
+    if x509_pubkey_bits(issuer, ilen, pkb, pkl) == 0 { return 0 }
+
+    uint64 alen = load64(pa + TLV_LEN)
+    uint64 av = load64(pa + TLV_VAL)
+
+    // Ed25519: one OID for the key and the signature alike.
+    if alen == 3 {
+        if der_oid_eq(av, 3, chain_oid_ed25519()) == 0 { return 0 }
+        if load64(pkl) != 32 { return 0 }
+        if load64(pk + TLV_LEN) != 3 { return 0 }
+        if der_oid_eq(load64(pk + TLV_VAL), 3, chain_oid_ed25519()) == 0 { return 0 }
+        if load64(psl) != 64 { return 0 }
+        return ed_verify(load64(pkb), load64(ptp), load64(ptl), load64(psig))
+    }
+
+    if alen == 9 {
+        if der_oid_eq(av, 9, chain_oid_rsa_sha256()) == 0 { return 0 }
+        uint64 RSA_OID = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01"
+        if load64(pk + TLV_LEN) != 9 { return 0 }
+        if der_oid_eq(load64(pk + TLV_VAL), 9, RSA_OID) == 0 { return 0 }
+        u64[1] rn
+        u64[1] rnl
+        u64[1] re
+        u64[1] rel
+        uint64 prn = rn
+        uint64 prnl = rnl
+        uint64 pre = re
+        uint64 prel = rel
+        if rsa_pubkey_parse(load64(pkb), load64(pkl), prn, prnl, pre, prel) == 0 { return 0 }
+        return rsa_pkcs1_verify_sha256(load64(prn), load64(prnl), load64(pre), load64(prel),
+                                       load64(ptp), load64(ptl), load64(psig), load64(psl))
+    }
+
+    // ECDSA. BOTH HASHES ARE EIGHT-BYTE OIDs, so unlike the branches above this one
+    // cannot be selected by length alone -- 1.2.840.10045.4.3.2 and .3 differ in their
+    // LAST BYTE, and reading only the length would let a SHA-384 signature be checked
+    // against a SHA-256 digest of the same body.
+    if alen == 8 {
+        uint64 want384 = 0
+        if der_oid_eq(av, 8, chain_oid_ecdsa_sha256()) != 0 { want384 = 0 }
+        else {
+            if der_oid_eq(av, 8, chain_oid_ecdsa_sha384()) == 0 { return 0 }
+            want384 = 1
+        }
+        uint64 EC_OID = "\x2a\x86\x48\xce\x3d\x02\x01"
+        if load64(pk + TLV_LEN) != 7 { return 0 }
+        if der_oid_eq(load64(pk + TLV_VAL), 7, EC_OID) == 0 { return 0 }
+
+        // The curve again, for the same reason as in the handshake: id-ecPublicKey names no
+        // curve, and 65 of a P-384 key's 97 bytes are a well-formed point on nothing.
+        u8[32] parm
+        uint64 pp = parm
+        if x509_spki_alg_params(issuer, ilen, pp) == 0 { return 0 }
+        if load64(pp + TLV_TAG) != DER_OID { return 0 }
+
+        u64[1] rp
+        u64[1] rl
+        u64[1] sp2
+        u64[1] sl2
+        uint64 prp = rp
+        uint64 prl = rl
+        uint64 psp = sp2
+        uint64 pslen2 = sl2
+
+        // THE HASH AND THE CURVE ARE REQUIRED TO AGREE, and the pairs are enumerated
+        // rather than combined. In X.509 they are independent -- a P-256 CA may sign with
+        // SHA-384 -- and handling that honestly means TRUNCATING the digest to the
+        // leftmost bitlen(n) bits, per SEC 1 s4.1.4. That truncation is a third code path
+        // with its own off-by-one, it appears in no chain this project has met, and a
+        // wrong version of it verifies signatures nobody made. So the two pairings that
+        // occur are supported and everything else is REFUSED -- visibly, rather than
+        // approximated. secp384r1 is 1.3.132.0.34, five bytes, not eight.
+        if want384 != 0 {
+            uint64 P384_OID = "\x2b\x81\x04\x00\x22"
+            if load64(pp + TLV_LEN) != 5 { return 0 }
+            if der_oid_eq(load64(pp + TLV_VAL), 5, P384_OID) == 0 { return 0 }
+            u8[48] qx4
+            u8[48] qy4
+            if p384_pubkey_parse(load64(pkb), load64(pkl), qx4, qy4) == 0 { return 0 }
+            if p384_sig_parse(load64(psig), load64(psl), prp, prl, psp, pslen2) == 0 { return 0 }
+            u8[48] h4
+            uint64 ph4 = h4
+            sha384_hash(load64(ptp), load64(ptl), ph4)
+            return p384_ecdsa_verify(qx4, qy4, ph4, load64(prp), load64(prl),
+                                     load64(psp), load64(pslen2))
+        }
+
+        uint64 P256_OID = "\x2a\x86\x48\xce\x3d\x03\x01\x07"
+        if load64(pp + TLV_LEN) != 8 { return 0 }
+        if der_oid_eq(load64(pp + TLV_VAL), 8, P256_OID) == 0 { return 0 }
+
+        u8[32] qx
+        u8[32] qy
+        if p256_pubkey_parse(load64(pkb), load64(pkl), qx, qy) == 0 { return 0 }
+        if p256_sig_parse(load64(psig), load64(psl), prp, prl, psp, pslen2) == 0 { return 0 }
+        u8[32] h
+        uint64 ph = h
+        sha256_hash(load64(ptp), load64(ptl), ph)
+        return p256_ecdsa_verify(qx, qy, ph, load64(prp), load64(prl),
+                                 load64(psp), load64(pslen2))
+    }
+    return 0
+}
+
+// May this certificate issue another? RFC 5280 s4.2.1.9 and s4.2.1.3.
+fn x509_is_ca(uint64 cert, uint64 clen, uint64 out_pathlen) -> uint64 {
+    u64[1] ca
+    uint64 pca = ca
+    // ABSENT basicConstraints is not cA FALSE with a shrug: a certificate that does not say
+    // it is a CA is not one, and treating the absence as permission is the whole of the
+    // "any certificate is a CA" class of bug.
+    if x509_basic_constraints(cert, clen, pca, out_pathlen) == 0 { return 0 }
+    if load64(pca) != 1 { return 0 }
+    if x509_can_sign_certs(cert, clen) == 0 { return 0 }
+    return 1
+}
+
+// --- the walk ---------------------------------------------------------------------------
+//
+// Certificates arrive as a TABLE of 16-byte entries {pointer, length}: entry 0 is the leaf
+// and the rest are whatever the server sent alongside it, in whatever order. Roots are the
+// same shape.
+//
+// Returns 0 when the leaf is trusted for `host` at `now`, or an error code. Returning the
+// CODE rather than a boolean is what lets the caller say which of eight things went wrong;
+// a chain that fails validation for the wrong stated reason is how a name mismatch gets
+// reported as an expiry and chased in the wrong place.
+
+static uint64 E_CHAIN_NO_PATH   = 227
+static uint64 E_CHAIN_BAD_SIG   = 228
+static uint64 E_CHAIN_EXPIRED   = 229
+static uint64 E_CHAIN_NAME      = 230
+static uint64 E_CHAIN_NOT_CA    = 231
+static uint64 E_CHAIN_CRITICAL  = 232
+static uint64 E_CHAIN_TOO_LONG  = 233
+static uint64 E_CHAIN_NO_CLOCK  = 234
+static uint64 E_CHAIN_EKU       = 235
+static uint64 E_CHAIN_LEAF_USE  = 236
+static uint64 E_CHAIN_NC_BAD    = 307
+static uint64 E_CHAIN_NC_UNSUP  = 308
+static uint64 E_CHAIN_NC_EXCL   = 309
+static uint64 E_CHAIN_NC_PERM   = 310
+
+// --- nameConstraints, applied down the path ----------------------------------------------
+//
+// A CA's constraints bind every certificate BELOW it, not merely the one it signed
+// directly -- otherwise an unconstrained intermediate one level down would launder them
+// away, which is the whole attack the extension exists to stop. So the path is remembered as
+// it is walked and each newly adopted issuer is applied to all of it.
+//
+// ONE ARRAY, SIZED BY THE DEPTH CAP that already bounds this loop. CHAIN_MAX_DEPTH is 8 and
+// the leaf makes nine.
+static u64[18] chain_path                       // (ptr, len) pairs, leaf first
+static uint64 chain_path_n = 0
+
+fn chain_path_reset() { chain_path_n = 0 }
+
+fn chain_path_push(uint64 p, uint64 l) -> uint64 {
+    if chain_path_n >= 9 { return 0 }
+    chain_path[chain_path_n * 2] = p
+    chain_path[chain_path_n * 2 + 1] = l
+    chain_path_n = chain_path_n + 1
+    return 1
+}
+
+// Map der.kr's classification onto this file's codes. Kept as a translation rather than
+// having der.kr return chain numbers, because der.kr is the parser and knows nothing about
+// what a chain is; every other function there returns 0/1 for the same reason.
+fn chain_nc_code(uint64 r) -> uint64 {
+    if r == 1 { return E_CHAIN_NC_BAD }
+    if r == 2 { return E_CHAIN_NC_UNSUP }
+    if r == 3 { return E_CHAIN_NC_EXCL }
+    if r == 4 { return E_CHAIN_NC_PERM }
+    return 0
+}
+
+// Apply one issuer's constraints to everything already on the path.
+fn chain_nc_apply(uint64 issuer, uint64 ilen) -> uint64 {
+    uint64 i = 0
+    while i < chain_path_n {
+        uint64 r = x509_nc_verify(issuer, ilen, chain_path[i * 2], chain_path[i * 2 + 1])
+        if r != 0 { return chain_nc_code(r) }
+        i = i + 1
+    }
+    return 0
+}
+
+fn cert_ptr(uint64 tbl, uint64 i) -> uint64 { return load64(tbl + i * 16) }
+fn cert_len(uint64 tbl, uint64 i) -> uint64 { return load64(tbl + i * 16 + 8) }
+
+// Is `now` inside the certificate's validity window?
+fn chain_time_ok(uint64 cert, uint64 clen, uint64 now) -> uint64 {
+    u64[1] nb
+    u64[1] na
+    uint64 pnb = nb
+    uint64 pna = na
+    if x509_validity(cert, clen, pnb, pna) == 0 { return 0 }
+    if now < load64(pnb) { return 0 }
+    if now > load64(pna) { return 0 }
+    return 1
+}
+
+// Everything demanded of a certificate that ISSUES another.
+fn chain_issuer_ok(uint64 cert, uint64 clen, uint64 now, uint64 below) -> uint64 {
+    if x509_exts_ok(cert, clen) == 0 { return E_CHAIN_CRITICAL }
+    if chain_time_ok(cert, clen, now) == 0 { return E_CHAIN_EXPIRED }
+    u64[1] pl
+    uint64 ppl = pl
+    if x509_is_ca(cert, clen, ppl) == 0 { return E_CHAIN_NOT_CA }
+    // pathLenConstraint counts the intermediates that may appear BELOW this certificate. A
+    // CA with pathlen 0 may sign leaves and no further CAs; 0xFFFFFFFF is this file's
+    // spelling of "absent", which means unbounded rather than zero.
+    if load64(ppl) != 0xFFFFFFFF {
+        if load64(ppl) < below { return E_CHAIN_TOO_LONG }
+    }
+    return 0
+}
+
+fn chain_verify(uint64 certs, uint64 count, uint64 roots, uint64 rcount,
+                uint64 host, uint64 hlen, uint64 now) -> uint64 {
+    if count == 0 { return E_CHAIN_NO_PATH }
+    // A clock that refuses is not a clock that says 1970: ar_unix_now returns 0 when the RTC
+    // reads before this image was built, and validating dates against zero would make every
+    // expired certificate current.
+    if now == 0 { return E_CHAIN_NO_CLOCK }
+
+    uint64 leaf = cert_ptr(certs, 0)
+    uint64 leaflen = cert_len(certs, 0)
+    if x509_exts_ok(leaf, leaflen) == 0 { return E_CHAIN_CRITICAL }
+    if chain_time_ok(leaf, leaflen, now) == 0 { return E_CHAIN_EXPIRED }
+    if x509_san_match(leaf, leaflen, host, hlen) == 0 { return E_CHAIN_NAME }
+    // nameConstraints BELONGS TO CAs ONLY (RFC 5280 s4.2.1.10). Now that the extension is
+    // recognised, a leaf carrying one would otherwise pass the critical-extension gate and
+    // then constrain nothing, since only issuers are applied. Refusing keeps "recognised"
+    // and "enforced" the same set.
+    u64[1] lncp
+    u64[1] lncl
+    uint64 plncp = lncp
+    uint64 plncl = lncl
+    if x509_name_constraints(leaf, leaflen, plncp, plncl) != 0 { return E_CHAIN_NC_BAD }
+    chain_path_reset()
+    if chain_path_push(leaf, leaflen) == 0 { return E_CHAIN_TOO_LONG }
+    // WHAT THE CERTIFICATE IS FOR, not just who it is for. A leaf issued for client
+    // authentication or code signing carries a perfectly good name and is not a server: its
+    // extendedKeyUsage says so, and until now nothing read it.
+    if x509_eku_server_auth(leaf, leaflen) == 0 { return E_CHAIN_EKU }
+    // And the key must be allowed to do the thing it is about to do -- in TLS 1.3 the leaf
+    // signs the transcript, so digitalSignature is the bit that authorises CertificateVerify.
+    if x509_can_sign_handshake(leaf, leaflen) == 0 { return E_CHAIN_LEAF_USE }
+
+    uint64 cur = leaf
+    uint64 curlen = leaflen
+    uint64 below = 0
+    uint64 depth = 0
+    while depth < CHAIN_MAX_DEPTH {
+        // THE ROOTS FIRST. A chain that reaches a trusted root stops there, even if the peer
+        // also sent a certificate with the same subject: preferring the peer's copy would
+        // let it choose which key validates the link.
+        uint64 r = 0
+        while r < rcount {
+            uint64 rp = cert_ptr(roots, r)
+            uint64 rl = cert_len(roots, r)
+            if x509_issuer_is(cur, curlen, rp, rl) == 1 {
+                if x509_verify_by(cur, curlen, rp, rl) == 1 {
+                    uint64 bad = chain_issuer_ok(rp, rl, now, below)
+                    if bad != 0 { return bad }
+                    // A ROOT'S CONSTRAINTS BIND TOO. Trust anchors are trusted as
+                    // configured for EKU, but a nameConstraints on a root is the operator's
+                    // own statement about what that anchor may vouch for -- ignoring it
+                    // would discard a limit the trust store deliberately carries.
+                    uint64 ncr = chain_nc_apply(rp, rl)
+                    if ncr != 0 { return ncr }
+                    return 0
+                }
+            }
+            r = r + 1
+        }
+
+        uint64 found = 0
+        uint64 i = 1
+        while i < count {
+            uint64 cp = cert_ptr(certs, i)
+            uint64 cl = cert_len(certs, i)
+            if cp != cur {
+                if x509_issuer_is(cur, curlen, cp, cl) == 1 {
+                    if x509_verify_by(cur, curlen, cp, cl) == 1 {
+                        uint64 bad = chain_issuer_ok(cp, cl, now, below)
+                        if bad != 0 { return bad }
+                        // A TECHNICALLY CONSTRAINED SUB-CA. A root may delegate to an
+                        // intermediate that is limited to particular purposes; that limit is
+                        // the reason such a delegation is safe to hand out, and ignoring it
+                        // hands the holder a CA for everything. NOT applied to trust-store
+                        // roots below: a trust anchor is trusted as configured, which is
+                        // what every browser does with EKU on a root.
+                        if x509_eku_server_auth(cp, cl) == 0 { return E_CHAIN_EKU }
+                        // BEFORE THIS CERTIFICATE JOINS THE PATH, so it is applied to what
+                        // is below it and not to itself.
+                        uint64 ncc = chain_nc_apply(cp, cl)
+                        if ncc != 0 { return ncc }
+                        if chain_path_push(cp, cl) == 0 { return E_CHAIN_TOO_LONG }
+                        cur = cp
+                        curlen = cl
+                        below = below + 1
+                        found = 1
+                        i = count
+                    }
+                }
+            }
+            i = i + 1
+        }
+        // NOT FINDING AN ISSUER IS "NO PATH", NOT "BAD SIGNATURE". The distinction matters
+        // to whoever reads the error: one means the chain is incomplete or points somewhere
+        // we do not trust, the other means a certificate was tampered with.
+        if found == 0 { return E_CHAIN_NO_PATH }
+        depth = depth + 1
+    }
+    return E_CHAIN_TOO_LONG
+}
+
+// --- the trust store ---------------------------------------------------------------------
+//
+//     "ARB1" | u32 count | (u32 len | DER)*     -- all lengths big-endian
+//
+// Built by tools/mkcabundle.py from PEM. The kernel reads it with four loads and a bounds
+// check; PEM would need base64 and a line scanner running before any trust decision has been
+// made, on a file an attacker would like the parser to choke on.
+//
+// Fills `tbl` with {pointer, length} pairs pointing INTO the buffer -- no copying, so the
+// buffer must outlive the table. Returns the count, or 0 if the store is not one.
+fn ca_bundle_parse(uint64 buf, uint64 blen, uint64 tbl, uint64 cap) -> uint64 {
+    if blen < 8 { return 0 }
+    if load8(buf) != 65 { return 0 }            // 'A'
+    if load8(buf + 1) != 82 { return 0 }        // 'R'
+    if load8(buf + 2) != 66 { return 0 }        // 'B'
+    if load8(buf + 3) != 49 { return 0 }        // '1'
+    uint64 count = (load8(buf + 4) << 24) | (load8(buf + 5) << 16)
+                 | (load8(buf + 6) << 8) | load8(buf + 7)
+    if count == 0 { return 0 }
+    if count > cap { return 0 }                 // a store we can only partly read is not one
+    uint64 p = buf + 8
+    uint64 end = buf + blen
+    uint64 i = 0
+    while i < count {
+        if (p + 4) > end { return 0 }
+        uint64 clen = (load8(p) << 24) | (load8(p + 1) << 16)
+                    | (load8(p + 2) << 8) | load8(p + 3)
+        p = p + 4
+        if clen == 0 { return 0 }
+        if (p + clen) > end { return 0 }
+        store64(tbl + i * 16, p)
+        store64(tbl + i * 16 + 8, clen)
+        p = p + clen
+        i = i + 1
+    }
+    // Trailing bytes mean the file is not exactly the store it claims to be.
+    if p != end { return 0 }
+    return count
+}

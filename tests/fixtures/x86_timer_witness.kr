@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_timer_witness.kr — the timer interrupt, end to end, as numbers.
+//
+// WHAT IT IS FOR. tools/x86emu.kr delivers interrupts now: the 8259 master, the
+// 8254's channel 0, the guest's own IDT, the STI shadow, and a `hlt` that waits
+// instead of ending the run. Like x86_uart_witness.kr, this runs under QEMU and
+// under the emulator and the two transcripts are compared byte for byte -- so
+// every line is a value the machine had to produce, never a progress marker.
+//
+//   ticks          the handler ran five times, so delivery REPEATS, which it
+//                  only does if EOI clears the in-service bit
+//   hlts           one tick per `sti; hlt` -- exactly five, because interrupts
+//                  are only open inside that pair and the STI shadow keeps a
+//                  pending tick from landing between the two
+//   if_in_handler  0: the gate is an interrupt gate and delivery cleared IF
+//   if_after_iret  1: iretq restored the RFLAGS the frame saved
+//   masked_delta   0: with IRQ0 masked at the PIC, IF set and a tick known to
+//                  be pending, no tick is taken -- the mask is really consulted
+//   pending_hlts   5: the same five ticks again, but each `sti; hlt` starts with
+//                  a tick ALREADY pending (waited for through the PIC's IRR).
+//                  With the STI shadow it lands after the hlt and wakes it: one
+//                  tick per hlt. Without it the tick is taken before the hlt,
+//                  which then sleeps for the next one: three hlts for six.
+//   second_sti_ticks 2: see the comment at that row
+//   nested         0: the handler re-enables interrupts before its EOI and
+//                  waits for a pending tick; the 8259 holds IRQ0 until the EOI
+//                  clears its in-service bit, so the handler does not re-enter
+//
+// Then it powers the machine off through the ACPI port, so neither run waits
+// out a timeout.
+
+import "../../std/x86.kr"
+import "../../std/serial.kr"
+import "../../std/idt.kr"
+
+fn wr(uint64 c) { outb(0x3F8, c) }
+fn wrs(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 { wr(load8(s + i))  i = i + 1 }
+}
+static u8[32] WBUF
+fn wrd(uint64 v) {
+    uint64 i = 32
+    if v == 0 { i = i - 1  store8(WBUF + i, 48) }
+    while v != 0 {
+        i = i - 1
+        store8(WBUF + i, 48 + (v % 10))
+        v = v / 10
+    }
+    while i < 32 { wr(load8(WBUF + i))  i = i + 1 }
+}
+fn line(uint64 name, uint64 v) {
+    wrs(name)
+    wr(61)
+    wrd(v)
+    wr(10)
+}
+
+static uint64 ticks = 0
+static uint64 if_in_handler = 9
+static uint64 depth = 0
+static uint64 nested = 0
+static uint64 test_nesting = 0
+
+
+// Wait until the PIC reports IRQ0 requested (OCW3 0x0A selects the IRR).
+fn wait_irq0_pending() {
+    outb(0x20, 0x0A)
+    while (inb(0x20) & 1) == 0 { }
+}
+
+fn tw_handle() {
+    depth = depth + 1
+    if depth > 1 { nested = nested + 1 }
+    ticks = ticks + 1
+    if_in_handler = (save_flags_cli() >> 9) & 1
+    if test_nesting != 0 {
+        test_nesting = 0
+        wait_irq0_pending()
+        sti()
+        uint64 k = 0
+        while k < 1000 { k = k + 1 }
+        cli()
+    }
+    outb(0x20, 0x20)
+    depth = depth - 1
+}
+
+// The whole general-purpose set, as the kernel's irq0_stub saves it: the call
+// below clobbers caller-saved registers the interrupted loop is using.
+@naked
+fn tw_stub() {
+    asm { "push rax" }
+    asm { "push rbx" }
+    asm { "push rcx" }
+    asm { "push rdx" }
+    asm { "push rsi" }
+    asm { "push rdi" }
+    asm { "push rbp" }
+    asm { "push r8" }
+    asm { "push r9" }
+    asm { "push r10" }
+    asm { "push r11" }
+    asm { "push r12" }
+    asm { "push r13" }
+    asm { "push r14" }
+    asm { "push r15" }
+    tw_handle()
+    asm { "pop r15" }
+    asm { "pop r14" }
+    asm { "pop r13" }
+    asm { "pop r12" }
+    asm { "pop r11" }
+    asm { "pop r10" }
+    asm { "pop r9" }
+    asm { "pop r8" }
+    asm { "pop rbp" }
+    asm { "pop rdi" }
+    asm { "pop rsi" }
+    asm { "pop rdx" }
+    asm { "pop rcx" }
+    asm { "pop rbx" }
+    asm { "pop rax" }
+    asm { "iretq" }
+}
+
+fn main() -> uint64 {
+    idt_init()
+    idt_set_handler(32, fn_addr("tw_stub"))
+    idt_load()
+
+    outb(0x20, 0x11)
+    outb(0xA0, 0x11)
+    outb(0x21, 0x20)
+    outb(0xA1, 0x28)
+    outb(0x21, 0x04)
+    outb(0xA1, 0x02)
+    outb(0x21, 0x01)
+    outb(0xA1, 0x01)
+    outb(0x21, 0xFE)
+    outb(0xA1, 0xFF)
+
+    outb(0x43, 0x36)
+    outb(0x40, 11931 & 0xFF)
+    outb(0x40, (11931 >> 8) & 0xFF)
+
+    uint64 hlts = 0
+    uint64 if_after = 9
+    while ticks < 5 {
+        asm { "sti" }
+        asm { "hlt" }
+        if_after = (save_flags_cli() >> 9) & 1
+        hlts = hlts + 1
+    }
+    line("ticks", ticks)
+    line("hlts", hlts)
+    line("if_in_handler", if_in_handler)
+    line("if_after_iret", if_after)
+
+    outb(0x21, 0xFF)
+    uint64 t0 = ticks
+    wait_irq0_pending()
+    sti()
+    uint64 spin = 0
+    while spin < 1000 { spin = spin + 1 }
+    cli()
+    line("masked_delta", ticks - t0)
+    outb(0x21, 0xFE)
+
+    // The pending wait above left IRQ0 requested; take it before counting.
+    sti()
+    asm { "hlt" }
+    cli()
+    t0 = ticks
+    uint64 phlts = 0
+    while (ticks - t0) < 5 {
+        wait_irq0_pending()
+        asm { "sti" }
+        asm { "hlt" }
+        asm { "cli" }
+        phlts = phlts + 1
+    }
+    line("pending_hlts", phlts)
+
+    test_nesting = 1
+    sti()
+    asm { "hlt" }
+    cli()
+    line("nested", nested)
+
+    // THE SHADOW BELONGS TO THE STI THAT SET IF, not to every STI. A tick is
+    // pending; the first `sti` opens IF and shadows the second; the second
+    // finds IF already set and shadows nothing, so the pending tick is taken
+    // BEFORE the hlt -- which then sleeps until the next one. Two ticks. A
+    // model that shadowed the second sti too would let the hlt see the pending
+    // tick and wake on it: one. (A counter store after the sti cannot show
+    // this: it compiles to two instructions and the tick lands between them.)
+    t0 = ticks
+    wait_irq0_pending()
+    asm { "sti" }
+    asm { "sti" }
+    asm { "hlt" }
+    cli()
+    line("second_sti_ticks", ticks - t0)
+
+    wrs("done\n")
+    outw(0x604, 0x2000)
+    asm { "hlt" }
+    return 0
+}

@@ -1,0 +1,84 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: ApexRift
+Upstream-Contact: Panteleimon-Panagiotis ("Pantelis") Christou
+Source: https://github.com/Pantelis23/ApexRift
+Comment:
+ THE MANIFEST OF FILES THAT CANNOT CARRY THEIR OWN SPDX LINE. Every other
+ source file names its licence in an `SPDX-License-Identifier:` line near its
+ top. A file is listed here instead only when its bytes are pinned: a vendored
+ copy that must stay byte-identical to its upstream, a generated file (edit
+ the generator, not the output -- a regeneration would drop an added line), a
+ fixture whose line numbers a test asserts, a third-party file, or a document.
+ test.sh (section `licence`, tools/check_spdx.py) fails when a source file is
+ in neither place, when an identifier is not an allowed one, or when an entry
+ here names a file that does not exist.
+
+Files: std/color.kr std/console.kr std/cstr.kr std/fb.kr std/fixedpoint.kr
+ std/fmt.kr std/font.kr std/fw_cfg.kr std/fw_cfg_mmio.kr std/heap_bump.kr
+ std/idt.kr std/io.kr std/log.kr std/map.kr std/math_float.kr std/math.kr
+ std/memfast.kr std/mem.kr std/mouse.kr std/pci_core.kr std/pci_ecam.kr
+ std/pci.kr std/pci_port.kr std/ps2.kr std/ramfb.kr std/serial.kr
+ std/sha256.kr std/string.kr std/uart_16550.kr std/uart_pl011.kr std/vec.kr
+ std/vga_text.kr std/widget.kr std/x86.kr
+Copyright: 2025-2026 Panteleimon-Panagiotis ("Pantelis") Christou
+License: Apache-2.0
+Comment:
+ Byte-identical copies of KernRift's std/ at the pinned commit
+ (ci/KERNRIFT_PIN). test.sh's vendored-std row compares them with the pinned
+ checkout, so they cannot carry a line KernRift's copies do not. KernRift's
+ NOTICE is reproduced in NOTICE.
+
+Files: std/alloc.kr std/gzip.kr std/net.kr std/time.kr
+Copyright: 2025-2026 Panteleimon-Panagiotis ("Pantelis") Christou
+License: Apache-2.0
+Comment:
+ Deliberate forks of KernRift's std/ files of the same names (the vendored-std
+ row's fork list), modified for ApexRift and reconciled with upstream by hand.
+ They stay under KernRift's licence; see NOTICE.
+
+Files: tools/fonts/apexsans.strokes std/font_data_16.kr std/font_data_24.kr
+ std/font_data_32.kr
+Copyright: 2025-2026 Panteleimon-Panagiotis ("Pantelis") Christou
+License: Apache-2.0
+Comment:
+ The Apex Sans font: its stroke source, and the three tables tools/fontgen.kr
+ generates from it. The tables' first line records the source's FNV-1a and
+ test.sh regenerates them and compares bytes, so neither may be edited by
+ hand. The generator (tools/fontgen*.kr) and the renderer (std/font_aa.kr)
+ carry their own Apache-2.0 SPDX lines.
+
+Files: crypto/ca_roots.kr tests/chaintest.kr tests/dertest.kr
+ tests/p256test.kr tests/rsatest.kr tests/tlsclienttest.kr tests/tlshstest.kr
+ tests/tlsrectest.kr tests/fixtures/arx_a64_fixture.kr
+ tests/fixtures/arx_e2e_fixture.kr tests/fixtures/arx_exit_fixture.kr
+ tests/fixtures/arx_svc_a64_fixture.kr tests/fixtures/arx_svc_el0_fixture.kr
+ tests/fixtures/arx_svc_fixture.kr tests/fixtures/krcimg_prog.kr
+ tests/fixtures/mod_e2e_fixture.kr tests/fixtures/mod_sig_fixture.kr
+ tools/tls_hs_vectors.py
+Copyright: 2025-2026 Panteleimon-Panagiotis ("Pantelis") Christou
+License: GPL-3.0-only
+Comment:
+ Generated files; each one's header names the tool that writes it, and that
+ tool carries the SPDX line. tools/tls_hs_vectors.py quotes RFC 8448's
+ handshake values (see NOTICE).
+
+Files: tests/fontsrc/*.strokes
+Copyright: 2025-2026 Panteleimon-Panagiotis ("Pantelis") Christou
+License: GPL-3.0-only
+Comment:
+ Font-generator fixtures. Each one's first line is `# E<code> line <N>` and
+ test.sh asserts the generator refuses it at exactly line N, so no line may
+ be inserted above the fault.
+
+Files: README.md docs/*.md roots/README.md diag/*.txt
+Copyright: 2025-2026 Panteleimon-Panagiotis ("Pantelis") Christou
+License: GPL-3.0-only
+Comment:
+ Documentation, and captured ApexRift console logs.
+
+Files: roots/isrg-root-x1.pem roots/isrg-root-x2.pem
+Copyright: Internet Security Research Group
+License: LicenseRef-ISRG-root-certificates
+Comment:
+ ISRG Root X1 and X2 (Let's Encrypt), unmodified, as published at
+ https://letsencrypt.org/certificates/. See NOTICE.

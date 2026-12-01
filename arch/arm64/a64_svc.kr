@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arch/arm64/a64_svc.kr — EL0, and the SVC gate that gets back out of it.
+//
+// The arm64 counterpart of the x86_64 ring-3 machinery in
+// arch/x86_64/arxsvc_x86.kr. Until now arm64 ran every program at the kernel's
+// own level and ring3_run refused with 257; this drops to EL0 and takes the
+// program's syscalls through the exception vector.
+//
+// ---------------------------------------------------------------------------
+// WHAT THIS DOES AND DOES NOT GIVE YOU, stated first because the difference is
+// the whole point of a privilege level.
+//
+// It gives a REAL privilege drop: the program executes at EL0, cannot execute a
+// privileged instruction, cannot read or write a system register, and cannot
+// return to EL1 except through the vector table. That is the machinery, and it
+// is what makes an ABI possible at all.
+//
+// It does NOT give memory protection ON ITS OWN. With the MMU off, AArch64
+// applies no access permissions -- EL0 reads and writes every physical address
+// exactly as EL1 does. Isolation needs translation tables with AP bits, which
+// is arch/arm64/mmu_arm64.kr's job and a separate step. Anything claiming this
+// file confines a program is wrong until the MMU is on.
+//
+// ---------------------------------------------------------------------------
+// THE HANDLER IS GENERATED AS DATA, for the reason a64_vectors.kr generates its
+// table as data: `@naked` accepts only asm, and asm cannot name a KernRift
+// function -- so a hand-written stub could not call the dispatcher. Generating
+// it means fn_addr() is available and the call target can simply be assembled
+// in.
+//
+// EVERY FIXED WORD BELOW CAME FROM llvm-mc, not from hand-derivation, and the
+// assembly it encodes is written beside it. Raw hex is the one form nothing
+// arch-checks; the comment is the only thing standing between a transposed
+// digit and an instruction that silently does something else.
+//
+// A RESUMABLE HANDLER IS A DIFFERENT ANIMAL FROM A FATAL ONE. a64_vectors.kr's
+// entries branch to an ordinary KernRift function and are allowed to clobber
+// anything, because that path reports and halts. This one has to give the
+// program back every register it had, so it saves all 31 plus ELR_EL1 and
+// SPSR_EL1 and restores them. ELR/SPSR are saved even though nothing here nests
+// an exception: they are what `eret` uses, and a handler that assumes nothing
+// will ever touch them is a handler that breaks the first time something does.
+
+static uint64 A64_SVC_WORDS = 51
+static u8[16] A64_SVC_ESR
+static uint64 a64_svc_calls = 0
+static uint64 a64_svc_trace = 0
+fn a64_svc_trace_on() { a64_svc_trace = 1 }
+fn a64_svc_calls_v() -> uint64 { return a64_svc_calls }
+static u8[256] A64_SVC_STORE
+
+// 4-byte alignment is all this needs -- it is branched to, not a vector base,
+// so the 2 KB rule that governs VBAR does not apply here.
+fn a64_svc_stub() -> uint64 {
+    uint64 p = A64_SVC_STORE
+    return (p + 3) & 0xFFFFFFFFFFFFFFFC
+}
+
+// MOVZ/MOVK Xd, #imm16, LSL #shift -- the four words that put the dispatcher's
+// address in x16. x16 is IP0, a scratch register by the AAPCS64 and one this
+// handler has already saved, so clobbering it costs nothing.
+fn a64_enc_movz(uint64 rd, uint64 imm16, uint64 shift) -> uint64 {
+    return 0xD2800000 | ((shift / 16) << 21) | (imm16 << 5) | rd
+}
+fn a64_enc_movk(uint64 rd, uint64 imm16, uint64 shift) -> uint64 {
+    return 0xF2800000 | ((shift / 16) << 21) | (imm16 << 5) | rd
+}
+
+// ONE BUILDER, TWO STUBS, and the save/restore is the reason. An IRQ stub needs
+// exactly what this one already does -- every register plus ELR and SPSR saved,
+// a handler called, everything put back, eret -- and differs in only two places:
+// it does not shuffle syscall arguments into x0-x3, and it must NOT write the
+// handler's return value over the interrupted code's x0. Writing it out a second
+// time would be thirty hand-encoded words duplicated, and the copy that drifted
+// would corrupt registers in whatever it interrupted.
+//
+// OFFSETS ARE A CURSOR NOW, not literals. They were literals, which is fine for
+// one fixed layout and impossible for two: skipping the five conditional words
+// would have meant renumbering everything after them by hand.
+fn a64_stub_build(uint64 p, uint64 handler, uint64 pass_args,
+                  uint64 store_result) -> uint64 {
+    if handler == 0 { return 0 }
+    uint64 i = 0
+    store32(p + i, 0xD10443FF)  i = i + 4     // sub sp, sp, #272
+    store32(p + i, 0xA90007E0)  i = i + 4     // stp x0, x1, [sp, #0]
+    store32(p + i, 0xA9010FE2)  i = i + 4     // stp x2, x3, [sp, #16]
+    store32(p + i, 0xA90217E4)  i = i + 4     // stp x4, x5, [sp, #32]
+    store32(p + i, 0xA9031FE6)  i = i + 4     // stp x6, x7, [sp, #48]
+    store32(p + i, 0xA90427E8)  i = i + 4     // stp x8, x9, [sp, #64]
+    store32(p + i, 0xA9052FEA)  i = i + 4     // stp x10, x11, [sp, #80]
+    store32(p + i, 0xA90637EC)  i = i + 4     // stp x12, x13, [sp, #96]
+    store32(p + i, 0xA9073FEE)  i = i + 4     // stp x14, x15, [sp, #112]
+    store32(p + i, 0xA90847F0)  i = i + 4     // stp x16, x17, [sp, #128]
+    store32(p + i, 0xA9094FF2)  i = i + 4     // stp x18, x19, [sp, #144]
+    store32(p + i, 0xA90A57F4)  i = i + 4     // stp x20, x21, [sp, #160]
+    store32(p + i, 0xA90B5FF6)  i = i + 4     // stp x22, x23, [sp, #176]
+    store32(p + i, 0xA90C67F8)  i = i + 4     // stp x24, x25, [sp, #192]
+    store32(p + i, 0xA90D6FFA)  i = i + 4     // stp x26, x27, [sp, #208]
+    store32(p + i, 0xA90E77FC)  i = i + 4     // stp x28, x29, [sp, #224]
+    store32(p + i, 0xA90F7FFE)  i = i + 4     // stp x30, xzr, [sp, #240]
+    store32(p + i, 0xD5384029)  i = i + 4     // mrs x9, elr_el1
+    store32(p + i, 0xD538400A)  i = i + 4     // mrs x10, spsr_el1
+    store32(p + i, 0xA9102BE9)  i = i + 4     // stp x9, x10, [sp, #256]
+    if pass_args != 0 {
+        store32(p + i, 0xF94023E0)  i = i + 4 // ldr x0, [sp, #64]   (nr, was x8)
+        store32(p + i, 0xF94003E1)  i = i + 4 // ldr x1, [sp, #0]    (a1, was x0)
+        store32(p + i, 0xF94007E2)  i = i + 4 // ldr x2, [sp, #8]    (a2, was x1)
+        store32(p + i, 0xF9400BE3)  i = i + 4 // ldr x3, [sp, #16]   (a3, was x2)
+    }
+    // x16 = the handler, assembled in as four immediates. x16 is IP0, scratch by
+    // the AAPCS64 and already saved above.
+    store32(p + i, a64_enc_movz(16, handler & 0xFFFF, 0))          i = i + 4
+    store32(p + i, a64_enc_movk(16, (handler >> 16) & 0xFFFF, 16)) i = i + 4
+    store32(p + i, a64_enc_movk(16, (handler >> 32) & 0xFFFF, 32)) i = i + 4
+    store32(p + i, a64_enc_movk(16, (handler >> 48) & 0xFFFF, 48)) i = i + 4
+    store32(p + i, 0xD63F0200)  i = i + 4     // blr x16
+    if store_result != 0 {
+        store32(p + i, 0xF90003E0)  i = i + 4 // str x0, [sp, #0]  (becomes the program's x0)
+    }
+    store32(p + i, 0xA9502BE9)  i = i + 4     // ldp x9, x10, [sp, #256]
+    store32(p + i, 0xD5184029)  i = i + 4     // msr elr_el1, x9
+    store32(p + i, 0xD518400A)  i = i + 4     // msr spsr_el1, x10
+    store32(p + i, 0xA94007E0)  i = i + 4     // ldp x0, x1, [sp, #0]
+    store32(p + i, 0xA9410FE2)  i = i + 4     // ldp x2, x3, [sp, #16]
+    store32(p + i, 0xA94217E4)  i = i + 4     // ldp x4, x5, [sp, #32]
+    store32(p + i, 0xA9431FE6)  i = i + 4     // ldp x6, x7, [sp, #48]
+    store32(p + i, 0xA94427E8)  i = i + 4     // ldp x8, x9, [sp, #64]
+    store32(p + i, 0xA9452FEA)  i = i + 4     // ldp x10, x11, [sp, #80]
+    store32(p + i, 0xA94637EC)  i = i + 4     // ldp x12, x13, [sp, #96]
+    store32(p + i, 0xA9473FEE)  i = i + 4     // ldp x14, x15, [sp, #112]
+    store32(p + i, 0xA94847F0)  i = i + 4     // ldp x16, x17, [sp, #128]
+    store32(p + i, 0xA9494FF2)  i = i + 4     // ldp x18, x19, [sp, #144]
+    store32(p + i, 0xA94A57F4)  i = i + 4     // ldp x20, x21, [sp, #160]
+    store32(p + i, 0xA94B5FF6)  i = i + 4     // ldp x22, x23, [sp, #176]
+    store32(p + i, 0xA94C67F8)  i = i + 4     // ldp x24, x25, [sp, #192]
+    store32(p + i, 0xA94D6FFA)  i = i + 4     // ldp x26, x27, [sp, #208]
+    store32(p + i, 0xA94E77FC)  i = i + 4     // ldp x28, x29, [sp, #224]
+    store32(p + i, 0xA94F7FFE)  i = i + 4     // ldp x30, xzr, [sp, #240]
+    store32(p + i, 0x910443FF)  i = i + 4     // add sp, sp, #272
+    store32(p + i, 0xD69F03E0)  i = i + 4     // eret
+    a64_vec_sync_icache(p, i)
+    return p
+}
+
+fn a64_svc_build(uint64 dispatch) -> uint64 {
+    return a64_stub_build(a64_svc_stub(), dispatch, 1, 1)
+}
+
+static uint64 a64_svc_installed = 0
+// Non-zero while a program runs on a secondary core: the function that forwards
+// services 1-8 to the boot core. Set by the boot core before it hands the
+// program over and cleared when it comes back, so the boot core never enters
+// the dispatcher while it is set.
+static uint64 a64_svc_forward = 0
+fn a64_svc_set_forward(uint64 f) { a64_svc_forward = f }
+fn a64_svc_is_installed() -> uint64 { return a64_svc_installed }
+
+// Point vector entry 8 -- lower EL using AArch64, synchronous -- at the stub.
+//
+// ENTRY 8 AND NOT ANOTHER: the table is four groups of four, and the third
+// group (offset 0x400, entries 8..11) is the one an exception from a LOWER
+// exception level in AArch64 uses. An SVC from EL0 lands there. Entries 0..3
+// and 4..7 are exceptions taken at the CURRENT level, which is where a fault in
+// the kernel goes and where a64_vectors.kr's fatal reporter must stay.
+fn a64_svc_install() -> uint64 {
+    if a64_svc_installed != 0 { return 1 }
+    uint64 base = a64_vectors_init()
+    if base == 0 { return 0 }
+    uint64 stub = a64_svc_build(fn_addr("a64_svc_dispatch"))
+    if stub == 0 { return 0 }
+    uint64 slot = base + 8 * 128
+    // THE `movz x0, #8` MUST GO, and this is the bug that made the first EL0
+    // run hang with no fault and no output.
+    //
+    // Every other entry starts by putting its index in x0, because the hardware
+    // does not record which vector was taken and the fatal reporter needs to
+    // know. That is free when the handler never returns. Here it is not: x0 is
+    // the program's FIRST SYSCALL ARGUMENT, and writing the index into it
+    // destroys that argument one instruction before the handler saves it. The
+    // very first call a program makes -- svc_prog's `sys1(0, 0)` gate check --
+    // then arrives with a corrupted argument.
+    //
+    // So entry 8 is a bare branch. Nothing needs the index: this entry has
+    // exactly one meaning.
+    store32(slot, a64_enc_b(slot, stub))
+    a64_vec_sync_icache(base, 2048)
+    a64_svc_installed = 1
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// THE DISPATCHER. Numbers are the twelve service slots, in slot order, which is
+// the same numbering tools/krc_shim.kr uses under int 0x80 and
+// tools/krc_shim_a64.kr uses through the table. Three ABIs, one set of numbers.
+//
+// SYSCALL 0 IS RESERVED AND MUST FAIL. The x86 shim's _start checks exactly
+// that -- `if sys1(0, 0) != -1 { return 48879 }` -- because it is the cheapest
+// proof the gate is wired at all. Returning 0 here would let a program with no
+// gate believe it had one.
+// A WRAPPER, for the reason core/syscall.kr's sys_dispatch has one: the body
+// below has a dozen returns and service 9 never returns at all, so a
+// svc_service_leave() before each would be one forgotten line away from leaving
+// the next program unpreemptible. svc_save_ksp zeroes the count at every launch
+// for the same reason.
+fn a64_svc_dispatch(uint64 nr, uint64 a1, uint64 a2, uint64 a3) -> uint64 {
+    svc_service_enter()
+    uint64 r = a64_svc_dispatch_body(nr, a1, a2, a3)
+    svc_service_leave()
+    return r
+}
+
+fn a64_svc_dispatch_body(uint64 nr, uint64 a1, uint64 a2, uint64 a3) -> uint64 {
+    // ENTRY 8 IS NOT "SVC", IT IS "ANY SYNCHRONOUS EXCEPTION FROM A LOWER EL".
+    // A data abort, an undefined instruction and an SVC all land here, and only
+    // the first is a syscall. Without this check a program that faults would
+    // have whatever was in x8 read as a service number and be RESUMED at the
+    // faulting instruction -- an infinite fault loop that looks exactly like a
+    // hang, which is the failure mode this architecture keeps producing.
+    //
+    // ESR_EL1.EC is bits 31:26; 0x15 is "SVC instruction execution in AArch64
+    // state". Anything else is reported and halted, through the same reporter
+    // arch/arm64/a64_vectors.kr installs for the fatal entries.
+    a64_st_esr1(A64_SVC_ESR)
+    uint64 ec = (load64(A64_SVC_ESR) >> 26) & 0x3F
+    if a64_svc_trace != 0 {
+        if a64_svc_calls < 24 {
+            puts("  [svc nr=")  print(nr)
+            puts(" esr=")  put_hex(load64(A64_SVC_ESR))
+            puts(" a1=")  put_hex(a1)
+            puts("]")  putc(10)
+        }
+    }
+    a64_svc_calls = a64_svc_calls + 1
+    if ec != 0x15 {
+        // NOT A SYSCALL. A data abort, an undefined instruction, a misaligned
+        // PC -- all of them arrive here, and what to do about one depends
+        // entirely on whether anything is running that can be killed.
+        //
+        // THE WHOLE POINT OF ISOLATION IS THIS BRANCH. Before it, a program
+        // that touched a kernel address halted the machine, which made EL0 a
+        // liability rather than a protection: the fault was contained by the
+        // MMU and then the kernel died of it anyway. svc_kernel_rsp is the
+        // launcher's stack pointer, parked by svc_save_ksp for exactly this and
+        // for svc_proc_exit; non-zero means there is a program to unwind and a
+        // launcher to return to. The same test and the same exit path the
+        // x86_64 half has used since ring 3 landed -- see apex_fault_dispatch.
+        a64_fault_capture(8)
+        // A PROGRAM ON ANOTHER CORE IS KILLED WITHOUT THE REPORT. The reporter
+        // prints, and printing belongs to the boot core -- the one serving the
+        // console. The capture above is all the report needs; the launcher on
+        // the boot core prints it when the program's exit code says it faulted.
+        if a64_svc_forward == 0 { a64_fault_report() }
+        if svc_kernel_rsp != 0 {
+            if a64_svc_forward == 0 { a64_fault_killed() }
+            // Does not return. The launcher's caller sees the exit code, and
+            // FAULT_EXIT_BASE is what distinguishes "died of EC 0x24" from a
+            // program that chose to return 0x24.
+            return svc_proc_exit(FAULT_EXIT_BASE + ec)
+        }
+        // Nothing to kill: the kernel itself took a synchronous exception
+        // through a lower-EL vector, which should not be reachable. Halt as
+        // before rather than returning into it.
+        a64_fault_halted()
+        a64_fault_after_report()
+        return 0xFFFFFFFFFFFFFFFF
+    }
+    // A PROGRAM RUNNING ON A SECONDARY CORE. Services 1-8 touch the console,
+    // the filesystem, the handle table and the arena -- all of them one global
+    // with no lock, owned by the boot core. They are FORWARDED: the hook posts
+    // the call to the boot core and waits for its answer. Exit, the command
+    // line, the clock and the program name need nothing shared and run here.
+    if a64_svc_forward != 0 {
+        if nr >= 1 {
+            if nr <= 8 { return call_ptr(a64_svc_forward, nr, a1, a2, a3) }
+        }
+    }
+    return a64_svc_service(nr, a1, a2, a3)
+}
+
+// The twelve services by number, with no exception-state check: the dispatcher
+// has made that check, and a forwarded call is served through here on a core
+// whose ESR_EL1 says nothing about the program.
+fn a64_svc_service(uint64 nr, uint64 a1, uint64 a2, uint64 a3) -> uint64 {
+    if nr == 1 { return svc_con_write(a1, a2) }
+    if nr == 2 { return svc_f_open(a1, a2) }
+    if nr == 3 { return svc_f_read(a1, a2, a3) }
+    if nr == 4 { return svc_f_write(a1, a2, a3) }
+    if nr == 5 { return svc_f_close(a1) }
+    if nr == 6 { return svc_f_size(a1) }
+    if nr == 7 { return svc_mem_alloc(a1) }
+    if nr == 8 { return svc_mem_free(a1) }
+    if nr == 9 { return svc_proc_exit(a1) }
+    if nr == 10 { return svc_cmdline() }
+    if nr == 11 { return svc_time_ns() }
+    if nr == 12 { return svc_progname() }
+    return 0xFFFFFFFFFFFFFFFF
+}
+
+// ---------------------------------------------------------------------------
+// ENTER A PROGRAM AT EL0.
+//
+// THE FRAME IS svc_trampoline'S, EXACTLY. arch/arm64/arxsvc_a64.kr's
+// svc_exit_asm unwinds whichever of the two entered, so the two must push the
+// same shape or the exit path pops a frame nobody built -- the same discipline
+// the x86_64 half keeps between svc_trampoline and ring3_trampoline, and for
+// the same reason. test-arm64.sh compares the two lists in the source.
+//
+// SPSR = 0 MEANS EL0t WITH DAIF CLEAR: mode field 0 is EL0 using SP_EL0, and
+// leaving the interrupt bits clear is what lets a program be preempted. Masking
+// them here would enter EL0 with interrupts off and no way for anything to take
+// the CPU back, which is the arm64 spelling of the RFLAGS bug the x86 half
+// documents at length.
+//
+// THERE IS NO RETURN PATH THROUGH THIS FUNCTION. A program leaves through
+// `svc #9` -> a64_svc_dispatch -> svc_proc_exit -> svc_exit_asm, which restores
+// the kernel SP and unwinds the frame pushed here. The `return 0` exists
+// because the compiler cannot see that `eret` does not come back.
+@naked
+fn a64_el0_trampoline(uint64 entry, uint64 el0_sp, uint64 save_fn, uint64 arg,
+                      uint64 thunk) -> uint64 {
+    asm { "stp x29, x30, [sp, #-80]!" }
+    asm { "stp x19, x20, [sp, #16]" }
+    asm { "stp x21, x22, [sp, #32]" }
+    asm { "stp x23, x24, [sp, #48]" }
+    asm { "stp x25, x26, [sp, #64]" }
+    asm { "mov x19, x0" }
+    asm { "mov x20, x1" }
+    asm { "mov x21, x2" }
+    asm { "mov x22, x3" }
+    asm { "mov x23, sp" }
+    asm { "mrs x24, daif" }
+    // THE EXIT THUNK, INTO A CALLEE-SAVED REGISTER BEFORE THE CALL. x4 carries
+    // it in and x4 is caller-saved, so it does not survive `blr x21`.
+    asm { "mov x25, x4" }
+    asm { "mov x0, x23" }
+    asm { "mov x1, x24" }
+    asm { "mov x2, x22" }
+    asm { "blr x21" }
+    asm { "msr sp_el0, x20" }
+    asm { "msr elr_el1, x19" }
+    // x30 IS THE PROGRAM'S RETURN ADDRESS, and without this a program that
+    // RETURNS instead of calling proc_exit branches to whatever x30 happened to
+    // hold. The x86_64 half solves the same problem by pushing a twelve-byte
+    // exit thunk as the return address; AArch64 passes it in the link register
+    // instead, which is the same idea with no stack write.
+    asm { "mov x30, x25" }
+    asm { "movz x9, #0" }
+    asm { "msr spsr_el1, x9" }
+    asm { "eret" }
+    return 0
+}
+
+// Launch a program at EL0 and tear its arena down afterwards. The counterpart
+// of arch/x86_64/arxsvc_x86.kr's ring3_run, and deliberately the same shape:
+// install the gate, enter, clear the live-launcher flag, reclaim.
+//
+// THE WIRING THIS COMMENT SAID WAS STILL TO DO IS DONE, and saying otherwise
+// was the worse half of the pair of mistakes this file already warns about.
+// arxsvc_a64.kr's ring3_run calls a64_el0_run; 257 is now raised only when the
+// gate could not be installed at all, which is the honest answer rather than
+// the default one. A harness that does not install the gate still keeps its old
+// behaviour, and that remains the reason the code is stamped there rather than
+// passed through.
+// THE EXIT THUNK: three instructions of EL0 code that turn a RETURN into an
+// exit.
+//
+//     movz x8, #9      SYS_PROC_EXIT ...
+//     svc  #0          ... with the program's return value already in x0
+//     b    .           unreachable; proc_exit does not come back
+//
+// A program may simply return: at EL0 there is nothing to return TO, because
+// the launcher entered through `eret` rather than a call. x30 is set to this,
+// so a return lands here and becomes an exit carrying the same value.
+//
+// IN THE ARENA, NOT A STATIC, and that is not incidental. Once
+// arch/arm64/mmu_arm64.kr marks kernel memory EL0-inaccessible, a thunk in the
+// image is memory the program cannot execute; the arena is the region it owns.
+// The x86_64 half reaches the same conclusion and gives its thunk a page of its
+// own for the same reason.
+//
+// REGISTERED IN THE RECLAIM KEEP-SET. svc_arena_reclaim frees every arena block
+// the kernel does not own, and the thunk is kernel-owned: without this, the
+// first program to exit frees the thunk, and the next launch returns into
+// whatever replaced it. That is a bug the x86_64 half already had and fixed --
+// core/arxsvc.kr's ring3_thunk_blk exists for exactly this and is declared
+// architecture-neutral so this side can use it.
+static uint64 a64_el0_thunk_addr = 0
+fn a64_el0_thunk() -> uint64 {
+    if a64_el0_thunk_addr != 0 { return a64_el0_thunk_addr }
+    uint64 blk = arena_alloc(64)
+    if blk == 0 { return 0 }
+    uint64 p = (blk + 3) & 0xFFFFFFFFFFFFFFFC
+    store32(p, 0xD2800128)          // movz x8, #9
+    store32(p + 4, 0xD4000001)      // svc #0
+    store32(p + 8, 0x14000000)      // b .
+    a64_vec_sync_icache(p, 12)
+    ring3_thunk_blk = blk
+    a64_el0_thunk_addr = p
+    return p
+}
+
+fn a64_el0_run(uint64 entry, uint64 stack_top, uint64 arg) -> uint64 {
+    if a64_svc_install() == 0 { return 0 }
+    uint64 thunk = a64_el0_thunk()
+    if thunk == 0 { return 0 }
+    uint64 r = a64_el0_trampoline(entry, stack_top, fn_addr("svc_save_ksp"), arg, thunk)
+    svc_kernel_rsp = 0
+    svc_arena_reclaim()
+    return r
+}

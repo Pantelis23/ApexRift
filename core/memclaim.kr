@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/memclaim.kr -- which fixed addresses this kernel claims, and whether
+// anything else is in them.
+//
+// WHAT IT REPLACES: comments. core/handoff.kr says its block sits "above the
+// page directories at 0x1400000, below the heap at 32 MiB, and far past the
+// image being overwritten at 0x400000", and every word of that was true when it
+// was written. None of it is checked. Move the heap down, grow the image, add a
+// second fixed block, and the sentence stays in the file while the machine
+// stops agreeing with it -- and the symptom is not a fault at the address, it
+// is an unrelated subsystem misbehaving weeks later, which is the hardest class
+// of bug this tree has.
+//
+// begonia has had this audit since its kexec work and x86_64 has not. The
+// question there is "is this inside the extent the bootloader documented as
+// ours"; here there is no such extent, so the question is the one that is
+// actually answerable: do the regions this kernel claims overlap each other or
+// anything it knows the size of, and did what we left at these addresses
+// survive to the next boot.
+//
+// TWO CANARIES, INSIDE AND ABOVE, for the reason begonia uses two: one alone
+// cannot distinguish "the region was cleared" from "something wrote over
+// exactly our block". Two, at addresses a stray writer is unlikely to hit
+// identically, make the difference visible.
+
+static uint64 MC_MAX = 12
+static u8[96] MC_ADDR
+static u8[96] MC_LEN
+static u8[96] MC_NAME
+static uint64 mc_n = 0
+
+fn mc_count() -> uint64        { return mc_n }
+fn mc_addr(uint64 i) -> uint64 { return load64(MC_ADDR + i * 8) }
+fn mc_len(uint64 i) -> uint64  { return load64(MC_LEN + i * 8) }
+fn mc_name(uint64 i) -> uint64 { return load64(MC_NAME + i * 8) }
+
+fn mc_reset() { mc_n = 0 }
+// A zero-length region is REFUSED rather than recorded, because it overlaps
+// nothing by construction and would sit in the table looking audited.
+fn mc_add(uint64 name, uint64 a, uint64 len) -> uint64 {
+    if mc_n >= MC_MAX { return 0 }
+    if len == 0 { return 0 }
+    store64(MC_NAME + mc_n * 8, name)
+    store64(MC_ADDR + mc_n * 8, a)
+    store64(MC_LEN + mc_n * 8, len)
+    mc_n = mc_n + 1
+    return 1
+}
+
+// Half-open intervals: [a, a+len). Touching end-to-start is NOT an overlap, and
+// getting that wrong would report every adjacent pair in a packed layout.
+fn mc_pair_overlaps(uint64 i, uint64 j) -> uint64 {
+    uint64 a0 = mc_addr(i)
+    uint64 a1 = a0 + mc_len(i)
+    uint64 b0 = mc_addr(j)
+    uint64 b1 = b0 + mc_len(j)
+    if a1 <= b0 { return 0 }
+    if b1 <= a0 { return 0 }
+    return 1
+}
+// The index of the first OTHER region this one runs into, plus one; 0 for none.
+// Plus one because 0 is a legitimate index and the caller needs to tell "region
+// 0" from "nothing".
+fn mc_first_overlap(uint64 i) -> uint64 {
+    uint64 j = 0
+    while j < mc_n {
+        if j != i {
+            if mc_pair_overlaps(i, j) != 0 { return j + 1 }
+        }
+        j = j + 1
+    }
+    return 0
+}
+fn mc_any_overlap() -> uint64 {
+    uint64 i = 0
+    while i < mc_n {
+        if mc_first_overlap(i) != 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+// Does this region fit inside the RAM the machine reported?
+fn mc_within(uint64 i, uint64 ram_bytes) -> uint64 {
+    if mc_addr(i) >= ram_bytes { return 0 }
+    if mc_addr(i) + mc_len(i) > ram_bytes { return 0 }
+    return 1
+}
+
+// --- canaries -----------------------------------------------------------------
+//
+// 16 bytes: a magic, then the address itself. THE ADDRESS IS THE CHECKSUM, and
+// it is what stops a canary copied or mirrored elsewhere from reading as intact
+// at a place it was never written -- which is exactly what a block moved by a
+// misconfigured memcpy looks like.
+static uint64 MC_CANARY = 0x4152434E59303031      // "ARCNY001"
+// `where` and not `at`: `at` is a KernRift keyword and a parameter named it
+// fails to parse, with an error that points at the line after.
+fn mc_canary_write(uint64 where) {
+    store64(where, MC_CANARY)
+    store64(where + 8, where)
+}
+// 0 absent (first boot, or the region was wholly cleared), 1 intact,
+// 2 disturbed (the magic is there and the address word is not).
+fn mc_canary_check(uint64 where) -> uint64 {
+    if load64(where) != MC_CANARY { return 0 }
+    if load64(where + 8) != where { return 2 }
+    return 1
+}
+
+fn mc_assert(uint64 cond, uint64 what) -> uint64 {
+    if cond != 0 { return 1 }
+    puts("MEMCLAIM FAIL: ")
+    putsn(what)
+    return 0
+}
+
+// The canary scratch this self-test uses. NOT one of the live canaries: a test
+// that wrote over the real ones would destroy the cross-boot evidence they
+// exist to carry, which is the same mistake hlog_selftest avoids.
+static u8[64] MC_TESTBUF
+
+fn memclaim_selftest() -> uint64 {
+    uint64 ok = 1
+    uint64 saved = mc_n
+
+    mc_reset()
+    if mc_assert(mc_count() == 0, "starts-empty") == 0 { ok = 0 }
+    if mc_assert(mc_add("a", 0x1000, 0x100), "adds-a-region") == 0 { ok = 0 }
+    if mc_assert(mc_add("b", 0x1100, 0x100), "adds-an-adjacent-one") == 0 { ok = 0 }
+    if mc_assert(mc_count() == 2, "counts-them") == 0 { ok = 0 }
+    if mc_assert(mc_addr(1) == 0x1100, "address-round-trips") == 0 { ok = 0 }
+    if mc_assert(mc_len(1) == 0x100, "length-round-trips") == 0 { ok = 0 }
+
+    // TOUCHING IS NOT OVERLAPPING. Half-open intervals, and an implementation
+    // that used <= here would report every adjacent pair in a packed layout --
+    // which is what the real table is.
+    if mc_assert(mc_pair_overlaps(0, 1) == 0, "adjacent-is-not-overlap") == 0 { ok = 0 }
+    if mc_assert(mc_any_overlap() == 0, "a-packed-layout-is-clean") == 0 { ok = 0 }
+
+    // One byte of genuine overlap must be found, from both directions.
+    if mc_assert(mc_add("c", 0x10FF, 0x10), "adds-an-overlapping-one") == 0 { ok = 0 }
+    if mc_assert(mc_pair_overlaps(0, 2), "one-byte-overlap-is-found") == 0 { ok = 0 }
+    if mc_assert(mc_pair_overlaps(2, 0), "and-from-the-other-side") == 0 { ok = 0 }
+    if mc_assert(mc_any_overlap(), "the-table-reports-it") == 0 { ok = 0 }
+    // Plus one, so region 0 is distinguishable from none.
+    if mc_assert(mc_first_overlap(2) == 1, "the-culprit-is-named") == 0 { ok = 0 }
+    if mc_assert(mc_first_overlap(1) == 3, "and-so-is-the-other-one") == 0 { ok = 0 }
+    // A REGION DOES NOT OVERLAP ITSELF. Without the j != i guard every row in
+    // the audit would report a collision with itself and the real ones would be
+    // invisible in the noise.
+    mc_reset()
+    mc_add("solo", 0x2000, 0x100)
+    if mc_assert(mc_first_overlap(0) == 0, "a-region-does-not-hit-itself") == 0 { ok = 0 }
+
+    // Containment, at both edges.
+    if mc_assert(mc_within(0, 0x2100), "fits-exactly") == 0 { ok = 0 }
+    if mc_assert(mc_within(0, 0x20FF) == 0, "one-byte-short-does-not-fit") == 0 { ok = 0 }
+    if mc_assert(mc_within(0, 0x1000) == 0, "past-the-end-does-not-fit") == 0 { ok = 0 }
+
+    if mc_assert(mc_add("zero", 0x3000, 0) == 0, "zero-length-refused") == 0 { ok = 0 }
+
+    // --- canaries ---
+    uint64 c = MC_TESTBUF
+    store64(c, 0)
+    store64(c + 8, 0)
+    if mc_assert(mc_canary_check(c) == 0, "no-canary-reads-absent") == 0 { ok = 0 }
+    mc_canary_write(c)
+    if mc_assert(mc_canary_check(c) == 1, "a-fresh-canary-is-intact") == 0 { ok = 0 }
+    store64(c + 8, load64(c + 8) ^ 1)
+    if mc_assert(mc_canary_check(c) == 2, "a-changed-canary-is-disturbed") == 0 { ok = 0 }
+    store64(c + 8, load64(c + 8) ^ 1)
+    if mc_assert(mc_canary_check(c) == 1, "and-intact-again") == 0 { ok = 0 }
+    // THE ADDRESS IS THE CHECKSUM. A canary copied bit-for-bit to somewhere
+    // else must NOT read as intact there, or a block moved by a stray memcpy
+    // reports as untouched at an address it was never written to.
+    uint64 c2 = MC_TESTBUF + 32
+    store64(c2, load64(c))
+    store64(c2 + 8, load64(c + 8))
+    if mc_assert(mc_canary_check(c2) == 2, "a-copied-canary-is-not-intact") == 0 { ok = 0 }
+
+    mc_n = saved
+    if ok != 0 { putsn("MEMCLAIMTEST OK") } else { putsn("MEMCLAIMTEST FAILED") }
+    return ok
+}

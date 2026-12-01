@@ -1,0 +1,1570 @@
+// SPDX-License-Identifier: Apache-2.0
+// tools/fontgen_parse.kr -- the Apex Sans source parser: read, tokenise, build
+// the records, resolve references after the whole file is read, and run every
+// check up to 459 (SPEC 6.2). fontgen.kr imports this file; the rasteriser of
+// Task F1b consumes the fp_* accessors at the bottom.
+//
+// NO FIXED CAPS (SPEC 6.2). The source is read whole, a line is a slice of the
+// read buffer, and every table grows through fg_alloc (fontgen.kr), which is
+// also what --poison fills. A cap would need a code of its own, so there is none.
+//
+// THE PASSES. The whole file is read, then:
+//   1. every `const` line is read first, so an `@name` may name a const that
+//      appears LATER in the file (order in the file is free, SPEC 6.2). A const
+//      line's own refusals (446, 447, 451) therefore come before any other
+//      line's, wherever the const sits. A const value is a decimal integer,
+//      never another `@name`: that keeps the table order-free without a
+//      recursion that could itself cycle.
+//   2. every other line, in file order: header lines, records, body lines.
+//      Operand and number errors (446, 447), header order (448), block
+//      structure (455) and the per-line checks (451, 454, 456) are raised
+//      here, at the first offending line.
+//   3. resolution, after the whole file: aliases and `use`s (452), nesting and
+//      cycles (453), ink (457), coverage (458, waived only by --partial) and
+//      extras (459).
+// A refusal stops the tool at the FIRST error found in that order.
+//
+// SIGNED VALUES live in u64 slots and are compared with signed_*; nothing
+// negative is ever divided or shifted (SPEC 6.3). `<` on a u64 is unsigned.
+//
+// CR IS WHITESPACE (D18), so a CRLF file from a Windows editor parses exactly
+// like the LF one, and EOF ends the last line.
+//
+// RECORD LAYOUT (words, byte offsets):
+//   R_KIND 1 part, 2 glyph, 3 alias   R_NAME/R_NLEN a part's name (a slice)
+//   R_CP   codepoint                  R_ADV advance        R_LINE its line
+//   R_ITEMS vec of items              R_TT/R_TCP/R_TNP/R_TNL alias target as written
+//   R_TREC the resolved record        R_STATE/R_H cycle walk   R_EIDX emit index
+// ITEM LAYOUT: I_KIND 1 stroke (I_A = ops vec), 2 dot (I_A x, I_B y), 3 use
+//   (I_A type 1 cp / 2 name, I_B cp, I_C name ptr, I_D name len, I_E dx, I_F dy,
+//   I_G resolved record). I_LINE is the item's source line.
+// STROKE OPS (words): 1 M x y | 2 L x y | 3 Q cx cy x y | 4 C c1x c1y c2x c2y x y
+//   | 5 Z | 6 DOT x y.
+
+const uint64 R_KIND = 0
+const uint64 R_NAME = 8
+const uint64 R_NLEN = 16
+const uint64 R_CP = 24
+const uint64 R_ADV = 32
+const uint64 R_LINE = 40
+const uint64 R_ITEMS = 48
+const uint64 R_TT = 56
+const uint64 R_TCP = 64
+const uint64 R_TNP = 72
+const uint64 R_TNL = 80
+const uint64 R_TREC = 88
+const uint64 R_STATE = 96
+const uint64 R_H = 104
+const uint64 R_EIDX = 112
+const uint64 R_SIZE = 128
+
+const uint64 I_KIND = 0
+const uint64 I_LINE = 8
+const uint64 I_A = 16
+const uint64 I_B = 24
+const uint64 I_C = 32
+const uint64 I_D = 40
+const uint64 I_E = 48
+const uint64 I_F = 56
+const uint64 I_G = 64
+const uint64 I_SIZE = 80
+
+const uint64 FP_EM = 0
+const uint64 FP_BOTTOM = 1
+const uint64 FP_DESC = 2
+const uint64 FP_XH = 3
+const uint64 FP_CAP = 4
+const uint64 FP_ASC = 5
+const uint64 FP_TOP = 6
+const uint64 FP_PEN = 7
+const uint64 FP_NONE = 0xFFFFFFFFFFFFFFFF
+
+// the source buffer and the line being read
+static uint64 fp_src = 0
+static uint64 fp_n = 0
+static uint64 fp_line = 0
+static uint64 fp_nlines = 0
+static uint64 fp_ls = 0
+static uint64 fp_le = 0
+static uint64 fp_tk = 0
+
+// tables
+static uint64 fp_consts = 0
+static uint64 fp_parts = 0
+static uint64 fp_glyphs = 0
+static uint64 fp_emit = 0
+
+// parse state
+static uint64 fp_cur = 0
+static uint64 fp_seen_rec = 0
+static uint64 fp_hdr_done = 0
+static uint64 fp_hl_font = 0
+static uint64 fp_hl_em = 0
+static uint64 fp_hl_met = 0
+static uint64 fp_hl_pen = 0
+static uint64 fp_em = 0
+static uint64 fp_metv = 0
+static uint64 fp_pen = 0
+static uint64 fp_partial = 0
+// scratch out-slots (statics are zero by the language, so --poison is not weakened)
+static u8[8] fp_probe
+static u8[8] fp_nslot
+static u8[8] fp_cslot
+static u8[32] fp_tslot
+
+// the glyph being ink-checked
+static uint64 fp_cg_adv = 0
+static uint64 fp_cg_cp = 0
+
+// ---- growable word vector (through fg_alloc, so --poison reaches it) ---------
+
+fn fv_new() -> uint64 {
+    uint64 v = fg_alloc(24)
+    uint64 d = fg_alloc(64)
+    store64(v, d)
+    store64(v + 8, 0)
+    store64(v + 16, 8)
+    return v
+}
+
+fn fv_len(uint64 v) -> uint64 { return load64(v + 8) }
+fn fv_get(uint64 v, uint64 i) -> uint64 { return load64(load64(v) + i * 8) }
+fn fv_set(uint64 v, uint64 i, uint64 x) { store64(load64(v) + i * 8, x) }
+fn fv_clear(uint64 v) { store64(v + 8, 0) }
+
+fn fv_push(uint64 v, uint64 x) {
+    uint64 len = load64(v + 8)
+    uint64 cap = load64(v + 16)
+    if len >= cap {
+        uint64 ncap = cap * 2
+        uint64 nd = fg_alloc(ncap * 8)
+        uint64 od = load64(v)
+        uint64 i = 0
+        while i < len {
+            store64(nd + i * 8, load64(od + i * 8))
+            i = i + 1
+        }
+        store64(v, nd)
+        store64(v + 16, ncap)
+    }
+    store64(load64(v) + len * 8, x)
+    store64(v + 8, len + 1)
+}
+
+// ---- refusals: one wrapper per code, so each name string lives in one place --
+
+fn fp_die(uint64 code, uint64 name, uint64 line) {
+    fg_fail(code, name, fg_mbuf, fg_file, line, 1)
+}
+
+fn fp_e443() { fp_die(E_FONT_SRC_READ, "E_FONT_SRC_READ", 0) }
+fn fp_e445(uint64 line) { fp_die(E_FONT_DIRECTIVE, "E_FONT_DIRECTIVE", line) }
+fn fp_e446(uint64 line) { fp_die(E_FONT_OPERANDS, "E_FONT_OPERANDS", line) }
+fn fp_e447(uint64 line) { fp_die(E_FONT_NUMBER, "E_FONT_NUMBER", line) }
+fn fp_e448(uint64 line) { fp_die(E_FONT_HEADER, "E_FONT_HEADER", line) }
+fn fp_e449(uint64 line) { fp_die(E_FONT_METRIC_ORDER, "E_FONT_METRIC_ORDER", line) }
+fn fp_e450(uint64 line) { fp_die(E_FONT_PEN, "E_FONT_PEN", line) }
+fn fp_e451(uint64 line) { fp_die(E_FONT_DUP, "E_FONT_DUP", line) }
+fn fp_e452(uint64 line) { fp_die(E_FONT_UNDEF, "E_FONT_UNDEF", line) }
+fn fp_e453(uint64 line) { fp_die(E_FONT_CYCLE, "E_FONT_CYCLE", line) }
+fn fp_e454(uint64 line) { fp_die(E_FONT_PATH, "E_FONT_PATH", line) }
+fn fp_e455(uint64 line) { fp_die(E_FONT_BLOCK, "E_FONT_BLOCK", line) }
+fn fp_e456(uint64 line) { fp_die(E_FONT_ADVANCE, "E_FONT_ADVANCE", line) }
+fn fp_e457(uint64 line) { fp_die(E_FONT_INK, "E_FONT_INK", line) }
+fn fp_e458() { fp_die(E_FONT_MISSING, "E_FONT_MISSING", 0) }
+fn fp_e459(uint64 line) { fp_die(E_FONT_EXTRA, "E_FONT_EXTRA", line) }
+
+// ---- reading the source ------------------------------------------------------
+
+fn fp_slurp(uint64 path) {
+    uint64 fd = file_open(path, 0)
+    if fg_is_err(fd) != 0 {
+        fg_m_reset()
+        fg_m_str("cannot open the source")
+        fp_e443()
+    }
+    uint64 sz = file_size(fd)
+    if fg_is_err(sz) != 0 {
+        fg_m_reset()
+        fg_m_str("cannot read the source's size")
+        fp_e443()
+    }
+    // A DIRECTORY (or any file that cannot be read) may report a size no allocator
+    // can honour: on ext4 file_size of a directory is 0x7FFFFFFFFFFFFFFF, not an
+    // error value (on tmpfs file_size itself fails, the 443 above). One byte is
+    // read first, so a source that cannot be read is refused here as 443 and the
+    // size is never trusted until a read has worked.
+    uint64 pr = file_read(fd, fp_probe, 1)
+    if fg_is_err(pr) != 0 {
+        fg_m_reset()
+        fg_m_str("the source is not a regular file that can be read")
+        fp_e443()
+    }
+    file_close(fd)
+    fd = file_open(path, 0)
+    if fg_is_err(fd) != 0 {
+        fg_m_reset()
+        fg_m_str("cannot reopen the source")
+        fp_e443()
+    }
+    uint64 buf = fg_alloc(sz + 1)
+    uint64 got = 0
+    while got < sz {
+        uint64 r = file_read(fd, buf + got, sz - got)
+        if fg_is_err(r) != 0 { break }
+        if r == 0 { break }
+        got = got + r
+    }
+    file_close(fd)
+    if got != sz {
+        fg_m_reset()
+        fg_m_str("read ")
+        fg_m_dec(got)
+        fg_m_str(" bytes of ")
+        fg_m_dec(sz)
+        fp_e443()
+    }
+    store8(buf + sz, 0)
+    fp_src = buf
+    fp_n = sz
+}
+
+// ---- tokens ------------------------------------------------------------------
+
+fn fp_is_ws(uint64 c) -> uint64 {
+    if c == 32 || c == 9 || c == 13 { return 1 }
+    return 0
+}
+
+fn fp_is_alpha(uint64 c) -> uint64 {
+    if c >= 65 && c <= 90 { return 1 }
+    if c >= 97 && c <= 122 { return 1 }
+    return 0
+}
+
+fn fp_is_namech(uint64 c) -> uint64 {
+    if fp_is_alpha(c) != 0 { return 1 }
+    if c >= 48 && c <= 57 { return 1 }
+    if c == 95 || c == 46 { return 1 }
+    return 0
+}
+
+// Split [ls, le) into tokens at spaces, tabs and CR; a `#` ends the line.
+fn fp_tokenize(uint64 ls, uint64 le) {
+    fv_clear(fp_tk)
+    uint64 e = ls
+    while e < le && load8(fp_src + e) != 35 { e = e + 1 }
+    fp_ls = ls
+    fp_le = e
+    uint64 i = ls
+    while i < e {
+        if fp_is_ws(load8(fp_src + i)) != 0 {
+            i = i + 1
+        } else {
+            uint64 j = i
+            while j < e && fp_is_ws(load8(fp_src + j)) == 0 { j = j + 1 }
+            fv_push(fp_tk, fp_src + i)
+            fv_push(fp_tk, j - i)
+            i = j
+        }
+    }
+}
+
+fn fp_tn() -> uint64 { return fv_len(fp_tk) / 2 }
+fn fp_tp(uint64 i) -> uint64 { return fv_get(fp_tk, i * 2) }
+fn fp_tl(uint64 i) -> uint64 { return fv_get(fp_tk, i * 2 + 1) }
+
+fn fp_cstr_len(uint64 s) -> uint64 {
+    uint64 n = 0
+    while load8(s + n) != 0 { n = n + 1 }
+    return n
+}
+
+fn fp_bytes_eq(uint64 p, uint64 l, uint64 q, uint64 ql) -> uint64 {
+    if l != ql { return 0 }
+    uint64 i = 0
+    while i < l {
+        if load8(p + i) != load8(q + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn fp_teq(uint64 i, uint64 lit) -> uint64 {
+    return fp_bytes_eq(fp_tp(i), fp_tl(i), lit, fp_cstr_len(lit))
+}
+
+fn fg_m_tok(uint64 i) {
+    fg_m_esc(fp_tp(i), fp_tl(i))
+}
+
+// A part or const name: [A-Za-z0-9_.]+, at most 31 bytes.
+fn fp_name_ok(uint64 p, uint64 l) -> uint64 {
+    if l == 0 || l > 31 { return 0 }
+    uint64 i = 0
+    while i < l {
+        if fp_is_namech(load8(p + i)) == 0 { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn fp_hexval(uint64 c) -> uint64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return 0xFF
+}
+
+// Token i as `U+` and 4..6 upper-case hex digits. 0 on success, the value in *outp.
+fn fp_cp_parse(uint64 i, uint64 outp) -> uint64 {
+    uint64 p = fp_tp(i)
+    uint64 l = fp_tl(i)
+    if l < 6 || l > 8 { return 1 }
+    if load8(p) != 85 || load8(p + 1) != 43 { return 1 }
+    uint64 v = 0
+    uint64 k = 2
+    while k < l {
+        uint64 h = fp_hexval(load8(p + k))
+        if h == 0xFF { return 1 }
+        v = v * 16 + h
+        k = k + 1
+    }
+    store64(outp, v)
+    return 0
+}
+
+fn fp_is_cp_tok(uint64 i) -> uint64 {
+    if fp_tl(i) >= 2 && load8(fp_tp(i)) == 85 && load8(fp_tp(i) + 1) == 43 { return 1 }
+    return 0
+}
+
+fn fp_cp_need(uint64 i) -> uint64 {
+    uint64 tmp = fp_cslot
+    if fp_cp_parse(i, tmp) != 0 {
+        fg_m_reset()
+        fg_m_str("'")
+        fg_m_tok(i)
+        fg_m_str("' is not a codepoint: U+ and 4 to 6 upper-case hex digits")
+        fp_e447(fp_line)
+    }
+    return load64(tmp)
+}
+
+fn fp_find_const(uint64 p, uint64 l) -> uint64 {
+    uint64 n = fv_len(fp_consts)
+    uint64 i = 0
+    while i < n {
+        uint64 c = fv_get(fp_consts, i)
+        if fp_bytes_eq(load64(c), load64(c + 8), p, l) != 0 { return c }
+        i = i + 1
+    }
+    return 0
+}
+
+// Token i as a number: 0 ok (value in *outp), 1 not a decimal integer, 2 outside
+// -4000..4000, 3 an undefined @const. allow_ref = 0 refuses an @name outright.
+fn fp_num(uint64 i, uint64 outp, uint64 allow_ref) -> uint64 {
+    uint64 p = fp_tp(i)
+    uint64 l = fp_tl(i)
+    if l == 0 { return 1 }
+    uint64 c0 = load8(p)
+    if c0 == 64 {
+        if allow_ref == 0 { return 1 }
+        if fp_name_ok(p + 1, l - 1) == 0 { return 1 }
+        uint64 cr = fp_find_const(p + 1, l - 1)
+        if cr == 0 { return 3 }
+        store64(outp, load64(cr + 16))
+        return 0
+    }
+    uint64 neg = 0
+    uint64 k = 0
+    if c0 == 45 {
+        neg = 1
+        k = 1
+    }
+    if k >= l { return 1 }
+    uint64 v = 0
+    while k < l {
+        uint64 ch = load8(p + k)
+        if ch < 48 || ch > 57 { return 1 }
+        v = v * 10 + (ch - 48)
+        if v > 100000 { v = 100000 }
+        k = k + 1
+    }
+    if v > 4000 { return 2 }
+    if neg != 0 {
+        store64(outp, 0 - v)
+    } else {
+        store64(outp, v)
+    }
+    return 0
+}
+
+// Token i as a number, or 447 naming the token.
+fn fp_need_num(uint64 i, uint64 allow_ref) -> uint64 {
+    uint64 tmp = fp_nslot
+    uint64 st = fp_num(i, tmp, allow_ref)
+    if st != 0 {
+        fg_m_reset()
+        fg_m_str("'")
+        fg_m_tok(i)
+        if st == 1 { fg_m_str("' is not a decimal integer") }
+        if st == 2 { fg_m_str("' is outside -4000..4000") }
+        if st == 3 { fg_m_str("' names an undefined const") }
+        fp_e447(fp_line)
+    }
+    return load64(tmp)
+}
+
+// ---- records -----------------------------------------------------------------
+
+fn fp_new_rec(uint64 kind, uint64 line) -> uint64 {
+    uint64 r = fg_alloc(R_SIZE)
+    uint64 i = 0
+    while i < R_SIZE {
+        store8(r + i, 0)
+        i = i + 1
+    }
+    store64(r + R_KIND, kind)
+    store64(r + R_LINE, line)
+    store64(r + R_ITEMS, fv_new())
+    store64(r + R_EIDX, FP_NONE)
+    return r
+}
+
+fn fp_new_item(uint64 kind, uint64 line) -> uint64 {
+    uint64 r = fg_alloc(I_SIZE)
+    uint64 i = 0
+    while i < I_SIZE {
+        store8(r + i, 0)
+        i = i + 1
+    }
+    store64(r + I_KIND, kind)
+    store64(r + I_LINE, line)
+    return r
+}
+
+fn fp_find_glyph(uint64 cp) -> uint64 {
+    uint64 n = fv_len(fp_glyphs)
+    uint64 i = 0
+    while i < n {
+        uint64 g = fv_get(fp_glyphs, i)
+        if load64(g + R_CP) == cp { return g }
+        i = i + 1
+    }
+    return 0
+}
+
+fn fp_find_part(uint64 p, uint64 l) -> uint64 {
+    uint64 n = fv_len(fp_parts)
+    uint64 i = 0
+    while i < n {
+        uint64 g = fv_get(fp_parts, i)
+        if fp_bytes_eq(load64(g + R_NAME), load64(g + R_NLEN), p, l) != 0 { return g }
+        i = i + 1
+    }
+    return 0
+}
+
+// ---- pass 1: consts ----------------------------------------------------------
+
+fn fp_const_line() {
+    uint64 n = fp_tn()
+    if n != 3 {
+        fg_m_reset()
+        fg_m_str("const takes a name and an integer")
+        fp_e446(fp_line)
+    }
+    if fp_name_ok(fp_tp(1), fp_tl(1)) == 0 {
+        fg_m_reset()
+        fg_m_str("malformed const name '")
+        fg_m_tok(1)
+        fg_m_str("'")
+        fp_e446(fp_line)
+    }
+    if load8(fp_tp(2)) == 64 {
+        fg_m_reset()
+        fg_m_str("a const value is a decimal integer, not an @name")
+        fp_e447(fp_line)
+    }
+    uint64 v = fp_need_num(2, 0)
+    if fp_find_const(fp_tp(1), fp_tl(1)) != 0 {
+        fg_m_reset()
+        fg_m_str("const '")
+        fg_m_tok(1)
+        fg_m_str("' is defined twice")
+        fp_e451(fp_line)
+    }
+    uint64 c = fg_alloc(32)
+    store64(c, fp_tp(1))
+    store64(c + 8, fp_tl(1))
+    store64(c + 16, v)
+    store64(c + 24, fp_line)
+    fv_push(fp_consts, c)
+}
+
+// ---- pass 2: headers ---------------------------------------------------------
+
+fn fp_hdr_guard(uint64 kw, uint64 seen) {
+    if fp_seen_rec != 0 {
+        fg_m_reset()
+        fg_m_str("header line '")
+        fg_m_str(kw)
+        fg_m_str("' after the first record")
+        fp_e448(fp_line)
+    }
+    if seen != 0 {
+        fg_m_reset()
+        fg_m_str("header line '")
+        fg_m_str(kw)
+        fg_m_str("' repeated (first on line ")
+        fg_m_dec(seen)
+        fg_m_str(")")
+        fp_e448(fp_line)
+    }
+}
+
+fn fp_font_line() {
+    fp_hdr_guard("font", fp_hl_font)
+    // the name is the text between the first and the last quote, found after the
+    // keyword: a name holds spaces, so it is not a token
+    uint64 q1 = (fp_tp(0) + fp_tl(0)) - fp_src
+    while q1 < fp_le && load8(fp_src + q1) != 34 { q1 = q1 + 1 }
+    uint64 q2 = fp_le
+    while q2 > q1 && load8(fp_src + q2 - 1) != 34 { q2 = q2 - 1 }
+    // q2 is one past the last quote; the name is (q1, q2 - 1)
+    if q1 >= fp_le || q2 <= q1 + 1 {
+        fg_m_reset()
+        fg_m_str("font wants a quoted name")
+        fp_e446(fp_line)
+    }
+    uint64 nb = q1 + 1
+    uint64 nl = (q2 - 1) - nb
+    uint64 i = nb
+    uint64 inner_quote = 0
+    while i < nb + nl {
+        if load8(fp_src + i) == 34 { inner_quote = 1 }
+        i = i + 1
+    }
+    uint64 trail = 0
+    i = q2
+    while i < fp_le {
+        if fp_is_ws(load8(fp_src + i)) == 0 { trail = 1 }
+        i = i + 1
+    }
+    if nl < 1 || nl > 63 || inner_quote != 0 || trail != 0 {
+        fg_m_reset()
+        fg_m_str("the font name is 1 to 63 bytes between the first and last quote, with no quote inside")
+        fp_e446(fp_line)
+    }
+    fp_hl_font = fp_line
+}
+
+fn fp_em_line() {
+    fp_hdr_guard("em", fp_hl_em)
+    if fp_tn() != 2 {
+        fg_m_reset()
+        fg_m_str("em takes one integer")
+        fp_e446(fp_line)
+    }
+    fp_em = fp_need_num(1, 1)
+    fp_hl_em = fp_line
+}
+
+fn fp_metric_name(uint64 k) -> uint64 {
+    if k == 0 { return "bottom" }
+    if k == 1 { return "descender" }
+    if k == 2 { return "xheight" }
+    if k == 3 { return "cap" }
+    if k == 4 { return "ascender" }
+    return "top"
+}
+
+fn fp_metrics_line() {
+    fp_hdr_guard("metrics", fp_hl_met)
+    if fp_tn() != 13 {
+        fg_m_reset()
+        fg_m_str("metrics takes six keyword and value pairs")
+        fp_e446(fp_line)
+    }
+    uint64 k = 0
+    while k < 6 {
+        if fp_teq(1 + k * 2, fp_metric_name(k)) == 0 {
+            fg_m_reset()
+            fg_m_str("metrics has '")
+            fg_m_tok(1 + k * 2)
+            fg_m_str("' where '")
+            fg_m_str(fp_metric_name(k))
+            fg_m_str("' is expected (fixed order: bottom descender xheight cap ascender top)")
+            fp_e449(fp_line)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < 6 {
+        fp_set_mv(k, fp_need_num(2 + k * 2, 1))
+        k = k + 1
+    }
+    fp_hl_met = fp_line
+}
+
+// the six metrics live at fp_metv words 0..5 as bottom descender xheight cap
+// ascender top
+fn fp_set_mv(uint64 k, uint64 v) { store64(fp_metv + k * 8, v) }
+fn fp_mv(uint64 k) -> uint64 { return load64(fp_metv + k * 8) }
+
+fn fp_pen_line() {
+    fp_hdr_guard("pen", fp_hl_pen)
+    if fp_tn() != 4 {
+        fg_m_reset()
+        fg_m_str("pen takes a diameter, a cap style and a join style")
+        fp_e446(fp_line)
+    }
+    fp_pen = fp_need_num(1, 1)
+    if fp_teq(2, "round") == 0 {
+        fg_m_reset()
+        fg_m_str("cap style '")
+        fg_m_tok(2)
+        fg_m_str("': only round exists")
+        fp_e450(fp_line)
+    }
+    if fp_teq(3, "round") == 0 {
+        fg_m_reset()
+        fg_m_str("join style '")
+        fg_m_tok(3)
+        fg_m_str("': only round exists")
+        fp_e450(fp_line)
+    }
+    fp_hl_pen = fp_line
+}
+
+// The header is complete at the first const, part or glyph (or at the end of the
+// file): every line present, then the cross checks that need two of them.
+fn fp_header_end(uint64 line) {
+    if fp_hdr_done != 0 { return }
+    fp_hdr_done = 1
+    uint64 l = line
+    if l == 0 { l = 1 }
+    if fp_hl_font == 0 {
+        fg_m_reset()
+        fg_m_str("the font header line is missing")
+        fp_e448(l)
+    }
+    if fp_hl_em == 0 {
+        fg_m_reset()
+        fg_m_str("the em header line is missing")
+        fp_e448(l)
+    }
+    if fp_hl_met == 0 {
+        fg_m_reset()
+        fg_m_str("the metrics header line is missing")
+        fp_e448(l)
+    }
+    if fp_hl_pen == 0 {
+        fg_m_reset()
+        fg_m_str("the pen header line is missing")
+        fp_e448(l)
+    }
+    if signed_lt(fp_em, 256) || signed_gt(fp_em, 2000) {
+        fg_m_reset()
+        fg_m_str("em ")
+        fg_m_sdec(fp_em)
+        fg_m_str(" is outside 256..2000")
+        fp_e449(fp_hl_em)
+    }
+    // bottom < descender < 0 < xheight < cap < ascender < top
+    uint64 a0 = fp_mv(0)
+    uint64 a1 = fp_mv(1)
+    uint64 a2 = 0
+    uint64 a3 = fp_mv(2)
+    uint64 a4 = fp_mv(3)
+    uint64 a5 = fp_mv(4)
+    uint64 a6 = fp_mv(5)
+    uint64 ok = 1
+    if signed_ge(a0, a1) { ok = 0 }
+    if signed_ge(a1, a2) { ok = 0 }
+    if signed_ge(a2, a3) { ok = 0 }
+    if signed_ge(a3, a4) { ok = 0 }
+    if signed_ge(a4, a5) { ok = 0 }
+    if signed_ge(a5, a6) { ok = 0 }
+    if ok == 0 {
+        fg_m_reset()
+        fg_m_str("the metrics are not strictly increasing: bottom < descender < 0 < xheight < cap < ascender < top")
+        fp_e449(fp_hl_met)
+    }
+    uint64 span = a6 - a0
+    if signed_gt(span, fp_em * 2) {
+        fg_m_reset()
+        fg_m_str("top - bottom is ")
+        fg_m_sdec(span)
+        fg_m_str(", above 2 em")
+        fp_e449(fp_hl_met)
+    }
+    // pen between em/50 and em/5 without dividing: pen*50 >= em and pen*5 <= em
+    // (em is at least 256, so this also refuses a pen of 0 or less)
+    if signed_lt(fp_pen * 50, fp_em) || signed_gt(fp_pen * 5, fp_em) {
+        fg_m_reset()
+        fg_m_str("pen diameter ")
+        fg_m_sdec(fp_pen)
+        fg_m_str(" is outside em/50..em/5 for em ")
+        fg_m_sdec(fp_em)
+        fp_e450(fp_hl_pen)
+    }
+}
+
+// ---- pass 2: records and bodies ----------------------------------------------
+
+fn fp_open_check(uint64 what) {
+    if fp_cur == 0 {
+        fg_m_reset()
+        fg_m_str(what)
+        fg_m_str(" outside a part or glyph")
+        fp_e455(fp_line)
+    }
+}
+
+fn fp_part_line() {
+    if fp_cur != 0 {
+        fg_m_reset()
+        fg_m_str("part starts before the previous record's end")
+        fp_e455(fp_line)
+    }
+    fp_header_end(fp_line)
+    fp_seen_rec = 1
+    uint64 n = fp_tn()
+    if n < 2 {
+        fg_m_reset()
+        fg_m_str("part takes a name")
+        fp_e446(fp_line)
+    }
+    if fp_name_ok(fp_tp(1), fp_tl(1)) == 0 {
+        fg_m_reset()
+        fg_m_str("malformed part name '")
+        fg_m_tok(1)
+        fg_m_str("'")
+        fp_e446(fp_line)
+    }
+    if n >= 3 {
+        if fp_teq(2, "adv") != 0 {
+            fg_m_reset()
+            fg_m_str("a part has no advance")
+            fp_e456(fp_line)
+        }
+        fg_m_reset()
+        fg_m_str("part takes only a name")
+        fp_e446(fp_line)
+    }
+    if fp_find_part(fp_tp(1), fp_tl(1)) != 0 {
+        fg_m_reset()
+        fg_m_str("part '")
+        fg_m_tok(1)
+        fg_m_str("' is defined twice")
+        fp_e451(fp_line)
+    }
+    uint64 r = fp_new_rec(1, fp_line)
+    store64(r + R_NAME, fp_tp(1))
+    store64(r + R_NLEN, fp_tl(1))
+    fv_push(fp_parts, r)
+    fp_cur = r
+}
+
+// Token i as a reference target (a use or an alias): `U+XXXX` or a part name.
+// Stores type (1 cp, 2 name), cp, name ptr and len at p (4 words).
+fn fp_target(uint64 i, uint64 p) {
+    if fp_is_cp_tok(i) != 0 {
+        store64(p, 1)
+        store64(p + 8, fp_cp_need(i))
+        store64(p + 16, 0)
+        store64(p + 24, 0)
+        return
+    }
+    if fp_name_ok(fp_tp(i), fp_tl(i)) == 0 {
+        fg_m_reset()
+        fg_m_str("malformed name '")
+        fg_m_tok(i)
+        fg_m_str("'")
+        fp_e446(fp_line)
+    }
+    store64(p, 2)
+    store64(p + 8, 0)
+    store64(p + 16, fp_tp(i))
+    store64(p + 24, fp_tl(i))
+}
+
+fn fp_glyph_line() {
+    if fp_cur != 0 {
+        fg_m_reset()
+        fg_m_str("glyph starts before the previous record's end")
+        fp_e455(fp_line)
+    }
+    fp_header_end(fp_line)
+    fp_seen_rec = 1
+    uint64 n = fp_tn()
+    if n < 2 {
+        fg_m_reset()
+        fg_m_str("glyph takes a codepoint")
+        fp_e446(fp_line)
+    }
+    uint64 cp = fp_cp_need(1)
+    if fp_find_glyph(cp) != 0 {
+        fg_m_reset()
+        fg_m_str("glyph ")
+        fg_m_cp(cp)
+        fg_m_str(" is defined twice")
+        fp_e451(fp_line)
+    }
+    if n == 2 {
+        fg_m_reset()
+        fg_m_str("glyph ")
+        fg_m_cp(cp)
+        fg_m_str(" has no adv")
+        fp_e456(fp_line)
+    }
+    if fp_teq(2, "adv") != 0 {
+        if n != 4 {
+            fg_m_reset()
+            fg_m_str("adv takes one integer")
+            fp_e446(fp_line)
+        }
+        uint64 adv = fp_need_num(3, 1)
+        if signed_le(adv, 0) || signed_gt(adv, fp_em * 2) {
+            fg_m_reset()
+            fg_m_str("glyph ")
+            fg_m_cp(cp)
+            fg_m_str(" adv ")
+            fg_m_sdec(adv)
+            fg_m_str(" is not in 1..2 em")
+            fp_e456(fp_line)
+        }
+        uint64 g = fp_new_rec(2, fp_line)
+        store64(g + R_CP, cp)
+        store64(g + R_ADV, adv)
+        fv_push(fp_glyphs, g)
+        fp_cur = g
+        return
+    }
+    if fp_teq(2, "=") != 0 {
+        if n != 4 {
+            fg_m_reset()
+            fg_m_str("= takes one target")
+            fp_e446(fp_line)
+        }
+        uint64 t = fp_tslot
+        fp_target(3, t)
+        uint64 al = fp_new_rec(3, fp_line)
+        store64(al + R_CP, cp)
+        store64(al + R_TT, load64(t))
+        store64(al + R_TCP, load64(t + 8))
+        store64(al + R_TNP, load64(t + 16))
+        store64(al + R_TNL, load64(t + 24))
+        fv_push(fp_glyphs, al)
+        return
+    }
+    fg_m_reset()
+    fg_m_str("glyph ")
+    fg_m_cp(cp)
+    fg_m_str(" is followed by '")
+    fg_m_tok(2)
+    fg_m_str("', not adv or =")
+    fp_e446(fp_line)
+}
+
+fn fp_end_line() {
+    if fp_cur == 0 {
+        fg_m_reset()
+        fg_m_str("end with no open record")
+        fp_e455(fp_line)
+    }
+    if fp_tn() != 1 {
+        fg_m_reset()
+        fg_m_str("end takes no operands")
+        fp_e446(fp_line)
+    }
+    fp_cur = 0
+}
+
+fn fp_dot_line() {
+    fp_open_check("dot")
+    if fp_tn() != 3 {
+        fg_m_reset()
+        fg_m_str("dot takes x and y")
+        fp_e446(fp_line)
+    }
+    uint64 it = fp_new_item(2, fp_line)
+    store64(it + I_A, fp_need_num(1, 1))
+    store64(it + I_B, fp_need_num(2, 1))
+    fv_push(load64(fp_cur + R_ITEMS), it)
+}
+
+fn fp_use_line() {
+    fp_open_check("use")
+    uint64 n = fp_tn()
+    if n < 2 {
+        fg_m_reset()
+        fg_m_str("use takes a part name or a codepoint")
+        fp_e446(fp_line)
+    }
+    uint64 t = fp_tslot
+    fp_target(1, t)
+    uint64 dx = 0
+    uint64 dy = 0
+    uint64 pos = 2
+    if pos < n && fp_teq(pos, "dx") != 0 {
+        if pos + 1 >= n {
+            fg_m_reset()
+            fg_m_str("dx takes an integer")
+            fp_e446(fp_line)
+        }
+        dx = fp_need_num(pos + 1, 1)
+        pos = pos + 2
+    }
+    if pos < n && fp_teq(pos, "dy") != 0 {
+        if pos + 1 >= n {
+            fg_m_reset()
+            fg_m_str("dy takes an integer")
+            fp_e446(fp_line)
+        }
+        dy = fp_need_num(pos + 1, 1)
+        pos = pos + 2
+    }
+    if pos != n {
+        fg_m_reset()
+        fg_m_str("use takes a target and then dx, dy in that order")
+        fp_e446(fp_line)
+    }
+    uint64 it = fp_new_item(3, fp_line)
+    store64(it + I_A, load64(t))
+    store64(it + I_B, load64(t + 8))
+    store64(it + I_C, load64(t + 16))
+    store64(it + I_D, load64(t + 24))
+    store64(it + I_E, dx)
+    store64(it + I_F, dy)
+    fv_push(load64(fp_cur + R_ITEMS), it)
+}
+
+fn fp_cmd_operands(uint64 c) -> uint64 {
+    if c == 77 || c == 76 { return 2 }
+    if c == 81 { return 4 }
+    if c == 67 { return 6 }
+    if c == 90 { return 0 }
+    return 0xFF
+}
+
+fn fp_stroke_line() {
+    fp_open_check("stroke")
+    uint64 n = fp_tn()
+    uint64 ops = fv_new()
+    uint64 i = 1
+    uint64 ncmd = 0
+    uint64 nseg = 0
+    uint64 seen_z = 0
+    if n >= 2 && fp_is_alpha(load8(fp_tp(1))) == 0 {
+        fg_m_reset()
+        fg_m_str("a stroke starts with M, not '")
+        fg_m_tok(1)
+        fg_m_str("'")
+        fp_e454(fp_line)
+    }
+    while i < n {
+        uint64 c = load8(fp_tp(i))
+        uint64 want = fp_cmd_operands(c)
+        if fp_tl(i) != 1 || want == 0xFF {
+            fg_m_reset()
+            fg_m_str("unknown path command '")
+            fg_m_tok(i)
+            fg_m_str("'")
+            fp_e445(fp_line)
+        }
+        uint64 j = i + 1
+        while j < n && fp_is_alpha(load8(fp_tp(j))) == 0 { j = j + 1 }
+        uint64 got = j - i - 1
+        if got != want {
+            fg_m_reset()
+            fg_m_str("path command ")
+            fg_m_tok(i)
+            fg_m_str(" takes ")
+            fg_m_dec(want)
+            fg_m_str(" operands, not ")
+            fg_m_dec(got)
+            fp_e446(fp_line)
+        }
+        if ncmd == 0 && c != 77 {
+            fg_m_reset()
+            fg_m_str("a stroke starts with M, not ")
+            fg_m_tok(i)
+            fp_e454(fp_line)
+        }
+        if ncmd > 0 && c == 77 {
+            fg_m_reset()
+            fg_m_str("a second M in one stroke")
+            fp_e454(fp_line)
+        }
+        if seen_z != 0 {
+            fg_m_reset()
+            fg_m_str("a Z that is not the last command")
+            fp_e454(fp_line)
+        }
+        if c == 90 { seen_z = 1 }
+        if ncmd > 0 && c != 90 { nseg = nseg + 1 }
+        uint64 op = 1
+        if c == 76 { op = 2 }
+        if c == 81 { op = 3 }
+        if c == 67 { op = 4 }
+        if c == 90 { op = 5 }
+        fv_push(ops, op)
+        uint64 k = 0
+        while k < want {
+            fv_push(ops, fp_need_num(i + 1 + k, 1))
+            k = k + 1
+        }
+        ncmd = ncmd + 1
+        i = j
+    }
+    if ncmd == 0 {
+        fg_m_reset()
+        fg_m_str("an empty stroke: it starts with M")
+        fp_e454(fp_line)
+    }
+    if nseg == 0 {
+        fg_m_reset()
+        fg_m_str("an M with no L, Q or C segment after it")
+        fp_e454(fp_line)
+    }
+    uint64 it = fp_new_item(1, fp_line)
+    store64(it + I_A, ops)
+    fv_push(load64(fp_cur + R_ITEMS), it)
+}
+
+fn fp_pass2_line() {
+    uint64 n = fp_tn()
+    if n == 0 { return }
+    if fp_teq(0, "font") != 0 { fp_font_line()  return }
+    if fp_teq(0, "em") != 0 { fp_em_line()  return }
+    if fp_teq(0, "metrics") != 0 { fp_metrics_line()  return }
+    if fp_teq(0, "pen") != 0 { fp_pen_line()  return }
+    if fp_teq(0, "const") != 0 {
+        if fp_cur != 0 {
+            fg_m_reset()
+            fg_m_str("const inside a record")
+            fp_e455(fp_line)
+        }
+        fp_header_end(fp_line)
+        fp_seen_rec = 1
+        return
+    }
+    if fp_teq(0, "part") != 0 { fp_part_line()  return }
+    if fp_teq(0, "glyph") != 0 { fp_glyph_line()  return }
+    if fp_teq(0, "end") != 0 { fp_end_line()  return }
+    if fp_teq(0, "stroke") != 0 { fp_stroke_line()  return }
+    if fp_teq(0, "dot") != 0 { fp_dot_line()  return }
+    if fp_teq(0, "use") != 0 { fp_use_line()  return }
+    fg_m_reset()
+    fg_m_str("unknown keyword '")
+    fg_m_tok(0)
+    fg_m_str("'")
+    fp_e445(fp_line)
+}
+
+// Run `which` (1 consts, 2 everything else) over every line of the source.
+fn fp_pass(uint64 which) {
+    uint64 p = 0
+    // one leading UTF-8 byte-order mark is skipped: it is valid UTF-8, and a
+    // Windows editor writes it (Review Focus 1's path)
+    if fp_n >= 3 && load8(fp_src) == 0xEF && load8(fp_src + 1) == 0xBB && load8(fp_src + 2) == 0xBF { p = 3 }
+    fp_line = 0
+    while p < fp_n {
+        uint64 e = p
+        while e < fp_n && load8(fp_src + e) != 10 { e = e + 1 }
+        fp_line = fp_line + 1
+        fp_tokenize(p, e)
+        if which == 1 {
+            if fp_tn() > 0 && fp_teq(0, "const") != 0 { fp_const_line() }
+        } else {
+            fp_pass2_line()
+        }
+        p = e + 1
+    }
+    fp_nlines = fp_line
+}
+
+// ---- resolution --------------------------------------------------------------
+
+fn fp_resolve_alias(uint64 al) {
+    uint64 line = load64(al + R_LINE)
+    uint64 tgt = 0
+    if load64(al + R_TT) == 1 {
+        tgt = fp_find_glyph(load64(al + R_TCP))
+        if tgt == 0 {
+            fg_m_reset()
+            fg_m_str("= names ")
+            fg_m_cp(load64(al + R_TCP))
+            fg_m_str(", which is not defined")
+            fp_e452(line)
+        }
+        if load64(tgt + R_KIND) == 3 {
+            fg_m_reset()
+            fg_m_str("alias of an alias: ")
+            fg_m_cp(load64(al + R_TCP))
+            fg_m_str(" is itself an alias")
+            fp_e452(line)
+        }
+    } else {
+        fg_m_reset()
+        if fp_find_part(load64(al + R_TNP), load64(al + R_TNL)) != 0 {
+            fg_m_str("= names the part '")
+            fg_m_esc(load64(al + R_TNP), load64(al + R_TNL))
+            fg_m_str("': an alias needs an advance")
+        } else {
+            fg_m_str("= names '")
+            fg_m_esc(load64(al + R_TNP), load64(al + R_TNL))
+            fg_m_str("', which is not defined")
+        }
+        fp_e452(line)
+    }
+    store64(al + R_TREC, tgt)
+}
+
+fn fp_resolve_use(uint64 it) {
+    uint64 t = 0
+    if load64(it + I_A) == 1 {
+        t = fp_find_glyph(load64(it + I_B))
+        if t != 0 {
+            if load64(t + R_KIND) == 3 { t = load64(t + R_TREC) }
+        }
+    } else {
+        t = fp_find_part(load64(it + I_C), load64(it + I_D))
+    }
+    if t == 0 {
+        fg_m_reset()
+        if load64(it + I_A) == 1 {
+            fg_m_str("use names ")
+            fg_m_cp(load64(it + I_B))
+        } else {
+            fg_m_str("use names '")
+            fg_m_esc(load64(it + I_C), load64(it + I_D))
+            fg_m_str("'")
+        }
+        fg_m_str(", which is not defined")
+        fp_e452(load64(it + I_LINE))
+    }
+    store64(it + I_G, t)
+}
+
+// Height of a record's `use` tree: 0 with no uses, else 1 + the tallest child.
+// A record met again while it is open is a cycle; more than 4 levels is too deep.
+fn fp_height(uint64 rec, uint64 useline) -> uint64 {
+    uint64 st = load64(rec + R_STATE)
+    if st == 1 {
+        fg_m_reset()
+        fg_m_str("a component reference cycle through ")
+        if load64(rec + R_KIND) == 1 {
+            fg_m_str("part '")
+            fg_m_esc(load64(rec + R_NAME), load64(rec + R_NLEN))
+            fg_m_str("'")
+        } else {
+            fg_m_cp(load64(rec + R_CP))
+        }
+        fp_e453(useline)
+    }
+    if st == 2 { return load64(rec + R_H) }
+    store64(rec + R_STATE, 1)
+    uint64 h = 0
+    uint64 items = load64(rec + R_ITEMS)
+    uint64 n = fv_len(items)
+    uint64 i = 0
+    while i < n {
+        uint64 it = fv_get(items, i)
+        if load64(it + I_KIND) == 3 {
+            uint64 ch = fp_height(load64(it + I_G), load64(it + I_LINE))
+            if ch + 1 > h { h = ch + 1 }
+            if h > 4 {
+                fg_m_reset()
+                fg_m_str("use nesting is deeper than 4")
+                fp_e453(load64(it + I_LINE))
+            }
+        }
+        i = i + 1
+    }
+    store64(rec + R_STATE, 2)
+    store64(rec + R_H, h)
+    return h
+}
+
+fn fp_pt(uint64 x, uint64 y, uint64 line) {
+    uint64 pen = fp_pen
+    uint64 bad = 0
+    if signed_lt(x + x, pen) { bad = 1 }
+    if signed_gt(x + x + pen, fp_cg_adv * 2) { bad = 1 }
+    if signed_lt(y + y, (fp_mv(0) * 2) + pen) { bad = 1 }
+    if signed_gt(y + y + pen, fp_mv(5) * 2) { bad = 1 }
+    if bad != 0 {
+        fg_m_reset()
+        fg_m_cp(fp_cg_cp)
+        fg_m_str(": a point (")
+        fg_m_sdec(x)
+        fg_m_str(",")
+        fg_m_sdec(y)
+        fg_m_str(") plus the pen radius leaves x 0..")
+        fg_m_dec(fp_cg_adv)
+        fg_m_str(", y ")
+        fg_m_sdec(fp_mv(0))
+        fg_m_str("..")
+        fg_m_sdec(fp_mv(5))
+        fp_e457(line)
+    }
+}
+
+// Check every point of a record's resolved ink, components included, at the
+// accumulated offset. `outer` is the line of the outermost item in the glyph.
+fn fp_ink_walk(uint64 rec, uint64 dx, uint64 dy, uint64 outer) {
+    uint64 items = load64(rec + R_ITEMS)
+    uint64 n = fv_len(items)
+    uint64 i = 0
+    while i < n {
+        uint64 it = fv_get(items, i)
+        uint64 line = outer
+        if line == 0 { line = load64(it + I_LINE) }
+        uint64 kind = load64(it + I_KIND)
+        if kind == 2 {
+            fp_pt(load64(it + I_A) + dx, load64(it + I_B) + dy, line)
+        }
+        if kind == 1 {
+            uint64 ops = load64(it + I_A)
+            uint64 m = fv_len(ops)
+            uint64 k = 0
+            while k < m {
+                uint64 op = fv_get(ops, k)
+                k = k + 1
+                uint64 cnt = 0
+                if op == 1 || op == 2 { cnt = 2 }
+                if op == 3 { cnt = 4 }
+                if op == 4 { cnt = 6 }
+                uint64 q = 0
+                while q < cnt {
+                    fp_pt(fv_get(ops, k + q) + dx, fv_get(ops, k + q + 1) + dy, line)
+                    q = q + 2
+                }
+                k = k + cnt
+            }
+        }
+        if kind == 3 {
+            fp_ink_walk(load64(it + I_G), dx + load64(it + I_E), dy + load64(it + I_F), line)
+        }
+        i = i + 1
+    }
+}
+
+// The fixed coverage list of SPEC 6.1: 410 codepoints.
+fn fp_in_coverage(uint64 cp) -> uint64 {
+    if cp >= 0x20 && cp <= 0x7E { return 1 }
+    if cp >= 0xA0 && cp <= 0x17F { return 1 }
+    if cp == 0x37E { return 1 }
+    if cp >= 0x384 && cp <= 0x38A { return 1 }
+    if cp == 0x38C { return 1 }
+    if cp >= 0x38E && cp <= 0x3A1 { return 1 }
+    if cp >= 0x3A3 && cp <= 0x3CE { return 1 }
+    if cp == 0x2013 || cp == 0x2014 { return 1 }
+    if cp == 0x2018 || cp == 0x2019 || cp == 0x201A { return 1 }
+    if cp == 0x201C || cp == 0x201D || cp == 0x201E { return 1 }
+    if cp == 0x2020 || cp == 0x2021 || cp == 0x2022 || cp == 0x2026 { return 1 }
+    if cp == 0x2030 || cp == 0x2039 || cp == 0x203A { return 1 }
+    if cp == 0x20AC || cp == 0x2122 || cp == 0xFFFD { return 1 }
+    return 0
+}
+
+fn fp_resolve() {
+    uint64 ng = fv_len(fp_glyphs)
+    uint64 i = 0
+    // 452: aliases, then the uses of every part, then the uses of every glyph
+    // (so with two 452s the one reported is not always the first in the file)
+    while i < ng {
+        uint64 g = fv_get(fp_glyphs, i)
+        if load64(g + R_KIND) == 3 { fp_resolve_alias(g) }
+        i = i + 1
+    }
+    uint64 np = fv_len(fp_parts)
+    i = 0
+    while i < np {
+        uint64 p = fv_get(fp_parts, i)
+        uint64 its = load64(p + R_ITEMS)
+        uint64 m = fv_len(its)
+        uint64 k = 0
+        while k < m {
+            uint64 it = fv_get(its, k)
+            if load64(it + I_KIND) == 3 { fp_resolve_use(it) }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < ng {
+        uint64 g2 = fv_get(fp_glyphs, i)
+        uint64 its2 = load64(g2 + R_ITEMS)
+        uint64 m2 = fv_len(its2)
+        uint64 k2 = 0
+        while k2 < m2 {
+            uint64 it2 = fv_get(its2, k2)
+            if load64(it2 + I_KIND) == 3 { fp_resolve_use(it2) }
+            k2 = k2 + 1
+        }
+        i = i + 1
+    }
+    // 453: cycles and depth, over every record
+    i = 0
+    while i < np {
+        fp_height(fv_get(fp_parts, i), load64(fv_get(fp_parts, i) + R_LINE))
+        i = i + 1
+    }
+    i = 0
+    while i < ng {
+        uint64 g3 = fv_get(fp_glyphs, i)
+        if load64(g3 + R_KIND) == 2 { fp_height(g3, load64(g3 + R_LINE)) }
+        i = i + 1
+    }
+    // 457: ink, per emitted (non-alias) glyph; an alias has its target's strokes
+    i = 0
+    while i < ng {
+        uint64 g4 = fv_get(fp_glyphs, i)
+        if load64(g4 + R_KIND) == 2 {
+            fp_cg_adv = load64(g4 + R_ADV)
+            fp_cg_cp = load64(g4 + R_CP)
+            fp_ink_walk(g4, 0, 0, 0)
+        }
+        i = i + 1
+    }
+    // 458: every codepoint of the coverage list has a glyph (--partial waives this)
+    if fp_partial == 0 {
+        uint64 cp = 0
+        while cp <= 0xFFFD {
+            if fp_in_coverage(cp) != 0 {
+                if fp_find_glyph(cp) == 0 {
+                    fg_m_reset()
+                    fg_m_cp(cp)
+                    fg_m_str(" has no glyph")
+                    fp_e458()
+                }
+            }
+            cp = cp + 1
+        }
+    }
+    // 459: no glyph outside the coverage list
+    i = 0
+    while i < ng {
+        uint64 g5 = fv_get(fp_glyphs, i)
+        if fp_in_coverage(load64(g5 + R_CP)) == 0 {
+            fg_m_reset()
+            fg_m_cp(load64(g5 + R_CP))
+            fg_m_str(" is outside the coverage list; a component that is not a character is a part")
+            fp_e459(load64(g5 + R_LINE))
+        }
+        i = i + 1
+    }
+}
+
+// Emit order: every glyph and alias by ascending codepoint.
+fn fp_sort_emit() {
+    uint64 ng = fv_len(fp_glyphs)
+    fp_emit = fv_new()
+    uint64 i = 0
+    while i < ng {
+        fv_push(fp_emit, fv_get(fp_glyphs, i))
+        uint64 j = fv_len(fp_emit) - 1
+        while j > 0 {
+            uint64 a = fv_get(fp_emit, j - 1)
+            uint64 b = fv_get(fp_emit, j)
+            if load64(a + R_CP) > load64(b + R_CP) {
+                fv_set(fp_emit, j - 1, b)
+                fv_set(fp_emit, j, a)
+                j = j - 1
+            } else {
+                j = 0
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < ng {
+        store64(fv_get(fp_emit, i) + R_EIDX, i)
+        i = i + 1
+    }
+}
+
+// Read, parse, resolve and validate everything up to 459. Returns the font
+// handle for the accessors below.
+fn fp_load(uint64 path, uint64 partial) -> uint64 {
+    fp_partial = partial
+    fp_slurp(path)
+    fp_tk = fv_new()
+    fp_consts = fv_new()
+    fp_parts = fv_new()
+    fp_glyphs = fv_new()
+    fp_metv = fg_alloc(48)
+    uint64 z = 0
+    while z < 48 {
+        store8(fp_metv + z, 0)
+        z = z + 1
+    }
+    fp_pass(1)
+    fp_pass(2)
+    if fp_cur != 0 {
+        fg_m_reset()
+        fg_m_str("a record is not closed by end before the end of the file")
+        fp_e455(load64(fp_cur + R_LINE))
+    }
+    fp_header_end(fp_nlines)
+    fp_resolve()
+    fp_sort_emit()
+    uint64 f = fg_alloc(96)
+    store64(f + FP_EM * 8, fp_em)
+    store64(f + FP_BOTTOM * 8, fp_mv(0))
+    store64(f + FP_DESC * 8, fp_mv(1))
+    store64(f + FP_XH * 8, fp_mv(2))
+    store64(f + FP_CAP * 8, fp_mv(3))
+    store64(f + FP_ASC * 8, fp_mv(4))
+    store64(f + FP_TOP * 8, fp_mv(5))
+    store64(f + FP_PEN * 8, fp_pen)
+    store64(f + 64, fp_emit)
+    store64(f + 72, fp_src)
+    store64(f + 80, fp_n)
+    return f
+}
+
+// ---- accessors for the rasteriser (Task F1b) ----------------------------------
+
+// A signed font unit in a u64. which is FP_EM .. FP_PEN.
+fn fp_metric(uint64 font, uint64 which) -> uint64 { return load64(font + which * 8) }
+
+// Emitted glyphs, aliases included, sorted by codepoint.
+fn fp_count(uint64 font) -> uint64 { return fv_len(load64(font + 64)) }
+
+fn fp_rec(uint64 font, uint64 i) -> uint64 { return fv_get(load64(font + 64), i) }
+
+fn fp_cp(uint64 font, uint64 i) -> uint64 { return load64(fp_rec(font, i) + R_CP) }
+
+fn fp_adv(uint64 font, uint64 i) -> uint64 {
+    uint64 r = fp_rec(font, i)
+    if load64(r + R_KIND) == 3 { r = load64(r + R_TREC) }
+    return load64(r + R_ADV)
+}
+
+// The index of the glyph an alias shares its strokes with, or FP_NONE.
+fn fp_alias_of(uint64 font, uint64 i) -> uint64 {
+    uint64 r = fp_rec(font, i)
+    if load64(r + R_KIND) != 3 { return FP_NONE }
+    return load64(load64(r + R_TREC) + R_EIDX)
+}
+
+// Append record rec's strokes, components resolved and offset by (dx, dy), to out.
+fn fp_collect(uint64 rec, uint64 dx, uint64 dy, uint64 out) {
+    uint64 items = load64(rec + R_ITEMS)
+    uint64 n = fv_len(items)
+    uint64 i = 0
+    while i < n {
+        uint64 it = fv_get(items, i)
+        uint64 kind = load64(it + I_KIND)
+        if kind == 2 {
+            uint64 d = fv_new()
+            fv_push(d, 6)
+            fv_push(d, load64(it + I_A) + dx)
+            fv_push(d, load64(it + I_B) + dy)
+            fv_push(out, d)
+        }
+        if kind == 1 {
+            uint64 ops = load64(it + I_A)
+            uint64 m = fv_len(ops)
+            uint64 s = fv_new()
+            uint64 k = 0
+            while k < m {
+                uint64 op = fv_get(ops, k)
+                fv_push(s, op)
+                k = k + 1
+                uint64 cnt = 0
+                if op == 1 || op == 2 { cnt = 2 }
+                if op == 3 { cnt = 4 }
+                if op == 4 { cnt = 6 }
+                uint64 q = 0
+                while q < cnt {
+                    fv_push(s, fv_get(ops, k + q) + dx)
+                    fv_push(s, fv_get(ops, k + q + 1) + dy)
+                    q = q + 2
+                }
+                k = k + cnt
+            }
+            fv_push(out, s)
+        }
+        if kind == 3 {
+            fp_collect(load64(it + I_G), dx + load64(it + I_E), dy + load64(it + I_F), out)
+        }
+        i = i + 1
+    }
+}
+
+// A vec of strokes, each a vec of u64 words: op (1 M, 2 L, 3 Q, 4 C, 5 Z, 6 DOT)
+// then its signed operands. Aliases return their target's strokes.
+fn fp_ink(uint64 font, uint64 i) -> uint64 {
+    uint64 r = fp_rec(font, i)
+    if load64(r + R_KIND) == 3 { r = load64(r + R_TREC) }
+    uint64 out = fv_new()
+    fp_collect(r, 0, 0, out)
+    return out
+}
+
+fn fp_ref_target(uint64 it) {
+    if load64(it + I_A) == 1 {
+        fg_m_cp(load64(it + I_B))
+    } else {
+        fg_m_esc(load64(it + I_C), load64(it + I_D))
+    }
+}
+
+// One line per emitted glyph: U+XXXX, then each DIRECT use as written
+// (U+YYYY@dx,dy or name@dx,dy); an alias prints U+XXXX =U+YYYY.
+fn fp_print_refs(uint64 font) {
+    uint64 n = fp_count(font)
+    uint64 i = 0
+    while i < n {
+        uint64 r = fp_rec(font, i)
+        fg_m_reset()
+        fg_m_cp(load64(r + R_CP))
+        if load64(r + R_KIND) == 3 {
+            fg_m_str(" =")
+            if load64(r + R_TT) == 1 {
+                fg_m_cp(load64(r + R_TCP))
+            } else {
+                fg_m_bytes(load64(r + R_TNP), load64(r + R_TNL))
+            }
+        } else {
+            uint64 items = load64(r + R_ITEMS)
+            uint64 m = fv_len(items)
+            uint64 k = 0
+            while k < m {
+                uint64 it = fv_get(items, k)
+                if load64(it + I_KIND) == 3 {
+                    fg_m_str(" ")
+                    fp_ref_target(it)
+                    fg_m_str("@")
+                    fg_m_sdec(load64(it + I_E))
+                    fg_m_str(",")
+                    fg_m_sdec(load64(it + I_F))
+                }
+                k = k + 1
+            }
+        }
+        fg_m_str("\n")
+        fg_write_all(1, fg_mbuf, fg_mlen)
+        i = i + 1
+    }
+}
+
+// FNV-1a 64 of the source bytes (offset 0xCBF29CE484222325, prime 0x100000001B3).
+fn fp_src_fnv(uint64 font) -> uint64 {
+    uint64 h = 0xCBF29CE484222325
+    uint64 p = load64(font + 72)
+    uint64 n = load64(font + 80)
+    uint64 i = 0
+    while i < n {
+        h = (h ^ load8(p + i)) * 0x100000001B3
+        i = i + 1
+    }
+    return h
+}

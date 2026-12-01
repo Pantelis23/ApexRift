@@ -1,0 +1,27 @@
+# good_thin: pen 40 (0.64 px at 16 px), which the 1.25 px minimum raises to 320
+# sub-units at 16 and 24 px (and is 327, not floored, at 32 px). It holds an l (a
+# vertical stem, for H5.4's V half), a hyphen (a horizontal bar, for its H half) and an
+# I drawn as a box whose LEFT side exists only as the Z closing line (a Z side is a stem
+# candidate like an L: it must snap too), and an `=` drawn as a box whose BOTTOM side is
+# the Z closing line (a horizontal Z side is a bar candidate).
+# Valid only under --partial.
+font "Thin Face"
+em 1000
+metrics bottom -250 descender -210 xheight 500 cap 700 ascender 740 top 960
+pen 40 round round
+
+glyph U+006C adv 260           # l
+  stroke M 90 0 L 90 740
+end
+
+glyph U+002D adv 380           # -
+  stroke M 60 250 L 320 250
+end
+
+glyph U+0049 adv 490           # I: its left side is the Z closing line, x = 90
+  stroke M 90 700 L 400 700 L 400 0 L 90 0 Z
+end
+
+glyph U+003D adv 360           # =: its bottom side is the Z closing line, y = 150
+  stroke M 60 150 L 60 450 L 300 450 L 300 150 Z
+end

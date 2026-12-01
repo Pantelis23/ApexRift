@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/shquote.kr -- how both shells read a quoted string.
+//
+// ONE RULE SET FOR BOTH SHELLS, which is why it is not in kernel.kr. The x86_64
+// shell and begonia's are separate code; quoting that behaved one way at the
+// desktop's prompt and another at the phone's would make the same line mean two
+// things, and the phone is where it would be typed without a way to check.
+//
+// THE RULES.
+//
+//   * A `"` or `'` OPENS A QUOTED STRING ONLY AT THE START OF A WORD -- the first
+//     character of the line, or after a space. Anywhere else it is an ordinary
+//     character. That is not POSIX, deliberately: in sh, `echo don't > f` is an
+//     unterminated quote. Here it prints to f. The first version of quote
+//     support treated every apostrophe as an opening quote, and `echo don't >
+//     m.txt` silently stopped redirecting -- the line ran, printed its own `>`
+//     and never created the file.
+//   * A quoted string runs to the NEXT character of the same kind. Inside it,
+//     spaces and `>` are literal.
+//   * An opened string that never closes is REFUSED, with its own error (335).
+//     Running it anyway would run a line whose meaning depends on where the
+//     reader guesses the string ends.
+//   * `>` redirects only outside a quoted string.
+//   * Quote REMOVAL is what a command that takes text (`echo`, `write`, `put`)
+//     applies to that text: each quoted string contributes its contents, and
+//     its two quote characters are dropped.
+//
+// WHAT IT DOES NOT DO: group words. A command that splits its arguments on
+// spaces still does, so `write "a b.txt" hi` does not name a file `a b.txt`.
+// That needs an argument vector the dispatchers do not have, and a quote rule
+// that half-applied to file names would be worse than one that says so.
+
+static uint64 E_SH_UNTERMINATED_QUOTE = 335
+
+fn shq_is_quote(uint64 c) -> uint64 {
+    if c == 34 { return 1 }
+    if c == 39 { return 1 }
+    return 0
+}
+
+// Does a quoted string open at s[i]?
+fn shq_opens(uint64 s, uint64 i) -> uint64 {
+    if shq_is_quote(load8(s + i)) == 0 { return 0 }
+    if i == 0 { return 1 }
+    if load8(s + i - 1) == 32 { return 1 }
+    return 0
+}
+
+// The index of the quote that closes the string opened at s[i], or
+// CSTR_NOTFOUND if it never closes.
+fn shq_close(uint64 s, uint64 i) -> uint64 {
+    uint64 q = load8(s + i)
+    uint64 j = i + 1
+    while load8(s + j) != 0 {
+        if load8(s + j) == q { return j }
+        j = j + 1
+    }
+    return CSTR_NOTFOUND
+}
+
+// 1 if every quoted string on the line closes; 0 with 335 set if one does not.
+fn shq_check(uint64 s) -> uint64 {
+    uint64 i = 0
+    while load8(s + i) != 0 {
+        if shq_opens(s, i) != 0 {
+            uint64 c = shq_close(s, i)
+            if c == CSTR_NOTFOUND { return ar_set_err(E_SH_UNTERMINATED_QUOTE) }
+            i = c
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// The index of the first `>` outside a quoted string, or CSTR_NOTFOUND. A string
+// that never closes hides everything after it, which is why shq_check runs
+// first and refuses the line.
+fn shq_redirect_at(uint64 s) -> uint64 {
+    uint64 i = 0
+    while load8(s + i) != 0 {
+        if shq_opens(s, i) != 0 {
+            uint64 c = shq_close(s, i)
+            if c == CSTR_NOTFOUND { return CSTR_NOTFOUND }
+            i = c
+        } else {
+            if load8(s + i) == 62 { return i }
+        }
+        i = i + 1
+    }
+    return CSTR_NOTFOUND
+}
+
+// Remove the quote characters of every quoted string, in place. Returns `s`.
+//
+// IN PLACE, AND THE WORD-START TEST READS THE SOURCE INDEX. Compaction shifts
+// bytes left, so the destination index points at stale bytes: asked there,
+// `say "" aa` finds a quote left over from the empty string and swallows the
+// word after it, printing `say  ` instead of `say  aa`. (`"a" "b"` does NOT
+// show this -- its stale bytes happen to line up -- which is how the first
+// self-test claimed a case it did not reach.)
+fn shq_unquote(uint64 s) -> uint64 {
+    uint64 src = 0
+    uint64 dst = 0
+    while load8(s + src) != 0 {
+        uint64 c = CSTR_NOTFOUND
+        if shq_opens(s, src) != 0 { c = shq_close(s, src) }
+        if c != CSTR_NOTFOUND {
+            uint64 k = src + 1
+            while k < c {
+                store8(s + dst, load8(s + k))
+                dst = dst + 1
+                k = k + 1
+            }
+            src = c + 1
+        } else {
+            store8(s + dst, load8(s + src))
+            dst = dst + 1
+            src = src + 1
+        }
+    }
+    store8(s + dst, 0)
+    return s
+}
+
+// --- self-test, callable from either shell -----------------------------------
+static uint64 shq_pass = 0
+static uint64 shq_fail = 0
+static u8[128] SHQ_BUF
+
+fn shq_expect_text(uint64 input, uint64 want) -> uint64 {
+    cstr_copy(SHQ_BUF, input, 128)
+    shq_unquote(SHQ_BUF)
+    if cstr_eq(SHQ_BUF, want) != 0 { shq_pass = shq_pass + 1  return 1 }
+    shq_fail = shq_fail + 1
+    return 0
+}
+fn shq_expect_num(uint64 got, uint64 want) -> uint64 {
+    if got == want { shq_pass = shq_pass + 1  return 1 }
+    shq_fail = shq_fail + 1
+    return 0
+}
+
+// Returns the number of failed cases; shq_selftest_passed() the passes.
+fn shq_selftest() -> uint64 {
+    shq_pass = 0
+    shq_fail = 0
+    shq_expect_text("\"hello world\"", "hello world")
+    shq_expect_text("'single q'", "single q")
+    shq_expect_text("\"\"", "")
+    shq_expect_text("x \"y\"", "x y")
+    // The apostrophe inside a word is a character, not a quote.
+    shq_expect_text("don't", "don't")
+    // Two strings, compacted next to each other: the second still opens.
+    shq_expect_text("\"a\" \"b\"", "a b")
+    // An empty string, then a word: the case that reads the wrong index.
+    shq_expect_text("say \"\" aa", "say  aa")
+    // A quote closes on its OWN kind; the other kind inside it is literal.
+    shq_expect_text("\"it's\"", "it's")
+    shq_expect_text("'say \"hi\"'", "say \"hi\"")
+    // A quote after a word's first character does not open.
+    shq_expect_text("a\"b\"", "a\"b\"")
+    shq_expect_num(shq_check("\"abc"), 0)
+    shq_expect_num(ar_errno(), E_SH_UNTERMINATED_QUOTE)
+    shq_expect_num(shq_check("echo don't"), 1)
+    shq_expect_num(shq_check("x 'closed' \"closed\""), 1)
+    shq_expect_num(shq_redirect_at("echo \"x > y\""), CSTR_NOTFOUND)
+    shq_expect_num(shq_redirect_at("echo don't > m.txt"), 11)
+    shq_expect_num(shq_redirect_at("echo 'p > q' > r"), 13)
+    shq_expect_num(shq_redirect_at("echo a>b"), 6)
+    return shq_fail
+}
+fn shq_selftest_passed() -> uint64 { return shq_pass }
+
+// The shell command both boards call: `shqtest`.
+static u8[24] SHQ_NUM
+fn shq_report() {
+    uint64 fails = shq_selftest()
+    puts("shqtest: ")
+    cstr_u64_dec(SHQ_NUM, 24, shq_pass)
+    puts(SHQ_NUM)
+    puts(" passed, ")
+    cstr_u64_dec(SHQ_NUM, 24, fails)
+    puts(SHQ_NUM)
+    puts(" failed\n")
+    if fails == 0 { puts("SHQTEST OK\n") } else { puts("SHQTEST FAILED\n") }
+}

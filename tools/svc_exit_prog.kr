@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// svc_exit_prog.kr — proves proc_exit unwinds to the launcher.
+//
+// It calls exit() from INSIDE a nested call, several frames deep on the
+// program's own stack. That is the case a plain return cannot fake: the
+// launcher must come back on the kernel stack with the right value while those
+// frames are simply abandoned.
+
+// THE ABI IS `int 0x80`, NOT A TABLE OF POINTERS.
+//
+// This program used to reach the kernel by call_ptr-ing function pointers out
+// of a services table handed to _start. That works only while the program runs
+// in ring 0 with the kernel's own address space: from ring 3 the table is a
+// supervisor page, so merely READING a slot faults before any call happens.
+//
+// Slot order is the syscall numbering -- slot n lived at services + n*8 and is
+// now simply n -- so this is a change of mechanism, not of meaning.
+//
+// Argument 4 would go in r10 rather than rcx, matching SYSCALL's ABI so a later
+// migration is an entry-stub change instead of a rewrite of every call site.
+fn sys1(uint64 n, uint64 a1) -> uint64 {
+    uint64 r = 0
+    asm { "int 0x80" } in(n -> rax, a1 -> rdi) out(rax -> r) clobbers(rcx)
+    return r
+}
+fn sys2(uint64 n, uint64 a1, uint64 a2) -> uint64 {
+    uint64 r = 0
+    asm { "int 0x80" } in(n -> rax, a1 -> rdi, a2 -> rsi) out(rax -> r) clobbers(rcx)
+    return r
+}
+fn sys3(uint64 n, uint64 a1, uint64 a2, uint64 a3) -> uint64 {
+    uint64 r = 0
+    asm { "int 0x80" } in(n -> rax, a1 -> rdi, a2 -> rsi, a3 -> rdx) out(rax -> r) clobbers(rcx)
+    return r
+}
+
+@builtin_override
+fn write(uint64 fd, uint64 buf, uint64 len) -> uint64 {
+    return sys2(1, buf, len)
+}
+
+@builtin_override
+fn exit(uint64 code) {
+    sys1(9, code)
+}
+
+fn deep3() -> uint64 {
+    write(1, "SVCEXIT\n", 8)
+    exit(31337)
+    // Reached only if proc_exit wrongly returned. A distinct value so the
+    // failure says "exit came back" rather than looking like a wrong result.
+    return 1
+}
+fn deep2() -> uint64 { return deep3() }
+fn deep1() -> uint64 { return deep2() }
+
+@export
+fn _start(uint64 _services) -> uint64 {
+    // See svc_prog.kr: the table is gone and reading it would fault in ring 3.
+    // proc_exit is syscall 9, which used to be slot 72 -- the same operation
+    // reached the way ring 3 can reach it.
+    if sys1(0, 0) != 0xFFFFFFFFFFFFFFFF { return 48879 }
+    return main()
+}
+
+fn main() -> uint64 { return deep1() }

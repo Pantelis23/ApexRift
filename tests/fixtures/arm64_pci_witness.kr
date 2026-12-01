@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arm64 PCI-over-ECAM runtime witness.
+//
+// WHAT THIS PROVES, and why it has to run rather than be inspected: std/pci.kr
+// was x86-only (0xCF8/0xCFC port I/O), so arm64 had no PCI at all. The split
+// into std/pci_core.kr + std/pci_port.kr + std/pci_ecam.kr is only correct if
+// the ECAM transport really reaches configuration space on a live bus -- an
+// address formula that is off by a shift still COMPILES, and still returns
+// 0xFFFF for everything, which is indistinguishable from an empty machine.
+// Every assertion below therefore names a value measured from QEMU rather than
+// merely checking that a call returned.
+//
+// MEASURED FACTS (QEMU 8.2.2, `-M virt`, dumpdtb and `info pci`):
+//
+//   * /pcie@10000000, compatible "pci-host-ecam-generic",
+//     reg = <0x40 0x10000000 0x0 0x10000000> with #address-cells=2 and
+//     #size-cells=2, so the window is 0x40_10000000 for 0x10000000 bytes --
+//     256 MiB, hence 256 buses. `bus-range = <0 0xff>` agrees.
+//
+//   * 00:00.0 is the host bridge, 1b36:0008.
+//   * 00:01.0 with `-device ufs` is 1b36:0013, class 01 subclass 09 prog-if 01.
+//
+//   * BARs ARE NOT ASSIGNED. There is no firmware in a `-kernel` boot, so
+//     BAR0 reads back unprogrammed. An earlier draft of this witness asserted
+//     a non-zero BAR and would have failed for a reason having nothing to do
+//     with the transport under test.
+//
+// The bus bound in pci_bus_count() CANNOT be witnessed by a normal boot here:
+// virt's window covers all 256 buses, so on this machine the bound is
+// indistinguishable from `return 256`. It is asserted separately by
+// re-initialising with a deliberately undersized window.
+
+import "../../std/uart_pl011.kr"
+import "../../std/pci_ecam.kr"
+import "../../std/pci_core.kr"
+import "../../arch/arm64/fdt.kr"
+
+static uint64 HOST_VENDOR = 0x1B36
+static uint64 HOST_DEVICE = 0x0008
+static uint64 UFS_VENDOR  = 0x1B36
+static uint64 UFS_DEVICE  = 0x0013
+
+static uint64 w_fail = 0
+
+fn w_puts(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 {
+        pl011_putc(load8(s + i))
+        i = i + 1
+    }
+}
+
+fn w_hex(uint64 v) {
+    uint64 digits = "0123456789ABCDEF"
+    uint64 i = 0
+    while i < 16 {
+        pl011_putc(load8(digits + ((v >> ((15 - i) * 4)) & 0xF)))
+        i = i + 1
+    }
+}
+
+// Every check prints its own line with the value it saw, so a failure names the
+// wrong number instead of only the fact that something was wrong.
+fn w_eq(uint64 got, uint64 want, uint64 label) {
+    if got == want {
+        w_puts("  ok   ")
+    } else {
+        w_puts("  FAIL ")
+        w_fail = 1
+    }
+    w_puts(label)
+    w_puts("  got=")
+    w_hex(got)
+    w_puts(" want=")
+    w_hex(want)
+    w_puts("\n")
+}
+
+fn w_eq_ne(uint64 got, uint64 bad, uint64 label) {
+    if got != bad {
+        w_puts("  ok   ")
+    } else {
+        w_puts("  FAIL ")
+        w_fail = 1
+    }
+    w_puts(label)
+    w_puts("  got=")
+    w_hex(got)
+    w_puts(" must-differ-from=")
+    w_hex(bad)
+    w_puts("\n")
+}
+
+fn main() -> uint64 {
+    pl011_init()
+    w_puts("=== arm64 PCI ECAM witness ===\n")
+
+    // Before init the transport must refuse rather than dereference a
+    // null-relative address. If this returned 1 the rest of the run would be
+    // reading physical page 0.
+    w_eq(pci_ecam_ready(), 0, "ready-before-init")
+    w_eq(pci_bus_count(), 0, "buscount-before-init")
+
+    // THE WINDOW IS READ FROM THE DEVICE TREE, not declared. `-M virt` and
+    // `-M virt,highmem-ecam=off` disagree about BOTH the base and the size
+    // (0x40_10000000/256 MiB vs 0x3F000000/16 MiB), so a hard-coded constant is
+    // wrong on one of the two machines -- and this harness runs both. The scan
+    // is the same fdt_scan the phone will use; there is no -dtb here.
+    uint64 blob = fdt_scan(0x40000000, 0x60000000)
+    w_eq_ne(blob, 0, "dtb-found        ")
+    uint64 r = fdt_find_prop(blob, "pcie", "reg")
+    w_eq_ne(r, 0, "pcie-reg-found   ")
+    uint64 base = (fdt_be32(r) << 32) | fdt_be32(r + 4)
+    uint64 size = (fdt_be32(r + 8) << 32) | fdt_be32(r + 12)
+    w_puts("  ecam base=") w_hex(base) w_puts(" size=") w_hex(size) w_puts("\n")
+
+    pci_ecam_init(base, size)
+    w_eq(pci_ecam_ready(), 1, "ready-after-init ")
+    // Machine-agnostic: the transport must agree with the tree, whatever it said.
+    w_eq(pci_bus_count(), size >> 20, "buscount-from-dtb")
+
+    // The address formula. A wrong shift still returns 0xFFFF everywhere, so
+    // the host bridge's identity is the first thing that can distinguish a
+    // working transport from a silent one.
+    w_eq(pci_device_exists(0, 0, 0), 1, "hostbridge-exists")
+    w_eq(pci_vendor_id(0, 0, 0), HOST_VENDOR, "hostbridge-vendor")
+    w_eq(pci_device_id(0, 0, 0), HOST_DEVICE, "hostbridge-device")
+
+    // THE SLOT IS NOT HARD-CODED. An earlier draft asserted the UFS device sat
+    // at 00:01.0, which is where `info pci` showed it under -nodefaults; a run
+    // without -nodefaults puts a virtio-net there and shifts UFS to 00:02.0,
+    // and five assertions failed for a reason having nothing to do with the
+    // transport. Locate it the way a driver does, then read its identity back
+    // at whatever address the search returned -- which also checks that the
+    // search and the accessors agree about where they are looking.
+    uint64 bdf = pci_find_class(0x01, 0x09)
+    w_eq_ne(bdf, PCI_NOT_FOUND, "find-class-ufs   ")
+    uint64 ub = pci_bdf_bus(bdf)
+    uint64 ud = pci_bdf_dev(bdf)
+    uint64 uf = pci_bdf_fn(bdf)
+
+    // read16 must be width-aligned, not "read the dword and take the low half"
+    // -- that bug reports the vendor ID at every even offset, so device ID and
+    // vendor ID would come back equal. They differ here, which is the check.
+    w_eq(pci_device_exists(ub, ud, uf), 1, "ufs-exists       ")
+    w_eq(pci_vendor_id(ub, ud, uf), UFS_VENDOR, "ufs-vendor       ")
+    w_eq(pci_device_id(ub, ud, uf), UFS_DEVICE, "ufs-device       ")
+
+    // read8, three different offsets inside one dword (0x09/0x0A/0x0B), and
+    // the three values differ (01/09/01 vs 09). A read8 that ignored the low
+    // offset bits would return one byte for all three.
+    w_eq(pci_class(ub, ud, uf), 0x01, "ufs-class        ")
+    w_eq(pci_subclass(ub, ud, uf), 0x09, "ufs-subclass     ")
+    w_eq(pci_prog_if(ub, ud, uf), 0x01, "ufs-progif       ")
+
+    // The two finders must agree, and neither may have landed on the host
+    // bridge at 00:00.0 (bdf 0), which every broken address formula returns.
+    w_eq(pci_find_device(UFS_VENDOR, UFS_DEVICE), bdf, "find-device-agree")
+    w_eq_ne(bdf, 0, "ufs-not-bridge   ")
+    // A search that finds nothing walks EVERY bus, which is the only place the
+    // enumeration layer's bus bound is observable. The transport refuses
+    // out-of-window accesses either way, so deleting pci_core.kr's bound leaves
+    // every result correct and only wastes probes -- invisible without a count.
+    // On the 16-bus machine an unbounded walk refuses (256-16)*32 = 7680 times;
+    // a bounded one refuses zero.
+    uint64 r0 = pci_ecam_refusals()
+    w_eq(pci_find_class(0x0C, 0x33), PCI_NOT_FOUND, "find-class-absent")
+    w_eq(pci_ecam_refusals() - r0, 0, "scan-stays-in-win")
+
+    // An empty slot inside the window must read all-ones, not abort.
+    w_eq(pci_device_exists(0, 5, 0), 0, "empty-slot-absent")
+
+    // The bus bound, asserted so that removing it CHANGES THE ANSWER. A first
+    // draft used a 1 MiB window at the real base and asserted bus 1 reads
+    // 0xFFFF -- which it does either way, because bus 1 of this machine is
+    // empty. Deleting the bound left that row green, so the row proved
+    // nothing.
+    //
+    // Instead put the small window one bus BELOW the real one. Bus 1 of this
+    // synthetic window then computes to exactly the real window's bus 0, where
+    // the host bridge lives. With the bound, the read is refused and returns
+    // 0xFFFF; without it, it returns 0x1B36. The two answers differ, so the
+    // assertion has something to catch.
+    // Relative to the discovered base, so it works on either machine.
+    pci_ecam_init(base - 0x100000, 0x100000)
+    w_eq(pci_bus_count(), 1, "buscount-small   ")
+    w_eq(pci_vendor_id(1, 0, 0), 0xFFFF, "small-bus1-refuse")
+
+    // The first bus past the end of the REAL window. What a missing guard costs
+    // here is machine-dependent, and both machines are run because the two
+    // answers differ: on -M virt bus 256 is unmapped and the guest ABORTS on
+    // this line; on -M virt,highmem-ecam=off bus 16 is DRAM, so it returns
+    // whatever was in memory and this row fails cleanly instead. An earlier
+    // draft asserted the abort was universal.
+    pci_ecam_init(base, size)
+    w_eq(pci_vendor_id(size >> 20, 0, 0), 0xFFFF, "past-end-refused ")
+
+    // Out-of-range device and function numbers are refused the same way.
+    w_eq(pci_vendor_id(0, 32, 0), 0xFFFF, "dev32-refused    ")
+    w_eq(pci_vendor_id(0, 0, 8), 0xFFFF, "func8-refused    ")
+
+    if w_fail == 0 {
+        w_puts("PCI WITNESS OK\n")
+    } else {
+        w_puts("PCI WITNESS FAIL\n")
+    }
+    while 1 == 1 { }
+    return 0
+}

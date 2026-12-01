@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/spin.kr -- the kernel's mutual exclusion.
+//
+// WHY THERE WAS NO SCHEDULER, IN ONE FILE. All eight of begonia's cores take
+// work (arch/arm64/a64_smp.kr), but each one was handed a single job through its
+// own block and ran it to completion. Nothing was SHARED while it ran, and that
+// was not restraint -- it was the only arrangement that is safe, because this
+// kernel had no mutual exclusion anywhere. A run queue two cores can pull from,
+// a heap two cores can allocate from, a filesystem two cores can write: every
+// one of those needs this file first.
+//
+// THE FIRST OF THOSE NOW EXISTS. core/sched.kr is a queue several cores pull
+// from, and it is this file's only real consumer: up to seven workers reach
+// sched_claim at once. The heap and the filesystem are still single-core.
+//
+// NO ASSEMBLY, AND THAT WAS WORTH CHECKING BEFORE WRITING ANY. KernRift has
+// `atomic_cas`, `atomic_load`, `atomic_store` and `atomic_add` as builtins, and
+// on arm64 krc lowers them to `ldaxr`/`stlxr` retry loops -- the same exclusive
+// monitor tools/a64emu.kr models and the gate already compares against QEMU
+// instruction for instruction. Hand-written asm here would have been a second,
+// unverified implementation of something the compiler already gets right.
+//
+// `atomic_cas` RETURNS 1 ON SUCCESS AND 0 ON FAILURE -- not the previous value.
+// This was once settled the hard way -- KernRift's docs used to contradict each
+// other (LANGUAGE.md said it returned the old value, IR_REFERENCE.md said 1/0),
+// so it was decided by compiling a program for both architectures and running
+// it: 1/0, on x86_64 and under qemu-aarch64 alike. The docs now agree (1/0), but
+// `atomic_add` genuinely does return the OLD value, so read twice before using
+// either.
+
+// A lock is one 64-bit word. 0 is free; anything else is the MPIDR-derived id
+// of the core holding it, plus one so that core 0 is distinguishable from free.
+static uint64 SPIN_FREE = 0
+
+// THE HOLDER IS RECORDED, NOT JUST "TAKEN". A bare 0/1 flag makes the two
+// failures this file exists to prevent look identical: a core that deadlocks
+// against itself and a core waiting for a different core are both "spinning on
+// a 1". Storing who holds it costs nothing on the fast path -- the value has to
+// be written anyway -- and turns a hang into a question with an answer.
+fn spin_init(uint64 p) { atomic_store(p, SPIN_FREE) }
+
+fn spin_holder(uint64 p) -> uint64 { return atomic_load(p) }
+
+fn spin_is_held(uint64 p) -> uint64 {
+    if atomic_load(p) == SPIN_FREE { return 0 }
+    return 1
+}
+
+// One attempt. Returns 1 if this core now holds the lock.
+fn spin_trylock(uint64 p, uint64 who) -> uint64 {
+    return atomic_cas(p, SPIN_FREE, who + 1)
+}
+
+// Spin until it is ours.
+//
+// NO wfe/sev HERE, DELIBERATELY. The obvious power optimisation is to WFE while
+// waiting and SEV on release, and this board is the reason not to: sev LOSES
+// wakeups on begonia (that is why a64_smp wakes secondaries with an SGI and not
+// with sev), so a waiter that slept on WFE could sleep through the release and
+// never be woken. A plain retry burns a core and always makes progress. When
+// preemption exists this becomes a place to yield, not to sleep.
+fn spin_lock(uint64 p, uint64 who) {
+    while spin_trylock(p, who) == 0 { }
+}
+
+// THE RELEASE IS A PLAIN ATOMIC STORE, and it has to be atomic rather than a
+// bare store64: on arm64 a normal store can be reordered past the writes the
+// critical section just made, so another core could take the lock and read
+// memory the previous holder had not finished publishing. atomic_store carries
+// the release ordering that stops that.
+fn spin_unlock(uint64 p) { atomic_store(p, SPIN_FREE) }
+
+// --- what the lock is for --------------------------------------------------
+//
+// A counter two cores increment is the smallest thing that tells the truth
+// about whether a lock works. Without one, `n` increments from `c` cores leave
+// fewer than n*c because a read-modify-write is three instructions and two
+// cores interleave them; with one, the count is exact or the lock is broken.
+// spin_bump is here rather than in a test so the handset can run it too.
+fn spin_bump(uint64 lock, uint64 counter, uint64 who, uint64 times) {
+    uint64 i = 0
+    while i < times {
+        spin_lock(lock, who)
+        // Deliberately NOT atomic_add: the point is to make an unprotected
+        // read-modify-write safe, which is what every caller of this file will
+        // actually be doing. An atomic increment here would pass with no lock
+        // at all and prove nothing.
+        store64(counter, load64(counter) + 1)
+        spin_unlock(lock)
+        i = i + 1
+    }
+}

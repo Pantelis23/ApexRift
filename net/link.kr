@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// net/link.kr — the seam between the protocol stack and whatever carries frames.
+//
+// WHY THIS EXISTS. net/arp.kr, net/ip.kr and net/net.kr called e1k_send,
+// e1k_recv, e1k_mac_byte and e1k_rx_ready directly -- nine call sites naming one
+// specific PCI network card. Every line of the stack above the link is otherwise
+// architecture-neutral: arp, ip, icmp, tcp, udp, dns and http contain not one
+// x86-only call between them. The card was the only thing tying the stack to a
+// machine with a PCI bus, which is to say to x86_64.
+//
+// begonia has no PCI bus at all. What it has is a USB device controller already
+// driving a CDC-ACM console, and one more interface on it is an ethernet link.
+// So the four names below are the whole contract, and the backends are picked
+// the way core/blockdev.kr's are -- one per entry, chosen at import time, with
+// the compiler refusing a unit that takes both or neither.
+//
+//     x86_64   ->  net/link_e1000.kr   (the PCI card)
+//     arm64    ->  boards/begonia/link_eem.kr  (CDC-EEM over USB)
+//
+// NOTHING IS DISPATCHED AT RUNTIME. A function pointer would let a kernel that
+// forgot to select a backend link and then fail on the first frame; a missing
+// definition is a link error, which is the failure that happens before the
+// machine is in front of anyone.
+//
+// THE CONTRACT, so a second backend has something to be measured against:
+//
+//   link_send(buf, len) -> 1 on success, 0 refused. `len` is the whole ethernet
+//       frame including the header and excluding the FCS; the link adds
+//       whatever framing it needs and MUST NOT modify the caller's buffer.
+//   link_recv(out, cap) -> bytes written, or 0 if nothing was waiting. A frame
+//       longer than `cap` is DROPPED rather than truncated: a truncated frame
+//       parses as a valid short one and is the worst answer available.
+//   link_mac_byte(i)    -> byte i of this station's MAC, i in 0..5.
+//   link_rx_ready()     -> 1 once the receive path can actually deliver.
+//   link_rx_window()    -> the largest TCP receive window this carrier can take
+//       without dropping frames, in bytes. TCP advertises no more than this and
+//       negotiates window scaling to reach it when it is past 65535.
+
+// 185, AND IT USED TO LIVE IN net/e1000.kr. That is where it was declared and
+// net/arp.kr is where it is used -- so the layer this file exists to make
+// architecture-neutral depended on a constant belonging to one specific PCI
+// card. It compiled on x86_64 for the only reason such things ever do: the
+// card was always imported. The first entry that did not import it, begonia,
+// failed at `use of undeclared identifier E_NET_NO_RX` in arp.kr.
+//
+// The condition it names -- the receive path cannot deliver yet -- is a
+// property of the LINK, not of any card, so it belongs beside the contract that
+// defines what a link is. Both backends and everything above them can now reach
+// it without either of them reaching through the other.
+static uint64 E_NET_NO_RX = 185

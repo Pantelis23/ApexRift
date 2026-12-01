@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// blockdev_ram.kr — the RAM ramdisk backend. Today's only backend, selected
+// by core/blockdev.kr's dispatcher as BD_BACKEND_RAM. Also the test backend:
+// fstest/errtest call fs_mkfs() eighteen times, which would reformat a real
+// volume on every run, so this stays even once a persistent backend exists.
+//
+// Error codes are declared in core/blockdev.kr (docs/ERRORS.md's source of
+// truth); this file raises them but does not own their numbering.
+
+static uint64 bd_base    = 0
+static uint64 bd_blocks  = 0
+
+// ---------------------------------------------------------------------------
+// Ordering log (bd_flush's durability primitive, Task 6). bd_flush() on this
+// backend returns success and MEANS NOTHING -- RAM has no durability -- the
+// same fails-open shape as a security control that silently degrades. A
+// flush COUNT does not mitigate that: it passes identically whether the
+// flush lands between the data and metadata writes or after both, which is
+// the only property bd_flush exists to provide. So every bdram_read/write/
+// zero/flush call appends (op << 32) | block to an ORDERED LOG, and callers
+// (errtest) assert the SEQUENCE, not the count.
+//
+// Fixed OPLOG_CAP entries -- ample for one mutation's worth of calls. On
+// overflow, recording STOPS and oplog_full latches to 1 rather than
+// wrapping: a wrapped log can be read as a complete, correctly-ordered one
+// when it is actually missing its earliest entries -- silently passing a
+// test that had no evidence left to fail on.
+static uint64 OPLOG_CAP   = 256
+static uint64 OPLOG_NONE  = 0xFFFFFFFFFFFFFFFF
+static uint64 BD_OP_FLUSH = 8
+static uint64 oplog_buf   = 0    // OPLOG_CAP * 8 bytes, alloc'd in bdram_init
+static uint64 oplog_len   = 0
+static uint64 oplog_full  = 0    // 1 once an append was dropped for lack of room
+
+fn bdram_oplog_reset() {
+    oplog_len  = 0
+    oplog_full = 0
+}
+fn bdram_oplog_len() -> uint64 { return oplog_len }
+// Out-of-range reads back 0 (op 0 matches no query below) rather than
+// faulting: every caller here bounds i < bdram_oplog_len() first, so this is
+// a defensive fallback, not a path anything relies on.
+fn bdram_oplog_at(uint64 i) -> uint64 {
+    if i >= oplog_len { return 0 }
+    return load64(oplog_buf + i * 8)
+}
+fn bdram_oplog_full() -> uint64 { return oplog_full }
+
+fn oplog_append(uint64 op, uint64 blk) {
+    if oplog_len >= OPLOG_CAP { oplog_full = 1; return }
+    store64(oplog_buf + oplog_len * 8, (op << 32) | blk)
+    oplog_len = oplog_len + 1
+}
+
+// REGION-AWARE queries (review round 1, I2). The first draft's three
+// helpers bucketed every block below sb_data_start as "metadata" as one
+// blob. That is wrong for more than fs_write: sb_data_start==10 puts the
+// bitmap (block 1) and the inode table (blocks 2-9) in the SAME bucket, and
+// in fs_mkdir_raw/fs_truncate_i a bmp_set/bmp_clear write to block 1
+// necessarily precedes everything else on the call -- it would report as
+// the "first metadata write" no matter where a flush actually sits, killing
+// the test's power to distinguish correct placement from wrong. And a plain
+// WRITE-only mask cannot see fs_mkdir_raw's bd_zero_block(b): a real device
+// write to a data block, logged as BD_OP_ZERO, invisible to any query that
+// only matches BD_OP_WRITE.
+//
+// So callers name the EXACT block(s) that matter for their own call (the
+// specific inode-table block, the specific bitmap block, the specific data
+// block just allocated -- read back from the call's own result, not
+// inferred from a blanket region) and the exact op(s) that count as "this
+// happened" for their case. `opmask` is BD_OP_READ/WRITE/ZERO/FLUSH,
+// OR'd; `hi` is exclusive, so a single block b is queried as [b, b+1).
+// OPLOG_UNBOUNDED as `hi` means "no upper bound" (every block value fits
+// under it, since a block field is a 32-bit quantity).
+static uint64 OPLOG_UNBOUNDED = 0xFFFFFFFFFFFFFFFF
+
+// Index of the FIRST entry matching opmask whose block lies in [lo, hi).
+fn oplog_first_in(uint64 opmask, uint64 lo, uint64 hi) -> uint64 {
+    uint64 i = 0
+    while i < bdram_oplog_len() {
+        uint64 e = bdram_oplog_at(i)
+        if ((e >> 32) & opmask) != 0 {
+            uint64 blk = e & 0xFFFFFFFF
+            if blk >= lo {
+                if blk < hi { return i }
+            }
+        }
+        i = i + 1
+    }
+    return OPLOG_NONE
+}
+// Index of the LAST entry matching opmask whose block lies in [lo, hi).
+fn oplog_last_in(uint64 opmask, uint64 lo, uint64 hi) -> uint64 {
+    uint64 i = 0
+    uint64 last = OPLOG_NONE
+    while i < bdram_oplog_len() {
+        uint64 e = bdram_oplog_at(i)
+        if ((e >> 32) & opmask) != 0 {
+            uint64 blk = e & 0xFFFFFFFF
+            if blk >= lo {
+                if blk < hi { last = i }
+            }
+        }
+        i = i + 1
+    }
+    return last
+}
+// Index of the first flush marker, or OPLOG_NONE. A flush entry's block
+// field is always 0 (unused), so it always matches [0, OPLOG_UNBOUNDED).
+fn oplog_first_flush() -> uint64 {
+    return oplog_first_in(BD_OP_FLUSH, 0, OPLOG_UNBOUNDED)
+}
+// Index of the LAST flush marker, or OPLOG_NONE -- the trailing flush a
+// caller issued "once more at the end", distinct from oplog_first_flush's
+// mid-call one whenever a call issues two.
+fn oplog_last_flush() -> uint64 {
+    return oplog_last_in(BD_OP_FLUSH, 0, OPLOG_UNBOUNDED)
+}
+// Index of the first flush marker at or after log index `from`, or
+// OPLOG_NONE. INDEX-bounded, unlike oplog_first_in/oplog_last_in's
+// BLOCK-bounded queries: needed when a caller's own flush is nested inside
+// a larger traced call (round 3, C2's rm_r_drain rows) and the block(s) it
+// touches cannot be used to anchor it -- a per-child inode-table block can
+// coincide with another inode's in the same 32-inode table block, and a
+// "last write to this block" query would then silently resolve to a LATER,
+// unrelated write from the outer call instead of the one intended.
+// Bounding by INDEX instead of by block sidesteps that entirely.
+fn oplog_first_flush_from(uint64 from) -> uint64 {
+    uint64 i = from
+    while i < bdram_oplog_len() {
+        if (bdram_oplog_at(i) >> 32) == BD_OP_FLUSH { return i }
+        i = i + 1
+    }
+    return OPLOG_NONE
+}
+// Count of flush markers with index in [lo, hi). A second INDEX-bounded
+// tool alongside oplog_first_flush_from: "the very next flush" is not
+// enough to prove a SPECIFIC trailing flush exists when OTHER flushes
+// (e.g. a callee's own internal ones) can legitimately sit in the same
+// window -- round 3's rm_r_drain file-branch row needed this after
+// oplog_first_flush_from alone proved vacuous there (fs_truncate_i's two
+// internal flushes satisfy "a flush exists before the next thing" whether
+// or not the caller's OWN trailing flush is also present).
+//
+// round 4, IMPORTANT fix: `hi` is CLAMPED to bdram_oplog_len() here, not
+// merely checked inside the loop body. A caller passing OPLOG_NONE
+// (0xFFFFFFFFFFFFFFFF) as `hi` -- exactly what an unguarded OPLOG_NONE
+// return from an earlier query looks like -- used to turn `while i < hi`
+// into a ~2^64-iteration loop that hangs the guest outright, which is worse
+// than the vacuous pass the log's own saturation flag exists to prevent:
+// measured, lowering OPLOG_CAP to a size that saturates before
+// rdf_topunhook is ever written reproduced exactly this hang. Clamping the
+// bound here is the general fix (protects every caller, not just the one
+// that tripped it); the caller ALSO now checks its own OPLOG_NONE case
+// before calling, per defense in depth, but this helper must never trust
+// that it did.
+fn oplog_count_flush_in(uint64 lo, uint64 hi) -> uint64 {
+    uint64 end = hi
+    if end > bdram_oplog_len() { end = bdram_oplog_len() }
+    uint64 i = lo
+    uint64 cnt = 0
+    while i < end {
+        if (bdram_oplog_at(i) >> 32) == BD_OP_FLUSH { cnt = cnt + 1 }
+        i = i + 1
+    }
+    return cnt
+}
+
+// The volume can never exceed what ONE bitmap block can track. ArFS keeps its
+// allocation bitmap in block 1 -- 4096 bytes, 32768 bits -- and while bmp_set
+// and bmp_clear bound the index against that, **bmp_test does not**: it is a
+// pure read of the resident BMP_BUF, so bit 32768 and up reads PAST the buffer
+// into whatever alloc handed out next. blk_alloc scans with bmp_test across
+// sb_total, so a volume larger than this would over-read the heap on every
+// allocation once the disk filled.
+//
+// That was unreachable while the ramdisk was a fixed 8 MB (2048 blocks). It
+// stops being unreachable the moment the size is derived from the heap, which
+// is why the ceiling is enforced HERE, at the only place that decides how many
+// blocks exist, rather than left implicit in a constant nobody connects to it.
+//
+// PER-BACKEND, not global: core/blockdev.kr's dispatcher carries no ceiling
+// of its own (bd_block_count just forwards whatever the selected backend
+// reports), so a future backend (virtio-blk / UFS) must enforce its OWN
+// BD_MAX_BLOCKS-equivalent at its own sizing decision. A backend that skips
+// this and reports > 32768 blocks re-opens the exact bmp_test over-read
+// described above — the dispatcher will not catch it for you.
+static uint64 BD_MAX_BLOCKS = 32768        // 4096 B bitmap x 8 bits = 128 MB
+
+fn bdram_init() -> uint64 {
+    // alloc never returns 0 (it hlt-loops on OOM), so we MUST size within the
+    // heap before allocating. Never take more than half the heap.
+    //
+    // DERIVED FROM THE HEAP, not a fixed 8 MB. Running the compiler here needs
+    // the volume to hold a 3.0 MB source and a 1.17 MB binary at once
+    // (docs/SELF_HOSTING.md), which 8 MB technically does -- with no room for
+    // anything else. A quarter of the heap gives storage room while leaving
+    // three quarters as working memory, which is the side the compiler needs
+    // (~42 MB peak). On the 128 MiB QEMU default that is a 23 MB volume and a
+    // 69 MB working heap, versus 8 MB and 84 MB before.
+    uint64 want = ar_heap_len / 4
+    uint64 floor = 8 * 1024 * 1024
+    if want < floor { want = floor }
+    uint64 ceil = 64 * 1024 * 1024
+    if want > ceil { want = ceil }
+    // The half-heap clamp still governs a small heap, and still reports the
+    // advisory below rather than failing.
+    // Remember what we asked for: the advisory below means "you got less than
+    // requested", and comparing against the 8 MB floor instead would stay
+    // silent on a clamp from 23 MB down to 20 MB -- a real reduction reported
+    // as nothing.
+    uint64 asked = want
+    uint64 cap  = ar_heap_len / 2
+    if want > cap { want = cap }
+    want = (want / BLOCK_SIZE) * BLOCK_SIZE
+    bd_blocks = want / BLOCK_SIZE
+    if bd_blocks > BD_MAX_BLOCKS {
+        bd_blocks = BD_MAX_BLOCKS
+        want = BD_MAX_BLOCKS * BLOCK_SIZE
+    }
+    // Need room for metadata (blocks 0..9) plus a little data; if the heap is
+    // too small, refuse rather than hang. main() then skips fs_mkfs.
+    if bd_blocks < 16 {
+        bd_blocks = 0
+        putsn("blockdev: heap too small for a ramdisk - filesystem disabled")
+        return ar_set_err(E_BD_TOO_SMALL)
+    }
+    bd_base = alloc(want)
+    memset(bd_base, 0, want)
+    // This guard is about oplog_buf only -- bd_base two lines up is
+    // KNOWINGLY left unguarded and leaks the same way on every re-init, for
+    // ~23 MB rather than oplog_buf's 2 KB. Pre-existing behaviour, out of
+    // scope here: fixing it needs bdram_init to know whether it is a first
+    // init or a re-init, which nothing here tracks yet. What this guard
+    // does fix: bd_init (hence bdram_init) can run more than once on some
+    // boot paths, and a second alloc would leak the first oplog buffer and
+    // reset bdram_oplog_reset's caller-visible state out from under it for
+    // no reason -- the log itself is reset explicitly by whoever needs a
+    // clean trace, not implicitly by a re-init.
+    if oplog_buf == 0 { oplog_buf = alloc(OPLOG_CAP * 8) }
+    oplog_len  = 0
+    oplog_full = 0
+    // Advisory, not fatal: the ramdisk works, it is just smaller than asked
+    // for. ar_clear_ok deliberately preserves this code (see arfs.kr).
+    if want < asked {
+        putsn("blockdev: ramdisk clamped to fit heap")
+        ar_set_err(E_BD_CLAMPED)
+    }
+    return bd_blocks
+}
+fn bdram_blocks() -> uint64 { return bd_blocks }
+
+// The buf-zeroing-on-failure rationale (a stale block must never be parsed
+// as this one; the buf != 0 guard is load-bearing because the E_BD_NODEV
+// case is reached before fs_bufs_init has ever run) lives with the
+// dispatcher's own copy of the same guard, core/blockdev.kr:64-72 — this
+// backend repeats the pattern rather than the reasoning.
+fn bdram_read(uint64 n, uint64 buf) -> uint64 {
+    if bd_blocks == 0 {
+        if buf != 0 { memset(buf, 0, BLOCK_SIZE) }
+        return ar_set_err(E_BD_NODEV)
+    }
+    if n >= bd_blocks {
+        if buf != 0 { memset(buf, 0, BLOCK_SIZE) }
+        return ar_set_err(E_BD_RANGE)
+    }
+    // AFTER the real checks, so arming can never change the code a genuinely
+    // bad call reports, and a call refused above neither fires the injector nor
+    // decrements its skip. Zeroes the buffer under the same buf != 0 guard as
+    // the real failures: an injected read that skipped that would be testing a
+    // device that does not exist.
+    uint64 fc = bd_fail_check(BD_OP_READ, n)
+    if fc != 0 {
+        if buf != 0 { memset(buf, 0, BLOCK_SIZE) }
+        return ar_set_err(fc)
+    }
+    memcpy(buf, bd_base + n * BLOCK_SIZE, BLOCK_SIZE)
+    // Logged AFTER the copy, on the success path only: a call that never
+    // touched the device (range/nodev refusal, or an injected fault above)
+    // did not happen and must not appear in the ordering log as if it did.
+    oplog_append(BD_OP_READ, n)
+    return 1
+}
+fn bdram_write(uint64 n, uint64 buf) -> uint64 {
+    if bd_blocks == 0 { return ar_set_err(E_BD_NODEV) }
+    if n >= bd_blocks { return ar_set_err(E_BD_RANGE) }
+    // Fires BEFORE the memcpy, so an injected write is an atomic no-op. A real
+    // bad sector could tear, but the bd contract as consumed by arfs.kr is
+    // boolean, so this models what callers can actually observe.
+    uint64 fc = bd_fail_check(BD_OP_WRITE, n)
+    if fc != 0 { return ar_set_err(fc) }
+    memcpy(bd_base + n * BLOCK_SIZE, buf, BLOCK_SIZE)
+    oplog_append(BD_OP_WRITE, n)
+    return 1
+}
+fn bdram_zero(uint64 n) -> uint64 {
+    if bd_blocks == 0 { return ar_set_err(E_BD_NODEV) }
+    if n >= bd_blocks { return ar_set_err(E_BD_RANGE) }
+    // Distinct op from WRITE, and that distinction is load-bearing: fs_mkfs
+    // does bd_zero_block(1) before its ten bmp_set writes, and fs_mkdir_raw
+    // zeroes the new block before writing dirents into it. A ZERO that matched
+    // a WRITE mask would make both of those rows fire one call early.
+    uint64 fc = bd_fail_check(BD_OP_ZERO, n)
+    if fc != 0 { return ar_set_err(fc) }
+    memset(bd_base + n * BLOCK_SIZE, 0, BLOCK_SIZE)
+    oplog_append(BD_OP_ZERO, n)
+    return 1
+}
+
+// Everything logged so far is durable -- ON THIS BACKEND THAT IS A LIE, RAM
+// has no such property, which is the entire reason this call is logged
+// rather than merely counted (see the ordering-log header comment above).
+// The block field is unused (0) for a flush entry; only the op nibble and
+// the entry's POSITION among the reads/writes around it carry meaning.
+//
+// The SAME bd_blocks == 0 guard bdram_read/bdram_write/bdram_zero each open
+// with. Without it, a device with no blocks at all still reports durability
+// AND injects a phantom FLUSH marker into the very log the ordering
+// assertions read -- a device that does not exist would poison the evidence
+// for one that does.
+fn bdram_flush() -> uint64 {
+    if bd_blocks == 0 { return ar_set_err(E_BD_NODEV) }
+    oplog_append(BD_OP_FLUSH, 0)
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// Fault injection. Codes 20, 67 and every bd_* failure branch cannot be
+// provoked on a RAM disk -- the device never faults -- so they were wired,
+// documented and reviewed but never EXECUTED. In particular the three
+// refuse-after-allocate leak fixes in 596a88d were found by reading, not by
+// testing, and shipped with no test that can fail if they regress.
+//
+// Deliberately NOT reachable from the shell: errtest is the only caller. A
+// `bdfail` builtin would be convenient and is refused -- not worth a
+// user-armable fault in the storage layer.
+//
+// Lives with the RAM backend rather than the dispatcher: it injects faults
+// INTO a backend's own I/O path (bdram_read/write/zero call bd_fail_check
+// directly), so it moves with whichever backend it is instrumenting.
+static uint64 BD_OP_READ   = 1
+static uint64 BD_OP_WRITE  = 2
+static uint64 BD_OP_ZERO   = 4
+static uint64 BD_OP_ANY    = 7
+static uint64 BD_ANY_BLOCK = 0xFFFFFFFFFFFFFFFF
+
+static uint64 bd_fail_ops     = 0    // op bitmask to match; 0 = disarmed
+static uint64 bd_fail_blk     = 0    // block to match, or BD_ANY_BLOCK
+static uint64 bd_fail_skip    = 0    // let this many matching ops through first
+static uint64 bd_fail_code    = 0    // code the injected failure reports
+static uint64 bd_fail_hit     = 0    // 1 once a firing has happened
+static uint64 bd_fail_hit_blk = 0    // block the firing hit
+static uint64 bd_fail_hit_op  = 0    // op the firing hit
+static uint64 bd_fail_seen    = 0    // matching ops let through so far
+static uint64 bd_fail_hit_seen = 0   // value of bd_fail_seen when it fired
+
+// Arm a ONE-SHOT fault. Rejects any code outside the device band 5-15: arming
+// an FS-layer code would let a *device* report e.g. "no such file" (60), which
+// is the one condition dir_unhook_failed maps to 66 -- a test passing through a
+// device that cannot exist. Returns 1 armed, 0 refused.
+fn bd_fail_arm(uint64 ops, uint64 blk, uint64 skip, uint64 code) -> uint64 {
+    if code < 5  { return 0 }
+    if code > 15 { return 0 }
+    bd_fail_ops     = ops
+    bd_fail_blk     = blk
+    bd_fail_skip    = skip
+    bd_fail_code    = code
+    bd_fail_hit     = 0
+    bd_fail_hit_blk = 0
+    bd_fail_hit_op  = 0
+    bd_fail_seen    = 0
+    bd_fail_hit_seen = 0
+    return 1
+}
+fn bd_fail_disarm() -> uint64 { bd_fail_ops = 0; return 1 }
+fn bd_fail_armed()  -> uint64 { if bd_fail_ops != 0 { return 1 } return 0 }
+fn bd_fail_fired()  -> uint64 { return bd_fail_hit }
+fn bd_fail_hit_block()  -> uint64 { return bd_fail_hit_blk }
+fn bd_fail_hit_opcode() -> uint64 { return bd_fail_hit_op }
+// How many matching ops were let through before the firing. This is the
+// derivation guard: the hit BLOCK alone cannot catch a wrong skip count when
+// both the intended call and the earlier one touch the same block -- which is
+// exactly the case for the inode table (inode_alloc writes block 2, then
+// fs_create's inode_write writes it again). Asserting the skip count turns that
+// silent wrong-site pass into a red label.
+fn bd_fail_skipped() -> uint64 { return bd_fail_hit_seen }
+
+// 0 = proceed, else the code to fail with. Fires at most once per arm and
+// disarms itself in the same step, recording WHERE it fired.
+//
+// The hit record is what makes `skip` safe to use. Within errtest the selector
+// is deterministic, but a wrong skip count silently tests a DIFFERENT failure
+// than the row's label claims -- the first draft of this design had two such
+// rows, one of which passed while never executing the rollback it existed to
+// guard. Every row asserts bd_fail_fired() and bd_fail_hit_block(), which turns
+// a wrong skip from a silent wrong-site pass into a red label.
+fn bd_fail_check(uint64 op, uint64 n) -> uint64 {
+    if bd_fail_ops == 0 { return 0 }
+    if (bd_fail_ops & op) == 0 { return 0 }
+    if bd_fail_blk != BD_ANY_BLOCK {
+        if bd_fail_blk != n { return 0 }
+    }
+    if bd_fail_skip != 0 {
+        bd_fail_skip = bd_fail_skip - 1
+        bd_fail_seen = bd_fail_seen + 1
+        return 0
+    }
+    uint64 code = bd_fail_code
+    bd_fail_ops     = 0
+    bd_fail_hit     = 1
+    bd_fail_hit_blk = n
+    bd_fail_hit_op  = op
+    bd_fail_hit_seen = bd_fail_seen
+    return code
+}

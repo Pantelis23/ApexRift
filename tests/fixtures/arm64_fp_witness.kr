@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arm64_fp_witness.kr — the smallest program that proves FP/SIMD is usable.
+//
+// IT USED TO WITNESS THE OPPOSITE, and the change is the point of this header.
+//
+// WHAT IT WITNESSED BEFORE. A64 resets with CPACR_EL1.FPEN = 0, so every
+// Advanced SIMD / floating-point instruction traps to EL1 as a synchronous
+// exception. KernRift's `--emit=image` arm64 stub sets SP and branches and does
+// not touch CPACR_EL1. krc.kr contains floating point (990 occurrences of
+// float/f64/f32), so the compiler image trapped the first time it reached one:
+// krcimg got all the way through the harness -- PL011 up, ramdisk formatted,
+// the source materialised into ArFS with a sha256 matching the host's -- and
+// then hung inside the compiler, deterministically after allocation #60, on a
+// run allocation-for-allocation identical to the x86_64 run that succeeds.
+// Measured cause: ESR_EL1 = 0x1FE00000, EC = 0x07 ("Access to SVE, Advanced
+// SIMD or floating-point functionality trapped by CPACR_EL1.FPEN"), ELR at
+// image offset 0x122D0.
+//
+// The hang looked like an infinite loop and was not one: with no vector table
+// installed, VBAR_EL1 is 0 and the slot at 0x200 is a page of zeroes, so the CPU
+// executed an undefined instruction, took the same exception again, and spun at
+// 100% CPU forever. Silence was its only symptom -- eleven and a half minutes of
+// it before the cause was found.
+//
+// WHAT THIS FILE GOT WRONG, stated plainly because it stood for a week and sent
+// the arm64 half of the compiler image into a documented dead end. It said the
+// inline assembler "has no `msr` or `mrs` form at all -- checked in
+// src/codegen_aarch64.kr -- so it CANNOT be enabled from KernRift source. There
+// is nowhere in this repository the fix could go."
+//
+// BOTH HALVES ARE FALSE. The check read the wrong file: asm_emit_a64 lives in
+// KernRift's src/codegen.kr and has assembled `msr`/`mrs` against a table of
+// system registers all along. The table simply lacked `cpacr_el1` -- and an
+// unknown name silently encoded register 0, which is why writing the textual
+// form would have looked like it worked. And even setting that aside,
+// arch/arm64/a64_el.kr and mmu_arm64.kr had been writing system registers for
+// weeks through raw-hex `asm` blocks, which is the mechanism
+// arch/arm64/a64_fp.kr uses in three instructions. The fix had a place to go
+// the whole time; a grep of one file was taken for a survey of the language.
+//
+// WHAT IT WITNESSES NOW. That a64_fp_enable() works: this program does FP
+// arithmetic immediately after calling it, on a machine that would trap on that
+// arithmetic without it. Silence still means the trap, and now silence is a
+// FAILURE rather than the expected result.
+//
+// NOT A VACUOUS PASS, and the previous version WAS one -- it could not print
+// FPWITNESS OK under any circumstances (see fp_arith below). This version is
+// checked by deleting the enable and re-running: without a64_fp_enable() the
+// program stops after "about to touch the FPU" and never reaches the result;
+// with it, "FPWITNESS OK".
+//
+// WHY arm64_selftest.kr NEVER HIT THIS: blockdev.kr, blockdev_ram.kr, arfs.kr
+// and the ARX loader contain no floating point, so arm64 coverage in this repo
+// was exactly the subset that never needs the FPU -- which is how a trapping
+// FPU stayed invisible.
+
+import "../../std/uart_pl011.kr"
+import "../../arch/arm64/a64_fp.kr"
+
+// THE FP LIVES IN ITS OWN FUNCTION, AND THAT IS LOAD-BEARING.
+//
+// A function that uses f64 gets a prologue that saves callee-saved FP
+// registers -- an FP instruction at function ENTRY, before the first statement
+// of the body. Put the arithmetic in main() and main's own prologue traps
+// before a64_fp_enable() or even the first write() can run, which is why the
+// previous version of this file produced no output at all and was read as
+// proof that FP could not be enabled. It was proof that the enable cannot be
+// called from inside the function that needs it.
+//
+// The same constraint applies to krcimg/krcimg.kr's _start(): it must stay
+// FP-free, because it is where kri_board_init() -- and therefore the enable --
+// is called from.
+fn fp_arith() -> uint64 {
+    // A multiply and an add so a trap cannot be blamed on a single unlucky
+    // opcode, checked against a value computed by hand: 1.5 * 2.25 + 1.5 =
+    // 4.875, truncated to 4.
+    f64 a = 1.5
+    f64 b = 2.25
+    f64 c = a * b + a
+    // f64_to_int, NOT `uint64 i = c`. A plain assignment does not convert -- it
+    // carries the IEEE-754 BIT PATTERN across, so `c` arrives as
+    // 0x4013800000000000 = 4617174780473245696 and a comparison against 4 fails
+    // on a machine whose FPU is working perfectly. The previous version of this
+    // file made exactly that mistake, which meant it could not have printed
+    // FPWITNESS OK even after the trap was fixed: a check that cannot pass,
+    // standing as evidence for a conclusion.
+    return f64_to_int(c)
+}
+
+fn main() -> uint64 {
+    pl011_init()
+    uint64 m = "fp-witness: about to touch the FPU\n"
+    write(1, m, str_len(m))
+
+    // THE LINE UNDER TEST. fp_arith() traps without it.
+    a64_fp_enable()
+
+    uint64 i = fp_arith()
+
+    m = "fp-witness: survived the FPU\n"
+    write(1, m, str_len(m))
+    if i == 4 {
+        m = "FPWITNESS OK\n"
+    } else {
+        m = "FPWITNESS WRONG\n"
+    }
+    write(1, m, str_len(m))
+
+    // Park. Nothing exists under main() on bare metal.
+    while 1 { }
+    return 0
+}

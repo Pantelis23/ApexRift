@@ -1,0 +1,3058 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/x86emu.kr — an x86_64 interpreter, so this tree can see inside the
+// architecture it does most of its work on.
+//
+// WHY, AND IT IS THE SAME REASON tools/a64emu.kr EXISTS. Every x86_64 claim in
+// this tree is checked by booting qemu-system-x86_64 and grepping a serial log,
+// and that arrangement has one blind spot which has cost real time more than
+// once: QEMU's machine is unobservable from inside the guest. When a witness
+// prints nothing, the log cannot distinguish a kernel that faulted on its first
+// instruction from one that ran to completion writing to a port nobody was
+// listening on. An emulator we own can answer what the log cannot -- what was
+// the RIP, what did the last instruction do, which port was touched.
+//
+// A SIBLING RATHER THAN A SECOND ARCHITECTURE INSIDE a64emu, deliberately. The
+// two share no decoder and almost no machine model; merging them would produce
+// one file with two disjoint halves and a name that lies about both. What they
+// DO share is the discipline below, and that is the part worth copying.
+//
+// AN UNKNOWN OPCODE HALTS AND SAYS SO. It does not skip and it does not guess.
+// A decoder that silently ignores what it does not know produces a run that
+// looks like a pass, which is the failure this file exists to remove rather
+// than reproduce. Every stop carries a reason and the bytes that caused it.
+//
+// SCOPE, STATED PLAINLY. This runs FLAT IMAGES built with
+// `--emit=image --arch=x86_64`, from their first instruction -- which means the
+// 32-bit protected-mode boot stub krc emits, the page tables it builds, the
+// long-mode switch, and then the 64-bit code. It grew the devices its tests
+// needed, in the order they needed them: a 16550 UART, the CMOS/RTC, the 8259
+// PIC and 8254 PIT with interrupt delivery, ring 0/3 privilege, an e1000 NIC
+// (--nic), a transitional virtio-blk-pci backed by a host file (--disk), and
+// QEMU's ramfb framebuffer over fw_cfg DMA (--fb). What it still is NOT is a
+// full virtual machine: no MMU translation (see
+// below), and each device is modelled only as far as the driver that drives it
+// reaches. The rule for adding one has not changed -- when a test needs it, not
+// before.
+//
+// PAGING IS NOT TRANSLATED, AND THAT IS A DECISION WITH A REASON. The stub
+// builds a 1:1 identity map of the first gigabyte and every image this tree
+// produces runs inside it, so translation would be an expensive way to compute
+// the identity function. CR3 and the tables it points at are WRITTEN by the
+// guest and read back correctly; they are simply not consulted for address
+// translation. `--devlog` says so at the moment CR0.PG is set, rather than
+// leaving it to be discovered.
+
+import "../ci/.krc/kernrift/std/cstr.kr"
+import "hostsys.kr"
+
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+
+// --- the machine --------------------------------------------------------------
+//
+// ALLOCATED AT STARTUP, NOT A STATIC ARRAY. KernRift emits statics as bytes in
+// the file rather than as BSS, so `static u8[16777216]` produced a 16.8 MB
+// executable -- and the sizes this needs are larger still: ApexRift's fixed
+// regions sit at 0x1600000 and 0x2000000, and its heap starts above 32 MiB, so
+// a 16 MiB machine stopped the real kernel at its first handoff-log read.
+// a64emu allocates its RAM the same way and for the same reason.
+//
+// 512 MiB, matching what a64emu gives its guest: large enough for every fixed
+// address this tree uses, small enough to allocate without ceremony.
+static uint64 XE_RAM = 536870912
+static uint64 xe_mem = 0
+
+static uint64 XE_UART = 0x3F8
+
+static u64[16] xe_r                     // rax rcx rdx rbx rsp rbp rsi rdi r8..r15
+static uint64 xe_rip   = 0
+static uint64 xe_mode  = 32             // 32 until the far jump, 64 after
+static uint64 xe_halt  = 0
+static uint64 xe_why   = 0
+static uint64 xe_steps = 0
+static uint64 xe_devlog = 0
+
+// --- the trace ring -----------------------------------------------------------
+//
+// THE THING THIS EMULATOR WAS BUILT TO ANSWER. A serial log tells you the guest
+// stopped; it cannot tell you how it got there. This keeps the last N
+// instructions -- address, first opcode byte, and the stack pointer -- and
+// prints them on ANY stop, oldest first, so a fault comes with the path that
+// led to it rather than only its coordinates.
+//
+// A RING, NOT A LOG. The interesting window is the END of a run, and a machine
+// that executes five million instructions before dying cannot afford to keep
+// them all -- nor would anyone read them. 256 is enough to contain a function
+// and its caller, which is the scale at which "how did we get here" is usually
+// answered.
+//
+// OFF BY DEFAULT, because writing three words per instruction is the difference
+// between an emulator that runs a kernel in a second and one that does not.
+//
+// THE GUARD ON RECORDING IS NOT ASSERTED BY THE GATE, and that is stated rather
+// than left to look covered. Deleting it changes no transcript -- the dump is
+// guarded separately, so the only symptom is that every run gets slower -- and
+// timing a gate row is the kind of flaky assertion this tree does not add. The
+// row there checks that the path is not PRINTED unless asked for, which is a
+// different and testable claim.
+static uint64 XE_TRACE_N = 256
+static u64[256] xe_tr_rip
+static u64[256] xe_tr_op
+static u64[256] xe_tr_sp
+static uint64 xe_trace = 0
+static uint64 xe_tr_head = 0
+static uint64 xe_tr_count = 0
+static uint64 xe_cr0 = 0
+static uint64 xe_cr3 = 0
+static uint64 xe_cr4 = 0
+static uint64 xe_efer = 0
+static uint64 xe_gdt = 0
+// THE SELECTORS ARE REMEMBERED, NOT USED. This machine is flat -- every segment
+// covers everything and no base is added -- but a guest that writes a selector
+// and reads it back must get what it wrote, or a check like "am I in the kernel
+// data segment" answers wrongly. Six of them: es cs ss ds fs gs, in the order
+// the instruction encoding numbers them.
+static u64[8] xe_seg
+
+// FOUR FLAGS, NOT A FLAGS WORD. These are the ones the emitted code branches
+// on; a full EFLAGS would be state nothing reads, and state nothing reads is
+// state that silently goes wrong.
+static uint64 xe_zf = 0
+static uint64 xe_cf = 0
+static uint64 xe_sf = 0
+static uint64 xe_of = 0
+// Tracked because `pushfq`/`popfq` carry it and ApexRift saves and restores the
+// interrupt state around critical sections. Nothing delivers an interrupt here,
+// so the bit is remembered rather than acted on -- and remembering it is what
+// makes a restore put back what was saved.
+static uint64 xe_if = 0
+
+// The bytes of the instruction being decoded, for a stop message that names
+// what it could not read rather than only where.
+static uint64 xe_ilen = 0
+// WHAT STOPPED IT, kept so the final line can say so WITHOUT --devlog. The
+// opcode used to be named only in the device log, which meant the one message
+// everybody reads -- the last line -- said "unknown opcode" and left the reader
+// to go and turn a flag on and run it again. A stop should explain itself.
+static uint64 xe_bad_op = 0
+static uint64 xe_bad_at = 0
+
+fn xe_reg(uint64 n) -> uint64 { return xe_r[n & 15] }
+fn xe_setreg(uint64 n, uint64 v) { xe_r[n & 15] = v }
+fn xe_rip_v() -> uint64   { return xe_rip }
+fn xe_halted() -> uint64  { return xe_halt }
+fn xe_why_v() -> uint64   { return xe_why }
+fn xe_steps_v() -> uint64 { return xe_steps }
+fn xe_mode_v() -> uint64  { return xe_mode }
+
+static uint64 XE_OK        = 0
+static uint64 XE_HLT       = 1
+static uint64 XE_BADOP     = 2
+static uint64 XE_BADADDR   = 3
+static uint64 XE_STEPLIMIT = 4
+static uint64 XE_BADPORT   = 5
+static uint64 XE_DIVZERO   = 6
+static uint64 XE_BADINT    = 9
+// A PRIVILEGED INSTRUCTION AT CPL 3. It arrived with the privilege level: until
+// there was one, `out` from a ring-3 program was indistinguishable from `out`
+// from the kernel, and modelling the ring without checking it is the shape of
+// bug this file calls "a capability answered wrongly" -- worse than a stop,
+// because the guest adapts and the difference surfaces somewhere unrelated.
+//
+// MEASURED: `ring3fault gp` executes `out dx, al` from ring 3. QEMU raises #GP
+// and ApexRift kills the program. This machine STOPPED, but for the wrong
+// reason -- "unmodelled port", which was luck: the port happened to be one it
+// does not model. An `out` to the UART would have SUCCEEDED from ring 3.
+static uint64 XE_PRIV      = 10
+static uint64 XE_WIDE      = 7
+static uint64 XE_POWEROFF  = 8
+
+fn xe_stop(uint64 why) {
+    if xe_halt != 0 { return }
+    xe_halt = 1
+    xe_why = why
+}
+fn xe_why_name(uint64 w) -> uint64 {
+    if w == 1 { return "hlt" }
+    if w == 2 { return "unknown opcode" }
+    if w == 3 { return "address outside RAM" }
+    if w == 4 { return "step limit" }
+    if w == 5 { return "unmodelled port" }
+    if w == 6 { return "divide by zero" }
+    if w == 7 { return "a 128-bit dividend, which is not modelled" }
+    if w == 8 { return "the guest powered the machine off" }
+    if w == 9 { return "an interrupt this model cannot deliver" }
+    if w == 10 { return "a privileged instruction at CPL 3" }
+    return "unknown"
+}
+
+fn xe_msg(uint64 s) { file_write(2, s, cstr_len(s)) }
+static u8[32] XE_NB
+fn xe_msg_hex(uint64 v) {
+    cstr_u64_hex0x(XE_NB, 32, v, 16)
+    xe_msg(XE_NB)
+}
+fn xe_msg_dec(uint64 v) {
+    cstr_u64_dec(XE_NB, 32, v)
+    xe_msg(XE_NB)
+}
+
+// --- memory -------------------------------------------------------------------
+//
+// EVERY ACCESS IS BOUNDS-CHECKED AND A FAILURE STOPS THE MACHINE. An emulator
+// that wraps or ignores an out-of-range access turns a guest bug into an
+// emulator bug, and the guest bug is the thing being looked for.
+//
+// --- the NIC: an 82540EM and the one peer QEMU's user network gives it ----------
+//
+// `--nic` puts an e1000 at 00:03.0 with its registers at 0xFEB80000 and the MAC
+// 52:54:00:12:34:56 -- the device, slot, address and MAC QEMU's default `-nic`
+// gives a pc machine, so a transcript of the same session can be compared. The
+// card is modelled as far as net/e1000.kr drives it: STATUS link-up, RAL0/RAH0
+// holding the address, and the legacy TX and RX descriptor rings (base, length,
+// head, tail; DD set on a transmitted descriptor, DD|EOP on a received one).
+//
+// THE OTHER END IS NOT A NETWORK. QEMU's slirp is a TCP/IP stack; this answers
+// exactly two things on behalf of the gateway 10.0.2.2 (52:55:0a:00:02:02): an
+// ARP request for that address, and an ICMP echo request to it. Every other
+// frame is dropped and `--devlog` says so. That is enough for `arp` and `ping`
+// to run end to end through the guest's driver, ARP cache, IP and ICMP layers,
+// and it claims nothing about UDP, DNS or TCP.
+static uint64 XE_E1K_BAR = 0xFEB80000
+static uint64 XE_E1K_SPAN = 0x20000
+static uint64 xe_nic = 0
+static uint64 xe_vga_path = 0                  // --vga <file>: raw text buffer at stop
+static uint64 xe_screen = 0                    // --screen: render it on stderr
+static uint64 xe_e1k_regs = 0                  // 0x20000 bytes, allocated with --nic
+static u8[64] xe_e1k_cfg
+static uint64 xe_rxq = 0                       // 8 frames x 2048, pending delivery
+static uint64 xe_rxq_len_tab = 0               // 8 x u64 lengths
+static uint64 xe_rxq_head = 0
+static uint64 xe_rxq_n = 0
+static uint64 xe_nic_tx = 0
+static uint64 xe_nic_rx = 0
+fn xe_nic_tx_v() -> uint64 { return xe_nic_tx }
+
+fn xe_e1k_reg(uint64 off) -> uint64 { return load32(xe_e1k_regs + off) }
+fn xe_e1k_set(uint64 off, uint64 v) { store32(xe_e1k_regs + off, v & 0xFFFFFFFF) }
+
+fn xe_nic_init() {
+    xe_e1k_regs = alloc(XE_E1K_SPAN)
+    memset(xe_e1k_regs, 0, XE_E1K_SPAN)
+    xe_rxq = alloc(8 * 2048)
+    xe_rxq_len_tab = alloc(64)
+    memset(xe_rxq_len_tab, 0, 64)
+    // STATUS: full duplex, link up, 1000 Mb/s -- the bits QEMU's model reports.
+    xe_e1k_set(0x0008, 0x80080783)
+    // RAL0/RAH0: the address latched, with Address Valid.
+    xe_e1k_set(0x5400, 0x12005452)
+    xe_e1k_set(0x5404, 0x80005634)
+    // Config space: 8086:100E, command MEMORY+IO+SERR as SeaBIOS leaves it
+    // (0x103 -- net/e1000.kr says so, measured), class 02/00, BAR0 memory at
+    // XE_E1K_BAR, BAR1 an I/O window the driver never uses.
+    memset(xe_e1k_cfg, 0, 64)
+    store16(xe_e1k_cfg + 0x00, 0x8086)
+    store16(xe_e1k_cfg + 0x02, 0x100E)
+    store16(xe_e1k_cfg + 0x04, 0x0103)
+    store8(xe_e1k_cfg + 0x08, 0x03)
+    store8(xe_e1k_cfg + 0x0A, 0x00)
+    store8(xe_e1k_cfg + 0x0B, 0x02)
+    store32(xe_e1k_cfg + 0x10, XE_E1K_BAR)
+    store32(xe_e1k_cfg + 0x14, 0xC001)
+    store16(xe_e1k_cfg + 0x2C, 0x1AF4)
+    store16(xe_e1k_cfg + 0x2E, 0x1100)
+    store8(xe_e1k_cfg + 0x3C, 11)
+    store8(xe_e1k_cfg + 0x3D, 1)
+}
+
+// Bus 0, device 3, function 0, with enable bit 31 set.
+fn xe_pci_is_nic(uint64 addr) -> uint64 {
+    if xe_nic == 0 { return 0 }
+    if (addr & 0x80000000) == 0 { return 0 }
+    if ((addr >> 8) & 0xFFFF) != 0x0018 { return 0 }
+    return 1
+}
+
+fn xe_e1k_read(uint64 off, uint64 n) -> uint64 {
+    uint64 v = xe_e1k_reg(off & 0x1FFFC)
+    if n == 1 { return v & 0xFF }
+    if n == 2 { return v & 0xFFFF }
+    return v
+}
+
+// The frame the guest handed descriptor `d`, to the gateway.
+fn xe_e1k_tx_one(uint64 d) {
+    uint64 buf = xe_ld(d, 8)
+    uint64 len = xe_ld(d + 8, 2)
+    if len > 2048 { len = 2048 }
+    if xe_in_ram(buf, len) != 0 { xe_gw_frame(xe_mem + buf, len) }
+    xe_st(d + 12, 1, xe_ld(d + 12, 1) | 1)            // DD
+    xe_nic_tx = xe_nic_tx + 1
+}
+
+fn xe_e1k_write(uint64 off, uint64 n, uint64 v) {
+    uint64 o = off & 0x1FFFC
+    xe_e1k_set(o, v)
+    if o == 0x3818 {                                   // TDT: hand over
+        uint64 base = xe_e1k_reg(0x3800) | (xe_e1k_reg(0x3804) << 32)
+        uint64 cnt = xe_e1k_reg(0x3808) / 16
+        if cnt == 0 { return }
+        uint64 h = xe_e1k_reg(0x3810)
+        uint64 guard = 0
+        while h != (v % cnt) {
+            if guard >= cnt { return }
+            xe_e1k_tx_one(base + h * 16)
+            h = (h + 1) % cnt
+            guard = guard + 1
+        }
+        xe_e1k_set(0x3810, h)
+        xe_e1k_rx_pump()
+        return
+    }
+    if o == 0x2818 { xe_e1k_rx_pump()  return }        // RDT: room given back
+}
+
+// Queue a frame from the gateway. Eight deep; an overflow is a drop, named.
+fn xe_rxq_put(uint64 f, uint64 len) {
+    if xe_rxq_n >= 8 { xe_dlog("NIC: gateway reply dropped, queue full", 0, len)  return }
+    uint64 slot = (xe_rxq_head + xe_rxq_n) % 8
+    memcpy(xe_rxq + slot * 2048, f, len)
+    store64(xe_rxq_len_tab + slot * 8, len)
+    xe_rxq_n = xe_rxq_n + 1
+}
+
+// Deliver queued frames into the guest's RX ring while it has room: the card
+// fills at RDH and stops one short of RDT.
+//
+// UNTESTED, BOTH GUARDS BELOW: the RCTL.EN check and the stop at RDT. ApexRift
+// enables receive before any frame can arrive and never lets 64 descriptors
+// fill, so mutations deleting either changed no session. They are what the
+// card does, and a guest that got either wrong would be misled without them.
+fn xe_e1k_rx_pump() {
+    if (xe_e1k_reg(0x0100) & 2) == 0 { return }       // RCTL.EN
+    uint64 base = xe_e1k_reg(0x2800) | (xe_e1k_reg(0x2804) << 32)
+    uint64 cnt = xe_e1k_reg(0x2808) / 16
+    if cnt == 0 { return }
+    while xe_rxq_n != 0 {
+        uint64 h = xe_e1k_reg(0x2810)
+        if h == xe_e1k_reg(0x2818) { return }
+        uint64 d = base + h * 16
+        uint64 buf = xe_ld(d, 8)
+        uint64 len = load64(xe_rxq_len_tab + xe_rxq_head * 8)
+        if xe_in_ram(buf, len) == 0 { xe_stop(XE_BADADDR)  return }
+        memcpy(xe_mem + buf, xe_rxq + xe_rxq_head * 2048, len)
+        xe_st(d + 8, 2, len)
+        xe_st(d + 12, 1, 3)                            // DD | EOP
+        xe_st(d + 13, 1, 0)
+        xe_e1k_set(0x2810, (h + 1) % cnt)
+        xe_rxq_head = (xe_rxq_head + 1) % 8
+        xe_rxq_n = xe_rxq_n - 1
+        xe_nic_rx = xe_nic_rx + 1
+    }
+}
+
+static u8[2048] xe_gw_out
+fn xe_gw_mac(uint64 p) {
+    store8(p, 0x52) store8(p + 1, 0x55) store8(p + 2, 0x0A)
+    store8(p + 3, 0x00) store8(p + 4, 0x02) store8(p + 5, 0x02)
+}
+fn xe_be16(uint64 p) -> uint64 { return (load8(p) << 8) | load8(p + 1) }
+fn xe_put_be16(uint64 p, uint64 v) { store8(p, (v >> 8) & 255)  store8(p + 1, v & 255) }
+
+// The Internet checksum over `n` bytes.
+fn xe_csum(uint64 p, uint64 n) -> uint64 {
+    uint64 sum = 0
+    uint64 i = 0
+    while i + 1 < n { sum = sum + xe_be16(p + i)  i = i + 2 }
+    if i < n { sum = sum + (load8(p + i) << 8) }
+    while (sum >> 16) != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+    return (0xFFFF ^ sum) & 0xFFFF
+}
+
+fn xe_gw_frame(uint64 f, uint64 len) {
+    uint64 o = xe_gw_out
+    if len < 14 { return }
+    uint64 et = xe_be16(f + 12)
+    if et == 0x0806 {
+        if len < 42 { return }
+        // Who has 10.0.2.2? Only a request, only for the gateway.
+        if xe_be16(f + 20) != 1 { return }
+        if load32(f + 38) != 0x0202000A { xe_dlog("NIC: ARP for an address nobody here owns", 0, load32(f + 38))  return }
+        memset(o, 0, 64)
+        memcpy(o, f + 6, 6)
+        xe_gw_mac(o + 6)
+        xe_put_be16(o + 12, 0x0806)
+        xe_put_be16(o + 14, 1)
+        xe_put_be16(o + 16, 0x0800)
+        store8(o + 18, 6)
+        store8(o + 19, 4)
+        xe_put_be16(o + 20, 2)
+        xe_gw_mac(o + 22)
+        store32(o + 28, 0x0202000A)
+        memcpy(o + 32, f + 22, 10)                     // target = the asker
+        // 64 bytes, as slirp's reply arrives through QEMU's card: padded to the
+        // minimum frame, with the four FCS bytes the guest's RCTL.SECRC strips
+        // already counted out.
+        xe_rxq_put(o, 64)
+        return
+    }
+    if et == 0x0800 {
+        if len < 34 { return }
+        uint64 ihl = (load8(f + 14) & 15) * 4
+        uint64 tot = xe_be16(f + 16)
+        if load8(f + 23) != 1 { xe_dlog("NIC: IP that is not ICMP, dropped", 0, load8(f + 23))  return }
+        if load32(f + 30) != 0x0202000A { return }
+        if tot + 14 > len { return }
+        uint64 ic = 14 + ihl
+        if load8(f + ic) != 8 { return }               // echo request only
+        uint64 icl = tot - ihl
+        memcpy(o, f, 14 + tot)
+        memcpy(o, f + 6, 6)
+        xe_gw_mac(o + 6)
+        store32(o + 26, 0x0202000A)                    // src: the gateway
+        memcpy(o + 30, f + 26, 4)                      // dst: the asker
+        store8(o + 22, 255)
+        xe_put_be16(o + 24, 0)
+        xe_put_be16(o + 24, xe_csum(o + 14, ihl))
+        store8(o + ic, 0)                              // echo reply
+        xe_put_be16(o + ic + 2, 0)
+        xe_put_be16(o + ic + 2, xe_csum(o + ic, icl))
+        uint64 flen = 14 + tot
+        if flen < 60 { memset(o + flen, 0, 60 - flen)  flen = 60 }
+        xe_rxq_put(o, flen)
+        return
+    }
+    xe_dlog("NIC: frame of an ethertype the gateway does not answer", 0, et)
+}
+
+fn xe_in_ram(uint64 a, uint64 n) -> uint64 {
+    if a >= XE_RAM { return 0 }
+    if a + n > XE_RAM { return 0 }
+    return 1
+}
+fn xe_ld(uint64 a, uint64 n) -> uint64 {
+    if xe_nic != 0 { if a >= XE_E1K_BAR { if a < XE_E1K_BAR + XE_E1K_SPAN { return xe_e1k_read(a - XE_E1K_BAR, n) } } }
+    if xe_in_ram(a, n) == 0 {
+        if xe_devlog != 0 {
+            xe_msg("mem: read outside RAM at ")  xe_msg_hex(a)  xe_msg("\n")
+        }
+        xe_stop(XE_BADADDR)
+        return 0
+    }
+    uint64 v = 0
+    uint64 i = 0
+    while i < n { v = v | (load8(xe_mem + a + i) << (i * 8))  i = i + 1 }
+    return v
+}
+fn xe_st(uint64 a, uint64 n, uint64 v) {
+    if xe_nic != 0 { if a >= XE_E1K_BAR { if a < XE_E1K_BAR + XE_E1K_SPAN { xe_e1k_write(a - XE_E1K_BAR, n, v)  return } } }
+    if xe_in_ram(a, n) == 0 {
+        if xe_devlog != 0 {
+            xe_msg("mem: write outside RAM at ")  xe_msg_hex(a)  xe_msg("\n")
+        }
+        xe_stop(XE_BADADDR)
+        return
+    }
+    uint64 i = 0
+    while i < n { store8(xe_mem + a + i, (v >> (i * 8)) & 255)  i = i + 1 }
+}
+fn xe_fetch8() -> uint64 {
+    uint64 b = xe_ld(xe_rip, 1)
+    xe_rip = xe_rip + 1
+    xe_ilen = xe_ilen + 1
+    return b
+}
+fn xe_fetch32() -> uint64 {
+    uint64 v = xe_ld(xe_rip, 4)
+    xe_rip = xe_rip + 4
+    xe_ilen = xe_ilen + 4
+    return v
+}
+fn xe_fetch64() -> uint64 {
+    uint64 v = xe_ld(xe_rip, 8)
+    xe_rip = xe_rip + 8
+    xe_ilen = xe_ilen + 8
+    return v
+}
+// Sign-extended, which matters for every rel8 branch and every imm8 that feeds
+// a 64-bit operation.
+fn xe_sx8(uint64 v) -> uint64 {
+    if (v & 128) != 0 { return v | 0xFFFFFFFFFFFFFF00 }
+    return v
+}
+fn xe_sx32(uint64 v) -> uint64 {
+    if (v & 0x80000000) != 0 { return v | 0xFFFFFFFF00000000 }
+    return v
+}
+
+// --- devices ------------------------------------------------------------------
+//
+// ONE 16550 AT 0x3F8, and only its transmit register is modelled. Everything
+// else the guest writes to that port block -- the divisor latch, the line
+// control, the FIFO control -- is ACCEPTED AND DROPPED, which is a decision the
+// guest cannot see and QEMU will not tell you about either. `--devlog` names
+// every one, so the difference between "configured the UART" and "wrote into a
+// hole" is visible from outside.
+static uint64 xe_uart_chars = 0
+// THE SCRATCH REGISTER IS A REAL REGISTER, and modelling it is the difference
+// between a machine that has a serial port and one that does not. Every
+// presence probe worth the name -- std/serial.kr's included -- writes two
+// patterns to offset 7 and reads them back, because it is the one UART register
+// with no side effects. A model that returned zero from it told ApexRift there
+// was no UART, and the kernel then wrote its entire boot to the VGA text buffer
+// while this emulator's transcript stayed empty and something polled the line
+// status two million times. Two hours of "the guest prints nothing" live in
+// this one byte.
+static uint64 xe_uart_scratch = 0
+// THE LINE CONTROL REGISTER, BECAUSE OFFSET 0 IS TWO DIFFERENT REGISTERS.
+// With DLAB (bit 7 of the LCR) clear it is the transmitter; with it set it is
+// the low half of the baud divisor. A model that treated every write to 0x3F8
+// as a character emitted the divisor as one -- and this emulator's transcript
+// began with a stray 0x01 that QEMU's did not, which is precisely the class of
+// difference it exists to expose. It was found by diffing the two, not by
+// reading the code.
+static uint64 xe_uart_lcr = 0
+// --- the receive side ---------------------------------------------------------
+//
+// STDIN IS THE GUEST'S SERIAL INPUT, which is what makes this emulator drivable
+// the same way `qemu -serial stdio` is: the same piped script that runs a gate
+// session under QEMU runs one here, and the two transcripts can be compared as
+// whole sessions rather than as boot logs.
+//
+// READ NON-BLOCKING, ONE BYTE AT A TIME, and only when the guest asks. A
+// blocking read would freeze the machine the moment a guest polled its line
+// status with nothing typed -- which every shell does, forever, while it waits.
+// At EOF the port simply stays empty, so a script that runs out of input leaves
+// the guest waiting exactly as a person who stopped typing would.
+static uint64 xe_rx_byte = 0
+static uint64 xe_rx_full = 0
+static uint64 xe_rx_eof = 0
+static u8[2] XE_RXB
+fn xe_nr_read() -> uint64 { if get_arch_id() == 1 { return 0 }  return 63 }
+fn xe_nr_fcntl() -> uint64 { if get_arch_id() == 1 { return 72 }  return 25 }
+fn xe_rx_pump() {
+    if xe_rx_full != 0 { return }
+    if xe_rx_eof != 0 { return }
+    uint64 r = syscall_raw(xe_nr_read(), 0, XE_RXB, 1, 0, 0, 0)
+    if r > 0xFFFFFFFFFFFFF000 { return }        // -EAGAIN: nothing typed yet
+    if r == 0 { xe_rx_eof = 1  return }
+    xe_rx_byte = load8(XE_RXB)
+    xe_rx_full = 1
+}
+fn xe_uart_chars_v() -> uint64 { return xe_uart_chars }
+
+fn xe_dlog(uint64 what, uint64 port, uint64 v) {
+    if xe_devlog == 0 { return }
+    xe_msg("dev: ")
+    xe_msg(what)
+    xe_msg(" port ")
+    xe_msg_hex(port)
+    xe_msg(" value ")
+    xe_msg_hex(v)
+    xe_msg("\n")
+}
+
+// --- CMOS / RTC ---------------------------------------------------------------
+//
+// An index register at 0x70 and a data register at 0x71. ApexRift reads two
+// different things through it: the wall clock, and the extended-memory size it
+// uses when there is no fw_cfg to ask.
+//
+// THE CLOCK IS FIXED AND SAYS SO. A model that returned the host's time would
+// make every transcript containing a date unrepeatable, and the whole value of
+// this emulator is that two runs of the same image produce the same bytes. QEMU
+// with `-rtc base=` does the same thing for the same reason.
+//
+// The values are BCD, which is the format bit 2 of status register B says they
+// are -- and this reports that bit clear... no: it reports BCD, because that is
+// what a PC's CMOS does by default and what ApexRift's reader expects. Getting
+// this backwards makes 0x25 read as 25 or as 37 depending on who is right.
+static uint64 xe_cmos_idx = 0
+static uint64 XE_MEM_KB_EXT = 0x7FFF          // 32 MiB-1 in KiB, the 0x17/0x18 pair
+fn xe_bcd(uint64 v) -> uint64 { return ((v / 10) << 4) | (v % 10) }
+fn xe_cmos_read(uint64 idx) -> uint64 {
+    if idx == 0x00 { return xe_bcd(0) }        // seconds
+    if idx == 0x02 { return xe_bcd(0) }        // minutes
+    if idx == 0x04 { return xe_bcd(12) }       // hours
+    if idx == 0x07 { return xe_bcd(1) }        // day of month
+    if idx == 0x08 { return xe_bcd(1) }        // month
+    if idx == 0x09 { return xe_bcd(26) }       // year within the century
+    if idx == 0x32 { return xe_bcd(20) }       // century
+    if idx == 0x0A { return 0x26 }             // status A: not updating
+    if idx == 0x0B { return 0x02 }             // status B: 24-hour, BCD
+    if idx == 0x0C { return 0 }
+    if idx == 0x0D { return 0x80 }             // battery good
+    if idx == 0x17 { return XE_MEM_KB_EXT & 255 }
+    if idx == 0x18 { return (XE_MEM_KB_EXT >> 8) & 255 }
+    if idx == 0x30 { return XE_MEM_KB_EXT & 255 }
+    if idx == 0x31 { return (XE_MEM_KB_EXT >> 8) & 255 }
+    if idx == 0x34 { return 0 }
+    if idx == 0x35 { return 0 }
+    return 0
+}
+
+// --- fw_cfg -------------------------------------------------------------------
+//
+// QEMU's firmware-configuration channel: a 16-bit key written to 0x510, then
+// bytes read one at a time from 0x511. ApexRift asks it two things -- how much
+// RAM there is, and whether there is a `ramfb` file to draw on.
+//
+// THE FILE DIRECTORY IS EMPTY, AND THAT IS A REAL ANSWER RATHER THAN A GAP.
+// This machine has no ramfb and no `-fw_cfg name=...` files, so the honest
+// reply is a directory with zero entries -- which sends the guest down its
+// text-console fallback, exactly as booting QEMU without those flags does. A
+// model that refused the key instead would stop a kernel that was behaving
+// correctly.
+//
+// The signature is checked by every reader before it trusts anything else, so
+// getting it wrong makes the whole channel look absent -- which is a different
+// and much quieter failure than refusing.
+static uint64 xe_pci_addr = 0
+static uint64 xe_fw_key = 0
+static uint64 xe_fw_pos = 0
+// ramfb, the framebuffer QEMU offers through fw_cfg. OFF unless --fb asks for it,
+// so a session without a framebuffer runs the exact machine it did before.
+static uint64 XE_RAMFB_SEL  = 0x0020        // the selector we assign etc/ramfb
+static uint64 xe_ramfb_on   = 0             // --fb sets this and advertises DMA + the file
+static uint64 xe_fb_path    = 0             // --fb <file>: dump the scanout here at stop
+static uint64 xe_ramfb_addr = 0             // where the guest put its framebuffer
+static uint64 xe_ramfb_w    = 0
+static uint64 xe_ramfb_h    = 0
+static uint64 xe_ramfb_stride = 0
+static uint64 xe_ramfb_fourcc = 0
+static uint64 xe_fw_dma_hi  = 0             // high half of the DmaAccess address (port 0x514)
+fn xe_ramfb_name() -> uint64 { return "etc/ramfb" }
+fn xe_fw_byte(uint64 key, uint64 pos) -> uint64 {
+    if key == 0x0000 {                              // signature "QEMU"
+        if pos == 0 { return 81 }
+        if pos == 1 { return 69 }
+        if pos == 2 { return 77 }
+        if pos == 3 { return 85 }
+        return 0
+    }
+    if key == 0x0001 {                              // interface id
+        // Bit 0: the traditional port interface exists. Bit 1 (DMA) is set ONLY
+        // when --fb turned the ramfb device on, because DMA is what a ramfb
+        // config write travels over -- a guest told DMA exists would use it, and
+        // it must then actually work. Without --fb this stays 1, the machine a
+        // gate session without a framebuffer runs on, and nothing changes.
+        if pos == 0 { if xe_ramfb_on != 0 { return 3 }  return 1 }
+        return 0
+    }
+    if key == 0x0003 {                              // RAM size, 8 bytes LE
+        if pos < 8 { return (XE_RAM >> (pos * 8)) & 255 }
+        return 0
+    }
+    if key == 0x0019 {                              // the file directory
+        // Empty (a big-endian count of zero) unless --fb is on, in which case it
+        // holds exactly one entry: etc/ramfb. QEMU's real directory has more
+        // files, but a guest scanning it for "etc/ramfb" finds it either way, so
+        // listing only the one the tests use keeps the model honest about what
+        // it actually answers for.
+        if xe_ramfb_on != 0 { return xe_fw_dir_byte(pos) }
+        return 0
+    }
+    return 0
+}
+
+// The FW_CFG_FILE_DIR bytes, big-endian, as the selector interface serves them:
+// a u32 count, then per entry a u32 size, a u16 selector, a u16 reserved, and a
+// 56-byte NUL-padded name. One entry here -- etc/ramfb, 28 bytes, selector
+// XE_RAMFB_SEL.
+fn xe_fw_dir_byte(uint64 pos) -> uint64 {
+    if pos < 4 { return (1 >> ((3 - pos) * 8)) & 255 }             // count = 1, BE
+    uint64 e = pos - 4
+    if e < 4 { return (28 >> ((3 - e) * 8)) & 255 }               // size = 28, BE
+    if e == 4 { return (XE_RAMFB_SEL >> 8) & 255 }                // selector, BE hi
+    if e == 5 { return XE_RAMFB_SEL & 255 }                       // selector, BE lo
+    if e == 6 { return 0 }                                        // reserved
+    if e == 7 { return 0 }
+    uint64 n = e - 8                                              // the 56-byte name
+    if n < 9 { return load8(xe_ramfb_name() + n) }                // "etc/ramfb"
+    return 0                                                      // NUL padding
+}
+
+// bswap, because ramfb's config and the DMA control block are big-endian and
+// this machine is little-endian.
+fn xe_bswap32(uint64 v) -> uint64 {
+    return ((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >> 8) & 0xFF00) | ((v >> 24) & 0xFF)
+}
+fn xe_bswap64(uint64 v) -> uint64 {
+    return (xe_bswap32(v & 0xFFFFFFFF) << 32) | xe_bswap32((v >> 32) & 0xFFFFFFFF)
+}
+
+// A ramfb config write: the guest handed us 28 big-endian bytes describing where
+// its framebuffer is and how big. We keep the address and geometry so the
+// scanout can be dumped at stop -- exactly the bytes QEMU would scan out of the
+// same guest RAM.
+fn xe_ramfb_configure(uint64 buf, uint64 len) {
+    if xe_in_ram(buf, 28) == 0 { return }
+    xe_ramfb_addr   = xe_bswap64(xe_ld(buf, 8))
+    xe_ramfb_fourcc = xe_bswap32(xe_ld(buf + 8, 4))
+    xe_ramfb_w      = xe_bswap32(xe_ld(buf + 16, 4))
+    xe_ramfb_h      = xe_bswap32(xe_ld(buf + 20, 4))
+    xe_ramfb_stride = xe_bswap32(xe_ld(buf + 24, 4))
+    if xe_devlog != 0 {
+        xe_msg("ramfb: configured ")  xe_msg_dec(xe_ramfb_w)  xe_msg("x")  xe_msg_dec(xe_ramfb_h)
+        xe_msg(" stride ")  xe_msg_dec(xe_ramfb_stride)  xe_msg(" at ")  xe_msg_hex(xe_ramfb_addr)  xe_msg("\n")
+    }
+}
+
+// Run one fw_cfg DMA request whose 16-byte control block is at guest-physical
+// `daddr` (big-endian: control u32, length u32, address u64). SELECT changes the
+// selector; WRITE feeds bytes to the device (only etc/ramfb is honoured); READ
+// copies the selector's bytes out to the guest. The device clears control to 0
+// when it is done, which is what the driver polls for.
+fn xe_fw_dma_run(uint64 daddr) {
+    if xe_in_ram(daddr, 16) == 0 { return }
+    uint64 control = xe_bswap32(xe_ld(daddr, 4))
+    uint64 length  = xe_bswap32(xe_ld(daddr + 4, 4))
+    uint64 buf     = xe_bswap64(xe_ld(daddr + 8, 8))
+    uint64 sel = control >> 16
+    if (control & 0x08) != 0 { xe_fw_key = sel  xe_fw_pos = 0 }       // SELECT
+    if (control & 0x10) != 0 {                                       // WRITE to device
+        if sel == XE_RAMFB_SEL { xe_ramfb_configure(buf, length) }
+    } else { if (control & 0x02) != 0 {                              // READ from device
+        uint64 i = 0
+        while i < length {
+            xe_st(buf + i, 1, xe_fw_byte(xe_fw_key, xe_fw_pos))
+            xe_fw_pos = xe_fw_pos + 1
+            i = i + 1
+        }
+    } }
+    xe_st(daddr, 4, 0)                                              // control := 0, no error
+}
+
+// --- the PS/2 controller ------------------------------------------------------
+//
+// A one-byte response queue, which is all this needs: the guest writes a
+// command and reads at most one answer before writing the next.
+//
+// IT MUST ANSWER, NOT MERELY ACCEPT. ApexRift's ps2_init waits for the output
+// buffer to fill after a self-test, and a controller that took the command and
+// never replied would leave it spinning out a bounded wait and reporting a
+// keyboard that is not there -- which is a different machine from this one and
+// a worse thing to model than saying nothing at all.
+//
+// NO KEYSTROKES ARE EVER DELIVERED. There is no keyboard on this machine and
+// nothing to type into it; the model exists so that INITIALISATION completes,
+// not so that input works. A guest waiting for a key waits forever, which is
+// exactly what it would do in front of a real machine with no keyboard.
+static uint64 xe_ps2_out = 0            // the queued response
+static uint64 xe_ps2_full = 0
+static uint64 xe_ps2_expect_cfg = 0     // the next 0x60 write is a config byte
+fn xe_ps2_queue(uint64 v) { xe_ps2_out = v  xe_ps2_full = 1 }
+
+static u8[2] XE_CH
+// --- interrupts: the 8259 master, the 8254's channel 0, and delivery -------------
+//
+// UNTIL THIS, NOTHING FIRED. The PIC and PIT were accepted and dropped, `hlt`
+// stopped the machine, and a kernel that ticked under QEMU sat at tick zero here
+// -- every timeout in its network stack fell back to a spin cap. What is modelled
+// now is exactly what ApexRift uses:
+//
+//   * the MASTER 8259: the ICW1..ICW4 init sequence (only ICW2, the vector
+//     base, is kept), the mask register, and the IRR/ISR pair with non-specific
+//     EOI. The slave is accepted and never raises anything -- every IRQ this
+//     tree unmasks is on the master.
+//   * PIT CHANNEL 0: the reload value, from the lo/hi byte pair after a 0x36
+//     command. One IRQ0 per reload period.
+//   * DELIVERY through the guest's own IDT: a 64-bit interrupt or trap gate,
+//     its IST stack from the TSS the guest loaded with `ltr`, RSP aligned to 16
+//     before the frame as long mode does, five words pushed, IF cleared for an
+//     interrupt gate, and the one-instruction STI shadow.
+//
+// TIME IS VIRTUAL AND FIXED, like the CMOS clock: XE_IPS instructions are one
+// second. A host clock would make two runs of the same image print different
+// things, and a transcript that cannot be repeated cannot be diffed. The cost is
+// that "ten milliseconds" is a number of instructions, not an interval -- a
+// guest that measures time against a busy loop sees this machine's speed as a
+// constant, whatever the host is doing.
+static uint64 XE_IPS = 50000000
+static uint64 xe_pic_base = 0x08          // the BIOS default until ICW2
+static uint64 xe_pic_imr = 0xFF
+static uint64 xe_pic_irr = 0
+static uint64 xe_pic_isr = 0
+static uint64 xe_pic_icw = 0              // ICW bytes still expected on 0x21
+static uint64 xe_pit_reload = 0
+static uint64 xe_pit_lo = 0
+static uint64 xe_pit_flip = 0             // 0: next 0x40 write is lo, 1: hi
+static uint64 xe_pit_next = 0             // step count of the next IRQ0
+static uint64 xe_sti_shadow = 0
+static uint64 xe_pic_read_isr = 0         // OCW3: 0 reads IRR from 0x20, 1 reads ISR
+static uint64 xe_idt = 0
+static uint64 xe_idt_lim = 0
+static uint64 xe_tr = 0
+// --- the privilege level ------------------------------------------------------
+//
+// THIS MACHINE USED TO HAVE ONE, and saying so was the honest thing while it
+// was true: iretq discarded CS and SS, so a guest that dropped to ring 3 came
+// back to ring 0 and the difference was invisible. ApexRift's `ring3_run` does
+// exactly that, so no claim about isolation could be made from a run here.
+//
+// IT HAS TWO NOW, and the reason is that the rows which matter most are about
+// the boundary. `sys_dispatch` counts a call as user by `cs & 3`, so an
+// emulator that pushed a kernel CS would report every ring-3 program's
+// syscalls as the kernel's own -- green rows, wrong machine.
+//
+// WHAT IS MODELLED: the CPL, taken from the CS selector's low two bits; the
+// selectors themselves, so a handler reads back what the CPU would have
+// written; and the STACK SWITCH on a ring change, from the TSS's RSP0 or an
+// IST entry. WHAT IS NOT: segment limits, descriptor DPL checks on data
+// access, and paging's user bit -- this machine still does not translate, so
+// ring 3 here cannot be stopped from reading kernel memory. `--devlog` says
+// so, and it is the same shape of statement as NX being reported and not
+// enforced.
+static uint64 xe_cpl = 0
+static uint64 xe_cs_sel = 0x08
+static uint64 xe_ss_sel = 0x10
+static uint64 xe_irqs = 0
+fn xe_irqs_v() -> uint64 { return xe_irqs }
+
+fn xe_pit_period() -> uint64 {
+    if xe_pit_reload == 0 { return 0 }
+    uint64 p = (XE_IPS * xe_pit_reload) / 1193182
+    if p == 0 { p = 1 }
+    return p
+}
+
+// Raise IRQ0 when its time has come. Called between instructions.
+fn xe_pit_poll() {
+    uint64 per = xe_pit_period()
+    if per == 0 { return }
+    if xe_steps >= xe_pit_next {
+        xe_pic_irr = xe_pic_irr | 1
+        xe_pit_next = xe_steps + per
+    }
+}
+
+// The TSS base, read from the descriptor `ltr` selected: a 16-byte system
+// descriptor in long mode, base split across bytes 2..4, 7 and 8..11.
+fn xe_tss_base() -> uint64 {
+    uint64 d = xe_gdt + (xe_tr & 0xFFF8)
+    uint64 b = xe_ld(d + 2, 2) | (xe_ld(d + 4, 1) << 16) | (xe_ld(d + 7, 1) << 24)
+    b = b | (xe_ld(d + 8, 4) << 32)
+    return b
+}
+
+fn xe_flags_word() -> uint64 {
+    uint64 f = 2
+    if xe_cf != 0 { f = f | 1 }
+    if xe_zf != 0 { f = f | 64 }
+    if xe_sf != 0 { f = f | 128 }
+    if xe_if != 0 { f = f | 512 }
+    if xe_of != 0 { f = f | 2048 }
+    return f
+}
+
+// Deliver vector `vec` through the IDT. Returns 0 and stops the machine if the
+// gate cannot be taken -- the real CPU would double-fault, and a model that
+// guessed would carry on somewhere the guest never sent it.
+fn xe_deliver(uint64 vec) -> uint64 {
+    if xe_mode != 64 { xe_stop(XE_BADINT)  return 0 }
+    if (vec * 16 + 15) > xe_idt_lim { xe_stop(XE_BADINT)  return 0 }
+    uint64 g = xe_idt + vec * 16
+    uint64 attr = xe_ld(g + 5, 1)
+    if (attr & 0x80) == 0 { xe_stop(XE_BADINT)  return 0 }
+    uint64 kind = attr & 15
+    if kind != 14 { if kind != 15 { xe_stop(XE_BADINT)  return 0 } }
+    uint64 handler = xe_ld(g, 2) | (xe_ld(g + 6, 2) << 16) | (xe_ld(g + 8, 4) << 32)
+    uint64 ist = xe_ld(g + 4, 1) & 7
+    uint64 old_rsp = xe_reg(4)
+    uint64 old_cs = xe_cs_sel
+    uint64 old_ss = xe_ss_sel
+    uint64 rsp = old_rsp
+    // A RING CHANGE TAKES A NEW STACK, and taking the old one is how a ring-3
+    // program gets to choose where the kernel's frame lands. RSP0 is at offset
+    // 4 of the 64-bit TSS; an IST entry, when the gate names one, wins over it.
+    uint64 new_cs = xe_ld(g + 2, 2)
+    uint64 new_cpl = new_cs & 3
+    if ist != 0 { rsp = xe_ld(xe_tss_base() + 0x24 + (ist - 1) * 8, 8) }
+    else {
+        if new_cpl < xe_cpl { rsp = xe_ld(xe_tss_base() + 4, 8) }
+    }
+    // UNTESTED, BOTH OF THESE, and said so as the 32-bit zero-extension rule is:
+    // the architecture does them on every delivery, and nothing this tree runs
+    // here can tell -- IRQ0's gate has no IST, and krc emits no code whose
+    // correctness depends on a 16-byte stack alignment. A mutation deleting
+    // either changed no witness result.
+    rsp = rsp & 0xFFFFFFFFFFFFFFF0
+    xe_setreg(4, rsp)
+    // THE FRAME CARRIES THE SELECTORS THE CPU WOULD HAVE WRITTEN, which is the
+    // whole point of having a CPL: a handler reading `cs & 3` learns whether a
+    // ring-3 program or the kernel was interrupted, and gets the right answer.
+    xe_push(old_ss, 8)
+    xe_push(old_rsp, 8)
+    xe_push(xe_flags_word(), 8)
+    xe_push(old_cs, 8)
+    xe_push(xe_rip, 8)
+    if kind == 14 { xe_if = 0 }
+    xe_cs_sel = new_cs
+    xe_cpl = new_cpl
+    // SS follows CS's ring. Long mode loads a null SS on a ring change and the
+    // guest never reads it, so the selector is recorded for the frame's sake
+    // and nothing consults its descriptor.
+    if new_cpl == 0 { xe_ss_sel = 0x10 }
+    xe_rip = handler
+    xe_irqs = xe_irqs + 1
+    if xe_devlog != 0 {
+        xe_msg("int: vector ")  xe_msg_dec(vec)  xe_msg(" -> ")  xe_msg_hex(handler)
+        if ist != 0 { xe_msg(" on IST")  xe_msg_dec(ist) }
+        xe_msg("\n")
+    }
+    return 1
+}
+
+// Between instructions: is an unmasked IRQ pending, and may it be taken?
+fn xe_irq_check() {
+    xe_pit_poll()
+    if xe_sti_shadow != 0 { xe_sti_shadow = 0  return }
+    if xe_if == 0 { return }
+    uint64 pend = xe_pic_irr & (0xFF ^ xe_pic_imr)
+    if pend == 0 { return }
+    uint64 irq = 0
+    while ((pend >> irq) & 1) == 0 { irq = irq + 1 }
+    // An IRQ at or below the priority of one in service waits for its EOI.
+    if xe_pic_isr != 0 {
+        uint64 top = 0
+        while ((xe_pic_isr >> top) & 1) == 0 { top = top + 1 }
+        if irq >= top { return }
+    }
+    xe_pic_irr = xe_pic_irr & (0xFF ^ (1 << irq))
+    xe_pic_isr = xe_pic_isr | (1 << irq)
+    xe_deliver(xe_pic_base + irq)
+}
+
+// PORT I/O IS PRIVILEGED, and both directions funnel through these two
+// functions -- all eight in/out opcodes -- so the check lives here once rather
+// than at each of them.
+//
+// IT STOPS RATHER THAN FAULTING, which is a real divergence from QEMU and is
+// named as one: there is no #GP delivery here, so where QEMU raises the fault
+// and lets ApexRift kill the program, this halts and says why. That is the
+// file's standing rule for what it cannot model -- halt and name it -- and it
+// is the honest end for a run whose guest just did something this machine
+// cannot faithfully continue from.
+//
+// IOPL IS NOT MODELLED and nothing needs it: ApexRift's RFLAGS.IOPL is 0, so
+// CPL 0 is the only level that may touch a port, which is exactly this test.
+// --- virtio-blk: a transitional device at 00:04.0, backed by --disk ------------
+//
+// WHY THIS DEVICE. ApexRift's persistent storage on x86_64 is
+// core/virtio_blk.kr, a legacy (0.9.5) transitional virtio-blk-pci driver --
+// vendor 0x1AF4, device 0x1001, every register in one I/O BAR. QEMU's
+// `-drive if=virtio` presents exactly that, and every filesystem test in this
+// tree that touches a real disk ran only under QEMU because this emulator
+// modelled an empty PCI bus. Modelling it here lets those same sessions run
+// inside the observable machine and be compared byte for byte against QEMU.
+//
+// LEGACY, TO MATCH THE DRIVER, WHICH IS THE ONLY THING THAT DRIVES IT. The
+// driver negotiates only VIRTIO_BLK_F_FLUSH and reads capacity from the legacy
+// config space at BAR+0x14; the split virtqueue is walked with the same
+// formulas core/virtio_blk.kr lays it out by (q*16 for the avail ring, the used
+// ring on the next 4096-byte boundary), so the two agree on where the rings are
+// without either consulting the other. That layout is the one mistake the
+// driver's own comment warns produces a device reading its rings out of the
+// middle of the descriptors.
+//
+// ONE CHAIN AT A TIME, POLLED, as the driver drives it: a write to QUEUE_NOTIFY
+// services every newly-available descriptor chain synchronously and advances
+// the used ring before returning, so the driver's spin on the used index sees
+// completion on its first look. No interrupt is raised because the driver takes
+// none.
+//
+// THE BACKING STORE IS A HOST FILE, loaded whole into memory at start and
+// written back on flush and at exit. A run compared against QEMU reads the same
+// initial bytes and sees its own writes within the run, so the transcript is
+// identical; persistence to the file only matters across runs, and the harness
+// gives each engine its own copy.
+static uint64 XBLK_DEVFN   = 0x0020         // (bus 0, dev 4, fn 0) >> 8, the form xe_pci_is_nic uses
+static uint64 XBLK_IO      = 0xC040         // legacy I/O BAR base; the NIC's unused BAR1 sits at 0xC000
+static uint64 XBLK_IO_SPAN = 0x40
+static uint64 XBLK_QSIZE   = 256            // QUEUE_NUM: what QEMU's legacy virtio-blk reports
+static uint64 XBLK_F_FLUSH = 512            // VIRTIO_BLK_F_FLUSH, bit 9 -- the only feature offered
+
+static u8[64] xe_blk_cfg                     // PCI config space, when a disk is present
+static uint64 xe_disk         = 0            // backing bytes in host RAM, 0 = no --disk
+static uint64 xe_disk_path    = 0
+static uint64 xe_disk_bytes   = 0
+static uint64 xe_disk_sectors = 0
+static uint64 xe_disk_dirty   = 0
+static uint64 xe_vq_pfn       = 0
+static uint64 xe_vq_sel       = 0
+static uint64 xe_vq_status    = 0
+static uint64 xe_vq_gfeat     = 0
+static uint64 xe_blk_last_avail = 0
+static uint64 xe_blk_reqs     = 0            // chains serviced, for --devlog
+
+static uint64 XBLK_T_IN    = 0
+static uint64 XBLK_T_OUT   = 1
+static uint64 XBLK_T_FLUSH = 4
+
+fn xe_blk_init() -> uint64 {
+    uint64 h = file_open(xe_disk_path, 0)
+    if is_errno(h) != 0 {
+        xe_msg("x86emu: cannot open the disk ")  xe_msg(xe_disk_path)  xe_msg("\n")
+        return 0
+    }
+    xe_disk_bytes = file_size(h)
+    if xe_disk_bytes == 0 {
+        xe_msg("x86emu: the disk is empty ")  xe_msg(xe_disk_path)  xe_msg("\n")
+        file_close(h)
+        return 0
+    }
+    uint64 alloc_bytes = (xe_disk_bytes + 511) & 0xFFFFFFFFFFFFFE00
+    xe_disk = alloc(alloc_bytes)
+    if xe_disk == 0 { xe_msg("x86emu: cannot allocate the disk buffer\n")  file_close(h)  return 0 }
+    memset(xe_disk, 0, alloc_bytes)
+    file_read(h, xe_disk, xe_disk_bytes)
+    file_close(h)
+    xe_disk_sectors = alloc_bytes / 512
+
+    memset(xe_blk_cfg, 0, 64)
+    store16(xe_blk_cfg + 0x00, 0x1AF4)       // vendor: Red Hat / virtio
+    store16(xe_blk_cfg + 0x02, 0x1001)       // device: legacy block
+    store16(xe_blk_cfg + 0x04, 0x0000)       // command; pci_enable_device turns it on
+    store8(xe_blk_cfg + 0x08, 0x00)          // revision 0 == transitional
+    store8(xe_blk_cfg + 0x09, 0x00)          // prog-if
+    store8(xe_blk_cfg + 0x0A, 0x00)          // subclass
+    store8(xe_blk_cfg + 0x0B, 0x01)          // class: mass storage
+    store8(xe_blk_cfg + 0x0E, 0x00)          // header type: single function
+    store32(xe_blk_cfg + 0x10, XBLK_IO | 1)  // BAR0: an I/O BAR
+    store16(xe_blk_cfg + 0x2C, 0x1AF4)       // subsystem vendor
+    store16(xe_blk_cfg + 0x2E, 0x0002)       // subsystem id: block
+    store8(xe_blk_cfg + 0x3C, 0x00)          // interrupt line
+    store8(xe_blk_cfg + 0x3D, 0x01)          // interrupt pin A (unused; the driver polls)
+
+    if xe_devlog != 0 {
+        xe_msg("disk: ")  xe_msg_dec(xe_disk_bytes)  xe_msg(" bytes, ")
+        xe_msg_dec(xe_disk_sectors)  xe_msg(" sectors at 00:04.0\n")
+    }
+    return 1
+}
+
+// Bus 0, device 4, function 0, enable bit set -- xe_pci_is_nic's test, one slot up.
+fn xe_pci_is_blk(uint64 addr) -> uint64 {
+    if xe_disk == 0 { return 0 }
+    if (addr & 0x80000000) == 0 { return 0 }
+    if ((addr >> 8) & 0xFFFF) != XBLK_DEVFN { return 0 }
+    return 1
+}
+
+// disk <-> guest, 8 bytes at a time then the tail. Both are host pointers: the
+// caller has already added xe_mem to the guest-physical address.
+fn xe_blk_copy(uint64 dst, uint64 src, uint64 n) {
+    uint64 i = 0
+    while i + 8 <= n { store64(dst + i, load64(src + i))  i = i + 8 }
+    while i < n { store8(dst + i, load8(src + i))  i = i + 1 }
+}
+
+fn xe_blk_persist() {
+    if xe_disk_dirty == 0 { return }
+    uint64 fd = h_open(xe_disk_path, O_WRONLY | O_CREAT | O_TRUNC, 420)
+    if h_is_err(fd) != 0 {
+        xe_msg("x86emu: cannot write the disk back to ")  xe_msg(xe_disk_path)  xe_msg("\n")
+        return
+    }
+    h_write_all(fd, xe_disk, xe_disk_bytes)
+    h_close(fd)
+    xe_disk_dirty = 0
+}
+
+// One transfer for a serviced chain. Out of range is refused, which leaves the
+// status byte poisoned and makes the driver report an I/O error -- what a real
+// device does, rather than walking off the buffer.
+fn xe_blk_xfer(uint64 rtype, uint64 sector, uint64 gaddr, uint64 len) -> uint64 {
+    if sector * 512 + len > xe_disk_sectors * 512 { return 0 }
+    if xe_in_ram(gaddr, len) == 0 { return 0 }
+    if rtype == XBLK_T_IN {
+        xe_blk_copy(xe_mem + gaddr, xe_disk + sector * 512, len)
+        return 1
+    }
+    if rtype == XBLK_T_OUT {
+        xe_blk_copy(xe_disk + sector * 512, xe_mem + gaddr, len)
+        xe_disk_dirty = 1
+        return 1
+    }
+    return 0
+}
+
+// Service every chain the guest has made available. Called on QUEUE_NOTIFY.
+fn xe_blk_service() {
+    if xe_disk == 0 { return }
+    if xe_vq_pfn == 0 { return }
+    uint64 q = XBLK_QSIZE
+    uint64 ring = xe_vq_pfn << 12
+    uint64 avail_off = q * 16
+    uint64 used_a = q * 16 + 6 + q * 2
+    uint64 used_off = (used_a + 4095) & 0xFFFFFFFFFFFFF000
+
+    uint64 avail_idx = xe_ld(ring + avail_off + 2, 2)
+    while xe_blk_last_avail != avail_idx {
+        uint64 head = xe_ld(ring + avail_off + 4 + (xe_blk_last_avail % q) * 2, 2)
+
+        // desc0: the 16-byte request header.
+        uint64 haddr = xe_ld(ring + head * 16 + 0, 8)
+        uint64 hflags = xe_ld(ring + head * 16 + 12, 2)
+        uint64 rtype = xe_ld(haddr + 0, 4)
+        uint64 sector = xe_ld(haddr + 8, 8)
+
+        uint64 ok = 1
+        uint64 written = 0
+        uint64 statusaddr = 0
+
+        if (hflags & 1) != 0 {                        // VRING_NEXT: a chain follows
+            uint64 d1 = xe_ld(ring + head * 16 + 14, 2)
+            uint64 f1 = xe_ld(ring + d1 * 16 + 12, 2)
+            if (f1 & 1) != 0 {                        // d1 is data, d2 the status
+                uint64 daddr = xe_ld(ring + d1 * 16 + 0, 8)
+                uint64 dlen = xe_ld(ring + d1 * 16 + 8, 4)
+                ok = xe_blk_xfer(rtype, sector, daddr, dlen)
+                if ok != 0 { if rtype == XBLK_T_IN { written = dlen } }
+                uint64 d2 = xe_ld(ring + d1 * 16 + 14, 2)
+                statusaddr = xe_ld(ring + d2 * 16 + 0, 8)
+            } else {                                  // d1 IS the status: a FLUSH
+                statusaddr = xe_ld(ring + d1 * 16 + 0, 8)
+                if rtype == XBLK_T_FLUSH { xe_blk_persist() }
+            }
+        }
+
+        // Status byte: 0 success, 1 I/O error. The driver poisoned it with 0xFF
+        // and treats anything but 0 as failure.
+        if statusaddr != 0 {
+            if ok != 0 { xe_st(statusaddr, 1, 0) }
+            else { xe_st(statusaddr, 1, 1) }
+        }
+        written = written + 1
+
+        uint64 uidx = xe_ld(ring + used_off + 2, 2)
+        xe_st(ring + used_off + 4 + (uidx % q) * 8, 4, head)
+        xe_st(ring + used_off + 4 + (uidx % q) * 8 + 4, 4, written)
+        xe_st(ring + used_off + 2, 2, (uidx + 1) & 0xFFFF)
+
+        xe_blk_last_avail = (xe_blk_last_avail + 1) & 0xFFFF
+        xe_blk_reqs = xe_blk_reqs + 1
+    }
+}
+
+fn xe_blk_port_out(uint64 off, uint64 v, uint64 size) {
+    if off == 0x04 { xe_vq_gfeat = v & 0xFFFFFFFF  return }        // guest features
+    if off == 0x08 { xe_vq_pfn = v & 0xFFFFFFFF  return }          // queue PFN
+    if off == 0x0E { xe_vq_sel = v & 0xFFFF  return }             // queue select
+    if off == 0x10 { xe_blk_service()  return }                   // queue notify
+    if off == 0x12 {                                             // device status
+        xe_vq_status = v & 0xFF
+        if xe_vq_status == 0 { xe_vq_pfn = 0  xe_vq_sel = 0  xe_blk_last_avail = 0 }
+        return
+    }
+    xe_dlog("virtio-blk: ignored register write", XBLK_IO + off, v)
+}
+
+fn xe_blk_port_in(uint64 off, uint64 size) -> uint64 {
+    if off == 0x00 { return XBLK_F_FLUSH }                        // host features, low 32
+    if off == 0x04 { return xe_vq_gfeat }
+    if off == 0x08 { return xe_vq_pfn }
+    if off == 0x0C {                                             // queue num, 16-bit
+        if xe_vq_sel == 0 { return XBLK_QSIZE }
+        return 0
+    }
+    if off == 0x12 { return xe_vq_status }                        // device status
+    if off == 0x13 { return 0 }                                  // ISR: nothing pending
+    if off >= 0x14 {                                            // config: capacity, LE u64
+        uint64 c = off - 0x14
+        uint64 r = 0
+        uint64 i = 0
+        while i < size {
+            if c + i < 8 { r = r | (((xe_disk_sectors >> ((c + i) * 8)) & 255) << (i * 8)) }
+            i = i + 1
+        }
+        return r
+    }
+    xe_dlog("virtio-blk: read of an unmodelled register", XBLK_IO + off, 0)
+    return 0
+}
+
+fn xe_out(uint64 port, uint64 v, uint64 size) {
+    if xe_cpl != 0 {
+        if xe_devlog != 0 {
+            xe_msg("cpu: out refused -- port ")  xe_msg_hex(port)
+            xe_msg(" at CPL ")  xe_msg_dec(xe_cpl)  xe_msg("\n")
+        }
+        xe_stop(XE_PRIV)
+        return
+    }
+    if port == XE_UART {
+        if (xe_uart_lcr & 0x80) != 0 {
+            xe_dlog("IGNORED: divisor latch low, not a character (DLAB is set)", port, v & 255)
+            return
+        }
+        store8(XE_CH, v & 255)
+        file_write(1, XE_CH, 1)
+        xe_uart_chars = xe_uart_chars + 1
+        xe_dlog("THR: character emitted", port, v & 255)
+        return
+    }
+    if port == XE_UART + 3 {
+        xe_uart_lcr = v & 255
+        xe_dlog("LCR: line control set", port, xe_uart_lcr)
+        return
+    }
+    if port == XE_UART + 1 {
+        if (xe_uart_lcr & 0x80) != 0 {
+            xe_dlog("IGNORED: divisor latch high (DLAB is set)", port, v & 255)
+            return
+        }
+        xe_dlog("IGNORED: interrupt enable, no interrupts modelled", port, v & 255)
+        return
+    }
+    if port == XE_UART + 7 {
+        xe_uart_scratch = v & 255
+        xe_dlog("SCR: scratch written", port, xe_uart_scratch)
+        return
+    }
+    if port > XE_UART {
+        if port < XE_UART + 8 {
+            xe_dlog("IGNORED: only THR and SCR are modelled", port, v & 255)
+            return
+        }
+    }
+    if port == 0x70 {
+        // The NMI-disable bit rides in the top of the index and is not part of
+        // the register number. Leaving it in makes every read after a write
+        // land 128 registers away.
+        xe_cmos_idx = v & 0x7F
+        xe_dlog("CMOS: index selected", port, xe_cmos_idx)
+        return
+    }
+    if port == 0x71 {
+        xe_dlog("IGNORED: the CMOS is read-only in this model", port, v & 255)
+        return
+    }
+    // THE MASTER PIC. Bit 4 set is ICW1 (init: three more bytes follow on 0x21);
+    // bit 3 set is OCW3, which reads nothing back here; otherwise OCW2, and
+    // 0x20 is the non-specific EOI that clears the highest bit in service.
+    if port == 0x20 {
+        uint64 b = v & 255
+        if (b & 0x10) != 0 {
+            xe_pic_icw = 3
+            xe_pic_imr = 0
+            xe_pic_isr = 0
+            xe_pic_irr = 0
+            xe_dlog("PIC master: init (ICW1)", port, b)
+            return
+        }
+        if (b & 0x08) != 0 {
+            // OCW3: which register a read of 0x20 returns -- 0x0A the IRR,
+            // 0x0B the ISR. A guest waits on "a tick is pending" this way.
+            if (b & 3) == 2 { xe_pic_read_isr = 0 }
+            if (b & 3) == 3 { xe_pic_read_isr = 1 }
+            return
+        }
+        if b == 0x20 {
+            if xe_pic_isr != 0 {
+                uint64 t = 0
+                while ((xe_pic_isr >> t) & 1) == 0 { t = t + 1 }
+                xe_pic_isr = xe_pic_isr & (0xFF ^ (1 << t))
+            }
+            return
+        }
+        xe_dlog("IGNORED: PIC OCW2 other than a non-specific EOI", port, b)
+        return
+    }
+    if port == 0x21 {
+        uint64 b = v & 255
+        if xe_pic_icw == 3 {
+            xe_pic_base = b & 0xF8
+            xe_pic_icw = 2
+            xe_dlog("PIC master: vector base (ICW2)", port, xe_pic_base)
+            return
+        }
+        if xe_pic_icw != 0 { xe_pic_icw = xe_pic_icw - 1  return }
+        xe_pic_imr = b
+        xe_dlog("PIC master: mask", port, b)
+        return
+    }
+    if port == 0xA0 { xe_dlog("IGNORED: PIC slave, nothing is wired to it here", port, v & 255)  return }
+    if port == 0xA1 { xe_dlog("IGNORED: PIC slave mask", port, v & 255)  return }
+    // PIT CHANNEL 0, lo then hi. Channels 1 and 2 have nothing attached.
+    if port == 0x43 {
+        uint64 b = v & 255
+        if (b & 0xC0) == 0 { xe_pit_flip = 0 }
+        xe_dlog("PIT: command", port, b)
+        return
+    }
+    if port == 0x40 {
+        uint64 b = v & 255
+        if xe_pit_flip == 0 { xe_pit_lo = b  xe_pit_flip = 1  return }
+        xe_pit_flip = 0
+        xe_pit_reload = xe_pit_lo | (b << 8)
+        if xe_pit_reload == 0 { xe_pit_reload = 65536 }
+        xe_pit_next = xe_steps + xe_pit_period()
+        xe_dlog("PIT: channel 0 reload", port, xe_pit_reload)
+        return
+    }
+    if port >= 0x41 { if port <= 0x42 {
+        xe_dlog("IGNORED: PIT channels 1-2, nothing attached", port, v & 255)
+        return
+    } }
+    if port == 0x510 {
+        xe_fw_key = v & 0xFFFF
+        xe_fw_pos = 0
+        xe_dlog("fw_cfg: key selected", port, xe_fw_key)
+        return
+    }
+    if port == 0x514 {
+        xe_fw_dma_hi = v & 0xFFFFFFFF
+        return
+    }
+    if port == 0x518 {
+        if xe_ramfb_on == 0 {
+            xe_dlog("IGNORED: fw_cfg DMA, which the id register says is absent", port, v)
+            return
+        }
+        uint64 daddr = (xe_bswap32(xe_fw_dma_hi) << 32) | xe_bswap32(v & 0xFFFFFFFF)
+        xe_fw_dma_run(daddr)
+        return
+    }
+    if port == 0x51C {
+        if xe_ramfb_on == 0 {
+            xe_dlog("IGNORED: fw_cfg DMA, which the id register says is absent", port, v)
+            return
+        }
+        uint64 daddr2 = (xe_bswap32(xe_fw_dma_hi) << 32) | xe_bswap32(v & 0xFFFFFFFF)
+        xe_fw_dma_run(daddr2)
+        return
+    }
+    // THE VGA TEXT CONSOLE. Its character cells live at 0xB8000, which is inside
+    // this machine's RAM and therefore written for real -- what is not modelled
+    // is the CRTC, whose registers move a cursor nothing draws. Accepted and
+    // named: a guest that positions a cursor on a screen with no cursor is
+    // doing something reasonable, and stopping it would be wrong.
+    if port == 0x3D4 { xe_dlog("IGNORED: VGA CRTC index, no cursor modelled", port, v & 255)  return }
+    if port == 0x3D5 { xe_dlog("IGNORED: VGA CRTC data, no cursor modelled", port, v & 255)  return }
+    if port == 0x3C0 { xe_dlog("IGNORED: VGA attribute controller", port, v & 255)  return }
+    if port == 0x3C2 { xe_dlog("IGNORED: VGA misc output", port, v & 255)  return }
+    if port >= 0x3C4 { if port <= 0x3CF {
+        xe_dlog("IGNORED: VGA sequencer/graphics registers", port, v & 255)
+        return
+    } }
+    // PCI CONFIGURATION SPACE, and this machine genuinely has no devices on it.
+    // The address register is remembered; every read of the data register
+    // answers all-ones, which is what a bus with nothing at that slot returns
+    // and what every enumeration in this tree already knows how to interpret.
+    // A QEMU run without `-device e1000` gives the same answer, so a guest that
+    // reports "no NIC" here is not misinformed -- it is correct about this
+    // machine.
+    if port == 0xCF8 { xe_pci_addr = v  return }
+    if port >= 0xCFC { if port <= 0xCFF {
+        if xe_pci_is_nic(xe_pci_addr) != 0 {
+            uint64 reg = (xe_pci_addr & 0xFC) + (port - 0xCFC)
+            // COMMAND is writable; a BAR sizing probe (all-ones) reads back the
+            // BAR's size mask; everything else in this header is fixed.
+            if reg == 0x04 { store16(xe_e1k_cfg + 4, v & 0xFFFF)  return }
+            if reg == 0x10 {
+                if (v & 0xFFFFFFFF) == 0xFFFFFFFF { store32(xe_e1k_cfg + 0x10, 0xFFFE0000) }
+                else { store32(xe_e1k_cfg + 0x10, v & 0xFFFFFFF0) }
+                return
+            }
+            xe_dlog("IGNORED: a write to fixed NIC config space", xe_pci_addr, v)
+            return
+        }
+        if xe_pci_is_blk(xe_pci_addr) != 0 {
+            uint64 rb = (xe_pci_addr & 0xFC) + (port - 0xCFC)
+            if rb == 0x04 { store16(xe_blk_cfg + 4, v & 0xFFFF)  return }
+            if rb == 0x10 {
+                if (v & 0xFFFFFFFF) == 0xFFFFFFFF { store32(xe_blk_cfg + 0x10, (0xFFFFFFFF ^ (XBLK_IO_SPAN - 1)) | 1) }
+                else { store32(xe_blk_cfg + 0x10, (v & 0xFFFFFFFC) | 1) }
+                return
+            }
+            xe_dlog("IGNORED: a write to fixed virtio-blk config space", xe_pci_addr, v)
+            return
+        }
+        xe_dlog("IGNORED: a write to an empty PCI slot", port, v)
+        return
+    } }
+    if port == 0x64 {
+        uint64 c = v & 255
+        if c == 0xAA { xe_ps2_queue(0x55)  xe_dlog("PS2: controller self-test passed", port, 0x55)  return }
+        if c == 0xAB { xe_ps2_queue(0x00)  xe_dlog("PS2: port 1 test passed", port, 0)  return }
+        if c == 0xA9 { xe_ps2_queue(0x00)  xe_dlog("PS2: port 2 test passed", port, 0)  return }
+        if c == 0x20 { xe_ps2_queue(0x45)  xe_dlog("PS2: config byte read", port, 0x45)  return }
+        if c == 0x60 { xe_ps2_expect_cfg = 1  xe_dlog("PS2: config byte write pending", port, 0)  return }
+        xe_dlog("IGNORED: PS/2 controller command with no response", port, c)
+        return
+    }
+    if port == 0x60 {
+        if xe_ps2_expect_cfg != 0 {
+            xe_ps2_expect_cfg = 0
+            xe_dlog("PS2: config byte accepted", port, v & 255)
+            return
+        }
+        // A COMMAND TO THE DEVICE, and a device that is there acknowledges.
+        // 0xFA is the acknowledgement every PS/2 device sends, and a guest that
+        // got silence would conclude the port is empty.
+        xe_ps2_queue(0xFA)
+        xe_dlog("PS2: device command acknowledged", port, v & 255)
+        return
+    }
+    // ACPI SOFT-OFF, which QEMU puts at 0x604 and which ApexRift's `poweroff`
+    // writes. A CLEAN STOP, distinct from a halt and from a fault: a guest that
+    // shut the machine down did not crash, and a run that reported the same
+    // reason for both would make every scripted session ambiguous about whether
+    // it finished or fell over.
+    if port == 0x604 {
+        if (v & 0x2000) != 0 {
+            xe_dlog("ACPI: soft-off requested", port, v)
+            xe_stop(XE_POWEROFF)
+            return
+        }
+        xe_dlog("IGNORED: ACPI control write that is not a shutdown", port, v)
+        return
+    }
+    if port == 0x80 { return }                       // the POST/delay port
+    // A PORT NOBODY MODELS IS A STOP, not a silent drop. The whole point of
+    // this emulator is that a guest talking to nothing is distinguishable from
+    // a guest talking to something -- and a catch-all that accepted everything
+    // would give that up for every device added after this one.
+    if xe_disk != 0 { if port >= XBLK_IO { if port < XBLK_IO + XBLK_IO_SPAN {
+        xe_blk_port_out(port - XBLK_IO, v, size)
+        return
+    } } }
+    xe_dlog("UNMODELLED PORT", port, v)
+    xe_stop(XE_BADPORT)
+}
+fn xe_in(uint64 port, uint64 size) -> uint64 {
+    if xe_cpl != 0 {
+        if xe_devlog != 0 {
+            xe_msg("cpu: in refused -- port ")  xe_msg_hex(port)
+            xe_msg(" at CPL ")  xe_msg_dec(xe_cpl)  xe_msg("\n")
+        }
+        xe_stop(XE_PRIV)
+        return 0
+    }
+    if port == XE_UART + 5 {
+        // Line status. The transmitter is always empty and always ready: a
+        // model that reported busy would be more faithful and would also make
+        // every polling loop in this tree spin against a machine that never
+        // drains. Bit 0 says a byte has arrived, and it is answered from stdin.
+        xe_rx_pump()
+        if xe_rx_full != 0 { return 0x61 }
+        return 0x60
+    }
+    if port == XE_UART {
+        xe_rx_pump()
+        if xe_rx_full != 0 {
+            xe_rx_full = 0
+            return xe_rx_byte
+        }
+        return 0
+    }
+    if port == XE_UART + 7 {
+        xe_dlog("SCR: scratch read back", port, xe_uart_scratch)
+        return xe_uart_scratch
+    }
+    if port == XE_UART + 3 { return xe_uart_lcr }
+    if port > XE_UART {
+        if port < XE_UART + 8 {
+            xe_dlog("IGNORED: read of an unmodelled UART register", port, 0)
+            return 0
+        }
+    }
+    if port == 0x71 {
+        uint64 v = xe_cmos_read(xe_cmos_idx)
+        xe_dlog("CMOS: register read", xe_cmos_idx, v)
+        return v
+    }
+    if port == 0x511 {
+        uint64 v = xe_fw_byte(xe_fw_key, xe_fw_pos)
+        xe_fw_pos = xe_fw_pos + 1
+        return v
+    }
+    if port == 0x21 { return xe_pic_imr }
+    if port == 0x20 {
+        // Time has to move for an IRR read to mean anything: a guest polling
+        // "is a tick pending" in a loop must eventually see one.
+        xe_pit_poll()
+        if xe_pic_read_isr != 0 { return xe_pic_isr }
+        return xe_pic_irr
+    }
+    if port == 0xA1 { return 0xFF }
+    if port >= 0xCFC { if port <= 0xCFF {
+        if xe_pci_is_nic(xe_pci_addr) != 0 {
+            uint64 reg = (xe_pci_addr & 0xFC) + (port - 0xCFC)
+            if reg + size > 64 { return 0 }
+            if size == 1 { return load8(xe_e1k_cfg + reg) }
+            if size == 2 { return load16(xe_e1k_cfg + reg) }
+            return load32(xe_e1k_cfg + reg)
+        }
+        if xe_pci_is_blk(xe_pci_addr) != 0 {
+            uint64 rb = (xe_pci_addr & 0xFC) + (port - 0xCFC)
+            if rb + size > 64 { return 0 }
+            if size == 1 { return load8(xe_blk_cfg + rb) }
+            if size == 2 { return load16(xe_blk_cfg + rb) }
+            return load32(xe_blk_cfg + rb)
+        }
+        // ALL-ONES IS THE ANSWER FOR AN ABSENT DEVICE, not zero. A vendor id of
+        // 0x0000 is a legitimate value that some enumerators accept; 0xFFFF is
+        // the one the bus returns when nothing drives the lines, and it is what
+        // "there is nothing here" has to look like.
+        xe_dlog("PCI: empty slot", xe_pci_addr, 0xFFFFFFFF)
+        return 0xFFFFFFFF
+    } }
+    if port == 0x3DA { return 0 }                    // VGA input status: no retrace
+    if port == 0x3D5 { return 0 }
+    if port == 0x64 {
+        // Bit 0: something to read. Bit 1: the input buffer is full, which it
+        // never is here -- this controller accepts a command the instant it is
+        // written, so a guest waiting for bit 1 to clear never waits.
+        if xe_ps2_full != 0 { return 1 }
+        return 0
+    }
+    if port == 0x60 {
+        uint64 v = xe_ps2_out
+        xe_ps2_full = 0
+        return v
+    }
+    if xe_disk != 0 { if port >= XBLK_IO { if port < XBLK_IO + XBLK_IO_SPAN {
+        return xe_blk_port_in(port - XBLK_IO, size)
+    } } }
+    xe_dlog("UNMODELLED PORT", port, 0)
+    xe_stop(XE_BADPORT)
+    return 0
+}
+
+// --- ModRM --------------------------------------------------------------------
+//
+// Decoded into three answers: is the operand a register, which one, and if it
+// is memory, what address. REX is passed in rather than read here, because the
+// prefix is consumed before the opcode and the opcode decides whether a ModRM
+// byte follows at all.
+static uint64 xe_mod_isreg = 0
+static uint64 xe_mod_rm    = 0          // register number, or the address
+static uint64 xe_mod_reg   = 0          // the /r field, already REX.R-extended
+// THE ONE SEGMENT THAT IS NOT FLAT. 0x2E/0x3E/0x26/0x64 stay ignored because
+// long mode forces their bases to zero; GS does NOT, and a SYSCALL entry has no
+// register to spare, so reaching its per-CPU block through gs: is the only way
+// it can be written at all (core/syscall.kr says why at length). Ignoring the
+// prefix made `mov gs:[0], rsp` a write to address 0.
+static uint64 xe_seg_gs = 0
+static uint64 xe_gs_base = 0
+static uint64 xe_kgs_base = 0
+// The three MSRs SYSCALL and SYSRET read. STAR[47:32] is the kernel CS (SS is
+// that +8); STAR[63:48] is the SYSRET base, whose CS is +16 and SS +8, with RPL
+// forced to 3. SFMASK names the RFLAGS bits cleared on entry.
+static uint64 xe_star = 0
+static uint64 xe_lstar = 0
+static uint64 xe_sfmask = 0
+
+fn xe_modrm(uint64 rex) {
+    uint64 m = xe_fetch8()
+    uint64 mod = (m >> 6) & 3
+    uint64 reg = (m >> 3) & 7
+    uint64 rm  = m & 7
+    if (rex & 4) != 0 { reg = reg + 8 }
+    xe_mod_reg = reg
+
+    if mod == 3 {
+        xe_mod_isreg = 1
+        xe_mod_rm = rm
+        if (rex & 1) != 0 { xe_mod_rm = xe_mod_rm + 8 }
+        return
+    }
+    xe_mod_isreg = 0
+
+    uint64 base = 0
+    uint64 index_val = 0
+    if rm == 4 {
+        // A SIB byte. Scale-index-base, and the index is `none` when the index
+        // field is 4 -- which is exactly how `(%rsp)` is encoded, so getting
+        // this wrong makes every stack access read register 4 as an index.
+        uint64 sib = xe_fetch8()
+        uint64 scale = (sib >> 6) & 3
+        uint64 idx = (sib >> 3) & 7
+        uint64 bse = sib & 7
+        if (rex & 2) != 0 { idx = idx + 8 }
+        if (rex & 1) != 0 { bse = bse + 8 }
+        if (idx & 15) != 4 { index_val = xe_reg(idx) << scale }
+        if (idx & 15) == 4 { if (rex & 2) != 0 { index_val = xe_reg(idx) << scale } }
+        if bse == 5 {
+            if mod == 0 {
+                base = xe_sx32(xe_fetch32())
+            }
+            if mod != 0 { base = xe_reg(bse) }
+        }
+        if bse != 5 { base = xe_reg(bse) }
+    }
+    if rm != 4 {
+        if rm == 5 {
+            if mod == 0 {
+                // RIP-relative in 64-bit mode; a bare disp32 in 32-bit mode.
+                // The two are different addresses for the same bytes, which is
+                // why the mode is consulted rather than assumed.
+                uint64 d = xe_sx32(xe_fetch32())
+                if xe_mode == 64 {
+                    // The displacement is from the END of the instruction, and
+                    // the instruction is not finished being decoded -- but
+                    // every RIP-relative form this decoder handles has no
+                    // immediate after the displacement, so RIP is already the
+                    // end.
+                    xe_mod_rm = xe_rip + d
+                    return
+                }
+                xe_mod_rm = d
+                if xe_seg_gs != 0 { xe_mod_rm = xe_mod_rm + xe_gs_base }
+                return
+            }
+            base = xe_reg(5)
+            if (rex & 1) != 0 { base = xe_reg(13) }
+        }
+        if rm != 5 {
+            uint64 b = rm
+            if (rex & 1) != 0 { b = b + 8 }
+            base = xe_reg(b)
+        }
+    }
+    uint64 disp = 0
+    if mod == 1 { disp = xe_sx8(xe_fetch8()) }
+    if mod == 2 { disp = xe_sx32(xe_fetch32()) }
+    xe_mod_rm = base + index_val + disp
+    if xe_seg_gs != 0 { xe_mod_rm = xe_mod_rm + xe_gs_base }
+}
+
+// Operand width in bytes, from the prefixes. 8 with REX.W, 2 with the 0x66
+// operand-size prefix, 4 otherwise -- and 4 is the one that surprises: a 32-bit
+// write to a 64-bit register ZEROES the top half, which is not what a naive
+// masked store does.
+fn xe_opsize(uint64 rex, uint64 osz) -> uint64 {
+    if (rex & 8) != 0 { return 8 }
+    if osz != 0 { return 2 }
+    return 4
+}
+fn xe_rd_rm(uint64 size) -> uint64 {
+    if xe_mod_isreg != 0 {
+        uint64 v = xe_reg(xe_mod_rm)
+        if size == 8 { return v }
+        return v & ((1 << (size * 8)) - 1)
+    }
+    return xe_ld(xe_mod_rm, size)
+}
+fn xe_wr_rm(uint64 size, uint64 v) {
+    if xe_mod_isreg != 0 {
+        // WRITING 32 BITS ZEROES THE UPPER 32, which is the rule that makes
+        // `xor %eax,%eax` clear all of RAX. Preserving them instead leaves
+        // stale high bits in every register the emitted code believed it had
+        // cleared, and the symptom appears far from the cause.
+        //
+        // NOT REACHED BY ANY WITNESS, and said so rather than left to look
+        // tested. A mutation that made this preserve the upper half changed no
+        // result, and the disassembly says why: krc's 64-bit output uses REX.W
+        // everywhere -- even `x & 0xFFFFFFFF` becomes a 64-bit AND -- so the
+        // only 32-bit register writes in an image are in the boot stub, where
+        // the upper half is not yet meaningful. The rule stays because it is
+        // the architecture's, and the day hand-written asm or a changed
+        // compiler emits one, silently keeping those bits would be a defect
+        // nothing else in this file could catch.
+        if size == 8 { xe_setreg(xe_mod_rm, v)  return }
+        if size == 4 { xe_setreg(xe_mod_rm, v & 0xFFFFFFFF)  return }
+        uint64 mask = (1 << (size * 8)) - 1
+        xe_setreg(xe_mod_rm, (xe_reg(xe_mod_rm) & (0xFFFFFFFFFFFFFFFF ^ mask)) | (v & mask))
+        return
+    }
+    xe_st(xe_mod_rm, size, v)
+}
+fn xe_rd_reg(uint64 size) -> uint64 {
+    uint64 v = xe_reg(xe_mod_reg)
+    if size == 8 { return v }
+    return v & ((1 << (size * 8)) - 1)
+}
+fn xe_wr_reg(uint64 size, uint64 v) {
+    if size == 8 { xe_setreg(xe_mod_reg, v)  return }
+    if size == 4 { xe_setreg(xe_mod_reg, v & 0xFFFFFFFF)  return }
+    uint64 mask = (1 << (size * 8)) - 1
+    xe_setreg(xe_mod_reg, (xe_reg(xe_mod_reg) & (0xFFFFFFFFFFFFFFFF ^ mask)) | (v & mask))
+}
+
+// --- flags --------------------------------------------------------------------
+fn xe_msb(uint64 size) -> uint64 { return 1 << (size * 8 - 1) }
+fn xe_trunc(uint64 v, uint64 size) -> uint64 {
+    if size == 8 { return v }
+    return v & ((1 << (size * 8)) - 1)
+}
+fn xe_flags_logic(uint64 r, uint64 size) {
+    uint64 t = xe_trunc(r, size)
+    xe_zf = 0
+    if t == 0 { xe_zf = 1 }
+    xe_sf = 0
+    if (t & xe_msb(size)) != 0 { xe_sf = 1 }
+    xe_cf = 0
+    xe_of = 0
+}
+fn xe_flags_add(uint64 a, uint64 b, uint64 size) -> uint64 {
+    uint64 r = xe_trunc(a + b, size)
+    xe_zf = 0
+    if r == 0 { xe_zf = 1 }
+    xe_sf = 0
+    if (r & xe_msb(size)) != 0 { xe_sf = 1 }
+    xe_cf = 0
+    if r < xe_trunc(a, size) { xe_cf = 1 }
+    // Overflow is a SIGNED condition and is not the carry: both operands the
+    // same sign and the result the other. A jl/jg that read the carry instead
+    // would be right for unsigned comparisons and wrong for every other one.
+    xe_of = 0
+    uint64 sa = xe_trunc(a, size) & xe_msb(size)
+    uint64 sb = xe_trunc(b, size) & xe_msb(size)
+    uint64 sr = r & xe_msb(size)
+    if sa == sb { if sr != sa { xe_of = 1 } }
+    return r
+}
+fn xe_flags_sub(uint64 a, uint64 b, uint64 size) -> uint64 {
+    uint64 ta = xe_trunc(a, size)
+    uint64 tb = xe_trunc(b, size)
+    uint64 r = xe_trunc(ta - tb, size)
+    xe_zf = 0
+    if r == 0 { xe_zf = 1 }
+    xe_sf = 0
+    if (r & xe_msb(size)) != 0 { xe_sf = 1 }
+    xe_cf = 0
+    if ta < tb { xe_cf = 1 }
+    xe_of = 0
+    uint64 sa = ta & xe_msb(size)
+    uint64 sb = tb & xe_msb(size)
+    uint64 sr = r & xe_msb(size)
+    if sa != sb { if sr != sa { xe_of = 1 } }
+    return r
+}
+
+// --- the decoder --------------------------------------------------------------
+//
+// One instruction per call. Prefixes first, then the opcode, and an opcode this
+// does not know STOPS THE MACHINE with its bytes named -- never skipped, never
+// guessed at.
+fn xe_cond(uint64 cc) -> uint64 {
+    if cc == 0 { return xe_of }                                    // o
+    if cc == 1 { if xe_of == 0 { return 1 }  return 0 }            // no
+    if cc == 2 { return xe_cf }                                    // b
+    if cc == 3 { if xe_cf == 0 { return 1 }  return 0 }            // ae
+    if cc == 4 { return xe_zf }                                    // e
+    if cc == 5 { if xe_zf == 0 { return 1 }  return 0 }            // ne
+    if cc == 6 { if xe_cf != 0 { return 1 }  return xe_zf }        // be
+    if cc == 7 { if xe_cf != 0 { return 0 }  if xe_zf != 0 { return 0 }  return 1 }  // a
+    if cc == 8 { return xe_sf }                                    // s
+    if cc == 9 { if xe_sf == 0 { return 1 }  return 0 }            // ns
+    if cc == 12 { if xe_sf != xe_of { return 1 }  return 0 }       // l
+    if cc == 13 { if xe_sf == xe_of { return 1 }  return 0 }       // ge
+    if cc == 14 { if xe_zf != 0 { return 1 }  if xe_sf != xe_of { return 1 }  return 0 }  // le
+    if cc == 15 { if xe_zf != 0 { return 0 }  if xe_sf != xe_of { return 0 }  return 1 }  // g
+    // 10 and 11 are the parity conditions, which nothing here emits. Refused
+    // rather than approximated: a jp that silently became a jmp would send a
+    // run down the wrong branch and look like a guest bug.
+    xe_stop(XE_BADOP)
+    return 0
+}
+
+fn xe_push(uint64 v, uint64 size) {
+    xe_setreg(4, xe_reg(4) - size)
+    xe_st(xe_reg(4), size, v)
+}
+fn xe_pop(uint64 size) -> uint64 {
+    uint64 v = xe_ld(xe_reg(4), size)
+    xe_setreg(4, xe_reg(4) + size)
+    return v
+}
+
+// The GDT entry a far jump selects, so the mode change is READ FROM THE TABLE
+// the guest built rather than assumed from the selector number. Bit 53 of the
+// descriptor is L, "this is a 64-bit code segment", and it is the actual reason
+// the jump changes mode.
+fn xe_desc_is64(uint64 sel) -> uint64 {
+    uint64 d = xe_ld(xe_gdt + (sel & 0xFFF8), 8)
+    if (d & (1 << 53)) != 0 { return 1 }
+    return 0
+}
+
+fn xe_trace_record(uint64 rip) {
+    if xe_trace == 0 { return }
+    xe_tr_rip[xe_tr_head] = rip
+    xe_tr_op[xe_tr_head] = xe_ld(rip, 1)
+    xe_tr_sp[xe_tr_head] = xe_reg(4)
+    xe_tr_head = (xe_tr_head + 1) % XE_TRACE_N
+    if xe_tr_count < XE_TRACE_N { xe_tr_count = xe_tr_count + 1 }
+}
+// Oldest first, so it reads as a path rather than as a stack.
+fn xe_trace_dump() {
+    if xe_trace == 0 { return }
+    if xe_tr_count == 0 { return }
+    xe_msg("trace: the last ")
+    xe_msg_dec(xe_tr_count)
+    xe_msg(" instructions, oldest first\n")
+    uint64 i = 0
+    uint64 start = 0
+    if xe_tr_count == XE_TRACE_N { start = xe_tr_head }
+    while i < xe_tr_count {
+        uint64 k = (start + i) % XE_TRACE_N
+        xe_msg("  ")
+        xe_msg_hex(xe_tr_rip[k])
+        xe_msg("  op ")
+        xe_msg_hex(xe_tr_op[k])
+        xe_msg("  rsp ")
+        xe_msg_hex(xe_tr_sp[k])
+        xe_msg("\n")
+        i = i + 1
+    }
+}
+
+fn xe_step() {
+    if xe_halt != 0 { return }
+    xe_ilen = 0
+    uint64 start = xe_rip
+    xe_trace_record(start)
+    uint64 rex = 0
+    uint64 osz = 0
+    uint64 rep = 0
+    xe_seg_gs = 0
+
+    // PREFIXES. REX must be the LAST prefix before the opcode, so it is read
+    // inside the loop and not preserved across another prefix -- an ordering
+    // rule that is easy to get wrong and produces operands of the wrong width.
+    uint64 more = 1
+    uint64 op = 0
+    while more != 0 {
+        op = xe_fetch8()
+        if op == 0x66 { osz = 1 }
+        if op == 0xF3 { rep = 1 }
+        if op == 0xF2 { rep = 2 }
+        if op == 0x2E { osz = osz }        // segment overrides: flat here
+        if op == 0x3E { osz = osz }
+        if op == 0x26 { osz = osz }
+        if op == 0x64 { osz = osz }
+        if op == 0x65 { xe_seg_gs = 1 }
+        if op == 0x36 { osz = osz }
+        if op >= 0x40 { if op <= 0x4F { rex = op & 15 } }
+        more = 0
+        if op == 0x66 { more = 1 }
+        if op == 0xF3 { more = 1 }
+        if op == 0xF2 { more = 1 }
+        if op == 0x2E { more = 1 }
+        if op == 0x3E { more = 1 }
+        if op == 0x26 { more = 1 }
+        if op == 0x64 { more = 1 }
+        if op == 0x65 { more = 1 }
+        if op == 0x36 { more = 1 }
+        if op >= 0x40 { if op <= 0x4F { more = 1 } }
+        if xe_halt != 0 { return }
+    }
+    uint64 size = xe_opsize(rex, osz)
+
+    // --- 0F two-byte opcodes -------------------------------------------------
+    if op == 0x0F {
+        uint64 op2 = xe_fetch8()
+        if op2 == 0x20 {                                  // mov r64, crN
+            xe_modrm(rex)
+            uint64 v = 0
+            if xe_mod_reg == 0 { v = xe_cr0 }
+            if xe_mod_reg == 3 { v = xe_cr3 }
+            if xe_mod_reg == 4 { v = xe_cr4 }
+            xe_setreg(xe_mod_rm, v)
+            return
+        }
+        if op2 == 0x22 {                                  // mov crN, r64
+            xe_modrm(rex)
+            uint64 v = xe_reg(xe_mod_rm)
+            if xe_mod_reg == 0 {
+                xe_cr0 = v
+                if (v & 0x80000000) != 0 {
+                    if xe_devlog != 0 {
+                        xe_msg("cpu: CR0.PG set -- paging is ON in the guest's model and\n")
+                        xe_msg("     NOT TRANSLATED here: this machine is identity-mapped by\n")
+                        xe_msg("     construction, so CR3's tables are written and never walked\n")
+                    }
+                }
+            }
+            if xe_mod_reg == 3 { xe_cr3 = v }
+            if xe_mod_reg == 4 { xe_cr4 = v }
+            return
+        }
+        if op2 == 0x31 {                                  // rdtsc
+            // FROM THE VIRTUAL CLOCK, 20 counts per instruction: a 1 GHz TSC at
+            // XE_IPS. Deterministic like everything else here, which means the
+            // kernel's jitter entropy (core/rng.kr) measures a constant under
+            // this emulator -- and rng_jitter_spread() reports exactly that.
+            uint64 tsc = xe_steps * 20
+            xe_setreg(0, tsc & 0xFFFFFFFF)
+            xe_setreg(2, (tsc >> 32) & 0xFFFFFFFF)
+            return
+        }
+        if op2 == 0x30 {                                  // wrmsr
+            uint64 lo = xe_reg(0) & 0xFFFFFFFF
+            uint64 hi = xe_reg(2) & 0xFFFFFFFF
+            uint64 msr = xe_reg(1) & 0xFFFFFFFF
+            uint64 val = (hi << 32) | lo
+            if msr == 0xC0000080 { xe_efer = val }
+            if msr == 0xC0000081 { xe_star = val }
+            if msr == 0xC0000082 { xe_lstar = val }
+            if msr == 0xC0000084 { xe_sfmask = val }
+            if msr == 0xC0000101 { xe_gs_base = val }
+            if msr == 0xC0000102 { xe_kgs_base = val }
+            if xe_devlog != 0 {
+                // NAMED, NOT DROPPED. An MSR this machine does not keep is one
+                // the guest will read back as zero, and a capability answered
+                // wrongly is worse than a stop -- the guest adapts and the
+                // difference surfaces somewhere unrelated much later.
+                if msr < 0xC0000080 { xe_msg("cpu: wrmsr ")  xe_msg_hex(msr)  xe_msg(" DROPPED\n") }
+                if msr > 0xC0000102 { xe_msg("cpu: wrmsr ")  xe_msg_hex(msr)  xe_msg(" DROPPED\n") }
+            }
+            return
+        }
+        if op2 == 0x32 {                                  // rdmsr
+            uint64 v = 0
+            uint64 msr = xe_reg(1) & 0xFFFFFFFF
+            if msr == 0xC0000080 { v = xe_efer }
+            if msr == 0xC0000081 { v = xe_star }
+            if msr == 0xC0000082 { v = xe_lstar }
+            if msr == 0xC0000084 { v = xe_sfmask }
+            if msr == 0xC0000101 { v = xe_gs_base }
+            if msr == 0xC0000102 { v = xe_kgs_base }
+            xe_setreg(0, v & 0xFFFFFFFF)
+            xe_setreg(2, (v >> 32) & 0xFFFFFFFF)
+            return
+        }
+        if op2 == 0x05 {                                  // syscall
+            // SYSCALL LEAVES NO FREE REGISTER AND DOES NOT SWITCH STACKS, which
+            // is the whole reason core/syscall.kr's entry looks the way it does.
+            // rcx takes the return address, r11 the flags, and rsp is left
+            // exactly as the caller had it.
+            if (xe_efer & 1) == 0 { xe_stop(XE_BADOP)  return }
+            xe_setreg(1, xe_rip)                      // rcx = return rip
+            xe_setreg(11, xe_flags_word())            // r11 = rflags
+            uint64 kcs = (xe_star >> 32) & 0xFFFF
+            xe_cs_sel = kcs & 0xFFFC                  // RPL forced to 0
+            xe_ss_sel = (kcs & 0xFFFC) + 8
+            xe_cpl = 0
+            // SFMASK's bits are CLEARED, and IF is the one that matters: the
+            // trap gate is an interrupt gate, so a fast path that arrived with
+            // interrupts on would run the same dispatcher under a different
+            // assumption.
+            if (xe_sfmask & 512) != 0 { xe_if = 0 }
+            xe_rip = xe_lstar
+            return
+        }
+        if op2 == 0x07 {                                  // sysret
+            // SYSRET RETURNS TO RING 3 UNCONDITIONALLY and DOES NOT CONSULT THE
+            // GDT -- it synthesises the attributes from STAR, which is most of
+            // why it is fast. That is why pointing STAR[63:48] at a nonsense
+            // descriptor still "works" until the next interrupt.
+            if (xe_efer & 1) == 0 { xe_stop(XE_BADOP)  return }
+            uint64 ubase = (xe_star >> 48) & 0xFFFF
+            xe_cs_sel = (ubase + 16) | 3
+            xe_ss_sel = (ubase + 8) | 3
+            xe_cpl = 3
+            xe_rip = xe_reg(1)                        // rcx
+            uint64 f = xe_reg(11)                     // r11
+            xe_cf = 0
+            xe_zf = 0
+            xe_sf = 0
+            xe_if = 0
+            xe_of = 0
+            if (f & 1) != 0 { xe_cf = 1 }
+            if (f & 64) != 0 { xe_zf = 1 }
+            if (f & 128) != 0 { xe_sf = 1 }
+            if (f & 512) != 0 { xe_if = 1 }
+            if (f & 2048) != 0 { xe_of = 1 }
+            return
+        }
+        if op2 == 0x00 {                                  // group 6
+            xe_modrm(rex)
+            uint64 sub = xe_mod_reg & 7
+            if sub == 3 {
+                // ltr: load the task register. There is no TSS here and no
+                // privilege transition that would consult one, so the selector
+                // is remembered and nothing else happens. NAMED rather than
+                // dropped, because a guest that loaded a TSS is expecting the
+                // machine to switch stacks on a ring change -- and this one
+                // will not.
+                // ltr: remembered, because an IST gate reads its stack from
+                // this TSS. Nothing else about a TSS is modelled: there are no
+                // ring changes here to consult RSP0 for.
+                xe_tr = xe_rd_rm(2)
+                xe_dlog("cpu: ltr, TSS kept for IST stacks only", 0, xe_tr)
+                return
+            }
+            if sub == 2 { xe_dlog("IGNORED: lldt, no LDT modelled", 0, xe_rd_rm(2))  return }
+            xe_stop(XE_BADOP)
+            return
+        }
+        if op2 == 0x01 {                                  // lgdt / lidt group
+            xe_modrm(rex)
+            // swapgs is 0F 01 F8: mod=11, reg=7, rm=0. Decoded here because it
+            // shares the opcode with lgdt and lidt, which is an encoding
+            // accident rather than a family resemblance.
+            //
+            // IT IS AN EXCHANGE, NOT A LOAD, and that is the whole of why
+            // core/syscall.kr resets GS by writing both MSRs instead of
+            // balancing the swaps: an exchange whose partner may not run leaves
+            // the machine holding the wrong one, and the next entry then swaps
+            // a user base in as the kernel's.
+            if xe_mod_isreg != 0 {
+                if xe_mod_reg == 7 {
+                    if xe_mod_rm == 0 {
+                        uint64 t = xe_gs_base
+                        xe_gs_base = xe_kgs_base
+                        xe_kgs_base = t
+                        return
+                    }
+                }
+            }
+            if xe_mod_reg == 2 {
+                // limit is two bytes, then the base: four in 32-bit mode and
+                // eight in 64. Reading the wrong width here puts the GDT
+                // somewhere plausible and wrong.
+                uint64 bw = 4
+                if xe_mode == 64 { bw = 8 }
+                xe_gdt = xe_ld(xe_mod_rm + 2, bw)
+                if xe_devlog != 0 { xe_msg("cpu: lgdt base ")  xe_msg_hex(xe_gdt)  xe_msg("\n") }
+                return
+            }
+            if xe_mod_reg == 3 {                           // lidt
+                uint64 ibw = 4
+                if xe_mode == 64 { ibw = 8 }
+                xe_idt_lim = xe_ld(xe_mod_rm, 2)
+                xe_idt = xe_ld(xe_mod_rm + 2, ibw)
+                if xe_devlog != 0 { xe_msg("cpu: lidt base ")  xe_msg_hex(xe_idt)  xe_msg("\n") }
+                return
+            }
+            xe_stop(XE_BADOP)
+            return
+        }
+        if op2 >= 0x80 { if op2 <= 0x8F {                  // jcc rel32
+            uint64 d = xe_sx32(xe_fetch32())
+            if xe_cond(op2 - 0x80) != 0 { xe_rip = xe_rip + d }
+            return
+        } }
+        if op2 >= 0x90 { if op2 <= 0x9F {                  // setcc r/m8
+            xe_modrm(rex)
+            uint64 v = 0
+            if xe_cond(op2 - 0x90) != 0 { v = 1 }
+            xe_wr_rm(1, v)
+            return
+        } }
+        if op2 == 0xB6 {                                  // movzx r, r/m8
+            xe_modrm(rex)
+            xe_wr_reg(size, xe_rd_rm(1))
+            return
+        }
+        if op2 == 0xB7 {                                  // movzx r, r/m16
+            xe_modrm(rex)
+            xe_wr_reg(size, xe_rd_rm(2))
+            return
+        }
+        if op2 == 0xBE {                                  // movsx r, r/m8
+            xe_modrm(rex)
+            xe_wr_reg(size, xe_sx8(xe_rd_rm(1)))
+            return
+        }
+        if op2 == 0xAF {                                  // imul r, r/m
+            xe_modrm(rex)
+            uint64 r = xe_trunc(xe_rd_reg(size) * xe_rd_rm(size), size)
+            xe_wr_reg(size, r)
+            xe_flags_logic(r, size)
+            return
+        }
+        if op2 == 0xAE {
+            // Group 15: the fences and clflush. ACCEPTED AND NAMED, not
+            // silently ignored. This machine has no cache and no store
+            // reordering, so there is nothing for them to do -- but "nothing to
+            // do" and "not implemented" are different claims, and a kernel
+            // whose cache maintenance disappeared without a word is exactly the
+            // class of bug this emulator exists to make visible. ApexRift's
+            // kexec path issues both, and on real hardware they are load-bearing.
+            xe_modrm(rex)
+            uint64 sub = xe_mod_reg & 7
+            if sub == 7 {
+                if xe_mod_isreg != 0 { xe_dlog("IGNORED: sfence, no store reordering modelled", 0, 0) }
+                if xe_mod_isreg == 0 { xe_dlog("IGNORED: clflush, no cache modelled", 0, xe_mod_rm) }
+                return
+            }
+            if sub == 5 { xe_dlog("IGNORED: lfence, no load reordering modelled", 0, 0)  return }
+            if sub == 6 { xe_dlog("IGNORED: mfence, nothing to order", 0, 0)  return }
+            xe_stop(XE_BADOP)
+            return
+        }
+
+        if op2 == 0xA2 {
+            // CPUID. THE LEAVES THIS ANSWERS ARE THE ONES THE GUEST ASKS, and
+            // it started as a no-op returning whatever happened to be in the
+            // registers -- which made ApexRift report "NX: unsupported by cpu,
+            // stack: EXECUTABLE" where QEMU reported the opposite. That is a
+            // security-relevant property of the machine decided by an
+            // instruction the emulator was ignoring, and it was found by
+            // diffing a whole session rather than by reading anything.
+            //
+            // A capability answered wrongly is worse than a stop: the guest
+            // adapts to it and carries on, and the difference surfaces as a
+            // completely unrelated behaviour much later.
+            // THE REGISTER NUMBERS ARE NOT THE REGISTER NAMES. In the
+            // instruction encoding rax=0, rcx=1, rdx=2, rbx=3 -- so CPUID's
+            // "EBX, ECX, EDX" are 3, 1 and 2. Writing the NX bit into 1
+            // believing it was EDX left the guest reporting "NX: unsupported by
+            // cpu, stack: EXECUTABLE" with the bit set in the wrong register,
+            // which looks exactly like not setting it at all.
+            uint64 leaf = xe_reg(0) & 0xFFFFFFFF
+            if leaf == 0 {
+                xe_setreg(0, 1)                 // eax: highest basic leaf
+                xe_setreg(3, 0x756E6547)        // ebx "Genu"
+                xe_setreg(2, 0x49656E69)        // edx "ineI"
+                xe_setreg(1, 0x6C65746E)        // ecx "ntel"
+                return
+            }
+            if leaf == 1 {
+                xe_setreg(0, 0x000006D0)        // a plausible family/model
+                xe_setreg(3, 0)
+                // No feature bits claimed. Anything set here is a promise this
+                // machine has to keep, and it keeps none of them.
+                xe_setreg(2, 0)
+                xe_setreg(1, 0)
+                return
+            }
+            if leaf == 0x80000000 {
+                xe_setreg(0, 0x80000001)        // highest extended leaf
+                xe_setreg(3, 0)
+                xe_setreg(2, 0)
+                xe_setreg(1, 0)
+                return
+            }
+            if leaf == 0x80000001 {
+                xe_setreg(0, 0)
+                xe_setreg(3, 0)
+                xe_setreg(1, 0)
+                // EDX bit 20: NX. This machine does not translate pages and
+                // therefore cannot enforce it -- but it says yes, because the
+                // alternative is a guest that maps its stack executable and
+                // believes the hardware made it do so. The honest statement is
+                // in --devlog and in this comment: NX is REPORTED and NOT
+                // ENFORCED, exactly like every other paging bit here.
+                // EDX bit 11: SYSCALL/SYSRET. Modelled, unlike NX -- the
+                // instructions are implemented below, so this one is a promise
+                // the machine keeps. Without it ApexRift's sysfast_init refuses
+                // to arm the fast path and every program takes int 0x80, which
+                // is a DIFFERENT code path from the one under test.
+                // EDX bit 29: long mode, which the guest is already in.
+                xe_setreg(2, (1 << 11) | (1 << 20) | (1 << 29))
+                if xe_devlog != 0 {
+                    xe_msg("cpu: cpuid 0x80000001 -- NX reported, and NOT enforced:\n")
+                    xe_msg("     this machine does not translate pages at all\n")
+                }
+                return
+            }
+            xe_setreg(0, 0)
+            xe_setreg(3, 0)
+            xe_setreg(2, 0)
+            xe_setreg(1, 0)
+            if xe_devlog != 0 {
+                xe_msg("cpu: cpuid leaf ")  xe_msg_hex(leaf)  xe_msg(" answered as zero\n")
+            }
+            return
+        }
+        xe_bad_op = 0x0F00 | op2
+        xe_bad_at = start
+        if xe_devlog != 0 {
+            xe_msg("cpu: unknown 0F opcode ")  xe_msg_hex(op2)
+            xe_msg(" at ")  xe_msg_hex(start)  xe_msg("\n")
+        }
+        xe_stop(XE_BADOP)
+        return
+    }
+    xe_step_one(op, rex, osz, rep, size, start)
+}
+
+// The one-byte opcodes, split out because KernRift functions this long become
+// hard to read rather than hard to compile.
+fn xe_step_one(uint64 op, uint64 rex, uint64 osz, uint64 rep, uint64 size, uint64 start) {
+    // --- arithmetic, the /r forms -------------------------------------------
+    if op == 0x00 { xe_modrm(rex)  xe_wr_rm(1, xe_flags_add(xe_rd_rm(1), xe_rd_reg(1), 1))  return }
+    if op == 0x01 { xe_modrm(rex)  xe_wr_rm(size, xe_flags_add(xe_rd_rm(size), xe_rd_reg(size), size))  return }
+    if op == 0x03 { xe_modrm(rex)  xe_wr_reg(size, xe_flags_add(xe_rd_reg(size), xe_rd_rm(size), size))  return }
+    if op == 0x29 { xe_modrm(rex)  xe_wr_rm(size, xe_flags_sub(xe_rd_rm(size), xe_rd_reg(size), size))  return }
+    if op == 0x2B { xe_modrm(rex)  xe_wr_reg(size, xe_flags_sub(xe_rd_reg(size), xe_rd_rm(size), size))  return }
+    if op == 0x21 {
+        xe_modrm(rex)
+        uint64 r = xe_rd_rm(size) & xe_rd_reg(size)
+        xe_wr_rm(size, r)  xe_flags_logic(r, size)  return
+    }
+    if op == 0x23 {
+        xe_modrm(rex)
+        uint64 r = xe_rd_reg(size) & xe_rd_rm(size)
+        xe_wr_reg(size, r)  xe_flags_logic(r, size)  return
+    }
+    if op == 0x09 {
+        xe_modrm(rex)
+        uint64 r = xe_rd_rm(size) | xe_rd_reg(size)
+        xe_wr_rm(size, r)  xe_flags_logic(r, size)  return
+    }
+    if op == 0x0B {
+        xe_modrm(rex)
+        uint64 r = xe_rd_reg(size) | xe_rd_rm(size)
+        xe_wr_reg(size, r)  xe_flags_logic(r, size)  return
+    }
+    if op == 0x31 {
+        xe_modrm(rex)
+        uint64 r = xe_rd_rm(size) ^ xe_rd_reg(size)
+        xe_wr_rm(size, r)  xe_flags_logic(r, size)  return
+    }
+    if op == 0x33 {
+        xe_modrm(rex)
+        uint64 r = xe_rd_reg(size) ^ xe_rd_rm(size)
+        xe_wr_reg(size, r)  xe_flags_logic(r, size)  return
+    }
+    if op == 0x39 { xe_modrm(rex)  xe_flags_sub(xe_rd_rm(size), xe_rd_reg(size), size)  return }
+    if op == 0x3B { xe_modrm(rex)  xe_flags_sub(xe_rd_reg(size), xe_rd_rm(size), size)  return }
+    if op == 0x38 { xe_modrm(rex)  xe_flags_sub(xe_rd_rm(1), xe_rd_reg(1), 1)  return }
+    if op == 0x85 { xe_modrm(rex)  xe_flags_logic(xe_rd_rm(size) & xe_rd_reg(size), size)  return }
+    if op == 0x84 { xe_modrm(rex)  xe_flags_logic(xe_rd_rm(1) & xe_rd_reg(1), 1)  return }
+
+    // --- the accumulator immediates -----------------------------------------
+    if op == 0x05 { xe_setreg(0, xe_flags_add(xe_reg(0), xe_sx32(xe_fetch32()), size))  return }
+    if op == 0x2D { xe_setreg(0, xe_flags_sub(xe_reg(0), xe_sx32(xe_fetch32()), size))  return }
+    if op == 0x0D {
+        uint64 r = xe_trunc(xe_reg(0) | xe_fetch32(), size)
+        xe_setreg(0, r)  xe_flags_logic(r, size)  return
+    }
+    if op == 0x25 {
+        uint64 r = xe_trunc(xe_reg(0) & xe_sx32(xe_fetch32()), size)
+        xe_setreg(0, r)  xe_flags_logic(r, size)  return
+    }
+    if op == 0x3D { xe_flags_sub(xe_reg(0), xe_sx32(xe_fetch32()), size)  return }
+    if op == 0xA8 { xe_flags_logic(xe_reg(0) & xe_fetch8(), 1)  return }
+
+    // --- group 1: op r/m, imm ------------------------------------------------
+    if op == 0x80 {
+        xe_modrm(rex)
+        uint64 sub = xe_mod_reg & 7
+        uint64 imm = xe_fetch8()
+        if sub == 0 { xe_wr_rm(1, xe_flags_add(xe_rd_rm(1), imm, 1))  return }
+        if sub == 1 { uint64 r = xe_rd_rm(1) | imm   xe_wr_rm(1, r)  xe_flags_logic(r, 1)  return }
+        if sub == 4 { uint64 r = xe_rd_rm(1) & imm   xe_wr_rm(1, r)  xe_flags_logic(r, 1)  return }
+        if sub == 5 { xe_wr_rm(1, xe_flags_sub(xe_rd_rm(1), imm, 1))  return }
+        if sub == 6 { uint64 r = xe_rd_rm(1) ^ imm   xe_wr_rm(1, r)  xe_flags_logic(r, 1)  return }
+        if sub == 7 { xe_flags_sub(xe_rd_rm(1), imm, 1)  return }
+        xe_stop(XE_BADOP)
+        return
+    }
+    if op == 0x81 { xe_group1(rex, size, 0)  return }
+    // 0x83 SIGN-EXTENDS its byte, which is what makes `add $-8, %rsp` four
+    // bytes instead of seven. Zero-extending it instead turns every small
+    // negative constant into 250-something.
+    if op == 0x83 { xe_group1(rex, size, 1)  return }
+
+    // --- moves ---------------------------------------------------------------
+    if op == 0x88 { xe_modrm(rex)  xe_wr_rm(1, xe_rd_reg(1))  return }
+    if op == 0x89 { xe_modrm(rex)  xe_wr_rm(size, xe_rd_reg(size))  return }
+    if op == 0x8A { xe_modrm(rex)  xe_wr_reg(1, xe_rd_rm(1))  return }
+    if op == 0x8B { xe_modrm(rex)  xe_wr_reg(size, xe_rd_rm(size))  return }
+    if op == 0x69 {
+        // Three-operand imul with a 32-bit immediate. The low half of a signed
+        // product is the low half of the unsigned one, so the multiply itself
+        // needs no sign handling -- only the immediate does, and it is
+        // sign-extended.
+        xe_modrm(rex)
+        uint64 v = xe_rd_rm(size)
+        uint64 imm = xe_sx32(xe_fetch32())
+        uint64 r = xe_trunc(v * imm, size)
+        xe_wr_reg(size, r)
+        xe_flags_logic(r, size)
+        return
+    }
+    if op == 0x6B {
+        xe_modrm(rex)
+        uint64 v = xe_rd_rm(size)
+        uint64 imm = xe_sx8(xe_fetch8())
+        uint64 r = xe_trunc(v * imm, size)
+        xe_wr_reg(size, r)
+        xe_flags_logic(r, size)
+        return
+    }
+    if op == 0x8D {                                        // lea
+        xe_modrm(rex)
+        if xe_mod_isreg != 0 { xe_stop(XE_BADOP)  return }
+        xe_wr_reg(size, xe_mod_rm)
+        return
+    }
+    if op == 0x8E {
+        xe_modrm(rex)
+        xe_seg[xe_mod_reg & 7] = xe_rd_rm(2)
+        return
+    }
+    if op == 0x8C {
+        // Reading a segment register back. Sixteen bits into a register, and
+        // the upper bits of the destination are ZEROED for a register operand
+        // -- which is the 32-bit-write rule again, and getting it wrong leaves
+        // a selector comparison matching against stale high bits.
+        xe_modrm(rex)
+        xe_wr_rm(size, xe_seg[xe_mod_reg & 7])
+        return
+    }
+    if op == 0xC6 { xe_modrm(rex)  xe_wr_rm(1, xe_fetch8())  return }
+    if op == 0xC7 {
+        xe_modrm(rex)
+        xe_wr_rm(size, xe_sx32(xe_fetch32()))
+        return
+    }
+    if op >= 0xB8 { if op <= 0xBF {                         // mov r, imm
+        uint64 r = (op - 0xB8)
+        if (rex & 1) != 0 { r = r + 8 }
+        if size == 8 { xe_setreg(r, xe_fetch64())  return }
+        if size == 2 {
+            uint64 v = xe_ld(xe_rip, 2)
+            xe_rip = xe_rip + 2
+            xe_setreg(r, (xe_reg(r) & 0xFFFFFFFFFFFF0000) | v)
+            return
+        }
+        xe_setreg(r, xe_fetch32())
+        return
+    } }
+    if op >= 0xB0 { if op <= 0xB7 {                         // mov r8, imm8
+        uint64 r = (op - 0xB0)
+        if (rex & 1) != 0 { r = r + 8 }
+        xe_setreg(r, (xe_reg(r) & 0xFFFFFFFFFFFFFF00) | xe_fetch8())
+        return
+    } }
+
+    // --- stack ---------------------------------------------------------------
+    if op >= 0x50 { if op <= 0x57 {
+        uint64 r = (op - 0x50)
+        if (rex & 1) != 0 { r = r + 8 }
+        xe_push(xe_reg(r), 8)
+        return
+    } }
+    if op >= 0x58 { if op <= 0x5F {
+        uint64 r = (op - 0x58)
+        if (rex & 1) != 0 { r = r + 8 }
+        xe_setreg(r, xe_pop(8))
+        return
+    } }
+
+    // --- control flow --------------------------------------------------------
+    if op == 0xEB { uint64 d = xe_sx8(xe_fetch8())  xe_rip = xe_rip + d  return }
+    if op == 0xE9 { uint64 d = xe_sx32(xe_fetch32())  xe_rip = xe_rip + d  return }
+    if op >= 0x70 { if op <= 0x7F {
+        uint64 d = xe_sx8(xe_fetch8())
+        if xe_cond(op - 0x70) != 0 { xe_rip = xe_rip + d }
+        return
+    } }
+    if op == 0xE8 {
+        uint64 d = xe_sx32(xe_fetch32())
+        xe_push(xe_rip, 8)
+        xe_rip = xe_rip + d
+        return
+    }
+    if op == 0xC3 { xe_rip = xe_pop(8)  return }
+    if op == 0xE2 {                                        // loop
+        uint64 d = xe_sx8(xe_fetch8())
+        uint64 c = xe_trunc(xe_reg(1) - 1, 4)
+        xe_setreg(1, c)
+        if c != 0 { xe_rip = xe_rip + d }
+        return
+    }
+    if op == 0xFF {
+        xe_modrm(rex)
+        uint64 sub = xe_mod_reg & 7
+        if sub == 2 {                                      // call r/m
+            uint64 t = xe_rd_rm(8)
+            xe_push(xe_rip, 8)
+            xe_rip = t
+            return
+        }
+        if sub == 4 { xe_rip = xe_rd_rm(8)  return }       // jmp r/m
+        if sub == 0 { xe_wr_rm(size, xe_flags_add(xe_rd_rm(size), 1, size))  return }
+        if sub == 1 { xe_wr_rm(size, xe_flags_sub(xe_rd_rm(size), 1, size))  return }
+        if sub == 6 { xe_push(xe_rd_rm(8), 8)  return }
+        xe_stop(XE_BADOP)
+        return
+    }
+    if op == 0xEA {
+        // THE FAR JUMP THAT LEAVES 32-BIT MODE, and the mode change is read
+        // from the descriptor the guest built rather than assumed from the
+        // selector. Bit 53 is L: this is a 64-bit code segment.
+        uint64 off = xe_fetch32()
+        uint64 sel = xe_ld(xe_rip, 2)
+        xe_rip = xe_rip + 2
+        if xe_desc_is64(sel) != 0 { xe_mode = 64 }
+        xe_seg[1] = sel
+        if xe_devlog != 0 {
+            xe_msg("cpu: far jump to selector ")  xe_msg_hex(sel)
+            xe_msg(" offset ")  xe_msg_hex(off)
+            xe_msg(" -- mode is now ")  xe_msg_dec(xe_mode)  xe_msg("\n")
+        }
+        xe_rip = off
+        return
+    }
+
+    // --- ports ---------------------------------------------------------------
+    if op == 0xEE { xe_out(xe_reg(2) & 0xFFFF, xe_reg(0) & 255, 1)  return }
+    if op == 0xEF { xe_out(xe_reg(2) & 0xFFFF, xe_reg(0), size)  return }
+    if op == 0xEC { xe_setreg(0, (xe_reg(0) & 0xFFFFFFFFFFFFFF00) | xe_in(xe_reg(2) & 0xFFFF, 1))  return }
+    if op == 0xED {
+        // A 32-BIT PORT READ ZEROES THE UPPER HALF OF RAX, like every other
+        // 32-bit write to a register. PCI configuration space is read through
+        // this one, and leaving stale high bits there would make a vendor id
+        // compare against a 64-bit constant and never match.
+        uint64 v = xe_in(xe_reg(2) & 0xFFFF, size)
+        if size == 2 { xe_setreg(0, (xe_reg(0) & 0xFFFFFFFFFFFF0000) | (v & 0xFFFF))  return }
+        xe_setreg(0, v & 0xFFFFFFFF)
+        return
+    }
+    if op == 0xE5 {
+        uint64 p = xe_fetch8()
+        xe_setreg(0, xe_in(p, size) & 0xFFFFFFFF)
+        return
+    }
+    if op == 0xE7 { uint64 p = xe_fetch8()  xe_out(p, xe_reg(0), size)  return }
+    if op == 0xE4 {
+        uint64 p = xe_fetch8()
+        xe_setreg(0, (xe_reg(0) & 0xFFFFFFFFFFFFFF00) | xe_in(p, 1))
+        return
+    }
+    if op == 0xE6 { uint64 p = xe_fetch8()  xe_out(p, xe_reg(0) & 255, 1)  return }
+
+    // --- string ops ----------------------------------------------------------
+    //
+    // FORWARDS ONLY. Every one of these obeys the direction flag, and nothing
+    // in this tree sets it -- `cld` is the second instruction of the boot stub
+    // and nothing clears it back. So DF is not modelled and a backwards copy
+    // would run forwards silently, which is why `std` is NOT in the accepted
+    // list below: it stops the machine rather than quietly changing what these
+    // mean.
+    if op == 0xAA { xe_stos(rep, 1)  return }
+    if op == 0xAB { xe_stos(rep, size)  return }
+    if op == 0xA4 { xe_movs(rep, 1)  return }
+    if op == 0xA5 { xe_movs(rep, size)  return }
+
+    // --- shifts --------------------------------------------------------------
+    if op == 0xC1 {
+        xe_modrm(rex)
+        uint64 sub = xe_mod_reg & 7
+        uint64 sh = xe_fetch8() & 63
+        uint64 v = xe_rd_rm(size)
+        if sub == 4 { uint64 r = xe_trunc(v << sh, size)  xe_wr_rm(size, r)  xe_flags_logic(r, size)  return }
+        if sub == 5 { uint64 r = xe_trunc(v, size) >> sh  xe_wr_rm(size, r)  xe_flags_logic(r, size)  return }
+        if sub == 7 {
+            // Arithmetic right: the sign bit is replicated, which is the whole
+            // difference from sub == 5 and the reason a signed divide-by-two
+            // is not a logical shift.
+            uint64 t = xe_trunc(v, size)
+            uint64 r = t >> sh
+            if (t & xe_msb(size)) != 0 {
+                if sh != 0 { r = r | xe_trunc(0xFFFFFFFFFFFFFFFF << (size * 8 - sh), size) }
+            }
+            xe_wr_rm(size, r)  xe_flags_logic(r, size)  return
+        }
+        xe_stop(XE_BADOP)
+        return
+    }
+
+    if op == 0xF6 { xe_group3(rex, size, 1)  return }
+    if op == 0xF7 { xe_group3(rex, size, 0)  return }
+    if op == 0x99 {
+        // cqo with REX.W, cdq without: sign-extend the accumulator into the
+        // high half, which is what makes the following idiv a signed one.
+        uint64 sgn = 0
+        if size == 8 {
+            if (xe_reg(0) & 0x8000000000000000) != 0 { sgn = 0xFFFFFFFFFFFFFFFF }
+            xe_setreg(2, sgn)
+            return
+        }
+        if (xe_reg(0) & 0x80000000) != 0 { sgn = 0xFFFFFFFF }
+        xe_setreg(2, sgn)
+        return
+    }
+    if op == 0x98 {
+        // cdqe with REX.W: sign-extend EAX into RAX. Without REX it is cwde,
+        // which nothing here emits.
+        if size == 8 { xe_setreg(0, xe_sx32(xe_reg(0) & 0xFFFFFFFF))  return }
+        xe_stop(XE_BADOP)
+        return
+    }
+    if op == 0xD1 {
+        // Shift by one, the form the compiler uses for a halving.
+        xe_modrm(rex)
+        uint64 sub = xe_mod_reg & 7
+        uint64 v = xe_rd_rm(size)
+        if sub == 4 { uint64 r = xe_trunc(v << 1, size)  xe_wr_rm(size, r)  xe_flags_logic(r, size)  return }
+        if sub == 5 { uint64 r = xe_trunc(v, size) >> 1  xe_wr_rm(size, r)  xe_flags_logic(r, size)  return }
+        if sub == 7 {
+            uint64 t = xe_trunc(v, size)
+            uint64 r = t >> 1
+            if (t & xe_msb(size)) != 0 { r = r | xe_msb(size) }
+            xe_wr_rm(size, r)  xe_flags_logic(r, size)  return
+        }
+        xe_stop(XE_BADOP)
+        return
+    }
+    if op == 0xD3 {
+        // Shift by CL.
+        xe_modrm(rex)
+        uint64 sub = xe_mod_reg & 7
+        uint64 sh = xe_reg(1) & 63
+        uint64 v = xe_rd_rm(size)
+        if sub == 4 { uint64 r = xe_trunc(v << sh, size)  xe_wr_rm(size, r)  xe_flags_logic(r, size)  return }
+        if sub == 5 { uint64 r = xe_trunc(v, size) >> sh  xe_wr_rm(size, r)  xe_flags_logic(r, size)  return }
+        if sub == 7 {
+            uint64 t = xe_trunc(v, size)
+            uint64 r = t >> sh
+            if (t & xe_msb(size)) != 0 {
+                if sh != 0 { r = r | xe_trunc(0xFFFFFFFFFFFFFFFF << (size * 8 - sh), size) }
+            }
+            xe_wr_rm(size, r)  xe_flags_logic(r, size)  return
+        }
+        xe_stop(XE_BADOP)
+        return
+    }
+
+    if op == 0x9C {
+        // RFLAGS, composed from the four flags this models plus the interrupt
+        // bit and the reserved bit 1, which is always set on real hardware.
+        //
+        // PARITY AND AUXILIARY ARE NOT MODELLED and therefore push as zero. A
+        // `popfq` will put those zeros back, which is consistent -- and nothing
+        // can branch on them, because `jp`/`jnp` are refused rather than
+        // approximated. Stated here because a flags word that looks complete
+        // and is not is the kind of thing a reader assumes.
+        uint64 f = 2
+        if xe_cf != 0 { f = f | 1 }
+        if xe_zf != 0 { f = f | 64 }
+        if xe_sf != 0 { f = f | 128 }
+        if xe_if != 0 { f = f | 512 }
+        if xe_of != 0 { f = f | 2048 }
+        xe_push(f, 8)
+        return
+    }
+    if op == 0x9D {
+        uint64 f = xe_pop(8)
+        xe_cf = 0
+        xe_zf = 0
+        xe_sf = 0
+        xe_if = 0
+        xe_of = 0
+        if (f & 1) != 0 { xe_cf = 1 }
+        if (f & 64) != 0 { xe_zf = 1 }
+        if (f & 128) != 0 { xe_sf = 1 }
+        if (f & 512) != 0 { xe_if = 1 }
+        if (f & 2048) != 0 { xe_of = 1 }
+        return
+    }
+
+    if op == 0xCD {
+        // `int imm8` -- a software interrupt, and the door ApexRift's ring-3
+        // programs use. Unmodelled until now, which is why `ring3test` stopped
+        // on an unknown 0xCD the moment the program made its first call.
+        //
+        // THE GATE'S DPL IS CHECKED AGAINST THE CPL, and it is not a formality:
+        // it is the ONLY thing stopping ring 3 from entering any vector it
+        // likes. ApexRift's syscall gate is DPL 3 deliberately (core/syscall.kr
+        // says so) and every other gate is DPL 0 -- so a program that tries
+        // `int 14` to fake a page fault must be refused, and a model that
+        // skipped this would let it through while every existing row stayed
+        // green.
+        //
+        // RIP IS ALREADY PAST THE IMMEDIATE when the frame is pushed, because
+        // xe_fetch8 advanced it -- which is what the architecture does for a
+        // trap, and the difference from a fault (which pushes the faulting
+        // address) is the difference between returning after the instruction
+        // and repeating it forever.
+        uint64 vec = xe_fetch8()
+        if (vec * 16 + 15) > xe_idt_lim { xe_stop(XE_BADINT)  return }
+        uint64 gattr = xe_ld(xe_idt + vec * 16 + 5, 1)
+        uint64 gdpl = (gattr >> 5) & 3
+        // UNEXERCISED, and said so where the other untested rules are said: every
+        // `int` any image here executes is `int 0x80`, whose gate is DPL 3, so
+        // this branch never runs and inverting the comparison would change no
+        // row. It stays because it is the architecture's, and because the day an
+        // image does attempt a DPL-0 vector from ring 3 is the day its absence
+        // would be silent.
+        if gdpl < xe_cpl {
+            // A #GP is what the CPU raises here. This machine has no exception
+            // delivery, so it STOPS and names the reason rather than pretending
+            // the instruction did nothing -- a guest whose forbidden `int`
+            // silently became a nop would carry on with a wrong idea of what
+            // the hardware allows.
+            if xe_devlog != 0 {
+                xe_msg("cpu: int ")  xe_msg_dec(vec)
+                xe_msg(" refused -- gate DPL ")  xe_msg_dec(gdpl)
+                xe_msg(" below CPL ")  xe_msg_dec(xe_cpl)  xe_msg("\n")
+            }
+            xe_stop(XE_BADINT)
+            return
+        }
+        xe_deliver(vec)
+        return
+    }
+
+    if op == 0xCF {
+        // iretq. The 64-bit frame is always five words -- RIP, CS, RFLAGS, RSP,
+        // SS -- unlike the 32-bit form, which omits the stack pair unless the
+        // privilege level changes. Popping three and leaving two would put the
+        // stack pointer two words off and corrupt whatever ran next, silently.
+        //
+        // CS AND SS ARE LOADED, and the CPL comes from CS's low two bits. This
+        // is what makes `ring3_run`'s drop to ring 3 real here: the program
+        // runs at CPL 3, its `int 0x80` is checked against the gate's DPL, and
+        // the frame the handler reads says where it came from.
+        //
+        // STILL NOT MODELLED, and the limitation is narrower than it was: this
+        // machine does not translate pages, so ring 3 is not PREVENTED from
+        // reaching kernel memory. The privilege level is tracked and reported
+        // faithfully; it is not enforced against memory.
+        uint64 nrip = xe_pop(8)
+        uint64 ncs = xe_pop(8)
+        uint64 f = xe_pop(8)
+        uint64 nrsp = xe_pop(8)
+        uint64 nss = xe_pop(8)
+        xe_cf = 0
+        xe_zf = 0
+        xe_sf = 0
+        xe_if = 0
+        xe_of = 0
+        if (f & 1) != 0 { xe_cf = 1 }
+        if (f & 64) != 0 { xe_zf = 1 }
+        if (f & 128) != 0 { xe_sf = 1 }
+        if (f & 512) != 0 { xe_if = 1 }
+        if (f & 2048) != 0 { xe_of = 1 }
+        xe_setreg(4, nrsp)
+        xe_rip = nrip
+        xe_cs_sel = ncs & 0xFFFF
+        xe_ss_sel = nss & 0xFFFF
+        xe_cpl = ncs & 3
+        if xe_devlog != 0 {
+            xe_msg("cpu: iretq to ")  xe_msg_hex(nrip)
+            xe_msg(" cs=")  xe_msg_hex(xe_cs_sel)
+            xe_msg(" cpl=")  xe_msg_dec(xe_cpl)
+            xe_msg("\n")
+        }
+        return
+    }
+
+    // --- the ones with nothing to model --------------------------------------
+    if op == 0x90 { return }                               // nop
+    if op == 0xFA { xe_if = 0  return }                    // cli
+    if op == 0xFB {                                        // sti
+        // THE SHADOW: no interrupt between `sti` and the instruction after it,
+        // which is what makes `sti; hlt` a race-free wait.
+        if xe_if == 0 { xe_sti_shadow = 1 }
+        xe_if = 1
+        return
+    }
+    if op == 0xFC { return }                               // cld
+    if op == 0xF4 {
+        // A HALT THAT CAN BE WOKEN WAITS. With IF clear, or no timer to wake it,
+        // nothing ever will, and that is the orderly end it always was.
+        if xe_if == 0 { xe_stop(XE_HLT)  return }
+        if (xe_pic_imr & 1) != 0 { if (xe_pic_irr & (0xFF ^ xe_pic_imr)) == 0 { xe_stop(XE_HLT)  return } }
+        if xe_pit_period() == 0 { if (xe_pic_irr & (0xFF ^ xe_pic_imr)) == 0 { xe_stop(XE_HLT)  return } }
+        // Skip the idle instructions: time moves to the next tick at once.
+        if (xe_pic_irr & (0xFF ^ xe_pic_imr)) == 0 {
+            if xe_pit_next > xe_steps { xe_steps = xe_pit_next }
+        }
+        return
+    }
+
+    xe_bad_op = op
+    xe_bad_at = start
+    if xe_devlog != 0 {
+        xe_msg("cpu: unknown opcode ")  xe_msg_hex(op)
+        xe_msg(" at ")  xe_msg_hex(start)  xe_msg("\n")
+    }
+    xe_stop(XE_BADOP)
+}
+
+// 64x64 -> 128, EXACTLY, out of four 32-bit products. The alternative was to
+// compute the low half and claim the high half was zero, which is right until
+// it is not and wrong in a way nothing downstream can detect -- `mul` exists in
+// the emitted code precisely for the cases where the high half matters.
+static u8[8] XE_MULHI
+fn xe_mul128(uint64 a, uint64 b) -> uint64 {
+    uint64 a0 = a & 0xFFFFFFFF
+    uint64 a1 = a >> 32
+    uint64 b0 = b & 0xFFFFFFFF
+    uint64 b1 = b >> 32
+    uint64 p00 = a0 * b0
+    uint64 p01 = a0 * b1
+    uint64 p10 = a1 * b0
+    uint64 p11 = a1 * b1
+    uint64 mid = (p00 >> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF)
+    uint64 lo = (p00 & 0xFFFFFFFF) | (mid << 32)
+    uint64 hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+    store64(XE_MULHI, hi)
+    return lo
+}
+
+// Group 3: test, not, neg, mul, imul, div, idiv.
+//
+// THE DIVIDEND IS RDX:RAX AND THAT IS THE WHOLE DIFFICULTY. For a 32-bit
+// operand the pair fits in one 64-bit word and the division is exact. For a
+// 64-bit one it does not, and a true 128/64 divide is long division this does
+// not implement -- so a non-zero RDX STOPS THE MACHINE AND SAYS SO rather than
+// silently dividing the low half. Every `div` krc emits is preceded by
+// `xor %rdx,%rdx` or `cqo`, so the modelled case is the one that occurs; the
+// refusal is there for the day it is not.
+fn xe_group3(uint64 rex, uint64 size, uint64 is_byte) {
+    xe_modrm(rex)
+    uint64 sub = xe_mod_reg & 7
+    uint64 w = size
+    if is_byte != 0 { w = 1 }
+    if sub == 0 {
+        uint64 imm = 0
+        if is_byte != 0 { imm = xe_fetch8() }
+        if is_byte == 0 { imm = xe_sx32(xe_fetch32()) }
+        xe_flags_logic(xe_rd_rm(w) & imm, w)
+        return
+    }
+    uint64 v = xe_rd_rm(w)
+    if sub == 2 { xe_wr_rm(w, xe_trunc(v ^ 0xFFFFFFFFFFFFFFFF, w))  return }
+    if sub == 3 { xe_wr_rm(w, xe_flags_sub(0, v, w))  return }
+    if sub == 4 {                                       // mul
+        if w == 8 {
+            uint64 lo = xe_mul128(xe_reg(0), v)
+            xe_setreg(0, lo)
+            xe_setreg(2, load64(XE_MULHI))
+            return
+        }
+        uint64 r = xe_trunc(xe_reg(0), w) * v
+        xe_setreg(0, xe_trunc(r, w))
+        xe_setreg(2, xe_trunc(r >> (w * 8), w))
+        return
+    }
+    if sub == 5 {                                       // imul
+        // The low half of a signed product is the low half of the unsigned one,
+        // and the low half is all the emitted code reads -- `imul r, r/m` (0F
+        // AF) is the form krc uses when it wants a result, and this one-operand
+        // form appears only where the high half is discarded.
+        if w == 8 {
+            uint64 lo = xe_mul128(xe_reg(0), v)
+            xe_setreg(0, lo)
+            xe_setreg(2, load64(XE_MULHI))
+            return
+        }
+        uint64 r = xe_trunc(xe_reg(0), w) * v
+        xe_setreg(0, xe_trunc(r, w))
+        xe_setreg(2, xe_trunc(r >> (w * 8), w))
+        return
+    }
+    if sub == 6 {                                       // div
+        if v == 0 { xe_stop(XE_DIVZERO)  return }
+        if w == 8 {
+            if xe_reg(2) != 0 { xe_stop(XE_WIDE)  return }
+            uint64 q = xe_reg(0) / v
+            uint64 r = xe_reg(0) % v
+            xe_setreg(0, q)
+            xe_setreg(2, r)
+            return
+        }
+        uint64 num = (xe_trunc(xe_reg(2), w) << (w * 8)) | xe_trunc(xe_reg(0), w)
+        xe_setreg(0, xe_trunc(num / v, w))
+        xe_setreg(2, xe_trunc(num % v, w))
+        return
+    }
+    if sub == 7 {                                       // idiv
+        if v == 0 { xe_stop(XE_DIVZERO)  return }
+        if w != 8 { xe_stop(XE_WIDE)  return }
+        // RDX must be RAX's sign extension, which is what `cqo` puts there. A
+        // dividend wider than that is the 128-bit case again.
+        uint64 lo = xe_reg(0)
+        uint64 sgn = 0
+        if (lo & 0x8000000000000000) != 0 { sgn = 0xFFFFFFFFFFFFFFFF }
+        if xe_reg(2) != sgn { xe_stop(XE_WIDE)  return }
+        // Signed division out of unsigned parts: take magnitudes, divide, then
+        // apply the sign. The remainder takes the DIVIDEND'S sign, which is C's
+        // rule and x86's, and is not the same as the quotient's.
+        uint64 nneg = 0
+        uint64 dneg = 0
+        uint64 n = lo
+        uint64 d = v
+        if (n & 0x8000000000000000) != 0 { nneg = 1  n = 0 - n }
+        if (d & 0x8000000000000000) != 0 { dneg = 1  d = 0 - d }
+        uint64 q = n / d
+        uint64 r = n % d
+        if nneg != dneg { q = 0 - q }
+        if nneg != 0 { r = 0 - r }
+        xe_setreg(0, q)
+        xe_setreg(2, r)
+        return
+    }
+    xe_stop(XE_BADOP)
+}
+
+// The counted forms share everything but the operand, so they share the code.
+// RCX is consumed whether the count was one or a million, which is what makes a
+// `rep` that ran zero times leave RCX at zero rather than at its original value.
+fn xe_stos(uint64 rep, uint64 w) {
+    uint64 n = 1
+    if rep != 0 { n = xe_reg(1) }
+    uint64 i = 0
+    while i < n {
+        xe_st(xe_reg(7), w, xe_reg(0))
+        xe_setreg(7, xe_reg(7) + w)
+        if xe_halt != 0 { return }
+        i = i + 1
+    }
+    if rep != 0 { xe_setreg(1, 0) }
+}
+fn xe_movs(uint64 rep, uint64 w) {
+    uint64 n = 1
+    if rep != 0 { n = xe_reg(1) }
+    uint64 i = 0
+    while i < n {
+        xe_st(xe_reg(7), w, xe_ld(xe_reg(6), w))
+        xe_setreg(6, xe_reg(6) + w)
+        xe_setreg(7, xe_reg(7) + w)
+        if xe_halt != 0 { return }
+        i = i + 1
+    }
+    if rep != 0 { xe_setreg(1, 0) }
+}
+
+fn xe_group1(uint64 rex, uint64 size, uint64 byte_imm) {
+    xe_modrm(rex)
+    uint64 sub = xe_mod_reg & 7
+    uint64 imm = 0
+    if byte_imm != 0 { imm = xe_sx8(xe_fetch8()) }
+    if byte_imm == 0 { imm = xe_sx32(xe_fetch32()) }
+    uint64 v = xe_rd_rm(size)
+    if sub == 0 { xe_wr_rm(size, xe_flags_add(v, imm, size))  return }
+    if sub == 1 { uint64 r = xe_trunc(v | imm, size)  xe_wr_rm(size, r)  xe_flags_logic(r, size)  return }
+    if sub == 4 { uint64 r = xe_trunc(v & imm, size)  xe_wr_rm(size, r)  xe_flags_logic(r, size)  return }
+    if sub == 5 { xe_wr_rm(size, xe_flags_sub(v, imm, size))  return }
+    if sub == 6 { uint64 r = xe_trunc(v ^ imm, size)  xe_wr_rm(size, r)  xe_flags_logic(r, size)  return }
+    if sub == 7 { xe_flags_sub(v, imm, size)  return }
+    xe_stop(XE_BADOP)
+}
+
+// --- driver -------------------------------------------------------------------
+static u64[8] xe_pos
+static uint64 xe_pos_n = 0
+
+fn xe_parse_args() {
+    xe_pos_n = 0
+    uint64 i = 0
+    while i < cli_argc {
+        uint64 a = load64(cli_argv + i * 8)
+        // Flags are COMPACTED OUT rather than index-shifted, so one may appear
+        // anywhere on the line -- a flag that only works in one position is a
+        // flag people put in the wrong place. a64emu takes the same approach.
+        uint64 isflag = 0
+        if cstr_eq(a, "--devlog") != 0 { xe_devlog = 1  isflag = 1 }
+        if cstr_eq(a, "--trace") != 0 { xe_trace = 1  isflag = 1 }
+        if cstr_eq(a, "--nic") != 0 { xe_nic = 1  isflag = 1 }
+        if cstr_eq(a, "--screen") != 0 { xe_screen = 1  isflag = 1 }
+        if cstr_eq(a, "--vga") != 0 {
+            if i + 1 < cli_argc { i = i + 1  xe_vga_path = load64(cli_argv + i * 8) }
+            isflag = 1
+        }
+        if cstr_eq(a, "--disk") != 0 {
+            if i + 1 < cli_argc { i = i + 1  xe_disk_path = load64(cli_argv + i * 8) }
+            isflag = 1
+        }
+        if cstr_eq(a, "--fb") != 0 {
+            if i + 1 < cli_argc { i = i + 1  xe_fb_path = load64(cli_argv + i * 8) }
+            xe_ramfb_on = 1
+            isflag = 1
+        }
+        if isflag == 0 {
+            if xe_pos_n < 8 { xe_pos[xe_pos_n] = a  xe_pos_n = xe_pos_n + 1 }
+        }
+        i = i + 1
+    }
+}
+
+fn main() -> uint64 {
+    xe_parse_args()
+    if xe_pos_n < 2 {
+        xe_msg("usage: x86emu [--devlog] <image> [load-addr-hex] [max-steps]\n")
+        xe_msg("  a flat x86_64 image, as `krc --emit=image --arch=x86_64` produces.\n")
+        xe_msg("  It runs from the image's FIRST instruction: the 32-bit protected-mode\n")
+        xe_msg("  stub, the page tables it builds, the long-mode switch, then 64-bit code.\n")
+        xe_msg("  --devlog names every device access and every mode change the model\n")
+        xe_msg("           DECIDED, on stderr, so stdout stays the guest's own output.\n")
+        xe_msg("  --nic    an e1000 at 00:03.0, as QEMU's default -nic, with a gateway at\n")
+        xe_msg("           10.0.2.2 that answers ARP and ICMP echo and nothing else.\n")
+        xe_msg("  --screen prints the 80x25 VGA text buffer on stderr when it stops, and\n")
+        xe_msg("  --vga F  writes its 4000 raw bytes, characters and attributes, to F --\n")
+        xe_msg("           the same bytes QEMU's `pmemsave 0xb8000 4000` saves.\n")
+    xe_msg("  --disk F a transitional virtio-blk-pci at 00:04.0 backed by file F,\n")
+    xe_msg("           the device QEMU's `-drive if=virtio,format=raw,file=F` gives.\n")
+    xe_msg("  --fb F   the ramfb framebuffer QEMU's `-device ramfb` gives; its scanout\n")
+    xe_msg("           is written to F at stop, the bytes `pmemsave <addr>` would save.\n")
+        xe_msg("  --trace  keeps the last 256 instructions and prints them on any stop,\n")
+        xe_msg("           which is how a fault comes with the path that led to it.\n")
+        return 2
+    }
+    uint64 path = xe_pos[1]
+    uint64 load_addr = 0x400000
+    if xe_pos_n >= 3 {
+        uint64 e = 0
+        load_addr = cstr_parse_hex(xe_pos[2], e)
+    }
+    uint64 max_steps = 200000000
+    if xe_pos_n >= 4 { max_steps = cstr_parse_u64(xe_pos[3], 0) }
+
+    // ZEROED, because a guest that reads memory it never wrote must see zero
+    // and not whatever the allocator handed back. [[zeroed-memory-hides-bugs]]
+    // cuts the other way here: the REAL machine this models is not zeroed, and
+    // an emulator that faithfully reproduced garbage would be more accurate and
+    // far less useful. The choice is deliberate and is QEMU's too.
+    // O_NONBLOCK on stdin, so a guest polling an empty port does not stop the
+    // world. F_SETFL is 4 and O_NONBLOCK is 0x800 on both architectures this
+    // builds for.
+    syscall_raw(xe_nr_fcntl(), 0, 4, 2048, 0, 0, 0)
+
+    xe_mem = alloc(XE_RAM)
+    if xe_mem == 0 {
+        xe_msg("x86emu: cannot allocate the guest's RAM\n")
+        return 1
+    }
+    memset(xe_mem, 0, XE_RAM)
+    if xe_nic != 0 { xe_nic_init() }
+    if xe_disk_path != 0 {
+        if xe_blk_init() == 0 { return 1 }
+    }
+
+    uint64 h = file_open(path, 0)
+    if h == 0 {
+        xe_msg("x86emu: cannot open ")
+        xe_msg(path)
+        xe_msg("\n")
+        return 1
+    }
+    uint64 n = file_read(h, xe_mem + load_addr, XE_RAM - load_addr)
+    file_close(h)
+    if n == 0 {
+        xe_msg("x86emu: empty image\n")
+        return 1
+    }
+    if xe_devlog != 0 {
+        xe_msg("img: ")  xe_msg_dec(n)  xe_msg(" bytes at ")  xe_msg_hex(load_addr)  xe_msg("\n")
+    }
+
+    // THE ENTRY IS THE MULTIBOOT HEADER'S, not the load address. krc puts the
+    // header first and the entry point after it, so starting at the load
+    // address executes the header as instructions -- which is exactly the
+    // mistake that made a `kexec` bisection lie in this tree once already, and
+    // it is worth not repeating in a second place.
+    uint64 entry = load_addr + 32
+    uint64 o = 0
+    uint64 found = 0
+    while o + 32 <= 8192 {
+        if xe_ld(load_addr + o, 4) == 0x1BADB002 {
+            uint64 sum = xe_ld(load_addr + o, 4) + xe_ld(load_addr + o + 4, 4) + xe_ld(load_addr + o + 8, 4)
+            if (sum & 0xFFFFFFFF) == 0 {
+                uint64 e = xe_ld(load_addr + o + 28, 4)
+                if e != 0 { entry = e  found = 1 }
+                o = 8192
+            }
+        }
+        o = o + 4
+    }
+    if xe_devlog != 0 {
+        xe_msg("img: entry ")  xe_msg_hex(entry)
+        if found == 0 { xe_msg("  (no multiboot entry field; using load+32)") }
+        xe_msg("\n")
+    }
+
+    xe_rip = entry
+    xe_mode = 32
+    xe_steps = 0
+    while xe_halt == 0 {
+        if xe_steps >= max_steps { xe_stop(XE_STEPLIMIT) }
+        if xe_halt != 0 { break }
+        xe_irq_check()
+        if xe_halt != 0 { break }
+        xe_step()
+        xe_steps = xe_steps + 1
+    }
+
+    // The disk is written back once the machine stops, so a run that changed it
+    // leaves those changes on the file for the next run (and for a human to
+    // inspect). Within a run the in-memory copy already reflects every write.
+    xe_blk_persist()
+
+    // THE SCANOUT. ramfb draws into ordinary guest RAM and hands QEMU only the
+    // address; --fb writes that region out at stop, height*stride bytes, which is
+    // exactly what QEMU's `pmemsave <addr>` of the same address saves.
+    if xe_fb_path != 0 {
+        if xe_ramfb_addr != 0 {
+            uint64 fbfd = h_open(xe_fb_path, O_WRONLY | O_CREAT | O_TRUNC, 420)
+            if h_is_err(fbfd) == 0 {
+                h_write(fbfd, xe_mem + xe_ramfb_addr, xe_ramfb_h * xe_ramfb_stride)
+                h_close(fbfd)
+            } else {
+                xe_msg("x86emu: cannot write the framebuffer dump to ")  xe_msg(xe_fb_path)  xe_msg("\n")
+            }
+        }
+    }
+
+    // THE SECOND CONSOLE. ApexRift's putc writes every character to the VGA
+    // text buffer as well as the UART (term_feed), so a session leaves a screen
+    // behind in RAM at 0xB8000 -- and the renderer that put it there is code a
+    // serial transcript never checks. Rendered for a reader, and dumped raw so
+    // it can be compared byte for byte with QEMU's memory.
+    if xe_screen != 0 {
+        xe_msg("--- screen (80x25, VGA text buffer at 0xB8000)\n")
+        uint64 row = 0
+        while row < 25 {
+            uint64 last = 0
+            uint64 col = 0
+            while col < 80 {
+                uint64 ch = load8(xe_mem + 0xB8000 + (row * 80 + col) * 2)
+                if ch > 32 { if ch < 127 { last = col + 1 } }
+                col = col + 1
+            }
+            col = 0
+            while col < last {
+                uint64 ch = load8(xe_mem + 0xB8000 + (row * 80 + col) * 2)
+                if ch < 32 { ch = 32 }
+                if ch > 126 { ch = 32 }
+                store8(XE_CH, ch)
+                file_write(2, XE_CH, 1)
+                col = col + 1
+            }
+            xe_msg("\n")
+            row = row + 1
+        }
+    }
+    if xe_vga_path != 0 {
+        uint64 vfd = h_open(xe_vga_path, O_WRONLY | O_CREAT | O_TRUNC, 420)
+        if h_is_err(vfd) != 0 {
+            xe_msg("x86emu: cannot write the VGA dump to ")  xe_msg(xe_vga_path)  xe_msg("\n")
+        } else {
+            h_write(vfd, xe_mem + 0xB8000, 4000)
+            h_close(vfd)
+        }
+    }
+
+    // THE VERDICT GOES TO STDERR, so stdout is exactly what the guest printed
+    // and can be compared byte-for-byte against a QEMU run. An emulator that
+    // mixed its own report into the transcript could never be diffed against
+    // the machine it models.
+    // BEFORE THE VERDICT, so the last line of stderr is always the reason.
+    xe_trace_dump()
+    xe_msg("x86emu: stopped -- ")
+    xe_msg(xe_why_name(xe_why))
+    if xe_why == XE_BADOP {
+        // Named on the line everybody reads, not only in the device log. An
+        // opcode above 0xFF is a two-byte 0F form, encoded that way so one
+        // field can carry both.
+        xe_msg(" ")
+        xe_msg_hex(xe_bad_op)
+        xe_msg(" first seen at ")
+        xe_msg_hex(xe_bad_at)
+    }
+    xe_msg(" at rip ")
+    xe_msg_hex(xe_rip)
+    xe_msg(" after ")
+    xe_msg_dec(xe_steps)
+    xe_msg(" steps, ")
+    xe_msg_dec(xe_uart_chars)
+    xe_msg(" characters out\n")
+    // A halt and a power-off are both orderly ends; everything else is not.
+    if xe_why == XE_HLT { return 0 }
+    if xe_why == XE_POWEROFF { return 0 }
+    return 1
+}

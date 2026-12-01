@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/usb_desc.kr — the descriptor set ApexRift presents as a USB CDC-ACM
+// serial port.
+//
+// WHAT THIS IS FOR. On a machine with no serial pads and no network -- a
+// handset -- the USB cable is the only wire out. A CDC-ACM device turns that
+// cable into a plain byte pipe: the host opens /dev/ttyACM0 and gets whatever
+// the console writes, with no protocol above it. That is deliberately NOT adb:
+// adb's framing would ride on exactly the same two bulk endpoints and buy
+// nothing until there are multiple streams to multiplex.
+//
+// NO HARDWARE IN THIS FILE. Everything here is byte layout, which means all of
+// it is testable on x86 in the gate against an independent implementation of
+// the same specifications, and none of it depends on the controller. The
+// controller-specific half is the transport seam (usb_ep_write / usb_ep_read),
+// supplied by whichever board is running, the way core/record.kr takes
+// rec_persist from its entry.
+//
+// THE SPECIFICATIONS THESE BYTES COME FROM, because "USB descriptor" is three
+// documents, not one:
+//   * USB 2.0 chapter 9.6 -- DEVICE (9.6.1), DEVICE_QUALIFIER (9.6.2),
+//     CONFIGURATION (9.6.3), OTHER_SPEED_CONFIGURATION (9.6.4), INTERFACE
+//     (9.6.5), ENDPOINT (9.6.6), STRING (9.6.7).
+//   * USB CDC 1.1 -- the class-specific functional descriptors: Header (5.2.3.1),
+//     Call Management (5.2.3.2), Abstract Control Management (5.2.3.3), Union
+//     (5.2.3.8).
+// The gate re-derives every byte below from those documents in Python and
+// compares. Two implementations of a table can agree by accident only if both
+// are copied from the same wrong source, which is why the reference is written
+// from the specification rather than from this file.
+
+// --- identity -----------------------------------------------------------------
+//
+// 0x1209/0x0001 IS THE TEST PID AND MUST NOT SHIP. 0x1209 is pid.codes, the VID
+// held for open-source projects, and 0x0001 under it is explicitly reserved for
+// prototyping -- it is the one identifier you may use without asking anyone,
+// and the one you may not put on anything a stranger plugs in, because every
+// other prototype in the world is also using it.
+//
+// The alternative was to pick a real vendor's VID and a plausible PID, which is
+// what a lot of hobby firmware does. That is squatting somebody else's
+// identifier: it makes the host load THEIR driver, and it makes a bug in this
+// code look like a bug in their product. Not done, and not to be done later as
+// a shortcut to "make Windows bind it".
+static uint64 USB_VID = 0x1209
+static uint64 USB_PID = 0x0001
+static uint64 USB_BCD_DEVICE = 0x0100
+
+// --- endpoint numbering -------------------------------------------------------
+//
+// Chosen, not arbitrary, and the direction bit is part of the address: bit 7 set
+// means IN (device to host). The notification endpoint is separate from the data
+// endpoints because CDC requires it -- see the ACM functional descriptor below
+// for what actually travels on it, which on this device is nothing.
+static uint64 USB_EP_NOTIFY = 0x81      // interrupt IN,  interface 0
+static uint64 USB_EP_IN     = 0x82      // bulk IN,       interface 1
+static uint64 USB_EP_OUT    = 0x02      // bulk OUT,      interface 1
+// CDC-EEM, interface 2. A SECOND FUNCTION ON THE SAME DEVICE, not a
+// replacement: the ACM console is the only way anyone talks to this handset, and
+// a device that swapped it for a network link would have to be debugged over the
+// link it was trying to bring up.
+static uint64 USB_EP_EEM_IN  = 0x83     // bulk IN,       interface 2
+static uint64 USB_EP_EEM_OUT = 0x03     // bulk OUT,      interface 2
+
+// HIGH SPEED IS 512 FOR BULK, AND IT IS NOT A CHOICE. USB 2.0 s5.8.3 allows a
+// high-speed bulk endpoint exactly one maximum packet size: 512 bytes. Full
+// speed allows 8/16/32/64, and 64 is what OTHER_SPEED_CONFIGURATION reports for
+// the same endpoints -- which is the entire reason that descriptor exists.
+//
+// The handset's device tree says `maximum-speed = "high-speed"` for
+// /soc/usb@11201000, so HS is what this device actually negotiates; the
+// full-speed numbers are reported because a host may ask what we WOULD do at
+// the other speed, not because we expect to run there.
+static uint64 USB_BULK_MPS_HS = 512
+static uint64 USB_BULK_MPS_FS = 64
+static uint64 USB_NOTIFY_MPS  = 16
+
+// bInterval for the interrupt endpoint. At high speed this is an exponent:
+// the period is 2^(bInterval-1) microframes of 125 us, so 9 gives
+// 2^8 * 125 us = 32 ms. Slow on purpose -- nothing is sent on this endpoint (see
+// the ACM descriptor), so a fast interval would only cost the host bus schedule.
+static uint64 USB_NOTIFY_INTERVAL = 9
+
+// --- descriptor type codes (USB 2.0 table 9-5) --------------------------------
+static uint64 USB_DT_DEVICE        = 1
+static uint64 USB_DT_CONFIG        = 2
+static uint64 USB_DT_STRING        = 3
+static uint64 USB_DT_INTERFACE     = 4
+static uint64 USB_DT_ENDPOINT      = 5
+static uint64 USB_DT_QUALIFIER     = 6
+static uint64 USB_DT_OTHER_SPEED   = 7
+static uint64 USB_DT_CS_INTERFACE  = 36     // 0x24, CDC 1.1 table 24
+
+// --- buffers ------------------------------------------------------------------
+//
+// Built once at init into static storage rather than emitted on demand, because
+// a GET_DESCRIPTOR arrives on the control endpoint and the answer has to be
+// handed to the hardware as a contiguous run of bytes. Caps are literals: a
+// KernRift static array size must be a name declared before it, and these are
+// the sizes the layouts below add up to, checked at init.
+static uint64 USB_DEV_CAP  = 18
+static uint64 USB_QUAL_CAP = 10
+static uint64 USB_CFG_CAP  = 128
+static u8[USB_DEV_CAP]  USB_DEV_BUF
+static u8[USB_QUAL_CAP] USB_QUAL_BUF
+static u8[USB_CFG_CAP]  USB_CFG_BUF
+static u8[USB_CFG_CAP]  USB_OSC_BUF
+
+static uint64 usb_cfg_len = 0
+static uint64 usb_desc_ready = 0
+
+// The configuration is laid out twice -- once reporting high-speed endpoint
+// sizes as CONFIGURATION, once reporting full-speed sizes as
+// OTHER_SPEED_CONFIGURATION -- and the two differ in exactly two fields: the
+// descriptor type byte and the two bulk wMaxPacketSize words. Building both from
+// one function with those as parameters is what keeps them from drifting; the
+// gate checks that they differ ONLY there.
+// CDC-EEM IS OFF UNTIL ASKED FOR, and that is a safety property rather than a
+// preference. These descriptors are the only thing standing between this project
+// and a handset with no console: a malformed one does not degrade the device, it
+// stops enumeration outright, and the console is how the phone is told to reboot
+// into fastboot. So the extra interface is added only when something has turned
+// it on at run time, and a boot with no such request presents exactly the device
+// that has been working for weeks. A reboot is the way back.
+static uint64 usb_eem_on = 0
+fn usb_eem_enabled() -> uint64 { return usb_eem_on }
+fn usb_eem_enable(uint64 v) { usb_eem_on = v }
+
+fn usb_put16(uint64 buf, uint64 off, uint64 v) {
+    store8(buf + off, v & 0xFF)
+    store8(buf + off + 1, (v >> 8) & 0xFF)
+}
+
+// --- DEVICE (USB 2.0 s9.6.1) --------------------------------------------------
+//
+// bDeviceClass 0x02 AND NOT 0xEF. Two ways to describe a two-interface CDC
+// function: declare the whole DEVICE to be communications class (0x02) and let
+// the host pair interface 0 with interface 1 through the Union functional
+// descriptor, or declare the device Miscellaneous/Common/IAD (0xEF/0x02/0x01)
+// and add an Interface Association Descriptor. The second exists for devices
+// that are a CDC port PLUS something else; this one is only a serial port, and
+// the first form is what Linux's g_serial has presented for twenty years, so it
+// is the form with the most host implementations behind it.
+fn usb_build_device() {
+    uint64 b = USB_DEV_BUF
+    store8(b + 0, 18)                       // bLength
+    store8(b + 1, USB_DT_DEVICE)            // bDescriptorType
+    usb_put16(b, 2, 0x0200)                 // bcdUSB 2.00
+    store8(b + 4, 0x02)                     // bDeviceClass = Communications
+    store8(b + 5, 0x00)                     // bDeviceSubClass
+    store8(b + 6, 0x00)                     // bDeviceProtocol
+    store8(b + 7, 64)                       // bMaxPacketSize0
+    usb_put16(b, 8, USB_VID)
+    usb_put16(b, 10, USB_PID)
+    usb_put16(b, 12, USB_BCD_DEVICE)
+    store8(b + 14, 1)                       // iManufacturer
+    store8(b + 15, 2)                       // iProduct
+    store8(b + 16, 3)                       // iSerialNumber
+    store8(b + 17, 1)                       // bNumConfigurations
+}
+
+// --- DEVICE_QUALIFIER (USB 2.0 s9.6.2) ----------------------------------------
+//
+// IMPLEMENTED RATHER THAN STALLED, which is the less common choice and the
+// correct one. A high-speed-capable device MUST answer this -- it describes what
+// the device would look like at the OTHER speed -- and a device that stalls it
+// is a device that has decided the host will never ask. Linux does ask, during
+// every enumeration of a high-speed device, and logs a warning when it is
+// stalled. Answering costs ten bytes.
+//
+// Note what it does NOT contain: no vendor, product or string indices. It is
+// only class/subclass/protocol, EP0 size and configuration count, because those
+// are the only things that can differ between speeds.
+fn usb_build_qualifier() {
+    uint64 b = USB_QUAL_BUF
+    store8(b + 0, 10)                       // bLength
+    store8(b + 1, USB_DT_QUALIFIER)
+    usb_put16(b, 2, 0x0200)                 // bcdUSB
+    store8(b + 4, 0x02)                     // bDeviceClass
+    store8(b + 5, 0x00)
+    store8(b + 6, 0x00)
+    store8(b + 7, 64)                       // bMaxPacketSize0
+    store8(b + 8, 1)                        // bNumConfigurations
+    store8(b + 9, 0)                        // bReserved -- MUST be zero
+}
+
+// --- CONFIGURATION and everything under it ------------------------------------
+//
+// The order is fixed by USB 2.0 s9.4.3: the host asks for the CONFIGURATION
+// descriptor and receives it followed by every interface, class-specific and
+// endpoint descriptor belonging to it, as one contiguous block whose length is
+// wTotalLength. An interface's descriptors must immediately follow it, and an
+// endpoint's must follow its interface -- a host walks this by offset, so a
+// misplaced descriptor is not a cosmetic problem, it silently attaches an
+// endpoint to the wrong interface.
+//
+// `dtype` is CONFIGURATION or OTHER_SPEED_CONFIGURATION; `bulk_mps` is 512 or
+// 64. Nothing else differs between the two, and the gate asserts that.
+fn usb_build_config(uint64 buf, uint64 dtype, uint64 bulk_mps) -> uint64 {
+    uint64 o = 0
+
+    // CONFIGURATION (s9.6.3). wTotalLength is filled in at the end, once the
+    // real length is known, rather than being a constant that has to be kept in
+    // step with edits below.
+    store8(buf + 0, 9)
+    store8(buf + 1, dtype)
+    // buf+2..3 = wTotalLength, patched below
+    store8(buf + 4, 2)                      // bNumInterfaces
+    store8(buf + 5, 1)                      // bConfigurationValue
+    store8(buf + 6, 0)                      // iConfiguration
+    // bmAttributes bit 7 is reserved and MUST be 1; bit 6 is self-powered. This
+    // device is a phone running off its own battery, so it draws nothing from
+    // the host and says so.
+    store8(buf + 7, 0xC0)
+    // bMaxPower is in 2 mA units. Zero is legal for a self-powered device and is
+    // the honest number: we are not asking the host for current.
+    store8(buf + 8, 0)
+    o = 9
+
+    // INTERFACE 0 -- Communications Class, Abstract Control Model (s9.6.5,
+    // CDC 1.1 table 15). One endpoint: the notification interrupt IN.
+    store8(buf + o + 0, 9)
+    store8(buf + o + 1, USB_DT_INTERFACE)
+    store8(buf + o + 2, 0)                  // bInterfaceNumber
+    store8(buf + o + 3, 0)                  // bAlternateSetting
+    store8(buf + o + 4, 1)                  // bNumEndpoints
+    store8(buf + o + 5, 0x02)               // bInterfaceClass = CDC
+    store8(buf + o + 6, 0x02)               // bInterfaceSubClass = ACM
+    // bInterfaceProtocol 0x00 = "no class-specific protocol", NOT 0x01 (V.25ter
+    // AT commands). 0x01 announces a modem that understands an AT command set;
+    // this is a console, it understands none, and claiming otherwise invites a
+    // host-side modem manager to open the port and start typing ATZ at the
+    // shell. On Linux that is exactly what ModemManager does.
+    store8(buf + o + 7, 0x00)
+    store8(buf + o + 8, 0)                  // iInterface
+    o = o + 9
+
+    // CDC Header functional descriptor (CDC 1.1 s5.2.3.1): says which release of
+    // the CDC specification the following descriptors follow.
+    store8(buf + o + 0, 5)
+    store8(buf + o + 1, USB_DT_CS_INTERFACE)
+    store8(buf + o + 2, 0x00)               // bDescriptorSubtype = Header
+    usb_put16(buf, o + 3, 0x0110)           // bcdCDC 1.10
+    o = o + 5
+
+    // Call Management (s5.2.3.2). bmCapabilities 0 = this device does not handle
+    // call management at all, and bDataInterface still names interface 1 because
+    // the field is not optional. A serial console has no calls to manage; saying
+    // 0 is what stops a host from sending call-management requests we would have
+    // to stall.
+    store8(buf + o + 0, 5)
+    store8(buf + o + 1, USB_DT_CS_INTERFACE)
+    store8(buf + o + 2, 0x01)               // bDescriptorSubtype = Call Management
+    store8(buf + o + 3, 0x00)               // bmCapabilities
+    store8(buf + o + 4, 1)                  // bDataInterface
+    o = o + 5
+
+    // Abstract Control Management (s5.2.3.3). bmCapabilities 0x02 = supports
+    // SET_LINE_CODING / GET_LINE_CODING / SET_CONTROL_LINE_STATE and the
+    // SERIAL_STATE notification.
+    //
+    // BIT 1 IS SET BECAUSE THE HOST WILL SEND THOSE REQUESTS REGARDLESS. Linux's
+    // cdc-acm issues SET_LINE_CODING and SET_CONTROL_LINE_STATE when the port is
+    // opened whatever this field says; advertising 0 would mean answering
+    // requests we claimed not to support, which is worse than supporting them.
+    // The line coding is stored and ignored -- there is no UART behind this --
+    // and DTR from SET_CONTROL_LINE_STATE is the one bit that matters, because
+    // it is how the device learns a host program actually opened the port.
+    store8(buf + o + 0, 4)
+    store8(buf + o + 1, USB_DT_CS_INTERFACE)
+    store8(buf + o + 2, 0x02)               // bDescriptorSubtype = ACM
+    store8(buf + o + 3, 0x02)               // bmCapabilities
+    o = o + 4
+
+    // Union (s5.2.3.8). THE DESCRIPTOR THAT ACTUALLY BINDS THE TWO INTERFACES.
+    // Without it a host sees a communications interface and an unrelated data
+    // interface and has no basis for pairing them, which presents as a device
+    // that enumerates cleanly and produces no tty.
+    store8(buf + o + 0, 5)
+    store8(buf + o + 1, USB_DT_CS_INTERFACE)
+    store8(buf + o + 2, 0x06)               // bDescriptorSubtype = Union
+    store8(buf + o + 3, 0)                  // bControlInterface
+    store8(buf + o + 4, 1)                  // bSubordinateInterface0
+    o = o + 5
+
+    // ENDPOINT: notification, interrupt IN (s9.6.6).
+    store8(buf + o + 0, 7)
+    store8(buf + o + 1, USB_DT_ENDPOINT)
+    store8(buf + o + 2, USB_EP_NOTIFY)
+    store8(buf + o + 3, 0x03)               // bmAttributes = interrupt
+    usb_put16(buf, o + 4, USB_NOTIFY_MPS)
+    store8(buf + o + 6, USB_NOTIFY_INTERVAL)
+    o = o + 7
+
+    // INTERFACE 1 -- Data Class. Two bulk endpoints, no class-specific
+    // descriptors: CDC puts none on the data interface.
+    store8(buf + o + 0, 9)
+    store8(buf + o + 1, USB_DT_INTERFACE)
+    store8(buf + o + 2, 1)                  // bInterfaceNumber
+    store8(buf + o + 3, 0)                  // bAlternateSetting
+    store8(buf + o + 4, 2)                  // bNumEndpoints
+    store8(buf + o + 5, 0x0A)               // bInterfaceClass = CDC Data
+    store8(buf + o + 6, 0x00)
+    store8(buf + o + 7, 0x00)
+    store8(buf + o + 8, 0)                  // iInterface
+    o = o + 9
+
+    // ENDPOINT: bulk IN. bInterval is 0 and must be: USB 2.0 s9.6.6 says it is
+    // ignored for bulk, and a non-zero value there is a common way to make a
+    // descriptor that passes casual inspection and fails usbcore's checks.
+    store8(buf + o + 0, 7)
+    store8(buf + o + 1, USB_DT_ENDPOINT)
+    store8(buf + o + 2, USB_EP_IN)
+    store8(buf + o + 3, 0x02)               // bmAttributes = bulk
+    usb_put16(buf, o + 4, bulk_mps)
+    store8(buf + o + 6, 0)
+    o = o + 7
+
+    // ENDPOINT: bulk OUT.
+    store8(buf + o + 0, 7)
+    store8(buf + o + 1, USB_DT_ENDPOINT)
+    store8(buf + o + 2, USB_EP_OUT)
+    store8(buf + o + 3, 0x02)
+    usb_put16(buf, o + 4, bulk_mps)
+    store8(buf + o + 6, 0)
+    o = o + 7
+
+    // INTERFACE 2 -- CDC Ethernet Emulation Model (CDC-EEM 1.0 s3).
+    //
+    // EEM AND NOT ECM, and the choice is the whole reason this fits in one
+    // interface. ECM needs a control interface with an interrupt endpoint, a
+    // data interface with TWO alternate settings, and a SET_INTERFACE dance to
+    // switch to the one that has endpoints -- none of which this device
+    // implements. NCM adds its own framing layer on top of that. EEM is a single
+    // interface, two bulk endpoints, no control protocol, and a two-byte header
+    // per frame; Linux's cdc_eem binds on the class triple alone.
+    if usb_eem_on != 0 {
+        store8(buf + o + 0, 9)
+        store8(buf + o + 1, USB_DT_INTERFACE)
+        store8(buf + o + 2, 2)              // bInterfaceNumber
+        store8(buf + o + 3, 0)              // bAlternateSetting
+        store8(buf + o + 4, 2)              // bNumEndpoints
+        store8(buf + o + 5, 0x02)           // bInterfaceClass = CDC
+        store8(buf + o + 6, 0x0C)           // bInterfaceSubClass = EEM
+        store8(buf + o + 7, 0x07)           // bInterfaceProtocol = EEM
+        store8(buf + o + 8, 0)              // iInterface
+        o = o + 9
+
+        store8(buf + o + 0, 7)
+        store8(buf + o + 1, USB_DT_ENDPOINT)
+        store8(buf + o + 2, USB_EP_EEM_IN)
+        store8(buf + o + 3, 0x02)           // bulk
+        usb_put16(buf, o + 4, bulk_mps)
+        store8(buf + o + 6, 0)
+        o = o + 7
+
+        store8(buf + o + 0, 7)
+        store8(buf + o + 1, USB_DT_ENDPOINT)
+        store8(buf + o + 2, USB_EP_EEM_OUT)
+        store8(buf + o + 3, 0x02)
+        usb_put16(buf, o + 4, bulk_mps)
+        store8(buf + o + 6, 0)
+        o = o + 7
+
+        // bNumInterfaces, patched rather than declared twice. The field is at a
+        // fixed offset and the count is a property of what was actually built.
+        store8(buf + 4, 3)
+    }
+
+    usb_put16(buf, 2, o)                    // wTotalLength, now that o is final
+    return o
+}
+
+// --- strings (USB 2.0 s9.6.7) -------------------------------------------------
+//
+// String index 0 is not a string. It is the list of language IDs the device
+// supports, and every other string request carries one of those IDs in wIndex.
+// 0x0409 is en-US.
+//
+// Strings are UTF-16LE, and the length byte covers the two-byte header plus two
+// bytes per character. Built into a CALLER-SUPPLIED buffer rather than static
+// storage because there are four of them, only one is ever in flight, and a
+// static buffer per string is 80 bytes of image to save an argument.
+static uint64 USB_LANGID = 0x0409
+
+fn usb_str_ascii(uint64 out, uint64 cap, uint64 s) -> uint64 {
+    uint64 n = 0
+    while load8(s + n) != 0 { n = n + 1 }
+    uint64 total = 2 + n * 2
+    if total > cap { return 0 }
+    store8(out + 0, total)
+    store8(out + 1, USB_DT_STRING)
+    uint64 i = 0
+    while i < n {
+        store8(out + 2 + i * 2, load8(s + i))
+        store8(out + 3 + i * 2, 0)          // ASCII to UTF-16LE: high byte zero
+        i = i + 1
+    }
+    return total
+}
+
+// Returns the length written, or 0 for "no such string" -- which the control
+// layer turns into a STALL, the correct answer to a request for a string index
+// the device does not have.
+fn usb_desc_string(uint64 idx, uint64 out, uint64 cap) -> uint64 {
+    if idx == 0 {
+        if cap < 4 { return 0 }
+        store8(out + 0, 4)
+        store8(out + 1, USB_DT_STRING)
+        usb_put16(out, 2, USB_LANGID)
+        return 4
+    }
+    if idx == 1 { return usb_str_ascii(out, cap, "Pantelis Christou") }
+    if idx == 2 { return usb_str_ascii(out, cap, "ApexRift CDC-ACM console") }
+    // A SERIAL NUMBER THAT IS A CONSTANT IS A LIE THAT COSTS YOU LATER: Linux
+    // keys its persistent device naming on it, so two ApexRift machines on one
+    // host would fight over the same /dev/serial/by-id path. It is a constant
+    // for now because there is nothing unique to derive it from yet -- the
+    // handset's chip ID is not read by this tree -- and that is recorded here
+    // rather than hidden behind a plausible-looking value.
+    if idx == 3 { return usb_str_ascii(out, cap, "000000000001") }
+    return 0
+}
+
+// --- assembly and accessors ---------------------------------------------------
+
+fn usb_desc_init() -> uint64 {
+    usb_build_device()
+    usb_build_qualifier()
+    uint64 n = usb_build_config(USB_CFG_BUF, USB_DT_CONFIG, USB_BULK_MPS_HS)
+    uint64 m = usb_build_config(USB_OSC_BUF, USB_DT_OTHER_SPEED, USB_BULK_MPS_FS)
+    // The two layouts must be the same length -- they differ only in the type
+    // byte and two 16-bit fields. If they ever do not, something below added a
+    // descriptor to one and not the other, and returning 0 here is better than
+    // a host walking a config block whose wTotalLength disagrees with itself.
+    if n != m { return 0 }
+    if n > USB_CFG_CAP { return 0 }
+    usb_cfg_len = n
+    usb_desc_ready = 1
+    return n
+}
+
+fn usb_desc_device() -> uint64     { return USB_DEV_BUF }
+fn usb_desc_device_len() -> uint64 { return USB_DEV_CAP }
+fn usb_desc_qualifier() -> uint64  { return USB_QUAL_BUF }
+fn usb_desc_qualifier_len() -> uint64 { return USB_QUAL_CAP }
+fn usb_desc_config() -> uint64     { return USB_CFG_BUF }
+fn usb_desc_other_speed() -> uint64 { return USB_OSC_BUF }
+fn usb_desc_config_len() -> uint64 { return usb_cfg_len }
+fn usb_desc_is_ready() -> uint64   { return usb_desc_ready }
+fn usb_ep_notify() -> uint64       { return USB_EP_NOTIFY }
+fn usb_ep_in() -> uint64           { return USB_EP_IN }
+fn usb_ep_out() -> uint64          { return USB_EP_OUT }
+fn usb_bulk_mps_hs() -> uint64     { return USB_BULK_MPS_HS }

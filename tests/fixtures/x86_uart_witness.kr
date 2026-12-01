@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uart_witness.kr — a flat x86_64 image that computes visibly and says so.
+//
+// WHAT IT IS FOR. tools/x86emu.kr has to be checked against the machine it
+// models, and the only honest way to do that is to run the SAME IMAGE under
+// both and compare the transcripts byte for byte. That makes this file's job
+// unusual: it is not testing ApexRift, it is producing a transcript whose every
+// character depends on arithmetic the emulator has to get right.
+//
+// SO IT PRINTS RESULTS, NOT PROGRESS. A witness that printed "step 1", "step 2"
+// would match under an emulator that computed nothing. Every line here is a
+// number the CPU had to work out -- a signed comparison, a shift that
+// replicates the sign bit, a multiply, a memory round-trip -- and a decoder
+// that got any of them wrong prints a different character.
+//
+// It writes to the 16550 at 0x3F8 with no initialisation, because QEMU's is
+// already usable and the point is the arithmetic, not the device.
+
+import "../../std/x86.kr"
+
+fn wr(uint64 c) { outb(0x3F8, c) }
+fn wrs(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 { wr(load8(s + i))  i = i + 1 }
+}
+// Unsigned decimal, which is itself a division loop the emulator must survive.
+static u8[32] WBUF
+fn wrd(uint64 v) {
+    uint64 i = 32
+    if v == 0 { i = i - 1  store8(WBUF + i, 48) }
+    while v != 0 {
+        i = i - 1
+        store8(WBUF + i, 48 + (v % 10))
+        v = v / 10
+    }
+    while i < 32 { wr(load8(WBUF + i))  i = i + 1 }
+}
+fn line(uint64 name, uint64 v) {
+    wrs(name)
+    wr(61)
+    wrd(v)
+    wr(10)
+}
+
+static u8[64] SCRATCH
+
+fn main() -> uint64 {
+    // A loop with an unsigned compare and an accumulator.
+    uint64 sum = 0
+    uint64 i = 0
+    while i < 10 { sum = sum + i * i  i = i + 1 }
+    line("sumsq", sum)
+
+    // Signed comparison, which uses SF and OF rather than CF -- a decoder that
+    // branched on the carry would get this exactly backwards.
+    int64 a = 0 - 5
+    uint64 neg = 0
+    if a < 3 { neg = 1 }
+    line("signed", neg)
+
+    // Shifts, including the arithmetic one whose sign replication is the whole
+    // difference from a logical shift.
+    line("shl", 3 << 12)
+    line("shr", 49152 >> 9)
+    // A SIGNED RIGHT SHIFT, and the value is negated so the answer is small
+    // either way it goes. Arithmetic replication gives -64, printed as 64;
+    // a logical shift gives 1152921504606846912, printed as itself. A row that
+    // only checked "some number appeared" could not tell those apart, and a
+    // shift of a positive value cannot reach the code at all -- which is why
+    // the earlier version of this witness left `sar` untested and a mutation
+    // deleting its sign replication changed no result.
+    int64 nv = 0 - 1024
+    line("sar", 0 - (nv >> 4))
+
+    // A memory round-trip through a static, byte at a time, so the ModRM and
+    // SIB paths both carry something.
+    uint64 k = 0
+    while k < 16 { store8(SCRATCH + k, 65 + k)  k = k + 1 }
+    uint64 acc = 0
+    k = 0
+    while k < 16 { acc = acc + load8(SCRATCH + k)  k = k + 1 }
+    line("bytes", acc)
+
+    // 64-bit values, so the operand-size rules are exercised past 32 bits.
+    uint64 big = 0x0123456789ABCDEF
+    line("hi32", big >> 32)
+    line("lo32", big & 0xFFFFFFFF)
+
+    wrs("done\n")
+    asm { "hlt" }
+    return 0
+}

@@ -1,0 +1,411 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// http.kr — HTTP/1.1 GET, by address, over plain TCP.
+//
+// SCOPE: one request, one response, no redirects, no keep-alive, no TLS. It
+// speaks to a server by IP because there is no DNS yet, which is why `Host:` is
+// a separate argument rather than something derivable from the URL.
+//
+// TWO THINGS THAT LOOK OPTIONAL AND ARE NOT, both measured against
+// kernrift.org on 2026-08-17:
+//
+//   * `Host:` is MANDATORY. The address is shared -- one Cloudflare edge serves
+//     an enormous number of sites -- and the same request without a Host header
+//     returns 403, not 200. A client that omits it appears to work against a
+//     single-site server and fails against most of the web.
+//
+//   * `Transfer-Encoding: chunked` is the DEFAULT for a dynamically sized
+//     response, not an exotic case. A client that reads until close and hands
+//     back the raw stream produces a body with hexadecimal length prefixes
+//     spliced through it. Nothing errors; the output is just quietly wrong.
+
+static uint64 E_HTTP_NO_STATUS  = 199
+static uint64 E_HTTP_NO_HEADEND = 200
+static uint64 E_HTTP_BAD_CHUNK  = 201
+static uint64 E_HTTP_SINK_CHUNKED = 336
+
+static uint64 http_status   = 0
+static uint64 http_body_at  = 0
+static uint64 http_body_len = 0
+static uint64 http_chunked  = 0
+static uint64 http_hdr_len  = 0
+
+fn http_status_of() -> uint64   { return http_status }
+fn http_body_offset() -> uint64 { return http_body_at }
+fn http_body_length() -> uint64 { return http_body_len }
+fn http_was_chunked() -> uint64 { return http_chunked }
+fn http_header_len() -> uint64  { return http_hdr_len }
+
+// Case-insensitive compare of `n` bytes at `p` against a NUL-terminated literal.
+// Header names are case-insensitive in HTTP, and a server is entirely within its
+// rights to send `transfer-encoding` in any casing it likes.
+fn http_ci_eq(uint64 p, uint64 lit, uint64 n) -> uint64 {
+    uint64 i = 0
+    while i < n {
+        uint64 a = load8(p + i)
+        uint64 b = load8(lit + i)
+        if a >= 65 { if a <= 90 { a = a + 32 } }
+        if b >= 65 { if b <= 90 { b = b + 32 } }
+        if a != b { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// Find the end of the headers: CRLFCRLF. Returns the offset just past it, or 0.
+fn http_find_headend(uint64 buf, uint64 len) -> uint64 {
+    uint64 i = 0
+    while (i + 3) < len {
+        if load8(buf + i) == 13 {
+            if load8(buf + i + 1) == 10 {
+                if load8(buf + i + 2) == 13 {
+                    if load8(buf + i + 3) == 10 { return i + 4 }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// "HTTP/1.1 200 OK" -> 200.
+fn http_parse_status(uint64 buf, uint64 len) -> uint64 {
+    if len < 12 { return 0 }
+    if http_ci_eq(buf, "HTTP/1.", 7) == 0 { return 0 }
+    // Skip the version and exactly one space.
+    uint64 i = 8
+    while i < len {
+        if load8(buf + i) != 32 { break }
+        i = i + 1
+    }
+    uint64 v = 0
+    uint64 digits = 0
+    while i < len {
+        uint64 c = load8(buf + i)
+        if c < 48 { break }
+        if c > 57 { break }
+        v = v * 10 + (c - 48)
+        digits = digits + 1
+        i = i + 1
+    }
+    if digits != 3 { return 0 }
+    return v
+}
+
+// Is a `Transfer-Encoding: chunked` header present in the header block?
+fn http_is_chunked(uint64 buf, uint64 hdrend) -> uint64 {
+    uint64 i = 0
+    while i < hdrend {
+        // At the start of each line.
+        if http_ci_eq(buf + i, "transfer-encoding:", 18) != 0 {
+            uint64 j = i + 18
+            while j < hdrend {
+                uint64 c = load8(buf + j)
+                if c != 32 { break }
+                j = j + 1
+            }
+            if http_ci_eq(buf + j, "chunked", 7) != 0 { return 1 }
+        }
+        // Advance to the next line.
+        while i < hdrend {
+            if load8(buf + i) == 10 { break }
+            i = i + 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn http_hexval(uint64 c) -> uint64 {
+    if c >= 48 { if c <= 57 { return c - 48 } }
+    if c >= 97 { if c <= 102 { return c - 87 } }
+    if c >= 65 { if c <= 70 { return c - 55 } }
+    return 16
+}
+
+// Un-chunk in place, starting at `at`. Returns the decoded length, or refuses.
+//
+// IN PLACE, and safe because decoding only ever moves bytes DOWN: every chunk is
+// preceded by a size line that is removed, so the write cursor trails the read
+// cursor from the first chunk onward.
+fn http_dechunk(uint64 buf, uint64 start, uint64 lim) -> uint64 {
+    uint64 r = start
+    uint64 w = start
+    while 1 == 1 {
+        uint64 n = 0
+        uint64 digits = 0
+        while r < lim {
+            uint64 h = http_hexval(load8(buf + r))
+            if h == 16 { break }
+            n = n * 16 + h
+            digits = digits + 1
+            r = r + 1
+        }
+        if digits == 0 { return ar_set_err(E_HTTP_BAD_CHUNK) }
+        // Skip any chunk extension, then the CRLF.
+        while r < lim {
+            if load8(buf + r) == 10 { break }
+            r = r + 1
+        }
+        r = r + 1
+        if n == 0 { return w - start }             // the terminating zero chunk
+        if (r + n) > lim { return ar_set_err(E_HTTP_BAD_CHUNK) }
+        // A forward copy, written out rather than reaching for memmove: the
+        // ranges overlap, and the write cursor is always BELOW the read cursor
+        // here (every chunk drops its size line), so copying low-to-high is the
+        // safe direction. memcpy would be fine too, but only because of that
+        // invariant, and stating it is cheaper than depending on it silently.
+        uint64 k = 0
+        while k < n {
+            store8(buf + w + k, load8(buf + r + k))
+            k = k + 1
+        }
+        w = w + n
+        r = r + n
+        // The CRLF that follows every chunk body.
+        if r < lim { if load8(buf + r) == 13 { r = r + 1 } }
+        if r < lim { if load8(buf + r) == 10 { r = r + 1 } }
+        if r >= lim { return w - start }
+    }
+    return w - start
+}
+
+// GET `path` from `ip`:`port`, presenting `host`. Returns 1 when a response was
+// parsed; the status code may still be an error, which is the caller's business.
+fn http_get(uint64 ip, uint64 port, uint64 host, uint64 path) -> uint64 {
+    http_status = 0
+    http_body_at = 0
+    http_body_len = 0
+    http_chunked = 0
+    http_hdr_len = 0
+
+    if tcp_connect(ip, port, 500) == 0 { return 0 }
+
+    uint64 req = alloc(1024)
+    if req == 0 { tcp_close(100); return 0 }
+    uint64 n = 0
+    n = n + cstr_copy(req + n, "GET ", 1024 - n)
+    n = n + cstr_copy(req + n, path, 1024 - n)
+    n = n + cstr_copy(req + n, " HTTP/1.1\r\nHost: ", 1024 - n)
+    n = n + cstr_copy(req + n, host, 1024 - n)
+    // Connection: close is what makes "read until the peer hangs up" a correct
+    // termination condition. With keep-alive the server holds the socket open
+    // and the read waits for a timeout that means nothing.
+    n = n + cstr_copy(req + n, "\r\nUser-Agent: ApexRift/0.1\r\nConnection: close\r\n\r\n", 1024 - n)
+
+    if tcp_send(req, n, 500) == 0 {
+        dealloc(req)
+        tcp_close(100)
+        return 0
+    }
+    dealloc(req)
+
+    uint64 got = tcp_drain(500)
+    tcp_close(100)
+    if got == 0 { return ar_set_err(E_HTTP_NO_STATUS) }
+
+    uint64 buf = tcp_rx_base()
+    http_status = http_parse_status(buf, got)
+    if http_status == 0 { return ar_set_err(E_HTTP_NO_STATUS) }
+    uint64 hdrend = http_find_headend(buf, got)
+    if hdrend == 0 { return ar_set_err(E_HTTP_NO_HEADEND) }
+    http_hdr_len = hdrend
+    http_chunked = http_is_chunked(buf, hdrend)
+    http_body_at = hdrend
+    if http_chunked != 0 {
+        uint64 dl = http_dechunk(buf, hdrend, got)
+        if ar_errno() == E_HTTP_BAD_CHUNK { return 0 }
+        http_body_len = dl
+    } else {
+        http_body_len = got - hdrend
+    }
+    return 1
+}
+
+// --- a body counted and hashed, not kept ---------------------------------------
+//
+// http_get keeps the whole response in TCP's receive buffer, which bounds it at
+// TCP_RXCAP. That is enough for a page and not for a MEASUREMENT: over 5 GHz a
+// two-megabyte fetch finished in 0.16 s, inside TCP slow start. http_sink reads
+// the same way and drops every byte once it is hashed (tcp_rx_discard), so the
+// body can be as long as the server likes. Reports the status, the body length,
+// its FNV-1a, and whether the peer closed (1) or the transfer stalled for
+// `timeout_ticks` (0).
+//
+// A chunked body is refused (E_HTTP_SINK_CHUNKED): its length and hash would be
+// of the framing, not the content, and a number that looks right but is not is
+// worse than none.
+static uint64 http_sink_bytes = 0
+static uint64 http_sink_hash = 0
+static uint64 http_sink_closed = 0
+fn http_sink_bytes_of() -> uint64 { return http_sink_bytes }
+fn http_sink_hash_of() -> uint64 { return http_sink_hash }
+fn http_sink_closed_of() -> uint64 { return http_sink_closed }
+// TCP as it stood the moment the sink stopped, before the close changes it: a
+// stall read after tcp_close describes the close, not the stall.
+static u64[10] http_sink_snap
+fn http_sink_snap_of(uint64 i) -> uint64 {
+    if i >= 10 { return 0 }
+    return http_sink_snap[i]
+}
+
+fn http_sink_hash_run(uint64 p, uint64 n) {
+    uint64 h = http_sink_hash
+    uint64 i = 0
+    while i < n {
+        h = (h ^ load8(p + i)) * 0x100000001b3
+        i = i + 1
+    }
+    http_sink_hash = h
+    http_sink_bytes = http_sink_bytes + n
+}
+
+fn http_sink(uint64 ip, uint64 port, uint64 host, uint64 path, uint64 timeout_ticks) -> uint64 {
+    http_status = 0
+    http_hdr_len = 0
+    http_chunked = 0
+    http_sink_bytes = 0
+    http_sink_hash = 0xcbf29ce484222325
+    http_sink_closed = 0
+
+    if tcp_connect(ip, port, 500) == 0 { return 0 }
+    uint64 req = alloc(1024)
+    if req == 0 { tcp_close(100); return 0 }
+    uint64 n = 0
+    n = n + cstr_copy(req + n, "GET ", 1024 - n)
+    n = n + cstr_copy(req + n, path, 1024 - n)
+    n = n + cstr_copy(req + n, " HTTP/1.1\r\nHost: ", 1024 - n)
+    n = n + cstr_copy(req + n, host, 1024 - n)
+    n = n + cstr_copy(req + n, "\r\nUser-Agent: ApexRift/0.1\r\nConnection: close\r\n\r\n", 1024 - n)
+    if tcp_send(req, n, 500) == 0 {
+        dealloc(req)
+        tcp_close(100)
+        return 0
+    }
+    dealloc(req)
+
+    uint64 pb = alloc(2048)
+    if pb == 0 { tcp_close(100); return 0 }
+    uint64 hdr_done = 0
+    uint64 t0 = sys_ticks()
+    uint64 result = 1
+    // THE STALL CLOCK RUNS FROM PROGRESS, not from "something is buffered". A
+    // partial header sits in the buffer forever once the peer goes quiet, and a
+    // clock reset on every look at it never expires. Progress is a byte that was
+    // not here before: the ones still buffered plus the ones already discarded.
+    uint64 seen = tcp_rx_discarded_of()
+    uint64 spins = 0
+    while 1 == 1 {
+        spins = spins + 1
+        if spins > TCP_SPIN_CAP { break }
+        net_poll(pb, 2048)
+        uint64 have = tcp_available()
+        if (tcp_rx_discarded_of() + have) != seen {
+            seen = tcp_rx_discarded_of() + have
+            t0 = sys_ticks()
+        }
+        if have != 0 {
+            uint64 base = tcp_rx_base()
+            if hdr_done == 0 {
+                uint64 he = http_find_headend(base, have)
+                if he != 0 {
+                    http_status = http_parse_status(base, have)
+                    http_hdr_len = he
+                    http_chunked = http_is_chunked(base, he)
+                    if http_status == 0 { result = ar_set_err(E_HTTP_NO_STATUS)  break }
+                    if http_chunked != 0 { result = ar_set_err(E_HTTP_SINK_CHUNKED)  break }
+                    http_sink_hash_run(base + he, have - he)
+                    tcp_rx_discard(have)
+                    hdr_done = 1
+                } else {
+                    // No end of header in a full buffer is no header at all.
+                    if have >= TCP_RXCAP { result = ar_set_err(E_HTTP_NO_HEADEND)  break }
+                }
+            } else {
+                http_sink_hash_run(base, have)
+                tcp_rx_discard(have)
+            }
+        }
+        if tcp_got_rst != 0 {
+            // A reset is never a completed transfer: before the header there is
+            // no response at all, after it the body is cut short.
+            result = ar_set_err(E_TCP_RESET)
+            break
+        }
+        if tcp_peer_fin != 0 {
+            // The peer is done; nothing more will arrive. A header still without
+            // its end is one that never will have it.
+            if hdr_done == 0 {
+                if http_find_headend(tcp_rx_base(), tcp_available()) == 0 {
+                    result = ar_set_err(E_HTTP_NO_HEADEND)
+                    break
+                }
+            } else {
+                if tcp_available() == 0 { http_sink_closed = 1  break }
+            }
+        }
+        if (sys_ticks() - t0) >= timeout_ticks { break }
+        tcp_tick()
+    }
+    dealloc(pb)
+    http_sink_snap[0] = tcp_total_rx()          // bytes in the buffer, contiguous
+    http_sink_snap[1] = tcp_available()
+    http_sink_snap[2] = tcp_ooo_count()
+    http_sink_snap[3] = tcp_win_now()           // the window it would offer now
+    http_sink_snap[4] = tcp_last_win_of()       // the field it last put on the wire
+    http_sink_snap[5] = tcp_rcv_nxt_of()
+    http_sink_snap[6] = tcp_last_in_seq_of()
+    http_sink_snap[7] = tcp_last_in_len_of()
+    http_sink_snap[8] = sys_ticks() - tcp_last_in_tick_of()
+    http_sink_snap[9] = tcp_state_of()
+    tcp_close(100)
+    if result == 0 { return 0 }
+    if hdr_done == 0 { return ar_set_err(E_HTTP_NO_STATUS) }
+    return 1
+}
+
+// --- a large send, which nothing else in this tree performs -------------------
+//
+// WHY THIS EXISTS. tcp_send kept one segment in flight until 2026-09-26 and now
+// fills a window, and NOTHING here sends more than one segment: http.kr sends a
+// request and arsh_tcp_send sends keystrokes. So the multi-segment path -- the
+// buffer, the window arithmetic, the congestion window, retransmission of a
+// flight rather than a segment -- had no caller and could only be argued about.
+//
+// It sends `n` bytes of a pattern the other end can regenerate, then reads back
+// what the peer says it received. The peer is the judge: this end reports what
+// it was told, and the gate compares that against the bytes it meant to send.
+// A sender that loses, duplicates or reorders its own data cannot produce a
+// matching count and hash by accident.
+fn http_txgen(uint64 buf, uint64 n) {
+    uint64 i = 0
+    while i < n {
+        store8(buf + i, ((i * 31) + 7) & 0xFF)
+        i = i + 1
+    }
+}
+
+static uint64 http_tx_sent = 0
+fn http_tx_sent_of() -> uint64 { return http_tx_sent }
+
+fn http_txsend(uint64 ip, uint64 port, uint64 n, uint64 timeout_ticks) -> uint64 {
+    http_tx_sent = 0
+    if n == 0 { return 0 }
+    uint64 buf = alloc(n)
+    if buf == 0 { return 0 }
+    http_txgen(buf, n)
+    if tcp_connect(ip, port, timeout_ticks) == 0 {
+        dealloc(buf)
+        return 0
+    }
+    if tcp_send(buf, n, timeout_ticks) == 0 {
+        dealloc(buf)
+        tcp_close(100)
+        return 0
+    }
+    dealloc(buf)
+    http_tx_sent = n
+    // The peer answers with its own count and hash once it has read everything,
+    // so the reply is the acknowledgement that matters -- not our own snd_una.
+    tcp_drain(timeout_ticks)
+    return 1
+}

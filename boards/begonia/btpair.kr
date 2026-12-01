@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/btpair.kr — Secure Simple Pairing, which is what a private PSM wants.
+//
+// WHY. `btif l2echo` opens PSM 1 and gets an answer from the desktop's SDP
+// server; a private PSM answers the Connection Request with result 1, PENDING,
+// and never resolves. That is BlueZ deferring while it decides about
+// authorising an UNPAIRED device, and lowering the far socket's security level
+// changes nothing. SDP is served without authorisation and everything else is
+// not, so pairing is the boundary.
+//
+// --- the exchange, and who says what --------------------------------------
+//
+// Pairing is not one command. It is a conversation the CONTROLLER drives, and
+// the host's job is to answer four questions as they arrive:
+//
+//   -> Authentication_Requested (0x0411)
+//   <- Link_Key_Request           0x17   "do you have a key for this device?"
+//   -> Link_Key_Request_Negative_Reply (0x040C)      no, we have never met
+//   <- IO_Capability_Request      0x31   "what can this device display?"
+//   -> IO_Capability_Request_Reply (0x042B)          NoInputNoOutput
+//   <- IO_Capability_Response     0x32   what the peer can do
+//   <- User_Confirmation_Request  0x33   "do these numbers match?"
+//   -> User_Confirmation_Request_Reply (0x042C)      yes
+//   <- Simple_Pairing_Complete    0x36
+//   <- Link_Key_Notification      0x18   the key, which is the whole point
+//   <- Authentication_Complete    0x06
+//
+// then encryption on top:
+//
+//   -> Set_Connection_Encryption (0x0413)
+//   <- Encryption_Change          0x08
+//
+// NoInputNoOutput ON A HANDSET WITH A SCREEN IS A DELIBERATE CHOICE AND A
+// WEAKNESS. It selects the "Just Works" association model, which completes with
+// no user involvement and therefore offers NO protection against an active
+// man-in-the-middle: there is nothing for a person to compare. The honest
+// alternative is DisplayYesNo (0x01) with the six-digit number shown on the
+// panel and a key press to confirm, and this file cannot do that yet because
+// nothing here reads a key press. So the model is stated here rather than
+// buried: this pairs against a passive attacker only.
+//
+// SIMPLE PAIRING MUST BE TURNED ON FIRST. Write_Simple_Pairing_Mode (0x0C56)
+// after reset; without it the controller falls back to legacy PIN pairing and
+// sends PIN_Code_Request instead, which nothing here answers.
+
+import "btif.kr"
+
+static uint64 HCI_AUTH_REQUESTED   = 0x0411
+static uint64 HCI_LINK_KEY_REPLY   = 0x040B
+static uint64 HCI_LINK_KEY_NEG     = 0x040C
+static uint64 HCI_DISCONNECT       = 0x0406
+static uint64 HCI_IO_CAP_REPLY     = 0x042B
+static uint64 HCI_USER_CONF_REPLY  = 0x042C
+static uint64 HCI_SET_ENCRYPTION   = 0x0413
+static uint64 HCI_WRITE_SSP_MODE   = 0x0C56
+
+static uint64 EV_AUTH_COMPLETE  = 0x06
+static uint64 EV_ENCRYPT_CHANGE = 0x08
+static uint64 EV_LINK_KEY_REQ   = 0x17
+static uint64 EV_LINK_KEY_NOTIF = 0x18
+static uint64 EV_IO_CAP_REQ     = 0x31
+static uint64 EV_IO_CAP_RSP     = 0x32
+static uint64 EV_USER_CONF_REQ  = 0x33
+static uint64 EV_SSP_COMPLETE   = 0x36
+
+static u8[16]  BT_LINK_KEY
+static uint64  bt_have_key   = 0
+static uint64  bt_ssp_done   = 0
+static uint64  bt_ssp_status = 0xFF
+static uint64  bt_auth_done  = 0
+static uint64  bt_auth_status = 0xFF
+static uint64  bt_encrypted  = 0
+static uint64  bt_peer_iocap = 0xFF
+static uint64  bt_conf_value = 0
+static uint64  bt_pair_handle = 0
+
+// WHICH QUESTIONS ACTUALLY ARRIVED. A pairing that stalls reports the same
+// "authentication status 0xff" whatever step it stopped at, and the steps send
+// you to different places -- the controller, our replies, the peer's agent, or
+// the key. One bit each, so the whole trace is one number.
+static uint64 bt_events_seen = 0
+static uint64 BTE_LINK_KEY_REQ = 1
+static uint64 BTE_IO_CAP_REQ   = 2
+static uint64 BTE_IO_CAP_RSP   = 4
+static uint64 BTE_USER_CONF    = 8
+static uint64 BTE_SSP_DONE     = 16
+static uint64 BTE_KEY_NOTIF    = 32
+static uint64 BTE_AUTH_DONE    = 64
+static uint64 BTE_ENC_CHANGE   = 128
+fn bt_events_seen_v() -> uint64 { return bt_events_seen }
+
+// How often a stored key answered a Link_Key_Request. A second connection that
+// re-runs the whole of Simple Pairing has a bond in name only.
+static uint64 bt_key_reused = 0
+fn bt_key_reused_v() -> uint64 { return bt_key_reused }
+static uint64 bt_key_saved = 0
+fn bt_key_saved_v() -> uint64 { return bt_key_saved }
+
+fn bt_have_key_v() -> uint64    { return bt_have_key }
+fn bt_link_key_byte(uint64 i) -> uint64 { return load8(BT_LINK_KEY + i) }
+fn bt_ssp_done_v() -> uint64    { return bt_ssp_done }
+fn bt_ssp_status_v() -> uint64  { return bt_ssp_status }
+fn bt_auth_done_v() -> uint64   { return bt_auth_done }
+fn bt_auth_status_v() -> uint64 { return bt_auth_status }
+fn bt_encrypted_v() -> uint64   { return bt_encrypted }
+fn bt_peer_iocap_v() -> uint64  { return bt_peer_iocap }
+fn bt_conf_value_v() -> uint64  { return bt_conf_value }
+
+// THE KEY IS NOT CLEARED HERE. bt_pair_reset runs at the start of every
+// authentication, and zeroing the key there would mean a second connection to
+// the same peer always answers "no key" -- which is the exact bug this file now
+// avoids. bt_forget_key is the deliberate way to drop one.
+fn bt_forget_key() { bt_have_key = 0 }
+fn bt_pair_reset() {
+    bt_ssp_done = 0
+    bt_ssp_status = 0xFF
+    bt_auth_done = 0
+    bt_auth_status = 0xFF
+    bt_encrypted = 0
+    bt_peer_iocap = 0xFF
+    bt_conf_value = 0
+    bt_events_seen = 0
+}
+
+// Write_Simple_Pairing_Mode(1). Without this the controller uses legacy PIN
+// pairing and asks a question this file does not answer.
+fn bt_ssp_enable() -> uint64 {
+    hci_cmd_put(0, 1)
+    return hci_send_cmd(HCI_WRITE_SSP_MODE, 1, 0)
+}
+
+// The six-byte address of the peer, kept so the replies that carry it can be
+// built without the caller passing it in again.
+static u8[6] BT_PEER_ADDR
+fn bt_set_peer(uint64 addr) {
+    uint64 i = 0
+    while i < 6 { store8(BT_PEER_ADDR + i, (addr >> (i * 8)) & 0xFF)  i = i + 1 }
+}
+fn bt_peer_byte(uint64 i) -> uint64 { return load8(BT_PEER_ADDR + i) }
+fn bt_put_peer(uint64 base) {
+    uint64 i = 0
+    while i < 6 { hci_cmd_put(base + i, load8(BT_PEER_ADDR + i))  i = i + 1 }
+}
+
+// One HCI EVENT, answered. Called by l2cap.kr's pump for H4 type 0x04, because
+// there is one place that takes frames off the link and it hands each to
+// whoever owns it -- and during pairing the frames that matter are events, not
+// ACL data.
+//
+// EVERY ONE OF THESE IS A QUESTION WITH A DEADLINE. A controller that asks for
+// a link key and is not answered does not retry; it fails the authentication,
+// and the failure looks like the peer refusing.
+fn bt_event() -> uint64 {
+    uint64 code = stp_rx_byte(1)
+
+    if code == EV_LINK_KEY_REQ {
+        bt_events_seen = bt_events_seen | BTE_LINK_KEY_REQ
+        // THE ADDRESS COMES FROM THE EVENT, not from what we last stored. The
+        // controller asks about a specific device and echoing our own idea of
+        // who that is would answer the wrong question the moment there is more
+        // than one link.
+        uint64 i = 0
+        while i < 6 { hci_cmd_put(i, stp_rx_byte(3 + i))  i = i + 1 }
+        // A KEY WE ALREADY HOLD IS THE POINT OF BONDING. Answering negatively
+        // when we have one throws the bond away and re-runs Simple Pairing --
+        // which works only while the far side has also forgotten, and fails as
+        // a disagreement the moment it has not.
+        uint64 same = 1
+        if bt_have_key == 0 { same = 0 } else {
+            i = 0
+            while i < 6 {
+                if stp_rx_byte(3 + i) != load8(BT_PEER_ADDR + i) { same = 0 }
+                i = i + 1
+            }
+        }
+        if same != 0 {
+            i = 0
+            while i < 16 { hci_cmd_put(6 + i, load8(BT_LINK_KEY + i))  i = i + 1 }
+            hci_send_cmd(HCI_LINK_KEY_REPLY, 22, 0)
+            bt_key_reused = bt_key_reused + 1
+            return 1
+        }
+        // Never met, or met somebody else: the NEGATIVE reply is what starts
+        // Simple Pairing. A positive one with a made-up key fails authentication
+        // in a way that looks like the peer changed its mind.
+        hci_send_cmd(HCI_LINK_KEY_NEG, 6, 0)
+        return 1
+    }
+    if code == EV_IO_CAP_REQ {
+        bt_events_seen = bt_events_seen | BTE_IO_CAP_REQ
+        bt_put_peer(0)
+        hci_cmd_put(6, 3)          // NoInputNoOutput -- see the note at the top
+        hci_cmd_put(7, 0)          // no out-of-band data
+        // AuthReq 0x04: GENERAL BONDING, MITM protection not required.
+        //
+        // IT WAS 0x00, WHICH IS "NO BONDING", AND THAT WAS A REAL BUG WITH A
+        // PRECISE SYMPTOM. No Bonding means neither side retains the link key
+        // past the connection, and the desktop said so in as many words:
+        //
+        //     Device 00:00:46:76:63:01 Paired: yes
+        //     Device 00:00:46:76:63:01 Paired: no
+        //
+        // followed by BlueZ having no record of the device at all. Pairing
+        // succeeded every time and left nothing behind, so the private PSM went
+        // on answering result 1 -- pending -- while BlueZ declined to authorise
+        // a device it did not know. Authentication and AUTHORISATION are
+        // different questions and only the first was being answered.
+        //
+        // Asking for MITM protection with NoInputNoOutput is still a
+        // contradiction the controller resolves by ignoring one of them, and
+        // which one is not worth depending on -- so this stays 0x04 and not
+        // 0x05, and the "Just Works" caveat at the top of this file stands.
+        hci_cmd_put(8, 4)
+        hci_send_cmd(HCI_IO_CAP_REPLY, 9, 0)
+        return 1
+    }
+    if code == EV_IO_CAP_RSP {
+        bt_events_seen = bt_events_seen | BTE_IO_CAP_RSP
+        bt_peer_iocap = stp_rx_byte(9)
+        return 1
+    }
+    if code == EV_USER_CONF_REQ {
+        bt_events_seen = bt_events_seen | BTE_USER_CONF
+        // The six-digit value both sides would show a person. Recorded and
+        // printed rather than silently confirmed, because "Just Works" means
+        // nobody compared it -- and a value that can be read is at least a
+        // value that could be compared later.
+        bt_conf_value = stp_rx_byte(9) | (stp_rx_byte(10) << 8) | (stp_rx_byte(11) << 16) | (stp_rx_byte(12) << 24)
+        bt_put_peer(0)
+        hci_send_cmd(HCI_USER_CONF_REPLY, 6, 0)
+        return 1
+    }
+    if code == EV_SSP_COMPLETE {
+        bt_events_seen = bt_events_seen | BTE_SSP_DONE
+        bt_ssp_status = stp_rx_byte(3)
+        bt_ssp_done = 1
+        return 1
+    }
+    if code == EV_LINK_KEY_NOTIF {
+        bt_events_seen = bt_events_seen | BTE_KEY_NOTIF
+        bt_key_saved = 0
+        // bdaddr(6) then the sixteen-byte key, then the key type.
+        uint64 i = 0
+        while i < 16 { store8(BT_LINK_KEY + i, stp_rx_byte(9 + i))  i = i + 1 }
+        bt_have_key = 1
+        // Written the moment it arrives. Deferring to the end of the exchange
+        // means a link that drops mid-pairing loses the key that was already
+        // agreed, and the next attempt is a disagreement.
+        bt_key_saved = bt_key_save()
+        return 1
+    }
+    if code == EV_AUTH_COMPLETE {
+        bt_events_seen = bt_events_seen | BTE_AUTH_DONE
+        bt_auth_status = stp_rx_byte(3)
+        bt_auth_done = 1
+        return 1
+    }
+    if code == EV_ENCRYPT_CHANGE {
+        bt_events_seen = bt_events_seen | BTE_ENC_CHANGE
+        if stp_rx_byte(3) == 0 { bt_encrypted = stp_rx_byte(6) }
+        return 1
+    }
+    return 0
+}
+
+// --- the link itself ------------------------------------------------------
+//
+// FACTORED OUT BECAUSE STRADDLING TWO SHELL COMMANDS DOES NOT WORK. `btif conn`
+// left the ACL link up and a later `btif l2echo` reused the handle, and that
+// held for PSM 1 -- but after PAIRING the link goes away between commands. The
+// pairing run showed it precisely: nine "requests answered" against two
+// signalling packets, so seven HCI events arrived during the echo, and the
+// desktop logged `Paired: yes` then `Paired: no`. The connection is torn down
+// and the handle is stale before the next command opens its console session.
+//
+// So a caller that needs a link, a bond and a channel has to hold all three
+// inside one command, and that means the connect has to be callable.
+static uint64 bt_conn_handle = 0
+static uint64 bt_conn_status = 0xFF
+fn bt_conn_handle_v() -> uint64 { return bt_conn_handle }
+fn bt_conn_status_v() -> uint64 { return bt_conn_status }
+
+fn bt_connect(uint64 addr, uint64 ms) -> uint64 {
+    bt_conn_handle = 0
+    bt_conn_status = 0xFF
+    uint64 i = 0
+    while i < 6 { hci_cmd_put(i, (addr >> (i * 8)) & 0xFF)  i = i + 1 }
+    hci_cmd_put(6, 0x18)  hci_cmd_put(7, 0xCC)   // DM1/DH1/DM3/DH3/DM5/DH5
+    hci_cmd_put(8, 0x02)                          // page scan repetition mode R2
+    hci_cmd_put(9, 0x00)
+    hci_cmd_put(10, 0x00)  hci_cmd_put(11, 0x00)  // clock offset
+    hci_cmd_put(12, 0x01)                         // allow role switch
+    if hci_send_cmd(0x0405, 13, 0) == 0 { return 0 }
+
+    uint64 waited = 0
+    uint64 spins = 0
+    while waited < ms {
+        spins = spins + 1
+        if spins > 600 { return 0 }
+        begonia_wdt_pet()
+        if stp_recv(100) == 0 { waited = waited + 100 } else {
+            if stp_rx_byte(0) == 4 {
+                if stp_rx_byte(1) == 0x03 {
+                    // Connection Complete: status, handle, bdaddr, ...
+                    bt_conn_status = stp_rx_byte(3)
+                    bt_conn_handle = stp_rx_byte(4) | (stp_rx_byte(5) << 8)
+                    waited = ms
+                } else {
+                    bt_event()
+                }
+            }
+        }
+    }
+    if bt_conn_status != 0 { return 0 }
+    return bt_conn_handle
+}
+
+// Authenticate an existing ACL link. Returns 1 when Authentication_Complete
+// arrives with status 0.
+fn bt_pair(uint64 handle, uint64 addr, uint64 ms) -> uint64 {
+    bt_pair_reset()
+    bt_set_peer(addr)
+    bt_pair_handle = handle
+    hci_cmd_put(0, handle & 0xFF)
+    hci_cmd_put(1, (handle >> 8) & 0xFF)
+    if hci_send_cmd(HCI_AUTH_REQUESTED, 2, 0) == 0 { return 0 }
+    uint64 waited = 0
+    uint64 spins = 0
+    while waited < ms {
+        spins = spins + 1
+        if spins > 600 { return 0 }
+        begonia_wdt_pet()
+        if l2_pump(100) == 0 { waited = waited + 100 }
+        if bt_auth_done != 0 { waited = ms }
+    }
+    if bt_auth_done == 0 { return 0 }
+    if bt_auth_status != 0 { return 0 }
+    return 1
+}
+
+// --- being findable, and answering when somebody calls ------------------------
+//
+// Everything above pages somebody else. A handset that cannot be paged is half
+// a radio: it can start a conversation and can never be in one it did not
+// start. Three commands and one event stand between the two.
+static uint64 HCI_WRITE_LOCAL_NAME = 0x0C13
+static uint64 HCI_WRITE_COD        = 0x0C24
+static uint64 HCI_WRITE_SCAN_EN    = 0x0C1A
+static uint64 HCI_ACCEPT_CONN      = 0x0409
+static uint64 EV_CONN_REQUEST      = 0x04
+
+fn bt_set_name(uint64 name) -> uint64 {
+    // The field is a fixed 248 bytes, NOT a counted string: a short name has to
+    // be padded with zeros or the controller advertises whatever follows it.
+    uint64 i = 0
+    while i < 248 { hci_cmd_put(i, 0)  i = i + 1 }
+    i = 0
+    while i < 248 {
+        uint64 c = load8(name + i)
+        if c == 0 { i = 248 } else { hci_cmd_put(i, c)  i = i + 1 }
+    }
+    return hci_send_cmd(HCI_WRITE_LOCAL_NAME, 248, 0)
+}
+
+fn bt_set_cod() -> uint64 {
+    // Class of Device 0x5A020C, little-endian: major class Phone, minor
+    // Smartphone, services networking / object transfer / telephony. It is what
+    // a scanning device uses to pick an icon, and a zero here shows as unknown.
+    hci_cmd_put(0, 0x0C)  hci_cmd_put(1, 0x02)  hci_cmd_put(2, 0x5A)
+    return hci_send_cmd(HCI_WRITE_COD, 3, 0)
+}
+
+// 0x03 = inquiry scan and page scan. Inquiry scan alone makes the handset
+// visible and still unreachable; page scan alone makes it reachable only by
+// something that already knows the address.
+fn bt_scan_enable(uint64 mode) -> uint64 {
+    hci_cmd_put(0, mode)
+    return hci_send_cmd(HCI_WRITE_SCAN_EN, 1, 0)
+}
+
+// Wait for somebody to page us, accept, and return the handle.
+fn bt_accept(uint64 ms) -> uint64 {
+    bt_conn_handle = 0
+    bt_conn_status = 0xFF
+    uint64 waited = 0
+    uint64 spins = 0
+    while waited < ms {
+        spins = spins + 1
+        if spins > 4000 { return 0 }
+        begonia_wdt_pet()
+        if stp_recv(100) == 0 { waited = waited + 100 } else {
+            if stp_rx_byte(0) == 4 {
+                uint64 ev = stp_rx_byte(1)
+                if ev == EV_CONN_REQUEST {
+                    // The address is echoed straight back out of the event.
+                    uint64 i = 0
+                    while i < 6 {
+                        hci_cmd_put(i, stp_rx_byte(3 + i))
+                        store8(BT_PEER_ADDR + i, stp_rx_byte(3 + i))
+                        i = i + 1
+                    }
+                    // Role 0x01: stay the peripheral. Asking to become central
+                    // invites a role switch the peer may refuse, and nothing
+                    // here needs to be central.
+                    hci_cmd_put(6, 0x01)
+                    hci_send_cmd(HCI_ACCEPT_CONN, 7, 0)
+                } else {
+                    if ev == 0x03 {
+                        bt_conn_status = stp_rx_byte(3)
+                        bt_conn_handle = stp_rx_byte(4) | (stp_rx_byte(5) << 8)
+                        waited = ms
+                    } else {
+                        bt_event()
+                    }
+                }
+            }
+        }
+    }
+    if bt_conn_status != 0 { return 0 }
+    return bt_conn_handle
+}
+
+// --- the bond, made durable ---------------------------------------------------
+//
+// The key lived in RAM, so a reboot lost it and every run paired afresh. That
+// works only while the far side has also forgotten: once BlueZ holds a bond,
+// answering its controller's Link_Key_Request with "no key" is a disagreement
+// rather than a first meeting, and authentication fails with the key
+// notification missing from the trace. BONDING WITHOUT STORAGE IS NOT BONDING.
+//
+// The file is twenty-two bytes -- six of address, sixteen of key -- and it is
+// written through ArFS on the handset's own `userdata`, not to a raw block. A
+// raw block needs an offset nothing else knows about; a file has a name.
+//
+// IT IS A SECRET AND THE FILESYSTEM IS NOT ENCRYPTED. Anything that can read
+// the volume can read this key and impersonate this handset to a device it is
+// bonded with. That is the same exposure BlueZ's own /var/lib/bluetooth has and
+// it is stated here rather than implied.
+// A FUNCTION, NOT A STATIC. KernRift refuses a string literal as a static
+// initialiser and says exactly why: the address is not known until the string
+// table is laid out and nothing patches it in, so the static would read back
+// as zero -- a silent wrong answer rather than a compile error, if the compiler
+// let it through.
+fn bt_key_file() -> uint64 { return "btlinkkey" }
+static u8[24] BT_KEY_BUF
+
+fn bt_key_save() -> uint64 {
+    if bt_have_key == 0 { return 0 }
+    uint64 i = 0
+    while i < 6 { store8(BT_KEY_BUF + i, load8(BT_PEER_ADDR + i))  i = i + 1 }
+    i = 0
+    while i < 16 { store8(BT_KEY_BUF + 6 + i, load8(BT_LINK_KEY + i))  i = i + 1 }
+    // Unlink first, so a rewrite cannot leave the tail of an older file behind.
+    fs_unlink(FS_ROOT_INODE, bt_key_file())
+    uint64 ino = fs_create(FS_ROOT_INODE, bt_key_file())
+    if ino == 0 { return 0 }
+    if fs_write(ino, 0, BT_KEY_BUF, 22) != 22 { return 0 }
+    // ORDERED, NOT OPTIONAL: without the flush this proves the file exists in a
+    // cache, which is exactly the claim a reboot then refutes.
+    if bd_flush() == 0 { return 0 }
+    return 1
+}
+
+fn bt_key_load() -> uint64 {
+    uint64 ino = fs_lookup(FS_ROOT_INODE, bt_key_file())
+    if ino == 0 { return 0 }
+    if fs_read(ino, 0, BT_KEY_BUF, 22) != 22 { return 0 }
+    uint64 i = 0
+    while i < 6 { store8(BT_PEER_ADDR + i, load8(BT_KEY_BUF + i))  i = i + 1 }
+    i = 0
+    while i < 16 { store8(BT_LINK_KEY + i, load8(BT_KEY_BUF + 6 + i))  i = i + 1 }
+    bt_have_key = 1
+    return 1
+}
+
+// Drop the ACL link, so a second connection in the same boot is a real second
+// connection rather than a reuse of the first.
+fn bt_disconnect(uint64 handle, uint64 ms) -> uint64 {
+    hci_cmd_put(0, handle & 0xFF)
+    hci_cmd_put(1, (handle >> 8) & 0xFF)
+    hci_cmd_put(2, 0x13)                      // remote user terminated
+    if hci_send_cmd(HCI_DISCONNECT, 3, 0) == 0 { return 0 }
+    uint64 waited = 0
+    uint64 spins = 0
+    while waited < ms {
+        spins = spins + 1
+        if spins > 200 { waited = ms }
+        begonia_wdt_pet()
+        if stp_recv(100) == 0 { waited = waited + 100 } else {
+            if stp_rx_byte(0) == 4 {
+                if stp_rx_byte(1) == 0x05 { waited = ms }   // Disconnection Complete
+            }
+        }
+    }
+    return 1
+}
+
+fn bt_encrypt(uint64 handle, uint64 ms) -> uint64 {
+    bt_encrypted = 0
+    hci_cmd_put(0, handle & 0xFF)
+    hci_cmd_put(1, (handle >> 8) & 0xFF)
+    hci_cmd_put(2, 1)
+    if hci_send_cmd(HCI_SET_ENCRYPTION, 3, 0) == 0 { return 0 }
+    uint64 waited = 0
+    uint64 spins = 0
+    while waited < ms {
+        spins = spins + 1
+        if spins > 400 { return 0 }
+        begonia_wdt_pet()
+        if l2_pump(100) == 0 { waited = waited + 100 }
+        if bt_encrypted != 0 { waited = ms }
+    }
+    return bt_encrypted
+}

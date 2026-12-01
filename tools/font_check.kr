@@ -1,0 +1,2387 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/font_check.kr -- the font checker of test.sh section ui-host (rows H1 and
+// H5). It reads the three generated ARF1 blobs through its OWN reader, written
+// from the format (docs/FONT.md, plan D7) and sharing no code with tools/fontgen*.kr
+// or std/font_aa.kr, so a mistake in the generator cannot hide in the checker.
+//
+// It imports the data relatively (../std/font_data_NN.kr), so a copy built inside
+// <dir>/tools/ checks the data sitting in <dir>/std/. The gate builds one copy per
+// fresh generation (the checked-in data is never what a generator mutant is judged by).
+//
+//   font_check quality     H5.4 over the three sizes, pen 90's canonical profiles, and the
+//                          dot profile of a full stop (U+002E) where present
+//   font_check thin        H5.4 and H5.2 over the sizes, good_thin's profiles
+//   font_check metrics     (F3) H5.7 advances and H5.8 ink inside the box: every record, 3 sizes
+//   font_check metricsself (F3) the H5.7/H5.8 predicates on hand-made edge values
+//   font_check h1          H1.1, H1.2 (F6), H1.3, H1.4, H1.5, H1.7, H1.8, RF2 and the H1.6 renders (F2)
+//   font_check h12self     (F6) the two H1.2 verdicts at each edge (26 cases)
+//   font_check refs <file> (F4, F5) H5.6: `fontgen --refs` output, each precomposed letter uses its base
+//   font_check aliases     (F5) H5.5: the Greek and Latin twins are the same record and the same bitmap
+//   font_check aliasself   (F5) the H5.5 comparison on hand-made two-record blobs, a field at a time
+//   font_check capaccent   (F5) H5.9: a capital with a tonos has no ink more than a pixel above H
+//   font_check capaccentself (F5) the H5.9 rule at each edge
+//   font_check capleft <file> (F5 fix 2) H5.9-left: with the refs' dx, the tonos lies left of the base's ink box (42 lines)
+//   font_check capleftself (F5 fix 1) that rule at each edge
+//
+// Every assertion is one line, `<ID>: ok <detail>` or `<ID>: FAIL <detail>`, and the run
+// ends with `font_check: <n>/<n> ok, <bad> bad` (exit 0 only when bad is 0). The gate
+// makes one row per ID and pins the exact count line.
+//
+// H5.4 -- STEMS ARE CRISP. For V = {l I H n ı Η} sample the pixel row at 1/4 of the ink
+// height from the bottom (clear of H's bar and n's arch). For H = {- = E Ε Ξ and H} sample
+// the middle column (H's middle column crosses only its crossbar, so H serves both). A glyph
+// that is absent is skipped, each set needing one present: F3 brings l I H n and - = E H, so
+// the main font checks 8 lines a size (24) plus the full stop's 6; ı Η Ε Ξ come with F4 and F5. Every run of non-zero pixels on the
+// sampled line must equal the size's CANONICAL STEM PROFILE, derived here from the
+// pen and the 4x4 supersample, not read from the generator:
+//
+//   pen 90 on em 1000:  pen_sub = 90*S*256/1000 = 368 / 552 / 737 at 16 / 24 / 32 px.
+//     round(pen_px) = (pen_sub+128)/256 = 1 / 2 / 3.
+//     16: odd -> the stem centre sits on a pixel CENTRE, band +-184. The centre pixel is
+//         fully covered (level 3). Each neighbour's nearest sample column is 128+32 = 160
+//         from the centre (<= 184, inked), the next 224 (> 184, not): 1 column of 4 -> cov
+//         4 of 16 -> (4*3+8)/16 = 1.            profile  1 3 1
+//     24: even -> the centre sits on a pixel BOUNDARY, band +-276. The two pixels beside
+//         it are full; the next pixel's nearest sample is 256+32 = 288 away (> 276).
+//                                               profile  3 3
+//     32: odd -> centre, band +-368.5. The centre pixel is full; the neighbours' samples
+//         at 160, 224, 288 and 352 are all <= 368.5 (4*352^2 = 495616 <= 737^2 = 543169),
+//         so they are full; the next pixel's nearest is 384 (> 368.5).   profile  3 3 3
+//   good_thin (pen 40): pen_sub = 163 / 245 / 327; the 1.25 px minimum raises the first two
+//     to 320, round = 1 at all three sizes, so the stem centre is on a pixel centre. At 16
+//     and 24 (pen_sub 320, band +-160) a neighbour's nearest sample is 160 away and
+//     4*160^2 = 320^2: the EQUALITY case, inked, so 1 column of 4 -> level 1. At 32
+//     (pen_sub 327, band +-163.5) 160 is inked and 224 is not.     profile  1 3 1 everywhere
+//
+// H5.2 (thin only) -- the pen floor really lifted the pen: every good_thin glyph has a
+// level-3 pixel at every size. Without the floor a 0.64 px stem never reaches level 3.
+
+import "../std/font_data_16.kr"
+import "../std/font_data_24.kr"
+import "../std/font_data_32.kr"
+import "../std/font_aa.kr"
+import "../std/fb.kr"
+
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+
+// shared by every SP1 desktop tool (docs/ERRORS.md, Host tools block)
+static uint64 E_TOOL_NO_MEMORY = 473
+
+static uint64 fc_ok = 0
+static uint64 fc_bad = 0
+static u8[512] fc_line
+static uint64 fc_ll = 0
+static u8[64] fc_num
+static u8[8] fc_prof
+static u8[16] fc_bnm
+static uint64 fc_plen = 0
+
+// ---- output ----------------------------------------------------------------------
+
+fn fc_s(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 {
+        if fc_ll < 500 {
+            store8(fc_line + fc_ll, load8(s + i))
+            fc_ll = fc_ll + 1
+        }
+        i = i + 1
+    }
+}
+
+fn fc_d(uint64 v) {
+    uint64 n = 0
+    uint64 t = v
+    if t == 0 {
+        store8(fc_num, 48)
+        n = 1
+    }
+    while t != 0 {
+        store8(fc_num + n, 48 + (t % 10))
+        t = t / 10
+        n = n + 1
+    }
+    uint64 i = 0
+    while i < n {
+        if fc_ll < 500 {
+            store8(fc_line + fc_ll, load8(fc_num + (n - 1 - i)))
+            fc_ll = fc_ll + 1
+        }
+        i = i + 1
+    }
+}
+
+fn fc_hex1(uint64 d) -> uint64 {
+    if d < 10 { return 48 + d }
+    return 55 + d
+}
+
+fn fc_cp(uint64 cp) {
+    uint64 digits = 4
+    if cp > 0xFFFF { digits = 5 }
+    if cp > 0xFFFFF { digits = 6 }
+    fc_s("U+")
+    uint64 k = digits
+    while k > 0 {
+        k = k - 1
+        store8(fc_num, fc_hex1((cp >> (k * 4)) & 15))
+        store8(fc_num + 1, 0)
+        fc_s(fc_num)
+    }
+}
+
+fn fc_flush() {
+    store8(fc_line + fc_ll, 10)
+    file_write(1, fc_line, fc_ll + 1)
+    fc_ll = 0
+}
+
+// one assertion line: `<id>: ok|FAIL <detail>` (the detail is already in fc_line
+// after the id and the verdict; verdict 1 = ok)
+fn fc_begin(uint64 id, uint64 verdict) {
+    fc_ll = 0
+    fc_s(id)
+    if verdict != 0 {
+        fc_s(": ok ")
+        fc_ok = fc_ok + 1
+    } else {
+        fc_s(": FAIL ")
+        fc_bad = fc_bad + 1
+    }
+}
+
+fn fc_summary() {
+    fc_ll = 0
+    fc_s("font_check: ")
+    fc_d(fc_ok)
+    fc_s("/")
+    fc_d(fc_ok + fc_bad)
+    fc_s(" ok, ")
+    fc_d(fc_bad)
+    fc_s(" bad")
+    fc_flush()
+}
+
+// ---- the ARF1 reader (independent of the generator and of font_aa) -----------------
+
+fn fc_u8(uint64 p) -> uint64 { return load8(p) }
+fn fc_u16(uint64 p) -> uint64 { return load8(p) | (load8(p + 1) << 8) }
+fn fc_u32(uint64 p) -> uint64 { return fc_u16(p) | (fc_u16(p + 2) << 16) }
+
+fn fc_blob(uint64 size) -> uint64 {
+    if size == 16 { return fd16_blob() }
+    if size == 24 { return fd24_blob() }
+    return fd32_blob()
+}
+
+fn fc_count(uint64 b) -> uint64 { return fc_u16(b + 12) }
+fn fc_rec(uint64 b, uint64 i) -> uint64 { return b + 16 + 12 * i }
+
+// the record of cp, or 0
+fn fc_find(uint64 b, uint64 cp) -> uint64 {
+    uint64 n = fc_count(b)
+    uint64 i = 0
+    while i < n {
+        if fc_u32(fc_rec(b, i)) == cp { return fc_rec(b, i) }
+        i = i + 1
+    }
+    return 0
+}
+
+// the level at column x, bitmap row y (row 0 = the TOP row) of record r
+fn fc_lev(uint64 b, uint64 r, uint64 x, uint64 y) -> uint64 {
+    uint64 w = fc_u8(r + 8)
+    uint64 stride = (w + 3) / 4
+    uint64 area = b + 16 + 12 * fc_count(b)
+    uint64 byte = load8(area + fc_u16(r + 10) * 4 + y * stride + x / 4)
+    return (byte >> (6 - 2 * (x & 3))) & 3
+}
+
+// ---- profiles -------------------------------------------------------------------------
+
+// mode 0: pen 90's profile at this size; mode 1: good_thin's
+fn fc_set_profile(uint64 mode, uint64 size) {
+    uint64 a = 1
+    uint64 b = 3
+    uint64 c = 1
+    fc_plen = 3
+    if mode == 0 && size == 24 {
+        fc_plen = 2
+        a = 3
+        b = 3
+    }
+    if mode == 0 && size == 32 {
+        a = 3
+        c = 3
+    }
+    if mode == 2 {
+        // the DOT profile (a disc, not a line): at 16 px every one of the centre pixel's 16
+        // samples is within 135.8 of the centre (< 184), but a side neighbour has only the 2
+        // samples at +-32 inside the circle (160^2 + 96^2 is outside), cov 2 -> level 0:  3.
+        // 24 px: the centre is a pixel corner, the 2x2 pixels lose only the (224, 224) sample
+        // (cov 15 -> 3) and the next pixel's nearest is 288 away (> 276):  3 3.
+        // 32 px: the 3 pixels of the centre row/column are full (a = 160..352 with b <= 96 is
+        // inside 368.5) and the next is 384 away:  3 3 3.
+        fc_plen = 1
+        a = 3
+        if size == 24 {
+            fc_plen = 2
+            b = 3
+        }
+        if size == 32 {
+            fc_plen = 3
+            b = 3
+            c = 3
+        }
+    }
+    store8(fc_prof, a)
+    store8(fc_prof + 1, b)
+    store8(fc_prof + 2, c)
+}
+
+// the sampled line: a bitmap ROW (kind 0, fixed = the row, running over the columns) or
+// a COLUMN (kind 1, fixed = the column, running over the rows)
+static uint64 fc_lb = 0
+static uint64 fc_lr = 0
+static uint64 fc_lk = 0
+static uint64 fc_lf = 0
+// where a failing run sits (fc_fi .. fc_fj), or fc_fi = 0xFFFF... for "no ink"
+static uint64 fc_fi = 0
+static uint64 fc_fj = 0
+
+fn fc_at(uint64 i) -> uint64 {
+    if fc_lk == 0 { return fc_lev(fc_lb, fc_lr, i, fc_lf) }
+    return fc_lev(fc_lb, fc_lr, fc_lf, i)
+}
+
+// Every run of non-zero levels along the line must equal the profile. Returns the
+// number of runs (>= 1) when all do, else 0 with fc_fi/fc_fj naming the offender.
+fn fc_sample(uint64 len) -> uint64 {
+    uint64 runs = 0
+    uint64 i = 0
+    while i < len {
+        if fc_at(i) == 0 {
+            i = i + 1
+        } else {
+            uint64 j = i
+            uint64 good = 1
+            while j < len && fc_at(j) != 0 {
+                uint64 pos = j - i
+                if pos < fc_plen && fc_at(j) != load8(fc_prof + pos) { good = 0 }
+                j = j + 1
+            }
+            if j - i != fc_plen { good = 0 }
+            if good == 0 {
+                fc_fi = i
+                fc_fj = j
+                return 0
+            }
+            runs = runs + 1
+            i = j
+        }
+    }
+    if runs == 0 { fc_fi = 0xFFFFFFFFFFFFFFFF }
+    return runs
+}
+
+fn fc_describe() {
+    if fc_fi == 0xFFFFFFFFFFFFFFFF {
+        fc_s("no ink on the sampled line")
+        return
+    }
+    fc_s("run at ")
+    fc_d(fc_fi)
+    fc_s(": ")
+    uint64 k = fc_fi
+    while k < fc_fj {
+        fc_d(fc_at(k))
+        fc_s(" ")
+        k = k + 1
+    }
+    fc_s("(want ")
+    uint64 q = 0
+    while q < fc_plen {
+        fc_d(load8(fc_prof + q))
+        fc_s(" ")
+        q = q + 1
+    }
+    fc_s(")")
+}
+
+// ---- H5.4 ----------------------------------------------------------------------------------
+
+// Check glyph cp on one line; returns 1 if the glyph is present (so the caller can
+// demand at least one of each set), 0 if absent.
+fn fc_stem_glyph(uint64 cp, uint64 size, uint64 vertical) -> uint64 {
+    uint64 b = fc_blob(size)
+    uint64 r = fc_find(b, cp)
+    if r == 0 { return 0 }
+    uint64 w = fc_u8(r + 8)
+    uint64 h = fc_u8(r + 9)
+    fc_lb = b
+    fc_lr = r
+    uint64 runs = 0
+    if vertical != 0 {
+        // 1/4 of the ink height from the bottom: bitmap row h - 1 - h/4
+        fc_lk = 0
+        fc_lf = h - 1 - h / 4
+        runs = fc_sample(w)
+    } else {
+        fc_lk = 1
+        fc_lf = w / 2
+        runs = fc_sample(h)
+    }
+    if runs != 0 {
+        fc_begin("H5.4", 1)
+    } else {
+        fc_begin("H5.4", 0)
+    }
+    fc_cp(cp)
+    fc_s(" ")
+    fc_d(size)
+    if vertical != 0 { fc_s("px V: ") } else { fc_s("px H: ") }
+    if runs != 0 {
+        fc_d(runs)
+        fc_s(" run(s) of the canonical profile")
+    } else {
+        fc_describe()
+    }
+    fc_flush()
+    return 1
+}
+
+// a dot glyph: its middle row and its middle column are both the DOT profile
+fn fc_dot_glyph(uint64 cp, uint64 size) -> uint64 {
+    uint64 b = fc_blob(size)
+    uint64 r = fc_find(b, cp)
+    if r == 0 { return 0 }
+    uint64 w = fc_u8(r + 8)
+    uint64 h = fc_u8(r + 9)
+    fc_lb = b
+    fc_lr = r
+    uint64 axis = 0
+    while axis < 2 {
+        uint64 runs = 0
+        if axis == 0 {
+            fc_lk = 0
+            fc_lf = h / 2
+            runs = fc_sample(w)
+        } else {
+            fc_lk = 1
+            fc_lf = w / 2
+            runs = fc_sample(h)
+        }
+        if runs != 0 { fc_begin("H5.4", 1) } else { fc_begin("H5.4", 0) }
+        fc_cp(cp)
+        fc_s(" ")
+        fc_d(size)
+        if axis == 0 { fc_s("px dot, middle row: ") } else { fc_s("px dot, middle column: ") }
+        if runs != 0 {
+            fc_d(runs)
+            fc_s(" run(s) of the dot profile")
+        } else {
+            fc_describe()
+        }
+        fc_flush()
+        axis = axis + 1
+    }
+    return 1
+}
+
+fn fc_h54(uint64 mode, uint64 size) {
+    fc_set_profile(mode, size)
+    uint64 nv = 0
+    uint64 nh = 0
+    // V = { l I H n ı Η }
+    nv = nv + fc_stem_glyph(0x6C, size, 1)
+    nv = nv + fc_stem_glyph(0x49, size, 1)
+    nv = nv + fc_stem_glyph(0x48, size, 1)
+    nv = nv + fc_stem_glyph(0x6E, size, 1)
+    nv = nv + fc_stem_glyph(0x131, size, 1)
+    nv = nv + fc_stem_glyph(0x397, size, 1)
+    // H = { - = E Ε Ξ } plus H (its middle column crosses only the crossbar)
+    nh = nh + fc_stem_glyph(0x2D, size, 0)
+    nh = nh + fc_stem_glyph(0x3D, size, 0)
+    nh = nh + fc_stem_glyph(0x45, size, 0)
+    nh = nh + fc_stem_glyph(0x395, size, 0)
+    nh = nh + fc_stem_glyph(0x39E, size, 0)
+    nh = nh + fc_stem_glyph(0x48, size, 0)
+    if nv == 0 {
+        fc_begin("H5.4", 0)
+        fc_d(size)
+        fc_s("px: no glyph of the V set is present")
+        fc_flush()
+    }
+    if nh == 0 {
+        fc_begin("H5.4", 0)
+        fc_d(size)
+        fc_s("px: no glyph of the H set is present")
+        fc_flush()
+    }
+}
+
+// H5.2: the pen floor lifted the pen -- the glyph has a level-3 pixel
+fn fc_solid(uint64 cp, uint64 size) {
+    uint64 b = fc_blob(size)
+    uint64 r = fc_find(b, cp)
+    uint64 found = 0
+    if r != 0 {
+        uint64 w = fc_u8(r + 8)
+        uint64 h = fc_u8(r + 9)
+        uint64 y = 0
+        while y < h {
+            uint64 x = 0
+            while x < w {
+                if fc_lev(b, r, x, y) == 3 { found = 1 }
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    if found != 0 {
+        fc_begin("H5.2", 1)
+        fc_cp(cp)
+        fc_s(" ")
+        fc_d(size)
+        fc_s("px has a solid (level 3) pixel")
+    } else {
+        fc_begin("H5.2", 0)
+        fc_cp(cp)
+        fc_s(" ")
+        fc_d(size)
+        fc_s("px has no level-3 pixel (or is missing): the pen floor did not lift it")
+    }
+    fc_flush()
+}
+
+// ---- H5.7 and H5.8 (F3) ------------------------------------------------------------------
+//
+// H5.7 -- ADVANCES ARE SANE (SPEC 11 H5.7). At each size S: the ten digits have one advance;
+// the space advance lies in [S*20/100, S*35/100] px; EVERY record (the space and the tofu included, no exemption) has an
+// advance in [1 px, 1.5 em] = [1, 3*S/2]. Integer forms, no division: 100*adv >= 20*S and
+// 100*adv <= 35*S; adv >= 1 and 2*adv <= 3*S. (F6) Three more lines a size: NBSP (U+00A0) has the
+// space's advance and is empty; the soft hyphen (U+00AD) has `-`'s advance; and U+00AD is empty.
+//
+// H5.8 -- INK INSIDE THE BOX. Every record: lsb >= -1, lsb + w <= adv + 1, top <= ascent and
+// h - top - 1 <= descent + 1 (the rows below the baseline row; the 1 px slack is the snap on
+// both axes, SPEC 6.3 "Rows and the baseline"). ascent and descent are the blob header's.
+// An empty glyph (w = h = 0, bearing 0, top 0) passes by arithmetic. lsb and top are signed
+// bytes: the predicate takes them BIASED by 128 (lsb + 128), so it never subtracts below 0.
+//
+// The predicates are pure, and `font_check metricsself` runs them on hand-made edge values
+// (each bound at its edge and one past it), so a rule that stops firing is seen without a
+// bad font: the real-data modes cannot make `top > ascent` happen on a valid source (ascent
+// is one row above the tallest possible ink).
+
+// bits of the result: 1 lsb < -1, 2 right edge past adv + 1, 4 top > ascent, 8 bottom past descent + 1
+fn fc_m58(uint64 lsbb, uint64 w, uint64 adv, uint64 topb, uint64 h, uint64 asc, uint64 desc) -> uint64 {
+    uint64 bad = 0
+    if lsbb < 127 { bad = bad | 1 }
+    if lsbb + w > adv + 129 { bad = bad | 2 }
+    if topb > asc + 128 { bad = bad | 4 }
+    if h + 128 > topb + desc + 2 { bad = bad | 8 }
+    return bad
+}
+
+fn fc_m57_space(uint64 adv, uint64 size) -> uint64 {
+    if 100 * adv >= 20 * size && 100 * adv <= 35 * size { return 1 }
+    return 0
+}
+
+fn fc_m57_other(uint64 adv, uint64 size) -> uint64 {
+    if adv >= 1 && 2 * adv <= 3 * size { return 1 }
+    return 0
+}
+
+// the ten digit advances, u16 each
+static u8[32] fc_dg
+fn fc_dgv(uint64 i) -> uint64 { return fc_u16(fc_dg + 2 * i) }
+fn fc_dgset(uint64 i, uint64 v) {
+    store8(fc_dg + 2 * i, v & 255)
+    store8(fc_dg + 2 * i + 1, v >> 8)
+}
+
+// 1 iff the ten values are all equal
+fn fc_m57_equal10() -> uint64 {
+    uint64 i = 1
+    while i < 10 {
+        if fc_dgv(i) != fc_dgv(0) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn fc_m57(uint64 size) {
+    uint64 b = fc_blob(size)
+    uint64 n = fc_count(b)
+    // the ten digits
+    uint64 d = 0
+    uint64 have = 0
+    while d < 10 {
+        uint64 r = fc_find(b, 0x30 + d)
+        if r != 0 {
+            fc_dgset(d, fc_u16(r + 4))
+            have = have + 1
+        } else {
+            fc_dgset(d, 0)
+        }
+        d = d + 1
+    }
+    if have == 10 && fc_m57_equal10() != 0 { fc_begin("H5.7", 1) } else { fc_begin("H5.7", 0) }
+    fc_d(size)
+    fc_s("px digits: ")
+    fc_d(have)
+    fc_s(" of 10 present, advances ")
+    d = 0
+    while d < 10 {
+        fc_d(fc_dgv(d))
+        fc_s(" ")
+        d = d + 1
+    }
+    fc_flush()
+    // the space
+    uint64 sp = fc_find(b, 0x20)
+    uint64 sadv = 0
+    uint64 sok = 0
+    if sp != 0 {
+        sadv = fc_u16(sp + 4)
+        sok = fc_m57_space(sadv, size)
+    }
+    if sok != 0 { fc_begin("H5.7", 1) } else { fc_begin("H5.7", 0) }
+    fc_d(size)
+    fc_s("px space: ")
+    if sp == 0 {
+        fc_s("missing")
+    } else {
+        fc_s("advance ")
+        fc_d(sadv)
+        fc_s(" (want 100*adv within 20*S..35*S)")
+    }
+    fc_flush()
+    // (F6) NBSP = space, the soft hyphen has the hyphen's advance and nothing to draw
+    uint64 nbsp = fc_find(b, 0xA0)
+    uint64 shy = fc_find(b, 0xAD)
+    uint64 hy = fc_find(b, 0x2D)
+    uint64 nok = 0
+    if nbsp != 0 && sp != 0 {
+        if fc_u16(nbsp + 4) == sadv && fc_u8(nbsp + 8) == 0 && fc_u8(nbsp + 9) == 0 { nok = 1 }
+    }
+    if nok != 0 { fc_begin("H5.7", 1) } else { fc_begin("H5.7", 0) }
+    fc_d(size)
+    fc_s("px NBSP is the space: same advance, empty")
+    fc_flush()
+    uint64 aok = 0
+    if shy != 0 && hy != 0 {
+        if fc_u16(shy + 4) == fc_u16(hy + 4) { aok = 1 }
+    }
+    if aok != 0 { fc_begin("H5.7", 1) } else { fc_begin("H5.7", 0) }
+    fc_d(size)
+    fc_s("px U+00AD has the hyphen's advance")
+    fc_flush()
+    uint64 eok = 0
+    if shy != 0 {
+        if fc_u8(shy + 8) == 0 && fc_u8(shy + 9) == 0 { eok = 1 }
+    }
+    if eok != 0 { fc_begin("H5.7", 1) } else { fc_begin("H5.7", 0) }
+    fc_d(size)
+    fc_s("px U+00AD is empty")
+    fc_flush()
+    // EVERY record, the space included: no exemption to get wrong (its window lies inside [1, 1.5 em]
+    // for every size from 5 px up, so this changes no verdict)
+    uint64 checked = 0
+    uint64 nbad = 0
+    uint64 i = 0
+    while i < n {
+        uint64 q = fc_rec(b, i)
+        checked = checked + 1
+        if fc_m57_other(fc_u16(q + 4), size) == 0 {
+            nbad = nbad + 1
+            fc_begin("H5.7", 0)
+            fc_cp(fc_u32(q))
+            fc_s(" ")
+            fc_d(size)
+            fc_s("px: advance ")
+            fc_d(fc_u16(q + 4))
+            fc_s(" is outside [1, 1.5 em]")
+            fc_flush()
+        }
+        i = i + 1
+    }
+    if nbad == 0 && checked != 0 {
+        fc_begin("H5.7", 1)
+        fc_d(size)
+        fc_s("px: ")
+        fc_d(checked)
+        fc_s(" advances in [1 px, 1.5 em]")
+        fc_flush()
+    }
+    if checked == 0 {
+        fc_begin("H5.7", 0)
+        fc_d(size)
+        fc_s("px: no record to check")
+        fc_flush()
+    }
+}
+
+// a signed byte, biased by 128 (so -128 is 0 and 127 is 255)
+fn fc_bias(uint64 v) -> uint64 { return v + 128 - 256 * (v / 128) }
+
+// the box rule over every record of blob b; returns the records checked, and fc_m58_nbad holds
+// the failures. report != 0 prints a FAIL line for each failing record.
+static uint64 fc_m58_nbad = 0
+fn fc_m58_run(uint64 b, uint64 size, uint64 report) -> uint64 {
+    uint64 n = fc_count(b)
+    uint64 asc = fc_u16(b + 6)
+    uint64 desc = fc_u16(b + 8)
+    uint64 checked = 0
+    fc_m58_nbad = 0
+    uint64 i = 0
+    while i < n {
+        uint64 r = fc_rec(b, i)
+        checked = checked + 1
+        uint64 bad = fc_m58(fc_bias(fc_u8(r + 6)), fc_u8(r + 8), fc_u16(r + 4), fc_bias(fc_u8(r + 7)), fc_u8(r + 9), asc, desc)
+        if bad != 0 {
+            fc_m58_nbad = fc_m58_nbad + 1
+            if report != 0 {
+                fc_begin("H5.8", 0)
+                fc_cp(fc_u32(r))
+                fc_s(" ")
+                fc_d(size)
+                fc_s("px: box violation bits ")
+                fc_d(bad)
+                fc_s(" (1 lsb, 2 right edge, 4 top, 8 bottom)")
+                fc_flush()
+            }
+        }
+        i = i + 1
+    }
+    return checked
+}
+
+fn fc_m58_size(uint64 size) {
+    uint64 b = fc_blob(size)
+    uint64 checked = fc_m58_run(b, size, 1)
+    if fc_m58_nbad == 0 && checked != 0 {
+        fc_begin("H5.8", 1)
+        fc_d(size)
+        fc_s("px: ")
+        fc_d(checked)
+        fc_s(" records inside their box (ascent ")
+        fc_d(fc_u16(b + 6))
+        fc_s(", descent ")
+        fc_d(fc_u16(b + 8))
+        fc_s(")")
+        fc_flush()
+    }
+    if checked == 0 {
+        fc_begin("H5.8", 0)
+        fc_d(size)
+        fc_s("px: no record to check")
+        fc_flush()
+    }
+}
+
+fn fc_metrics() {
+    uint64 s = 0
+    while s < 3 {
+        fc_m57(16 + 8 * s)
+        fc_m58_size(16 + 8 * s)
+        s = s + 1
+    }
+}
+
+// one self case: the predicate's verdict must equal the expected one
+fn fc_selfcase(uint64 id, uint64 what, uint64 got, uint64 want) {
+    if got == want { fc_begin(id, 1) } else { fc_begin(id, 0) }
+    fc_s(what)
+    fc_s(": got ")
+    fc_d(got)
+    fc_s(", want ")
+    fc_d(want)
+    fc_flush()
+}
+
+// two records of 12 bytes after a 16-byte header, ascent at +6, descent at +8, count at +12.
+// The first is always clean (adv 10, lsb -1, top 12, w 5, h 8); the second takes the arguments.
+static u8[64] fc_sm
+fn fc_sm_rec(uint64 i, uint64 lb, uint64 top, uint64 w, uint64 h) {
+    uint64 r = 16 + 12 * i
+    store8(fc_sm + r, 0x41 + i)
+    store8(fc_sm + r + 4, 10)
+    store8(fc_sm + r + 6, lb)
+    store8(fc_sm + r + 7, top)
+    store8(fc_sm + r + 8, w)
+    store8(fc_sm + r + 9, h)
+}
+fn fc_selfblob(uint64 lb, uint64 top, uint64 w, uint64 h, uint64 asc, uint64 desc, uint64 want_bad, uint64 what) {
+    uint64 k = 0
+    while k < 64 {
+        store8(fc_sm + k, 0)
+        k = k + 1
+    }
+    store8(fc_sm + 6, asc)
+    store8(fc_sm + 8, desc)
+    store8(fc_sm + 12, 2)
+    fc_sm_rec(0, 0xFF, 12, 5, 8)
+    fc_sm_rec(1, lb, top, w, h)
+    uint64 checked = fc_m58_run(fc_sm, 16, 0)
+    if checked == 2 && fc_m58_nbad == want_bad { fc_begin("H5.8-self", 1) } else { fc_begin("H5.8-self", 0) }
+    fc_s(what)
+    fc_s(": checked ")
+    fc_d(checked)
+    fc_s(", failing ")
+    fc_d(fc_m58_nbad)
+    fc_s(", want 2 and ")
+    fc_d(want_bad)
+    fc_flush()
+}
+
+fn fc_metricsself() {
+    // H5.8 at ascent 15, descent 4: adv 10, lsb biased by 128, a glyph w 5 h 8 unless said
+    fc_selfcase("H5.8-self", "clean glyph", fc_m58(129, 5, 10, 140, 8, 15, 4), 0)
+    fc_selfcase("H5.8-self", "lsb -1 passes", fc_m58(127, 5, 10, 140, 8, 15, 4), 0)
+    fc_selfcase("H5.8-self", "lsb -2 fails", fc_m58(126, 5, 10, 140, 8, 15, 4), 1)
+    fc_selfcase("H5.8-self", "lsb + w = adv + 1 passes", fc_m58(134, 5, 10, 140, 8, 15, 4), 0)
+    fc_selfcase("H5.8-self", "lsb + w = adv + 2 fails", fc_m58(135, 5, 10, 140, 8, 15, 4), 2)
+    fc_selfcase("H5.8-self", "top = ascent passes", fc_m58(129, 5, 10, 143, 8, 15, 4), 0)
+    fc_selfcase("H5.8-self", "top = ascent + 1 fails", fc_m58(129, 5, 10, 144, 8, 15, 4), 4)
+    fc_selfcase("H5.8-self", "h - top - 1 = descent + 1 passes", fc_m58(129, 5, 10, 135, 13, 15, 4), 0)
+    fc_selfcase("H5.8-self", "h - top - 1 = descent + 2 fails", fc_m58(129, 5, 10, 135, 14, 15, 4), 8)
+    fc_selfcase("H5.8-self", "top negative, bottom at descent + 1 passes", fc_m58(129, 5, 10, 126, 4, 15, 4), 0)
+    fc_selfcase("H5.8-self", "top negative, bottom past descent + 1 fails", fc_m58(129, 5, 10, 126, 5, 15, 4), 8)
+    fc_selfcase("H5.8-self", "an empty glyph passes", fc_m58(128, 0, 10, 128, 0, 15, 4), 0)
+    fc_selfcase("H5.8-self", "all four at once", fc_m58(126, 5, 1, 144, 23, 15, 4), 15)
+    // the signed-byte bias: -128 .. 127 become 0 .. 255
+    fc_selfcase("H5.8-self", "bias of -1 (0xFF)", fc_bias(255), 127)
+    fc_selfcase("H5.8-self", "bias of 0", fc_bias(0), 128)
+    fc_selfcase("H5.8-self", "bias of 127", fc_bias(127), 255)
+    fc_selfcase("H5.8-self", "bias of -128 (0x80)", fc_bias(128), 0)
+    // the record decode, on a hand-made blob of two records (the SECOND is the one that varies, so a
+    // loop that stops one early is seen): ascent 16, descent 4, adv 10, lsb -1, top 14, w 5, h 8
+    fc_selfblob(0xFF, 14, 5, 8, 16, 4, 0, "two clean records")
+    fc_selfblob(0xFE, 14, 5, 8, 16, 4, 1, "the second record's lsb is -2")
+    fc_selfblob(0xFF, 14, 13, 8, 16, 4, 1, "the second record's w puts the right edge at adv + 2")
+    fc_selfblob(0xFF, 17, 5, 8, 16, 4, 1, "the second record's top is above the ascent")
+    fc_selfblob(0xFF, 14, 5, 21, 16, 4, 1, "the second record's h reaches past descent + 1")
+    fc_selfblob(0xFF, 14, 5, 8, 13, 4, 1, "the header's ascent (13) is what top 14 is judged by")
+    fc_selfblob(0xFF, 3, 5, 12, 16, 4, 1, "the header's descent (4) is what h - top - 1 = 8 is judged by")
+    // H5.7 at 16 px the space window is 3.2 .. 5.6 px, so 4 and 5
+    fc_selfcase("H5.7-self", "space 3 at 16 px fails", fc_m57_space(3, 16), 0)
+    fc_selfcase("H5.7-self", "space 4 at 16 px passes", fc_m57_space(4, 16), 1)
+    fc_selfcase("H5.7-self", "space 5 at 16 px passes", fc_m57_space(5, 16), 1)
+    fc_selfcase("H5.7-self", "space 6 at 16 px fails", fc_m57_space(6, 16), 0)
+    // 24 px: 4.8 .. 8.4, so 5 and 8
+    fc_selfcase("H5.7-self", "space 4 at 24 px fails", fc_m57_space(4, 24), 0)
+    fc_selfcase("H5.7-self", "space 5 at 24 px passes", fc_m57_space(5, 24), 1)
+    fc_selfcase("H5.7-self", "space 8 at 24 px passes", fc_m57_space(8, 24), 1)
+    fc_selfcase("H5.7-self", "space 9 at 24 px fails", fc_m57_space(9, 24), 0)
+    // 20 px: the window is 4 .. 7 px EXACTLY, so each edge is hit with equality
+    fc_selfcase("H5.7-self", "space 3 at 20 px fails", fc_m57_space(3, 20), 0)
+    fc_selfcase("H5.7-self", "space 4 at 20 px (0.20 em exactly) passes", fc_m57_space(4, 20), 1)
+    fc_selfcase("H5.7-self", "space 7 at 20 px (0.35 em exactly) passes", fc_m57_space(7, 20), 1)
+    fc_selfcase("H5.7-self", "space 8 at 20 px fails", fc_m57_space(8, 20), 0)
+    // an advance of 0 fails and 1 passes; 1.5 em is 24 px at 16 px and 36 at 24
+    fc_selfcase("H5.7-self", "advance 0 fails", fc_m57_other(0, 16), 0)
+    fc_selfcase("H5.7-self", "advance 1 passes", fc_m57_other(1, 16), 1)
+    fc_selfcase("H5.7-self", "advance 24 at 16 px passes", fc_m57_other(24, 16), 1)
+    fc_selfcase("H5.7-self", "advance 25 at 16 px fails", fc_m57_other(25, 16), 0)
+    fc_selfcase("H5.7-self", "advance 36 at 24 px passes", fc_m57_other(36, 24), 1)
+    fc_selfcase("H5.7-self", "advance 37 at 24 px fails", fc_m57_other(37, 24), 0)
+    // the digit rule
+    uint64 d = 0
+    while d < 10 {
+        fc_dgset(d, 9)
+        d = d + 1
+    }
+    fc_selfcase("H5.7-self", "ten equal digits", fc_m57_equal10(), 1)
+    fc_dgset(9, 8)
+    fc_selfcase("H5.7-self", "the last digit one narrower", fc_m57_equal10(), 0)
+    fc_dgset(9, 9)
+    fc_dgset(0, 10)
+    fc_selfcase("H5.7-self", "the first digit one wider", fc_m57_equal10(), 0)
+    fc_dgset(0, 9)
+    fc_dgset(4, 7)
+    fc_selfcase("H5.7-self", "a middle digit narrower", fc_m57_equal10(), 0)
+}
+
+// ---- H1 (F2): font_aa on the generated data, checked with this file's own reader --------
+
+fn fc_err(uint64 msg) {
+    uint64 n = 0
+    while load8(msg + n) != 0 { n = n + 1 }
+    file_write(2, msg, n)
+}
+
+// every allocation of this tool: a failed one is a refusal (473), never a write through 0
+fn fc_alloc(uint64 n) -> uint64 {
+    uint64 p = alloc(n)
+    if p == 0 {
+        fc_err("font_check: E473 E_TOOL_NO_MEMORY: out of memory (-:0)\n")
+        exit(1)
+    }
+    return p
+}
+
+fn fc_hex64(uint64 v) {
+    uint64 k = 16
+    while k > 0 {
+        k = k - 1
+        uint64 d = (v >> (k * 4)) & 15
+        if d < 10 { store8(fc_num, 48 + d) } else { store8(fc_num, 87 + d) }
+        store8(fc_num + 1, 0)
+        fc_s(fc_num)
+    }
+}
+
+fn fc_len(uint64 size) -> uint64 {
+    if size == 16 { return FD16_LEN }
+    if size == 24 { return FD24_LEN }
+    return FD32_LEN
+}
+
+fn fc_fnvc(uint64 size) -> uint64 {
+    if size == 16 { return FD16_FNV }
+    if size == 24 { return FD24_FNV }
+    return FD32_FNV
+}
+
+// FNV-1a 64: offset 0xCBF29CE484222325, prime 0x100000001B3
+fn fc_fnv(uint64 p, uint64 n) -> uint64 {
+    uint64 h = 0xCBF29CE484222325
+    uint64 i = 0
+    while i < n {
+        h = (h ^ load8(p + i)) * 0x100000001B3
+        i = i + 1
+    }
+    return h
+}
+
+// H1.1: a generated literal's length and FNV are the generator's, so an embedded \0 survives
+fn fc_h11(uint64 size) {
+    uint64 b = fc_blob(size)
+    uint64 n = fc_len(size)
+    uint64 got = fc_fnv(b, n)
+    uint64 want = fc_fnvc(size)
+    if got == want { fc_begin("H1.1", 1) } else { fc_begin("H1.1", 0) }
+    fc_d(size)
+    fc_s("px: FNV-1a 64 over ")
+    fc_d(n)
+    fc_s(" bytes = ")
+    fc_hex64(got)
+    if got != want {
+        fc_s(", but FD")
+        fc_d(size)
+        fc_s("_FNV says ")
+        fc_hex64(want)
+    }
+    fc_flush()
+}
+
+// H1.3 (D8) over every record with a bitmap. (a) every 2-bit level is 0..3 is vacuous by
+// type and is only this comment. (b) every padding bit is zero: the unused low bits of a
+// row's last byte, and the bytes between a bitmap's end and the next 4-byte boundary.
+// (c) every bitmap lies inside the data: off*4 + h*ceil(w/4) <= area_len, with
+// area_len = LEN - 16 - 12 count. An alias (a shared offset) is checked with its own w, h.
+fn fc_h13(uint64 size) {
+    uint64 b = fc_blob(size)
+    uint64 n = fc_len(size)
+    uint64 count = fc_count(b)
+    uint64 area_len = n - 16 - 12 * count
+    uint64 area = b + 16 + 12 * count
+    uint64 checked = 0
+    uint64 nbad = 0
+    uint64 i = 0
+    while i < count {
+        uint64 r = fc_rec(b, i)
+        uint64 w = fc_u8(r + 8)
+        uint64 h = fc_u8(r + 9)
+        if w != 0 && h != 0 {
+            checked = checked + 1
+            uint64 stride = (w + 3) / 4
+            uint64 off = fc_u16(r + 10) * 4
+            uint64 need = off + h * stride
+            uint64 why = 0
+            if need > area_len {
+                why = 3
+            } else {
+                uint64 used = w - 4 * (stride - 1)
+                uint64 mask = 0xFF >> (2 * used)
+                uint64 row = 0
+                while row < h {
+                    if (load8(area + off + row * stride + stride - 1) & mask) != 0 { why = 2 }
+                    row = row + 1
+                }
+                uint64 padend = ((need + 3) / 4) * 4
+                uint64 q = need
+                while q < padend && padend <= area_len {
+                    if load8(area + q) != 0 { why = 4 }
+                    q = q + 1
+                }
+            }
+            if why != 0 {
+                nbad = nbad + 1
+                if nbad <= 3 {
+                    fc_begin("H1.3", 0)
+                    fc_d(size)
+                    fc_s("px ")
+                    if fc_u32(r) == 0xFFFFFFFF { fc_s("tofu") } else { fc_cp(fc_u32(r)) }
+                    if why == 3 { fc_s(": bitmap outside the data (off*4 + h*stride > area_len)") }
+                    if why == 2 { fc_s(": a row's padding bits are not zero") }
+                    if why == 4 { fc_s(": the alignment padding is not zero") }
+                    fc_flush()
+                }
+            }
+        }
+        i = i + 1
+    }
+    if nbad == 0 {
+        fc_begin("H1.3", 1)
+        fc_d(size)
+        fc_s("px: ")
+        fc_d(checked)
+        fc_s(" bitmaps inside the data, row and alignment padding zero")
+        fc_flush()
+    }
+}
+
+static u8[8] fc_vb
+static u8[8] fc_vo
+
+// H1.4: one UTF-8 vector. n bytes b0..b3 are decoded with len n; want cp and consumed.
+fn fc_h14(uint64 name, uint64 n, uint64 b0, uint64 b1, uint64 b2, uint64 b3, uint64 wcp, uint64 wn) {
+    store8(fc_vb, b0)
+    store8(fc_vb + 1, b1)
+    store8(fc_vb + 2, b2)
+    store8(fc_vb + 3, b3)
+    uint64 gn = utf8_next(fc_vb, n, fc_vo)
+    uint64 gcp = load64(fc_vo)
+    if gcp == wcp && gn == wn { fc_begin("H1.4", 1) } else { fc_begin("H1.4", 0) }
+    fc_s(name)
+    fc_s(": ")
+    fc_cp(gcp)
+    fc_s(" consuming ")
+    fc_d(gn)
+    if gcp != wcp || gn != wn {
+        fc_s(" (want ")
+        fc_cp(wcp)
+        fc_s(" consuming ")
+        fc_d(wn)
+        fc_s(")")
+    }
+    fc_flush()
+}
+
+fn fc_h14_all() {
+    fc_h14("1-byte A", 1, 0x41, 0, 0, 0, 0x41, 1)
+    fc_h14("1-byte DEL", 1, 0x7F, 0, 0, 0, 0x7F, 1)
+    fc_h14("2-byte e-acute", 2, 0xC3, 0xA9, 0, 0, 0xE9, 2)
+    fc_h14("2-byte first (C2 80)", 2, 0xC2, 0x80, 0, 0, 0x80, 2)
+    fc_h14("2-byte last (DF BF)", 2, 0xDF, 0xBF, 0, 0, 0x7FF, 2)
+    fc_h14("2-byte alpha", 2, 0xCE, 0xB1, 0, 0, 0x3B1, 2)
+    fc_h14("3-byte euro", 3, 0xE2, 0x82, 0xAC, 0, 0x20AC, 3)
+    fc_h14("3-byte first (E0 A0 80)", 3, 0xE0, 0xA0, 0x80, 0, 0x800, 3)
+    fc_h14("3-byte before the surrogates (ED 9F BF)", 3, 0xED, 0x9F, 0xBF, 0, 0xD7FF, 3)
+    fc_h14("3-byte after the surrogates (EE 80 80)", 3, 0xEE, 0x80, 0x80, 0, 0xE000, 3)
+    fc_h14("3-byte last (EF BF BF)", 3, 0xEF, 0xBF, 0xBF, 0, 0xFFFF, 3)
+    fc_h14("4-byte emoji", 4, 0xF0, 0x9F, 0x98, 0x80, 0x1F600, 4)
+    fc_h14("4-byte first (F0 90 80 80)", 4, 0xF0, 0x90, 0x80, 0x80, 0x10000, 4)
+    fc_h14("4-byte last (F4 8F BF BF)", 4, 0xF4, 0x8F, 0xBF, 0xBF, 0x10FFFF, 4)
+    fc_h14("overlong C0 AF", 2, 0xC0, 0xAF, 0, 0, 0xFFFD, 1)
+    fc_h14("overlong C1 BF", 2, 0xC1, 0xBF, 0, 0, 0xFFFD, 1)
+    fc_h14("overlong E0 80 80", 3, 0xE0, 0x80, 0x80, 0, 0xFFFD, 1)
+    fc_h14("overlong F0 80 80 80", 4, 0xF0, 0x80, 0x80, 0x80, 0xFFFD, 1)
+    fc_h14("surrogate ED A0 80", 3, 0xED, 0xA0, 0x80, 0, 0xFFFD, 1)
+    fc_h14("above U+10FFFF (F4 90 80 80)", 4, 0xF4, 0x90, 0x80, 0x80, 0xFFFD, 1)
+    fc_h14("lead byte F5", 4, 0xF5, 0x80, 0x80, 0x80, 0xFFFD, 1)
+    fc_h14("stray continuation 80", 1, 0x80, 0, 0, 0, 0xFFFD, 1)
+    fc_h14("bad continuation C3 28", 2, 0xC3, 0x28, 0, 0, 0xFFFD, 1)
+    fc_h14("bad continuation C3 C3", 2, 0xC3, 0xC3, 0, 0, 0xFFFD, 1)
+    // TRUNCATED: len stops short, but the bytes that would complete the sequence are in the
+    // buffer, so a decoder that ignores len reads them and returns a valid code point
+    fc_h14("truncated CE (len 1)", 1, 0xCE, 0xB1, 0, 0, 0xFFFD, 1)
+    fc_h14("truncated E2 82 (len 2)", 2, 0xE2, 0x82, 0xAC, 0, 0xFFFD, 1)
+    fc_h14("truncated F0 9F 98 (len 3)", 3, 0xF0, 0x9F, 0x98, 0x80, 0xFFFD, 1)
+    fc_h14("empty (len 0)", 0, 0x41, 0, 0, 0, 0xFFFD, 0)
+}
+
+// font_register refuses what it must: a px field that is not the size, a len shorter than
+// the glyph table, a bad magic. Run BEFORE the real registrations. (A len shorter than the
+// 16-byte header is also refused, but by a guard the table-length check subsumes: no
+// observable behaviour separates them, so no assertion can be proven for it.)
+fn fc_h15_refuse() {
+    uint64 b = fd16_blob()
+    uint64 ok = 1
+    if font_register(24, b, FD16_LEN) != 0 { ok = 0 }
+    fc_begin("H1.5", ok)
+    fc_s("font_register refuses a blob whose px field is not the size")
+    fc_flush()
+    ok = 1
+    if font_register(16, b, 16 + 12 * fc_count(b) - 1) != 0 { ok = 0 }
+    fc_begin("H1.5", ok)
+    fc_s("font_register refuses a len shorter than the glyph table")
+    fc_flush()
+    uint64 copy = fc_alloc(16)
+    uint64 k = 0
+    while k < 16 {
+        store8(copy + k, load8(b + k))
+        k = k + 1
+    }
+    store8(copy, 0x42)
+    ok = 1
+    if font_register(16, copy, FD16_LEN) != 0 { ok = 0 }
+    fc_begin("H1.5", ok)
+    fc_s("font_register refuses a bad magic")
+    fc_flush()
+    store8(copy, 0x41)
+    store8(copy + 12, 0)
+    store8(copy + 13, 0)
+    ok = 1
+    if font_register(16, copy, FD16_LEN) != 0 { ok = 0 }
+    fc_begin("H1.5", ok)
+    fc_s("font_register refuses a glyph count of 0")
+    fc_flush()
+    store8(copy + 12, load8(b + 12))
+    store8(copy + 13, load8(b + 13))
+    store8(copy + 14, load8(b + 12))
+    store8(copy + 15, load8(b + 13))
+    ok = 1
+    if font_register(16, copy, FD16_LEN) != 0 { ok = 0 }
+    fc_begin("H1.5", ok)
+    fc_s("font_register refuses a tofu index equal to the glyph count")
+    fc_flush()
+}
+
+// H1.5: U+4E00 is the tofu record at every size, the tofu has ink, and every real record
+// is found by font_glyph (a binary search that misses one fails here).
+fn fc_h15(uint64 size) {
+    uint64 b = fc_blob(size)
+    uint64 reg = font_register(size, b, fc_len(size))
+    uint64 tofu = fc_rec(b, fc_u16(b + 14))
+    uint64 got = font_glyph(size, 0x4E00)
+    uint64 ok = 1
+    if reg != 1 || got != tofu || fc_u8(tofu + 8) == 0 || fc_u8(tofu + 9) == 0 { ok = 0 }
+    fc_begin("H1.5", ok)
+    fc_d(size)
+    fc_s("px: U+4E00 is the tofu record")
+    if ok == 0 {
+        fc_s(" (register ")
+        fc_d(reg)
+        fc_s(", got ")
+        fc_hex64(got)
+        fc_s(", tofu ")
+        fc_hex64(tofu)
+        fc_s(")")
+    }
+    fc_flush()
+    uint64 count = fc_count(b)
+    uint64 miss = 0
+    uint64 i = 0
+    while i + 1 < count {
+        uint64 r = fc_rec(b, i)
+        if font_glyph(size, fc_u32(r)) != r { miss = miss + 1 }
+        i = i + 1
+    }
+    if miss == 0 { fc_begin("H1.5", 1) } else { fc_begin("H1.5", 0) }
+    fc_d(size)
+    fc_s("px: font_glyph finds ")
+    fc_d(count - 1 - miss)
+    fc_s(" of ")
+    fc_d(count - 1)
+    fc_s(" records")
+    fc_flush()
+}
+
+// H1.7: line height >= ascent + descent - 1 (SPEC 6.3 "Rows and the baseline")
+fn fc_h17(uint64 size) {
+    uint64 b = fc_blob(size)
+    uint64 asc = fc_u16(b + 6)
+    uint64 desc = fc_u16(b + 8)
+    uint64 lh = fc_u16(b + 10)
+    if lh + 1 >= asc + desc { fc_begin("H1.7", 1) } else { fc_begin("H1.7", 0) }
+    fc_d(size)
+    fc_s("px: line height ")
+    fc_d(lh)
+    fc_s(", ascent ")
+    fc_d(asc)
+    fc_s(", descent ")
+    fc_d(desc)
+    fc_flush()
+}
+
+// a 192x192 canvas filled with 0xDEADBEEF (the renderer forces alpha 0xFF, so it can never
+// write that value), a 64x64 fb at (64, 64), and a copy of the canvas before the draw
+static uint64 fc_cv = 0
+static uint64 fc_cv0 = 0
+
+fn fc_cv_fill() {
+    uint64 k = 0
+    while k < 192 * 192 {
+        store32(fc_cv + k * 4, 0xDEADBEEF)
+        k = k + 1
+    }
+}
+
+fn fc_cv_snap() {
+    uint64 k = 0
+    while k < 192 * 192 {
+        store32(fc_cv0 + k * 4, load32(fc_cv + k * 4))
+        k = k + 1
+    }
+}
+
+// the number of canvas pixels outside / inside [x0,x1) x [y0,y1) that differ from the snapshot
+fn fc_cv_diff(uint64 x0, uint64 y0, uint64 x1, uint64 y1, uint64 inside) -> uint64 {
+    uint64 n = 0
+    uint64 y = 0
+    while y < 192 {
+        uint64 x = 0
+        while x < 192 {
+            uint64 inb = 0
+            if x >= x0 && x < x1 && y >= y0 && y < y1 { inb = 1 }
+            if inb == inside {
+                if load32(fc_cv + (y * 192 + x) * 4) != load32(fc_cv0 + (y * 192 + x) * 4) { n = n + 1 }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return n
+}
+
+fn fc_rf2_line(uint64 ok, uint64 what, uint64 n) {
+    fc_begin("RF2", ok)
+    fc_s(what)
+    fc_s(": ")
+    fc_d(n)
+    fc_s(" pixels")
+    fc_flush()
+}
+
+// RF2: text partly off the surface. A string longer than the fb, drawn with a baseline so
+// near row 0 that rows go negative and a pen that runs past the right edge; then through a
+// clip smaller than the fb. Only pixels inside clip and fb may change.
+fn fc_rf2() {
+    fc_cv = fc_alloc(192 * 192 * 4)
+    fc_cv0 = fc_alloc(192 * 192 * 4)
+    uint64 fb = fb_init(fc_cv + 64 * 768 + 64 * 4, 64, 64, 768, 32)
+    // (a) clip = 0, baseline y = 3, x = 40
+    fc_cv_fill()
+    fc_cv_snap()
+    font_draw(fb, 32, 40, 3, "Hnop;a", 6, 0xFFFFFFFF, 0xFF000000, 0)
+    uint64 out = fc_cv_diff(64, 64, 128, 128, 0)
+    uint64 inn = fc_cv_diff(64, 64, 128, 128, 1)
+    uint64 ok = 0
+    if out == 0 { ok = 1 }
+    fc_rf2_line(ok, "(a) changed outside the fb (clip 0, baseline y 3, x 40)", out)
+    ok = 0
+    if inn > 0 { ok = 1 }
+    fc_rf2_line(ok, "(a) changed inside the fb", inn)
+    // (b) clip {10, 0, 40, 64}, x = 5, baseline y = 40
+    fc_cv_fill()
+    fc_cv_snap()
+    uint64 clip = fc_alloc(32)
+    store64(clip, 10)
+    store64(clip + 8, 0)
+    store64(clip + 16, 40)
+    store64(clip + 24, 64)
+    font_draw(fb, 32, 5, 40, "Hnop;a", 6, 0xFFFFFFFF, 0xFF000000, clip)
+    out = fc_cv_diff(74, 64, 104, 128, 0)
+    inn = fc_cv_diff(74, 64, 104, 128, 1)
+    ok = 0
+    if out == 0 { ok = 1 }
+    fc_rf2_line(ok, "(b) changed outside clip {10,0,40,64} (x 5, baseline y 40)", out)
+    ok = 0
+    if inn > 0 { ok = 1 }
+    fc_rf2_line(ok, "(b) changed inside the clip", inn)
+    // (c) crossing the bottom edge, (d) entirely below it, (e) entirely to its right: nothing
+    // outside the fb may change (clip 0)
+    fc_cv_fill()
+    fc_cv_snap()
+    font_draw(fb, 32, 5, 60, "pgp", 3, 0xFFFFFFFF, 0xFF000000, 0)
+    out = fc_cv_diff(64, 64, 128, 128, 0)
+    inn = fc_cv_diff(64, 64, 128, 128, 1)
+    ok = 0
+    if out == 0 && inn > 0 { ok = 1 }
+    fc_rf2_line(ok, "(c) baseline y 60: changed outside the fb (and some inside)", out)
+    fc_cv_fill()
+    fc_cv_snap()
+    font_draw(fb, 32, 5, 100, "Hnop;a", 6, 0xFFFFFFFF, 0xFF000000, 0)
+    out = fc_cv_diff(64, 64, 128, 128, 0)
+    ok = 0
+    if out == 0 { ok = 1 }
+    fc_rf2_line(ok, "(d) baseline y 100, wholly below the fb: changed outside the fb", out)
+    fc_cv_fill()
+    fc_cv_snap()
+    font_draw(fb, 32, 70, 40, "Hnop;a", 6, 0xFFFFFFFF, 0xFF000000, 0)
+    out = fc_cv_diff(64, 64, 128, 128, 0)
+    ok = 0
+    if out == 0 { ok = 1 }
+    fc_rf2_line(ok, "(e) x 70, wholly right of the fb: changed outside the fb", out)
+    // (f) a pen left of the fb (x = -10, clip 0): the visible columns of H are drawn, none
+    // lands at a negative x
+    fc_cv_fill()
+    fc_cv_snap()
+    font_draw(fb, 32, 0 - 10, 40, "H", 1, 0xFFFFFFFF, 0xFF000000, 0)
+    out = fc_cv_diff(64, 64, 128, 128, 0)
+    inn = fc_cv_diff(64, 64, 128, 128, 1)
+    ok = 0
+    if out == 0 && inn > 0 { ok = 1 }
+    fc_rf2_line(ok, "(f) x -10, partly left of the fb: changed outside the fb (and some inside)", out)
+    // (g) a clip larger than the fb, with a negative origin, over text that crosses the right
+    // and the bottom edge: the clip is intersected with the fb
+    fc_cv_fill()
+    fc_cv_snap()
+    uint64 big = fc_alloc(32)
+    store64(big, 0 - 10)
+    store64(big + 8, 0 - 10)
+    store64(big + 16, 1000)
+    store64(big + 24, 1000)
+    font_draw(fb, 32, 30, 60, "pgp", 3, 0xFFFFFFFF, 0xFF000000, big)
+    out = fc_cv_diff(64, 64, 128, 128, 0)
+    inn = fc_cv_diff(64, 64, 128, 128, 1)
+    ok = 0
+    if out == 0 && inn > 0 { ok = 1 }
+    fc_rf2_line(ok, "(g) clip {-10,-10,1000,1000}, text crossing the right and bottom edges: changed outside the fb", out)
+    // (h) a clip {-10,-10,40,40} over text that starts left of and above the fb: only
+    // fb intersect clip = fb x 0..39, y 0..39 may change, and something does
+    fc_cv_fill()
+    fc_cv_snap()
+    store64(big + 16, 40)
+    store64(big + 24, 40)
+    font_draw(fb, 32, 0 - 5, 10, "Hn", 2, 0xFFFFFFFF, 0xFF000000, big)
+    out = fc_cv_diff(64, 64, 104, 104, 0)
+    inn = fc_cv_diff(64, 64, 104, 104, 1)
+    ok = 0
+    if out == 0 && inn > 0 { ok = 1 }
+    fc_rf2_line(ok, "(h) clip {-10,-10,40,40}, text left of and above the fb: changed outside fb and clip", out)
+    // (i), (j) a clip empty on ONE axis only, by a negative x1 resp. y1: nothing changes
+    // anywhere (a negative bound is not a huge unsigned one; each axis alone, since the
+    // other empty axis would otherwise hide a wrong clamp)
+    fc_cv_fill()
+    fc_cv_snap()
+    store64(big, 0 - 100)
+    store64(big + 8, 0)
+    store64(big + 16, 0 - 10)
+    store64(big + 24, 64)
+    font_draw(fb, 32, 5, 40, "Hnop;a", 6, 0xFFFFFFFF, 0xFF000000, big)
+    out = fc_cv_diff(0, 0, 0, 0, 0)
+    ok = 0
+    if out == 0 { ok = 1 }
+    fc_rf2_line(ok, "(i) clip {-100,0,-10,64}, empty in x: changed anywhere", out)
+    fc_cv_fill()
+    fc_cv_snap()
+    store64(big, 0)
+    store64(big + 8, 0 - 100)
+    store64(big + 16, 64)
+    store64(big + 24, 0 - 10)
+    font_draw(fb, 32, 5, 40, "Hnop;a", 6, 0xFFFFFFFF, 0xFF000000, big)
+    out = fc_cv_diff(0, 0, 0, 0, 0)
+    ok = 0
+    if out == 0 { ok = 1 }
+    fc_rf2_line(ok, "(j) clip {0,-100,64,-10}, empty in y: changed anywhere", out)
+}
+
+// ---- H1.8: font_draw on a hand-assembled blob, pixel by pixel -------------------------------
+// A synthetic ARF1 blob of size 16, three records: 'A' (adv 6, left bearing -2, top -1, 5x2),
+// 'C' (adv 5, a bitmap that lies OUTSIDE the registered len, in a buffer whose bytes beyond
+// len are 0xFF so a draw that does not refuse it shows) and the tofu (adv 4, bearing 0, top 3,
+// 2x1). Drawn "ACB" at pen x 10, baseline row 20, fg 0x00E0B060 on bg 0x00102030 (alpha 0 in
+// both: only a forced 0xFF alpha reads as 0xFF). The expectation is written out by hand:
+//   levels -> colours: 1 = 0xFF555040, 2 = 0xFF9A8050, 3 = 0xFFE0B060 (r (fg k + bg (3-k)) / 3:
+//   (224+32)/3 = 85, (176+64)/3 = 80, (96+96)/3 = 64; (448+16)/3 = 154, (352+32)/3 = 128,
+//   (192+48)/3 = 80), level 0 leaves the background.
+//   A at x 8 (10 - 2), y 21 (20 + 1): row 21 = 1 2 3 0 1, row 22 = 3 3 0 2 2  (pixel 0 in bits 7:6)
+//   C draws nothing; the tofu at x 21 (10 + 6 + 5), y 17 (20 - 3): row 17 = 3 1
+static u8[128] fc_syn
+
+fn fc_syn_put(uint64 idx, uint64 v) { store8(fc_syn + idx, v) }
+
+fn fc_syn_rec(uint64 i, uint64 cp, uint64 adv, uint64 lb, uint64 top, uint64 w, uint64 h, uint64 off4) {
+    uint64 r = 16 + 12 * i
+    fc_syn_put(r, cp & 255)
+    fc_syn_put(r + 1, (cp >> 8) & 255)
+    fc_syn_put(r + 2, (cp >> 16) & 255)
+    fc_syn_put(r + 3, (cp >> 24) & 255)
+    fc_syn_put(r + 4, adv)
+    fc_syn_put(r + 5, 0)
+    fc_syn_put(r + 6, lb)
+    fc_syn_put(r + 7, top)
+    fc_syn_put(r + 8, w)
+    fc_syn_put(r + 9, h)
+    fc_syn_put(r + 10, off4 & 255)
+    fc_syn_put(r + 11, off4 >> 8)
+}
+
+fn fc_h18_px(uint64 buf, uint64 x, uint64 y, uint64 v) {
+    store32(buf + (y * 32 + x) * 4, v)
+}
+
+fn fc_h18() {
+    uint64 ok = 1
+    // a valid size with no registration yet, and a size that is no size, give nothing
+    if font_glyph(24, 0x41) != 0 || font_text_width(24, "A", 1) != 0 || font_ascent(24) != 0 { ok = 0 }
+    fc_begin("H1.8", ok)
+    fc_s("an unregistered size (24) gives 0")
+    fc_flush()
+    uint64 k = 0
+    while k < 128 {
+        if k < 60 { fc_syn_put(k, 0) } else { fc_syn_put(k, 0xFF) }
+        k = k + 1
+    }
+    fc_syn_put(0, 0x41)
+    fc_syn_put(1, 0x52)
+    fc_syn_put(2, 0x46)
+    fc_syn_put(3, 0x31)
+    fc_syn_put(4, 16)
+    fc_syn_put(6, 8)
+    fc_syn_put(8, 4)
+    fc_syn_put(10, 12)
+    fc_syn_put(12, 3)
+    fc_syn_put(14, 2)
+    fc_syn_rec(0, 0x41, 6, 0xFE, 0xFF, 5, 2, 0)
+    fc_syn_rec(1, 0x43, 5, 0, 0, 2, 1, 16)
+    fc_syn_rec(2, 0xFFFFFFFF, 4, 0, 3, 2, 1, 1)
+    // bitmap area at 52: A = 6C 40 / F2 80, tofu = D0 (padded to 4 bytes)
+    fc_syn_put(52, 0x6C)
+    fc_syn_put(53, 0x40)
+    fc_syn_put(54, 0xF2)
+    fc_syn_put(55, 0x80)
+    fc_syn_put(56, 0xD0)
+    fc_syn_put(57, 0)
+    fc_syn_put(58, 0)
+    fc_syn_put(59, 0)
+    ok = 1
+    if font_register(16, fc_syn, 60) != 1 { ok = 0 }
+    fc_begin("H1.8", ok)
+    fc_s("the hand-assembled blob registers at size 16")
+    fc_flush()
+    ok = 1
+    if font_glyph(20, 0x41) != 0 || font_line_h(20) != 0 || font_text_width(20, "A", 1) != 0 { ok = 0 }
+    fc_begin("H1.8", ok)
+    fc_s("an invalid size (20) gives 0 while 16 is registered")
+    fc_flush()
+    uint64 buf = fc_alloc(32 * 32 * 4)
+    uint64 want = fc_alloc(32 * 32 * 4)
+    k = 0
+    while k < 32 * 32 {
+        store32(buf + k * 4, 0x00102030)
+        store32(want + k * 4, 0x00102030)
+        k = k + 1
+    }
+    fc_h18_px(want, 8, 21, 0xFF555040)
+    fc_h18_px(want, 9, 21, 0xFF9A8050)
+    fc_h18_px(want, 10, 21, 0xFFE0B060)
+    fc_h18_px(want, 12, 21, 0xFF555040)
+    fc_h18_px(want, 8, 22, 0xFFE0B060)
+    fc_h18_px(want, 9, 22, 0xFFE0B060)
+    fc_h18_px(want, 11, 22, 0xFF9A8050)
+    fc_h18_px(want, 12, 22, 0xFF9A8050)
+    fc_h18_px(want, 21, 17, 0xFFE0B060)
+    fc_h18_px(want, 22, 17, 0xFF555040)
+    uint64 fb = fb_init(buf, 32, 32, 128, 32)
+    uint64 adv = font_draw(fb, 16, 10, 20, "ACB", 3, 0x00E0B060, 0x00102030, 0)
+    uint64 diff = 0
+    k = 0
+    while k < 32 * 32 {
+        if load32(buf + k * 4) != load32(want + k * 4) { diff = diff + 1 }
+        k = k + 1
+    }
+    ok = 1
+    if diff != 0 { ok = 0 }
+    fc_begin("H1.8", ok)
+    fc_s("a drawn string is its bitmaps through the palette, pixel for pixel (bearing -2, top -1, forced alpha, a refused bitmap, the tofu): ")
+    fc_d(diff)
+    fc_s(" pixels differ")
+    fc_flush()
+    ok = 1
+    if adv != 15 || font_text_width(16, "ACB", 3) != 15 { ok = 0 }
+    if font_ascent(16) != 8 || font_descent(16) != 4 || font_line_h(16) != 12 { ok = 0 }
+    fc_begin("H1.8", ok)
+    fc_s("font_draw returns the advance 15, font_text_width 15, ascent 8 descent 4 line height 12; got ")
+    fc_d(adv)
+    fc_flush()
+}
+
+// H1.6: "Kalimera ASH" rendered per size into 512x64 (bg 0xFF000000, fg 0xFFFFFFFF, baseline
+// = ascent); the FNV of the 128 KiB buffer is printed for the gate to compare with the pin
+// (docs/FONT.md `pin H1.6 NN:`). It is an information line, not an assertion.
+fn fc_h16(uint64 size) {
+    uint64 buf = fc_alloc(512 * 64 * 4)
+    uint64 k = 0
+    while k < 512 * 64 {
+        store32(buf + k * 4, 0xFF000000)
+        k = k + 1
+    }
+    uint64 fb = fb_init(buf, 512, 64, 2048, 32)
+    // Καλημέρα ΆΈΉ
+    font_draw(fb, size, 4, font_ascent(size), "\xce\x9a\xce\xb1\xce\xbb\xce\xb7\xce\xbc\xce\xad\xcf\x81\xce\xb1\x20\xce\x86\xce\x88\xce\x89", 22, 0xFFFFFFFF, 0xFF000000, 0)
+    fc_ll = 0
+    fc_s("H1.6 render ")
+    fc_d(size)
+    fc_s(" fnv=")
+    fc_hex64(fc_fnv(buf, 512 * 64 * 4))
+    fc_flush()
+}
+
+// ---- H1.2 (F6): the glyph set is SPEC 6.1's 410 codepoints ----------------------------------------
+// ITS OWN range table (not fontgen's fp_in_coverage): lo-hi, strictly increasing and not touching, and
+// 95 + 96 + 128 + 1 + 72 + 17 + 1 = 410 codepoints. One line for the sum; per size one line for the set (the
+// records with cp <= U+10FFFF are exactly the table: none missing, none extra, and as many as the sum, so a
+// duplicated record is seen) and one for the tofu (exactly one record has cp 0xFFFFFFFF and tofu_index names it, D24).
+fn fc_h12_table() -> uint64 {
+    return "0020-007E 00A0-017F 037E-037E 0384-038A 038C-038C 038E-03A1 03A3-03CE 2013-2014 2018-201A 201C-201E 2020-2022 2026-2026 2030-2030 2039-203A 20AC-20AC 2122-2122 FFFD-FFFD "
+}
+
+fn fc_h12_hex(uint64 p) -> uint64 {
+    uint64 v = 0
+    uint64 k = 0
+    while k < 4 {
+        v = v * 16 + fc_rf_hexv(load8(p + k))
+        k = k + 1
+    }
+    return v
+}
+
+// the codepoint count of the table; 0xFFFFFFFF if the ranges are not strictly increasing or touch
+fn fc_h12_sum(uint64 tab) -> uint64 {
+    uint64 i = 0
+    uint64 sum = 0
+    uint64 prev = 0
+    while load8(tab + i) != 0 {
+        uint64 lo = fc_h12_hex(tab + i)
+        uint64 hi = fc_h12_hex(tab + i + 5)
+        if lo > hi { return 0xFFFFFFFF }
+        if prev != 0 && lo <= prev + 1 { return 0xFFFFFFFF }
+        sum = sum + (hi - lo + 1)
+        prev = hi
+        i = i + 10
+    }
+    return sum
+}
+
+fn fc_h12_in(uint64 tab, uint64 cp) -> uint64 {
+    uint64 i = 0
+    while load8(tab + i) != 0 {
+        if cp >= fc_h12_hex(tab + i) && cp <= fc_h12_hex(tab + i + 5) { return 1 }
+        i = i + 10
+    }
+    return 0
+}
+
+fn fc_h12_sumline() {
+    uint64 sum = fc_h12_sum(fc_h12_table())
+    if sum == 410 { fc_begin("H1.2", 1) } else { fc_begin("H1.2", 0) }
+    fc_s("the range table holds ")
+    fc_d(sum)
+    fc_s(" codepoints (want 410, strictly increasing)")
+    fc_flush()
+}
+
+// the two verdicts, pure (font_check h12self runs them at each edge)
+fn fc_h12_ok(uint64 missing, uint64 extra, uint64 found, uint64 sum) -> uint64 {
+    if missing == 0 && extra == 0 && found == sum && sum == 410 { return 1 }
+    return 0
+}
+
+fn fc_h12_tofu_ok(uint64 tofus, uint64 big, uint64 ti, uint64 n, uint64 tcp) -> uint64 {
+    if tofus == 1 && big == 1 && ti < n && tcp == 0xFFFFFFFF { return 1 }
+    return 0
+}
+
+fn fc_h12self() {
+    fc_selfcase("H1.2-self", "the real table sums to 410", fc_h12_sum(fc_h12_table()), 410)
+    fc_selfcase("H1.2-self", "a small ordered table sums to 3", fc_h12_sum("0020-0021 0030-0030 "), 3)
+    fc_selfcase("H1.2-self", "an overlapping table is refused", fc_h12_sum("0020-0030 0028-0040 "), 0xFFFFFFFF)
+    fc_selfcase("H1.2-self", "a touching table is refused", fc_h12_sum("0020-002F 0030-0040 "), 0xFFFFFFFF)
+    fc_selfcase("H1.2-self", "a reversed range is refused", fc_h12_sum("0030-0020 "), 0xFFFFFFFF)
+    fc_selfcase("H1.2-self", "a table out of order is refused", fc_h12_sum("0030-0040 0020-0021 "), 0xFFFFFFFF)
+    fc_selfcase("H1.2-self", "membership one below a range's lo fails", fc_h12_in("0020-0030 0040-0050 ", 0x1F), 0)
+    fc_selfcase("H1.2-self", "membership at lo passes", fc_h12_in("0020-0030 0040-0050 ", 0x20), 1)
+    fc_selfcase("H1.2-self", "membership at hi passes", fc_h12_in("0020-0030 0040-0050 ", 0x30), 1)
+    fc_selfcase("H1.2-self", "membership one past hi fails", fc_h12_in("0020-0030 0040-0050 ", 0x31), 0)
+    fc_selfcase("H1.2-self", "membership in the second range passes", fc_h12_in("0020-0030 0040-0050 ", 0x45), 1)
+    fc_selfcase("H1.2-self", "410 found, none missing, none extra passes", fc_h12_ok(0, 0, 410, 410), 1)
+    fc_selfcase("H1.2-self", "one missing fails", fc_h12_ok(1, 0, 410, 410), 0)
+    fc_selfcase("H1.2-self", "one extra fails", fc_h12_ok(0, 1, 410, 410), 0)
+    fc_selfcase("H1.2-self", "411 records (a duplicate) fails", fc_h12_ok(0, 0, 411, 410), 0)
+    fc_selfcase("H1.2-self", "409 records fails", fc_h12_ok(0, 0, 409, 410), 0)
+    fc_selfcase("H1.2-self", "a table of 409 that matches 409 records fails", fc_h12_ok(0, 0, 409, 409), 0)
+    fc_selfcase("H1.2-self", "a table of 411 that matches 411 records fails", fc_h12_ok(0, 0, 411, 411), 0)
+    fc_selfcase("H1.2-self", "an unordered table (sum 0xFFFFFFFF) fails", fc_h12_ok(0, 0, 410, 0xFFFFFFFF), 0)
+    fc_selfcase("H1.2-self", "one tofu, one beyond U+10FFFF, indexed passes", fc_h12_tofu_ok(1, 1, 410, 411, 0xFFFFFFFF), 1)
+    fc_selfcase("H1.2-self", "two tofus with one record beyond U+10FFFF fail", fc_h12_tofu_ok(2, 1, 410, 411, 0xFFFFFFFF), 0)
+    fc_selfcase("H1.2-self", "no tofu fails", fc_h12_tofu_ok(0, 0, 410, 411, 0xFFFFFFFF), 0)
+    fc_selfcase("H1.2-self", "two tofus fail", fc_h12_tofu_ok(2, 2, 410, 411, 0xFFFFFFFF), 0)
+    fc_selfcase("H1.2-self", "a second record beyond U+10FFFF fails", fc_h12_tofu_ok(1, 2, 410, 412, 0xFFFFFFFF), 0)
+    fc_selfcase("H1.2-self", "tofu_index past the last record fails", fc_h12_tofu_ok(1, 1, 411, 411, 0xFFFFFFFF), 0)
+    fc_selfcase("H1.2-self", "tofu_index naming another record fails", fc_h12_tofu_ok(1, 1, 409, 411, 0x4E00), 0)
+}
+
+fn fc_h12(uint64 size) {
+    uint64 b = fc_blob(size)
+    uint64 n = fc_count(b)
+    uint64 tab = fc_h12_table()
+    uint64 missing = 0
+    uint64 first = 0
+    uint64 i = 0
+    while load8(tab + i) != 0 {
+        uint64 cp = fc_h12_hex(tab + i)
+        uint64 hi = fc_h12_hex(tab + i + 5)
+        while cp <= hi {
+            if fc_find(b, cp) == 0 {
+                if missing == 0 { first = cp }
+                missing = missing + 1
+            }
+            cp = cp + 1
+        }
+        i = i + 10
+    }
+    uint64 extra = 0
+    uint64 found = 0
+    uint64 big = 0
+    uint64 tofus = 0
+    uint64 j = 0
+    while j < n {
+        uint64 c = fc_u32(fc_rec(b, j))
+        if c <= 0x10FFFF {
+            found = found + 1
+            if fc_h12_in(tab, c) == 0 {
+                if extra == 0 { first = c }
+                extra = extra + 1
+            }
+        } else {
+            big = big + 1
+            if c == 0xFFFFFFFF { tofus = tofus + 1 }
+        }
+        j = j + 1
+    }
+    uint64 sum = fc_h12_sum(tab)
+    uint64 good = 0
+    good = fc_h12_ok(missing, extra, found, sum)
+    fc_begin("H1.2", good)
+    fc_d(size)
+    fc_s("px: ")
+    fc_d(found)
+    fc_s(" records, ")
+    fc_d(missing)
+    fc_s(" missing, ")
+    fc_d(extra)
+    fc_s(" extra")
+    if good == 0 && missing + extra != 0 {
+        fc_s(", first ")
+        fc_cp(first)
+    }
+    fc_flush()
+    uint64 ti = fc_u16(b + 14)
+    uint64 tcp = 0
+    if ti < n { tcp = fc_u32(fc_rec(b, ti)) }
+    uint64 tgood = fc_h12_tofu_ok(tofus, big, ti, n, tcp)
+    fc_begin("H1.2", tgood)
+    fc_d(size)
+    fc_s("px: ")
+    fc_d(tofus)
+    fc_s(" tofu record, ")
+    fc_d(big)
+    fc_s(" beyond U+10FFFF, tofu_index ")
+    fc_d(ti)
+    fc_flush()
+}
+
+fn fc_h1() {
+    fc_h18()
+    fc_h15_refuse()
+    fc_h12_sumline()
+    uint64 s = 0
+    while s < 3 {
+        uint64 size = 16 + 8 * s
+        fc_h11(size)
+        fc_h12(size)
+        fc_h13(size)
+        fc_h15(size)
+        fc_h17(size)
+        s = s + 1
+    }
+    fc_h14_all()
+    fc_rf2()
+    s = 0
+    while s < 3 {
+        fc_h16(16 + 8 * s)
+        s = s + 1
+    }
+    fc_summary()
+}
+
+// ---- H5.6 (F4): a precomposed letter USES ITS BASE (font_check refs <file>) -----------------
+// <file> is `fontgen --refs <src>`: one line per emitted glyph, `U+XXXX` then each DIRECT use as
+// `U+YYYY@dx,dy` or `name@dx,dy`; an alias prints `U+XXXX =U+YYYY`. For each entry of the table
+// below the glyph's line must hold a use of the base CODEPOINT (three entries name a part
+// instead: U+0069 -> `stem.i`, U+006A and U+0135 -> `stem.j`) with dy 0, in any position (D23): a letter that carries a copy of its base's strokes
+// instead is refused. A table entry whose line is an ALIAS is refused too (no precomposed letter is an
+// alias, and an alias has no components to check). The table's codepoints must strictly increase,
+// so a duplicated entry cannot silently drop a letter.
+//
+// THE TABLE is generated, not derived from the source: Python's unicodedata canonical
+// decompositions of U+00C0-00FF (minus the two operators) and U+0100-017F, first character,
+// 161 entries, plus the plan's eight bar letters (U+0110 0111 0126 0127 0141 0142 0166 0167 ->
+// D d H h L l T t), O/o for U+00D8 U+00F8, the compatibility decompositions of U+0132 0133 013F
+// 0140 0149, the letters built from a base that has no decomposition (U+00E6 00F0 00FE 0152
+// 0153: a, o, p, O, o), (F5) U+0398 Theta from O, the two dotless chains U+0069 -> stem.i and U+006A -> stem.j, and (F5) the 20
+// Greek letters with a tonos or dialytika (U+0386 0388-038A 038C 038E 038F 0390 03AA-03B0 03CA-03CE,
+// each over its Greek base: U+0391 0395 0397 0399 039F 03A5 03A9 03B9 03B1 03B5 03B7 03C5 03BF 03C9; Unicode's
+// first decomposition character, except U+0390 and U+03B0, whose decomposition starts with the already accented
+// U+03CA and U+03CB: they name the bare iota and upsilon. A capital's base is `use`d at a dx, which is allowed:
+// only dy must be 0), and (F6) the four symbols built on one codepoint at dy 0: U+00A2 on c, U+00A5 on Y, U+2026 on the full stop
+// (it uses it three times) and U+20AC on C: 208 in all. The two built at a dy (U+00B1 on +, U+00F7 on -) are not pinned here (H5.6 needs dy 0) and no row pins their base: a copy of the strokes renders identically, and the freeze pins every byte. THE DEPARTURES FROM UNICODE: the seven accented i (U+00EC-00EF, 0129,
+// 012B, 012D; Unicode says i) name the dotless U+0131, because `use U+0069` would keep the dot
+// under the mark; and U+0135 (j + circumflex) names the part `stem.j`, because U+006A has its
+// dot and the dotless j (U+0237) is not in the font. U+012F and U+0130 keep i and I: an ogonek
+// and a dot above sit with them.
+fn fc_rf_table() -> uint64 {
+    return "0069=stem.i 006A=stem.j 00A2=0063 00A5=0059 00C0=0041 00C1=0041 00C2=0041 00C3=0041 00C4=0041 00C5=0041 00C7=0043 00C8=0045 00C9=0045 00CA=0045 00CB=0045 00CC=0049 00CD=0049 00CE=0049 00CF=0049 00D1=004E 00D2=004F 00D3=004F 00D4=004F 00D5=004F 00D6=004F 00D8=004F 00D9=0055 00DA=0055 00DB=0055 00DC=0055 00DD=0059 00E0=0061 00E1=0061 00E2=0061 00E3=0061 00E4=0061 00E5=0061 00E6=0061 00E7=0063 00E8=0065 00E9=0065 00EA=0065 00EB=0065 00EC=0131 00ED=0131 00EE=0131 00EF=0131 00F0=006F 00F1=006E 00F2=006F 00F3=006F 00F4=006F 00F5=006F 00F6=006F 00F8=006F 00F9=0075 00FA=0075 00FB=0075 00FC=0075 00FD=0079 00FE=0070 00FF=0079 0100=0041 0101=0061 0102=0041 0103=0061 0104=0041 0105=0061 0106=0043 0107=0063 0108=0043 0109=0063 010A=0043 010B=0063 010C=0043 010D=0063 010E=0044 010F=0064 0110=0044 0111=0064 0112=0045 0113=0065 0114=0045 0115=0065 0116=0045 0117=0065 0118=0045 0119=0065 011A=0045 011B=0065 011C=0047 011D=0067 011E=0047 011F=0067 0120=0047 0121=0067 0122=0047 0123=0067 0124=0048 0125=0068 0126=0048 0127=0068 0128=0049 0129=0131 012A=0049 012B=0131 012C=0049 012D=0131 012E=0049 012F=0069 0130=0049 0132=0049 0133=0069 0134=004A 0135=stem.j 0136=004B 0137=006B 0139=004C 013A=006C 013B=004C 013C=006C 013D=004C 013E=006C 013F=004C 0140=006C 0141=004C 0142=006C 0143=004E 0144=006E 0145=004E 0146=006E 0147=004E 0148=006E 0149=006E 014C=004F 014D=006F 014E=004F 014F=006F 0150=004F 0151=006F 0152=004F 0153=006F 0154=0052 0155=0072 0156=0052 0157=0072 0158=0052 0159=0072 015A=0053 015B=0073 015C=0053 015D=0073 015E=0053 015F=0073 0160=0053 0161=0073 0162=0054 0163=0074 0164=0054 0165=0074 0166=0054 0167=0074 0168=0055 0169=0075 016A=0055 016B=0075 016C=0055 016D=0075 016E=0055 016F=0075 0170=0055 0171=0075 0172=0055 0173=0075 0174=0057 0175=0077 0176=0059 0177=0079 0178=0059 0179=005A 017A=007A 017B=005A 017C=007A 017D=005A 017E=007A 0386=0391 0388=0395 0389=0397 038A=0399 038C=039F 038E=03A5 038F=03A9 0390=03B9 0398=004F 03AA=0399 03AB=03A5 03AC=03B1 03AD=03B5 03AE=03B7 03AF=03B9 03B0=03C5 03CA=03B9 03CB=03C5 03CC=03BF 03CD=03C5 03CE=03C9 2026=002E 20AC=0043"
+}
+
+static uint64 fc_rf_buf = 0
+static uint64 fc_rf_len = 0
+static uint64 fc_rf_prev = 0
+
+fn fc_rf_read(uint64 path) {
+    uint64 fd = file_open(path, 0)
+    if fd > 0xFFFFFFFFFFFFF000 {
+        fc_err("font_check: cannot open the refs file\n")
+        exit(2)
+    }
+    uint64 sz = file_size(fd)
+    if sz > 1048576 {
+        fc_err("font_check: refs file too large\n")
+        exit(2)
+    }
+    uint64 buf = fc_alloc(sz + 1)
+    uint64 got = 0
+    while got < sz {
+        uint64 r = file_read(fd, buf + got, sz - got)
+        if r > 0xFFFFFFFFFFFFF000 {
+            fc_err("font_check: cannot read the refs file\n")
+            exit(2)
+        }
+        if r == 0 { break }
+        got = got + r
+    }
+    file_close(fd)
+    store8(buf + got, 0)
+    fc_rf_buf = buf
+    fc_rf_len = got
+}
+
+fn fc_rf_hexv(uint64 c) -> uint64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return 0
+}
+
+// the start of the line for `U+XXXX` (cp, 4 digits), or 0; the cp must be followed by a space,
+// a newline or the end of the data
+fn fc_rf_find(uint64 cp) -> uint64 {
+    uint64 i = 0
+    while i < fc_rf_len {
+        uint64 p = fc_rf_buf + i
+        if load8(p) == 85 && load8(p + 1) == 43 {
+            uint64 d = 0
+            uint64 k = 0
+            while k < 4 {
+                d = d * 16 + fc_rf_hexv(load8(p + 2 + k))
+                k = k + 1
+            }
+            uint64 e = load8(p + 6)
+            if d == cp && (e == 32 || e == 10 || e == 0) { return p }
+        }
+        while i < fc_rf_len && load8(fc_rf_buf + i) != 10 { i = i + 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// does a token of the line at `p` (up to the newline) read <base>@<dx>,0 ? `bl` = base length
+fn fc_rf_uses(uint64 p, uint64 base, uint64 bl) -> uint64 {
+    uint64 i = 0
+    while load8(p + i) != 10 && load8(p + i) != 0 {
+        if load8(p + i) == 32 {
+            uint64 t = p + i + 1
+            uint64 n = 0
+            while load8(t + n) != 32 && load8(t + n) != 10 && load8(t + n) != 0 { n = n + 1 }
+            uint64 same = 0
+            if n >= bl + 4 {
+                same = 1
+                uint64 k = 0
+                while k < bl {
+                    if load8(t + k) != load8(base + k) { same = 0 }
+                    k = k + 1
+                }
+                if load8(t + bl) != 64 { same = 0 }
+                // the dy is whatever follows the last comma: it must be exactly "0"
+                uint64 c = n
+                while c > 0 && load8(t + c - 1) != 44 { c = c - 1 }
+                if c != n - 1 { same = 0 }
+                if load8(t + n - 1) != 48 { same = 0 }
+            }
+            if same != 0 { return 1 }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn fc_refs(uint64 path) {
+    fc_rf_read(path)
+    uint64 tab = fc_rf_table()
+    uint64 i = 0
+    while load8(tab + i) != 0 {
+        uint64 cp = 0
+        uint64 k = 0
+        while k < 4 {
+            cp = cp * 16 + fc_rf_hexv(load8(tab + i + k))
+            k = k + 1
+        }
+        uint64 b = tab + i + 5
+        uint64 ordered = 1
+        if cp <= fc_rf_prev { ordered = 0 }
+        fc_rf_prev = cp
+        uint64 bl = 0
+        while load8(b + bl) != 32 && load8(b + bl) != 0 { bl = bl + 1 }
+        // the base as it prints: U+XXXX for a codepoint, the name for a part
+        store8(fc_bnm, 0)
+        uint64 j = 0
+        if bl == 4 {
+            store8(fc_bnm, 85)
+            store8(fc_bnm + 1, 43)
+            while j < 4 {
+                store8(fc_bnm + 2 + j, load8(b + j))
+                j = j + 1
+            }
+            store8(fc_bnm + 6, 0)
+            bl = 6
+        } else {
+            while j < bl {
+                store8(fc_bnm + j, load8(b + j))
+                j = j + 1
+            }
+            store8(fc_bnm + bl, 0)
+        }
+        uint64 ln = fc_rf_find(cp)
+        if ordered == 0 {
+            fc_begin("H5.6", 0)
+            fc_s("table not in codepoint order at ")
+            fc_cp(cp)
+            fc_flush()
+        } else if ln == 0 {
+            fc_begin("H5.6", 0)
+            fc_cp(cp)
+            fc_s(" is missing from the refs")
+            fc_flush()
+        } else if load8(ln + 7) == 61 {
+            fc_begin("H5.6", 0)
+            fc_cp(cp)
+            fc_s(" is an alias; a precomposed letter must use its base")
+            fc_flush()
+        } else if fc_rf_uses(ln, fc_bnm, bl) != 0 {
+            fc_begin("H5.6", 1)
+            fc_cp(cp)
+            fc_s(" uses ")
+            fc_s(fc_bnm)
+            fc_flush()
+        } else {
+            fc_begin("H5.6", 0)
+            fc_cp(cp)
+            fc_s(" does not use ")
+            fc_s(fc_bnm)
+            fc_s(" at dy 0")
+            fc_flush()
+        }
+        // advance past the entry and its separator
+        i = i + 5
+        while load8(tab + i) != 32 && load8(tab + i) != 0 { i = i + 1 }
+        if load8(tab + i) == 32 { i = i + 1 }
+    }
+}
+
+fn fc_streq(uint64 a, uint64 b) -> uint64 {
+    uint64 i = 0
+    while load8(a + i) == load8(b + i) {
+        if load8(a + i) == 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// ---- H5.5 (F5): the Greek capitals that ARE Latin letters are the same glyph ----------------------
+// Alpha/A Beta/B Epsilon/E Zeta/Z Eta/H Iota/I Kappa/K Mu/M Nu/N Omicron/O Rho/P Tau/T Upsilon/Y Chi/X, omicron/o and
+// U+037E (the Greek question mark)/`;`, and (F6) the micro sign U+00B5 / small mu U+03BC and the middle dot
+// U+00B7 / the ano teleia U+0387 (canonically equal): 18 pairs. At each of the three sizes, two assertions a pair:
+// (1) every record field except cp (advance, bearing, top, w, h and the bitmap OFFSET, D7) is equal;
+// (2) the two bitmaps are byte-identical (stride * h bytes). An alias shares its target's offset, so
+// (2) can only differ from (1) when a copy is not deduplicated; the two lines are separate so that
+// neither check can be dropped without a count showing it. A missing glyph fails both. 18 x 3 x 2 = 108 lines.
+// The table strictly increases in the FIRST codepoint (U+00B5 first).
+fn fc_alias_table() -> uint64 {
+    return "00B5=03BC 00B7=0387 037E=003B 0391=0041 0392=0042 0395=0045 0396=005A 0397=0048 0399=0049 039A=004B 039C=004D 039D=004E 039F=004F 03A1=0050 03A4=0054 03A5=0059 03A7=0058 03BF=006F"
+}
+
+// The comparison, pure: bit 1 = a record field but cp differs (advance, bearing, top, w, h, offset), bit 2 = the
+// bitmaps differ (a different size, or a different byte in stride * h). ra and rb are records of blob.
+fn fc_alias_cmp(uint64 blob, uint64 ra, uint64 rb) -> uint64 {
+    uint64 bits = 0
+    uint64 k = 4
+    while k < 12 {
+        if load8(ra + k) != load8(rb + k) { bits = bits | 1 }
+        k = k + 1
+    }
+    uint64 w = fc_u8(ra + 8)
+    uint64 h = fc_u8(ra + 9)
+    if w != fc_u8(rb + 8) || h != fc_u8(rb + 9) {
+        bits = bits | 2
+    } else {
+        uint64 area = blob + 16 + 12 * fc_count(blob)
+        uint64 pa = area + fc_u16(ra + 10) * 4
+        uint64 pb = area + fc_u16(rb + 10) * 4
+        uint64 n = ((w + 3) / 4) * h
+        uint64 i = 0
+        while i < n {
+            if load8(pa + i) != load8(pb + i) { bits = bits | 2 }
+            i = i + 1
+        }
+    }
+    return bits
+}
+
+fn fc_alias_one(uint64 size, uint64 a, uint64 b) {
+    uint64 blob = fc_blob(size)
+    uint64 ra = fc_find(blob, a)
+    uint64 rb = fc_find(blob, b)
+    uint64 bits = 3
+    if ra != 0 && rb != 0 { bits = fc_alias_cmp(blob, ra, rb) }
+    fc_begin("H5.5", 1 - (bits & 1))
+    fc_cp(a)
+    fc_s(" = ")
+    fc_cp(b)
+    fc_s(" ")
+    fc_d(size)
+    if ra == 0 || rb == 0 {
+        fc_s("px: missing")
+    } else if (bits & 1) == 0 {
+        fc_s("px: every record field but cp is equal")
+    } else {
+        fc_s("px: a record field differs")
+    }
+    fc_flush()
+    fc_begin("H5.5", 1 - ((bits >> 1) & 1))
+    fc_cp(a)
+    fc_s(" = ")
+    fc_cp(b)
+    fc_s(" ")
+    fc_d(size)
+    if ra == 0 || rb == 0 {
+        fc_s("px: missing")
+    } else if (bits & 2) == 0 {
+        fc_s("px: the bitmaps are byte-identical")
+    } else {
+        fc_s("px: the bitmaps differ")
+    }
+    fc_flush()
+}
+
+// `aliasself`: fc_alias_cmp on a hand-made blob of two records and 16 bytes of bitmap, one field at a time.
+// Both records are w 5, h 3 (stride 2, 6 bytes); the first has offset 0, the bitmap bytes are 1..6 at byte 0
+// and, at offset 2 (byte 8), the same unless a case changes one.
+static u8[1200] fc_al
+fn fc_al_reset() {
+    uint64 k = 0
+    while k < 1200 {
+        store8(fc_al + k, 0)
+        k = k + 1
+    }
+    store8(fc_al + 12, 2)
+    uint64 i = 0
+    while i < 2 {
+        uint64 r = 16 + 12 * i
+        store8(fc_al + r, 0x41)
+        store8(fc_al + r + 4, 10)
+        store8(fc_al + r + 6, 0xFF)
+        store8(fc_al + r + 7, 12)
+        store8(fc_al + r + 8, 5)
+        store8(fc_al + r + 9, 3)
+        i = i + 1
+    }
+    i = 0
+    while i < 6 {
+        store8(fc_al + 40 + i, 1 + i)
+        store8(fc_al + 48 + i, 1 + i)
+        i = i + 1
+    }
+}
+fn fc_al_case(uint64 what, uint64 want) {
+    uint64 got = fc_alias_cmp(fc_al, fc_al + 16, fc_al + 28)
+    fc_selfcase("H5.5-self", what, got, want)
+}
+fn fc_aliasself() {
+    // the second record at offset 0 is an alias: the same record, the same bitmap
+    fc_al_reset()
+    fc_al_case("an alias (the same offset)", 0)
+    // a copy at another offset: the offset field differs and the bytes are equal
+    fc_al_reset()
+    store8(fc_al + 28 + 10, 2)
+    fc_al_case("an identical copy at offset 2: only the offset differs", 1)
+    // one field at a time, the offset kept equal (so the bytes are the same)
+    fc_al_reset()
+    store8(fc_al + 28 + 4, 11)
+    fc_al_case("the advance differs", 1)
+    fc_al_reset()
+    store8(fc_al + 28 + 5, 1)
+    fc_al_case("the advance's high byte differs", 1)
+    fc_al_reset()
+    store8(fc_al + 28 + 6, 0)
+    fc_al_case("the left bearing differs", 1)
+    fc_al_reset()
+    store8(fc_al + 28 + 7, 13)
+    fc_al_case("the top differs", 1)
+    fc_al_reset()
+    store8(fc_al + 28 + 8, 6)
+    fc_al_case("the width differs (the bitmaps differ in size too)", 3)
+    fc_al_reset()
+    store8(fc_al + 28 + 9, 4)
+    fc_al_case("the height differs (the bitmaps differ in size too)", 3)
+    fc_al_reset()
+    store8(fc_al + 28 + 11, 1)
+    fc_al_case("the offset's high byte differs (offset 256: zeros, not the bitmap)", 3)
+    // a copy at offset 2 whose bitmap differs in its first, its last, and a middle byte
+    fc_al_reset()
+    store8(fc_al + 28 + 10, 2)
+    store8(fc_al + 48, 9)
+    fc_al_case("the copy's first bitmap byte differs", 3)
+    fc_al_reset()
+    store8(fc_al + 28 + 10, 2)
+    store8(fc_al + 53, 9)
+    fc_al_case("the copy's last bitmap byte (the sixth) differs", 3)
+    fc_al_reset()
+    store8(fc_al + 28 + 10, 2)
+    store8(fc_al + 51, 9)
+    fc_al_case("the copy's fourth bitmap byte differs", 3)
+    // the byte AFTER the bitmap is not compared
+    fc_al_reset()
+    store8(fc_al + 28 + 10, 2)
+    store8(fc_al + 54, 9)
+    fc_al_case("a byte past the bitmap differs: not compared", 1)
+}
+
+fn fc_aliases() {
+    uint64 s = 0
+    while s < 3 {
+        uint64 size = 16 + 8 * s
+        uint64 tab = fc_alias_table()
+        uint64 i = 0
+        uint64 prev = 0
+        while load8(tab + i) != 0 {
+            uint64 a = 0
+            uint64 b = 0
+            uint64 k = 0
+            while k < 4 {
+                a = a * 16 + fc_rf_hexv(load8(tab + i + k))
+                b = b * 16 + fc_rf_hexv(load8(tab + i + 5 + k))
+                k = k + 1
+            }
+            if a <= prev {
+                fc_begin("H5.5", 0)
+                fc_s("table not in codepoint order at ")
+                fc_cp(a)
+                fc_flush()
+            } else {
+                fc_alias_one(size, a, b)
+            }
+            prev = a
+            i = i + 9
+            if load8(tab + i) == 32 { i = i + 1 }
+        }
+        s = s + 1
+    }
+}
+
+// ---- H5.9 (F5): a capital with a tonos has no ink above cap height ---------------------------------
+// For the seven tonos capitals (U+0386 0388 0389 038A 038C 038E 038F) at each size: the record's top is
+// at most H's top + 1 (the one-pixel slack is the snap, as in H5.8). A tonos that stood ABOVE the capital,
+// as an acute does, would be several pixels higher. top is a signed byte, compared biased by 128.
+// the rule, pure: top and H's top, both biased by 128; at most one pixel higher
+fn fc_ca_ok(uint64 tb, uint64 thb) -> uint64 {
+    if tb <= thb + 1 { return 1 }
+    return 0
+}
+
+fn fc_capaccent_one(uint64 size, uint64 cp) {
+    uint64 blob = fc_blob(size)
+    uint64 r = fc_find(blob, cp)
+    uint64 rh = fc_find(blob, 0x48)
+    uint64 good = 0
+    uint64 t = 0
+    uint64 th = 0
+    if r != 0 && rh != 0 {
+        t = fc_bias(fc_u8(r + 7))
+        th = fc_bias(fc_u8(rh + 7))
+        good = fc_ca_ok(t, th)
+    }
+    fc_begin("H5.9", good)
+    fc_cp(cp)
+    fc_s(" ")
+    fc_d(size)
+    if r == 0 || rh == 0 {
+        fc_s("px: missing")
+    } else {
+        fc_s("px: top ")
+        fc_d(t)
+        fc_s(" (biased 128), H's top ")
+        fc_d(th)
+        fc_s(", at most +1")
+    }
+    fc_flush()
+}
+
+// `capaccentself`: the rule at each edge (tops biased by 128, H's top 11 = 139)
+fn fc_capaccentself() {
+    fc_selfcase("H5.9-self", "level with H passes", fc_ca_ok(139, 139), 1)
+    fc_selfcase("H5.9-self", "one pixel above H passes", fc_ca_ok(140, 139), 1)
+    fc_selfcase("H5.9-self", "two pixels above H fails", fc_ca_ok(141, 139), 0)
+    fc_selfcase("H5.9-self", "four pixels above H fails", fc_ca_ok(143, 139), 0)
+    fc_selfcase("H5.9-self", "below H passes", fc_ca_ok(130, 139), 1)
+    fc_selfcase("H5.9-self", "a negative top (biased below 128) passes", fc_ca_ok(120, 139), 1)
+}
+
+// the seven tonos capitals and their bases, strictly increasing by the capital (checked, like the other tables)
+fn fc_cap_table() -> uint64 {
+    return "0386=0391 0388=0395 0389=0397 038A=0399 038C=039F 038E=03A5 038F=03A9"
+}
+
+fn fc_capaccent() {
+    uint64 s = 0
+    while s < 3 {
+        uint64 size = 16 + 8 * s
+        uint64 tab = fc_cap_table()
+        uint64 i = 0
+        uint64 prev = 0
+        while load8(tab + i) != 0 {
+            uint64 a = 0
+            uint64 k = 0
+            while k < 4 {
+                a = a * 16 + fc_rf_hexv(load8(tab + i + k))
+                k = k + 1
+            }
+            if a <= prev {
+                fc_begin("H5.9", 0)
+                fc_s("table not in codepoint order at ")
+                fc_cp(a)
+                fc_flush()
+            } else {
+                fc_capaccent_one(size, a)
+            }
+            prev = a
+            i = i + 9
+            if load8(tab + i) == 32 { i = i + 1 }
+        }
+        s = s + 1
+    }
+}
+
+// ---- H5.9-left (F5 fix round 2): the tonos STANDS TO THE LEFT of the capital (SPEC 6.5) ---------------
+// `font_check capleft <refs>`; <refs> is `fontgen --refs`, which gives the base's `use` dx (the composite is the
+// tonos plus the base shifted right by dx). dxp = dx in pixels, rounded; bc, bb the bearings of the composite and
+// of the base (biased by 128), wc, wb the widths, minw = floor(130 * S / 1000) the tonos' own ink width (130 units:
+// centreline dx 40 plus the pen 90). Two assertions per capital per size, 7 x 3 x 2 = 42 lines:
+//   L  bc + minw <= bb + dxp + 1   the ink begins at least the tonos' width left of where the base's begins
+//   R  bc + wc  <= bb + wb + dxp + 1   nothing reaches past the base's right edge
+// L alone passes a tonos over the base's apex only if it adds no width (it fails there); R refuses one on the
+// RIGHT, trailing space or not, which width alone cannot see. The 1 px is the snap of a base drawn at a fractional
+// offset (on real data R's slack is 0 for A at 24 and 32 px and for E at 24 px). A base with no `U+XXXX@dx,dy`
+// token, or a negative dx, fails both lines.
+fn fc_cl_min(uint64 size) -> uint64 { return (130 * size) / 1000 }
+fn fc_cl_dxp(uint64 dx, uint64 size) -> uint64 { return (dx * size + 500) / 1000 }
+fn fc_cl_l(uint64 bc, uint64 minw, uint64 bb, uint64 dxp) -> uint64 {
+    if bc + minw <= bb + dxp + 1 { return 1 }
+    return 0
+}
+fn fc_cl_r(uint64 bc, uint64 wc, uint64 bb, uint64 wb, uint64 dxp) -> uint64 {
+    if bc + wc <= bb + wb + dxp + 1 { return 1 }
+    return 0
+}
+
+// the dx of the use of U+XXXX (4 hex digits, `bp` = its text "U+XXXX") on the refs line at ln, or
+// 0xFFFFFFFF when there is no such token or its dx is negative
+fn fc_cl_dx(uint64 ln, uint64 bp) -> uint64 {
+    uint64 i = 0
+    while load8(ln + i) != 10 && load8(ln + i) != 0 {
+        if load8(ln + i) == 32 {
+            uint64 t = ln + i + 1
+            uint64 k = 0
+            uint64 same = 1
+            while k < 6 {
+                if load8(t + k) != load8(bp + k) { same = 0 }
+                k = k + 1
+            }
+            if same != 0 && load8(t + 6) == 64 {
+                uint64 d = t + 7
+                // a `-` is not a digit, so nd stays 0 and a negative dx is refused below
+                uint64 v = 0
+                uint64 nd = 0
+                while load8(d) >= 48 && load8(d) <= 57 {
+                    v = v * 10 + load8(d) - 48
+                    d = d + 1
+                    nd = nd + 1
+                }
+                if nd == 0 || load8(d) != 44 { return 0xFFFFFFFF }
+                return v
+            }
+        }
+        i = i + 1
+    }
+    return 0xFFFFFFFF
+}
+
+static u8[8] fc_cl_nm
+fn fc_capleft_one(uint64 size, uint64 cp, uint64 bp) {
+    uint64 blob = fc_blob(size)
+    uint64 r = fc_find(blob, cp)
+    uint64 rb = fc_find(blob, bp)
+    uint64 ln = fc_rf_find(cp)
+    uint64 dx = 0xFFFFFFFF
+    store8(fc_cl_nm, 85)
+    store8(fc_cl_nm + 1, 43)
+    uint64 q = 0
+    while q < 4 {
+        store8(fc_cl_nm + 2 + q, fc_hex1((bp >> ((3 - q) * 4)) & 15))
+        q = q + 1
+    }
+    store8(fc_cl_nm + 6, 0)
+    if ln != 0 { dx = fc_cl_dx(ln, fc_cl_nm) }
+    uint64 minw = fc_cl_min(size)
+    uint64 gl = 0
+    uint64 gr = 0
+    uint64 dxp = 0
+    uint64 bc = 0
+    uint64 bb = 0
+    uint64 wc = 0
+    uint64 wb = 0
+    if r != 0 && rb != 0 && dx != 0xFFFFFFFF {
+        dxp = fc_cl_dxp(dx, size)
+        bc = fc_bias(fc_u8(r + 6))
+        bb = fc_bias(fc_u8(rb + 6))
+        wc = fc_u8(r + 8)
+        wb = fc_u8(rb + 8)
+        gl = fc_cl_l(bc, minw, bb, dxp)
+        gr = fc_cl_r(bc, wc, bb, wb, dxp)
+    }
+    uint64 pass = 0
+    while pass < 2 {
+        uint64 g = gl
+        if pass == 1 { g = gr }
+        fc_begin("H5.9-left", g)
+        fc_cp(cp)
+        fc_s(" ")
+        fc_d(size)
+        if r == 0 || rb == 0 {
+            fc_s("px: missing")
+        } else if dx == 0xFFFFFFFF {
+            fc_s("px: no use of the base with a non-negative dx in the refs")
+        } else if pass == 0 {
+            fc_s("px: L bearing ")
+            fc_d(bc)
+            fc_s(" + ")
+            fc_d(minw)
+            fc_s(" vs base ")
+            fc_d(bb)
+            fc_s(" + dx ")
+            fc_d(dxp)
+            fc_s(" + 1")
+        } else {
+            fc_s("px: R right edge ")
+            fc_d(bc + wc)
+            fc_s(" vs base ")
+            fc_d(bb + wb)
+            fc_s(" + dx ")
+            fc_d(dxp)
+            fc_s(" + 1")
+        }
+        fc_flush()
+        pass = pass + 1
+    }
+}
+
+fn fc_capleft(uint64 path) {
+    fc_rf_read(path)
+    uint64 s = 0
+    while s < 3 {
+        uint64 size = 16 + 8 * s
+        uint64 tab = fc_cap_table()
+        uint64 i = 0
+        uint64 prev = 0
+        while load8(tab + i) != 0 {
+            uint64 a = 0
+            uint64 b = 0
+            uint64 k = 0
+            while k < 4 {
+                a = a * 16 + fc_rf_hexv(load8(tab + i + k))
+                b = b * 16 + fc_rf_hexv(load8(tab + i + 5 + k))
+                k = k + 1
+            }
+            if a <= prev {
+                fc_begin("H5.9-left", 0)
+                fc_s("table not in codepoint order at ")
+                fc_cp(a)
+                fc_flush()
+                fc_begin("H5.9-left", 0)
+                fc_s("table not in codepoint order at ")
+                fc_cp(a)
+                fc_flush()
+            } else {
+                fc_capleft_one(size, a, b)
+            }
+            prev = a
+            i = i + 9
+            if load8(tab + i) == 32 { i = i + 1 }
+        }
+        s = s + 1
+    }
+}
+
+fn fc_capleftself() {
+    // L: bc + minw <= bb + dxp + 1 (16 px: minw 2); the biased bearings are 130 and 128 + 0
+    fc_selfcase("H5.9-left-self", "L at its edge (bc 128 + 2 = bb 128 + dxp 1 + 1) passes", fc_cl_l(128, 2, 128, 1), 1)
+    fc_selfcase("H5.9-left-self", "L one past its edge fails", fc_cl_l(129, 2, 128, 1), 0)
+    fc_selfcase("H5.9-left-self", "L far inside passes", fc_cl_l(126, 2, 128, 3), 1)
+    // R: bc + wc <= bb + wb + dxp + 1
+    fc_selfcase("H5.9-left-self", "R at its edge (128 + 12 = 128 + 10 + 1 + 1) passes", fc_cl_r(128, 12, 128, 10, 1), 1)
+    fc_selfcase("H5.9-left-self", "R one past its edge fails", fc_cl_r(128, 13, 128, 10, 1), 0)
+    fc_selfcase("H5.9-left-self", "R with a tonos on the right (a wide composite) fails", fc_cl_r(128, 16, 128, 10, 1), 0)
+    // the tonos width and the rounded dx in pixels
+    fc_selfcase("H5.9-left-self", "the tonos width at 16 px is 2", fc_cl_min(16), 2)
+    fc_selfcase("H5.9-left-self", "the tonos width at 24 px is 3", fc_cl_min(24), 3)
+    fc_selfcase("H5.9-left-self", "the tonos width at 32 px is 4", fc_cl_min(32), 4)
+    fc_selfcase("H5.9-left-self", "dx 100 at 16 px is 2 (1.6 rounds up)", fc_cl_dxp(100, 16), 2)
+    fc_selfcase("H5.9-left-self", "dx 100 at 24 px is 2 (2.4 rounds down)", fc_cl_dxp(100, 24), 2)
+    fc_selfcase("H5.9-left-self", "dx 100 at 32 px is 3 (3.2)", fc_cl_dxp(100, 32), 3)
+    fc_selfcase("H5.9-left-self", "dx 0 is 0", fc_cl_dxp(0, 32), 0)
+    // the dx read from a refs line
+    fc_selfcase("H5.9-left-self", "dx of U+0391 reads 100", fc_cl_dx("U+0386 tonos.cap@70,0 U+0391@100,0", "U+0391"), 100)
+    fc_selfcase("H5.9-left-self", "dx of a base in first position reads 7", fc_cl_dx("U+0386 U+0391@7,0 tonos.cap@70,0", "U+0391"), 7)
+    fc_selfcase("H5.9-left-self", "a negative dx is refused", fc_cl_dx("U+0386 tonos.cap@70,0 U+0391@-5,0", "U+0391"), 0xFFFFFFFF)
+    fc_selfcase("H5.9-left-self", "an empty dx is refused", fc_cl_dx("U+0386 U+0391@,0", "U+0391"), 0xFFFFFFFF)
+    fc_selfcase("H5.9-left-self", "a dx with no comma after it is refused", fc_cl_dx("U+0386 U+0391@100 tonos.cap@70,0", "U+0391"), 0xFFFFFFFF)
+    fc_selfcase("H5.9-left-self", "a missing base token is refused", fc_cl_dx("U+0386 tonos.cap@70,0 U+0392@100,0", "U+0391"), 0xFFFFFFFF)
+    fc_selfcase("H5.9-left-self", "a base with no dx is refused", fc_cl_dx("U+0386 tonos.cap@70,0 U+0391", "U+0391"), 0xFFFFFFFF)
+    fc_selfcase("H5.9-left-self", "a dx of 3 digits is read whole (not 1)", fc_cl_dx("U+0386 U+0391@130,0", "U+0391"), 130)
+}
+
+fn main() -> uint64 {
+    if cli_argc < 2 {
+        println("font_check: FAIL usage: font_check quality|thin|metrics|metricsself|h1|h12self|aliases|aliasself|capaccent|capaccentself|capleft <file>|capleftself|refs <file>")
+        return 2
+    }
+    uint64 mode = load64(cli_argv + 8)
+    if fc_streq(mode, "quality") {
+        fc_h54(0, 16)
+        fc_h54(0, 24)
+        fc_h54(0, 32)
+        // a full stop, where present (a dot's point snaps on both axes)
+        fc_set_profile(2, 16)
+        fc_dot_glyph(0x2E, 16)
+        fc_set_profile(2, 24)
+        fc_dot_glyph(0x2E, 24)
+        fc_set_profile(2, 32)
+        fc_dot_glyph(0x2E, 32)
+        fc_summary()
+        if fc_bad != 0 { return 1 }
+        return 0
+    }
+    if fc_streq(mode, "thin") {
+        uint64 s = 0
+        while s < 3 {
+            uint64 size = 16 + 8 * s
+            fc_h54(1, size)
+            fc_solid(0x6C, size)
+            fc_solid(0x2D, size)
+            s = s + 1
+        }
+        fc_summary()
+        if fc_bad != 0 { return 1 }
+        return 0
+    }
+    if fc_streq(mode, "metrics") {
+        fc_metrics()
+        fc_summary()
+        if fc_bad != 0 { return 1 }
+        return 0
+    }
+    if fc_streq(mode, "metricsself") {
+        fc_metricsself()
+        fc_summary()
+        if fc_bad != 0 { return 1 }
+        return 0
+    }
+    if fc_streq(mode, "h12self") {
+        fc_h12self()
+        fc_summary()
+        if fc_bad != 0 { return 1 }
+        return 0
+    }
+    if fc_streq(mode, "h1") {
+        fc_h1()
+        if fc_bad != 0 { return 1 }
+        return 0
+    }
+    if fc_streq(mode, "refs") {
+        if cli_argc < 3 {
+            println("font_check: FAIL usage: font_check refs <file>")
+            return 2
+        }
+        fc_refs(load64(cli_argv + 16))
+        fc_summary()
+        if fc_bad != 0 { return 1 }
+        return 0
+    }
+    if fc_streq(mode, "aliases") {
+        fc_aliases()
+        fc_summary()
+        if fc_bad != 0 { return 1 }
+        return 0
+    }
+    if fc_streq(mode, "aliasself") {
+        fc_aliasself()
+        fc_summary()
+        if fc_bad != 0 { return 1 }
+        return 0
+    }
+    if fc_streq(mode, "capaccentself") {
+        fc_capaccentself()
+        fc_summary()
+        if fc_bad != 0 { return 1 }
+        return 0
+    }
+    if fc_streq(mode, "capleft") {
+        if cli_argc != 3 {
+            println("font_check: FAIL usage: font_check capleft <refs file>")
+            return 2
+        }
+        fc_capleft(load64(cli_argv + 16))
+        fc_summary()
+        if fc_bad != 0 { return 1 }
+        return 0
+    }
+    if fc_streq(mode, "capleftself") {
+        fc_capleftself()
+        fc_summary()
+        if fc_bad != 0 { return 1 }
+        return 0
+    }
+    if fc_streq(mode, "capaccent") {
+        fc_capaccent()
+        fc_summary()
+        if fc_bad != 0 { return 1 }
+        return 0
+    }
+    println("font_check: FAIL unknown mode")
+    return 2
+}

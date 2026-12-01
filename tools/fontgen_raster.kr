@@ -1,0 +1,666 @@
+// SPDX-License-Identifier: Apache-2.0
+// tools/fontgen_raster.kr -- the Apex Sans rasteriser: strokes in font units to
+// 4-level anti-aliased bitmaps at one size (SPEC 6.3 steps 1-8, "Rows and the
+// baseline"). fontgen.kr imports this file after fontgen_parse.kr and
+// fontgen_emit.kr serialises what it returns.
+//
+// INTEGER MATHS ONLY. Coordinates are 1/256 px. Every coordinate that is divided,
+// shifted or halved is BIASED to be non-negative first (y by -bottom, both axes by
+// a 4 px margin), because `/`, `%` and `>>` are type-directed and signed in
+// KernRift when an operand's SOURCE type is signed (docs/KERNRIFT_GAPS.md G25).
+// The only signed operations are products (two's complement is exact mod 2^64) and
+// the signed_* compares. A font-unit value from the parser is a signed number in
+// a u64 slot.
+//
+// THE MARGIN. The glyph origin sits at pixel column 4 (x_sub = 1024) and the
+// baseline-anchored y at bottom + 1024, so even the widest pen radius (em/10, at
+// most 819 sub-units at 32 px) stays above 0 and the bounding box is never
+// negative.
+//
+// PER GLYPH THE STEPS RUN IN THIS ORDER:
+//   1. fr_collect_anchors: the bar y's (a source y carrying an exactly horizontal
+//      L or Z closing line) and the stem x's (an exactly vertical one).
+//   2. fr_build_ymap: the seven metrics + the bar y's, scaled, snapped (ties toward
+//      +infinity) to the pen-parity target, sorted, de-duplicated.
+//   3. every point goes through fr_mapy (piecewise-linear between consecutive
+//      snapped anchors, half up) and fr_mapx (a stem x snaps and every point with
+//      that same source x moves with it; any other x is only scaled).
+//   4. Q and C are flattened by midpoint subdivision on the snapped points
+//      (fr_flatten); every flat piece, every L, a closing Z and a dot (a zero-length
+//      segment) become one segment in fr_segs.
+//   5. coverage: a 4x4 supersample per pixel; a sample is inked if ONE circle test
+//      holds for some segment (fr_hit); the 16 sample bits per pixel are OR-ed, so
+//      overlapping strokes never darken.
+//   6. quantise (cov*3+8)/16, trim, and fill the record.
+//
+// A bitmap handed to the writer (bm) is six words:
+//   BM_W, BM_H, BM_LSB (signed), BM_TOP (signed), BM_ADV, BM_LEV (h*w bytes, one
+//   level 0..3 per pixel, the TOP row first).
+
+const uint64 BM_W = 0
+const uint64 BM_H = 8
+const uint64 BM_LSB = 16
+const uint64 BM_TOP = 24
+const uint64 BM_ADV = 32
+const uint64 BM_LEV = 40
+const uint64 BM_SIZE = 48
+
+const uint64 FR_MARGIN = 1024
+
+// the size being rendered
+static uint64 fr_S = 0
+static uint64 fr_em = 0
+static uint64 fr_bot = 0
+static uint64 fr_pen_sub = 0
+static uint64 fr_centre = 0
+static uint64 fr_base_row = 0
+static uint64 fr_font_cur = 0
+
+// per-glyph tables
+static uint64 fr_ya = 0
+static uint64 fr_ys = 0
+static uint64 fr_xs = 0
+static uint64 fr_segs = 0
+static uint64 fr_minx = 0
+static uint64 fr_maxx = 0
+static uint64 fr_miny = 0
+static uint64 fr_maxy = 0
+static uint64 fr_stack = 0
+
+// ---- the size: scale, pen, snap parity ------------------------------------------
+
+fn fr_begin(uint64 font, uint64 size) {
+    fr_S = size
+    fr_em = fp_metric(font, FP_EM)
+    fr_bot = fp_metric(font, FP_BOTTOM)
+    uint64 pen = fp_metric(font, FP_PEN)
+    // Step 2: the pen is never under 1.25 px (320 sub-units); an `if`, KernRift has
+    // no max builtin. For pen 90 that is 1.44 / 2.16 / 2.88 px at 16 / 24 / 32.
+    uint64 ps = pen * size * 256 / fr_em
+    if ps < 320 { ps = 320 }
+    fr_pen_sub = ps
+    // round(pen_px) odd -> snap targets are pixel centres, even -> pixel boundaries.
+    uint64 rp = (ps + 128) / 256
+    fr_centre = rp & 1
+    if fr_stack == 0 { fr_stack = fg_alloc(40 * 10 * 8) }
+}
+
+// v_sub = (v * S * 256 + em/2) / em on a non-negative v (step 1)
+fn fr_sc(uint64 vb) -> uint64 {
+    return (vb * fr_S * 256 + fr_em / 2) / fr_em
+}
+
+// the nearest snap target, ties toward +infinity, on a non-negative v (steps 3, 4)
+fn fr_snap(uint64 v) -> uint64 {
+    if fr_centre != 0 { return (v / 256) * 256 + 128 }
+    return ((v + 128) / 256) * 256
+}
+
+// ---- sorted unique word vectors ---------------------------------------------------
+
+fn fr_vec_has(uint64 v, uint64 x) -> uint64 {
+    uint64 n = fv_len(v)
+    uint64 i = 0
+    while i < n {
+        if fv_get(v, i) == x { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// a new vec: the values of v in ascending UNSIGNED order, each once
+fn fr_sorted_unique(uint64 v) -> uint64 {
+    uint64 out = fv_new()
+    uint64 n = fv_len(v)
+    uint64 i = 0
+    while i < n {
+        uint64 x = fv_get(v, i)
+        if fr_vec_has(out, x) == 0 {
+            // insert in place: push, then bubble down while the left neighbour is larger
+            fv_push(out, x)
+            uint64 j = fv_len(out) - 1
+            while j > 0 && fv_get(out, j - 1) > fv_get(out, j) {
+                uint64 t = fv_get(out, j - 1)
+                fv_set(out, j - 1, fv_get(out, j))
+                fv_set(out, j, t)
+                j = j - 1
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// ---- anchors (steps 3 and 4) -----------------------------------------------------
+
+// Fill bars (biased source y's of exactly horizontal L's) and stems (source x's of
+// exactly vertical L's) from a vec of strokes.
+fn fr_collect_anchors(uint64 strokes, uint64 bars, uint64 stems) {
+    uint64 ns = fv_len(strokes)
+    uint64 si = 0
+    while si < ns {
+        uint64 s = fv_get(strokes, si)
+        uint64 m = fv_len(s)
+        uint64 k = 0
+        uint64 px = 0
+        uint64 py = 0
+        uint64 mx = 0
+        uint64 my = 0
+        while k < m {
+            uint64 op = fv_get(s, k)
+            k = k + 1
+            if op == 1 {
+                px = fv_get(s, k)
+                py = fv_get(s, k + 1)
+                mx = px
+                my = py
+                k = k + 2
+            } else if op == 2 {
+                uint64 x = fv_get(s, k)
+                uint64 y = fv_get(s, k + 1)
+                if x == px && y != py { fv_push(stems, x) }
+                if y == py && x != px { fv_push(bars, y - fr_bot) }
+                px = x
+                py = y
+                k = k + 2
+            } else if op == 3 {
+                px = fv_get(s, k + 2)
+                py = fv_get(s, k + 3)
+                k = k + 4
+            } else if op == 4 {
+                px = fv_get(s, k + 4)
+                py = fv_get(s, k + 5)
+                k = k + 6
+            } else if op == 5 {
+                // A Z CLOSING LINE IS A STRAIGHT SIDE LIKE ANY L: the same two tests, from
+                // the current point back to the M point. Without them a box closed by Z has
+                // an unsnapped, blurred side.
+                if mx == px && my != py { fv_push(stems, mx) }
+                if my == py && mx != px { fv_push(bars, my - fr_bot) }
+                px = mx
+                py = my
+            } else {
+                k = k + 2
+            }
+        }
+        si = si + 1
+    }
+}
+
+// Build fr_ya (sorted unique biased source y's) and fr_ys (their snapped targets)
+// from the seven metrics and the extra bar y's.
+fn fr_build_ymap(uint64 font, uint64 bars) {
+    uint64 all = fv_new()
+    uint64 w = 0
+    while w < 6 {
+        // FP_BOTTOM .. FP_TOP are 1..6 and FP_EM 0 / FP_PEN 7 are not anchors
+        fv_push(all, fp_metric(font, 1 + w) - fr_bot)
+        w = w + 1
+    }
+    fv_push(all, 0 - fr_bot)
+    uint64 nb = fv_len(bars)
+    uint64 i = 0
+    while i < nb {
+        fv_push(all, fv_get(bars, i))
+        i = i + 1
+    }
+    fr_ya = fr_sorted_unique(all)
+    fr_ys = fv_new()
+    uint64 n = fv_len(fr_ya)
+    i = 0
+    while i < n {
+        fv_push(fr_ys, fr_snap(fr_sc(fv_get(fr_ya, i)) + FR_MARGIN))
+        i = i + 1
+    }
+}
+
+// y (signed font units) -> snapped sub-units, piecewise-linear and half up
+fn fr_mapy(uint64 y) -> uint64 {
+    uint64 yb = y - fr_bot
+    uint64 n = fv_len(fr_ya)
+    uint64 i = 0
+    while i + 1 < n && fv_get(fr_ya, i + 1) <= yb { i = i + 1 }
+    uint64 a = fv_get(fr_ya, i)
+    uint64 s = fv_get(fr_ys, i)
+    if yb == a || i + 1 >= n { return s }
+    uint64 a2 = fv_get(fr_ya, i + 1)
+    uint64 s2 = fv_get(fr_ys, i + 1)
+    uint64 span = a2 - a
+    return s + ((yb - a) * (s2 - s) + span / 2) / span
+}
+
+// x (signed font units, >= 0 after the ink check) -> sub-units; a stem x snaps
+fn fr_mapx(uint64 x) -> uint64 {
+    uint64 v = fr_sc(x) + FR_MARGIN
+    if fr_vec_has(fr_xs, x) != 0 { return fr_snap(v) }
+    return v
+}
+
+// ---- segments and flattening (step 5) -----------------------------------------------
+
+fn fr_seg(uint64 ax, uint64 ay, uint64 bx, uint64 by) {
+    fv_push(fr_segs, ax)
+    fv_push(fr_segs, ay)
+    fv_push(fr_segs, bx)
+    fv_push(fr_segs, by)
+    if ax < fr_minx { fr_minx = ax }
+    if bx < fr_minx { fr_minx = bx }
+    if ax > fr_maxx { fr_maxx = ax }
+    if bx > fr_maxx { fr_maxx = bx }
+    if ay < fr_miny { fr_miny = ay }
+    if by < fr_miny { fr_miny = by }
+    if ay > fr_maxy { fr_maxy = ay }
+    if by > fr_maxy { fr_maxy = by }
+}
+
+// |a - 2b + c| of three non-negative sub-unit values, as a magnitude
+fn fr_d2(uint64 a, uint64 b, uint64 c) -> uint64 {
+    uint64 v = a + c - 2 * b
+    if signed_lt(v, 0) { return 0 - v }
+    return v
+}
+
+fn fr_max(uint64 a, uint64 b) -> uint64 {
+    if a > b { return a }
+    return b
+}
+
+// stack entry (10 words): x0 y0 x1 y1 x2 y2 x3 y3 depth kind (2 quad, 3 cubic)
+fn fr_push(uint64 sp, uint64 x0, uint64 y0, uint64 x1, uint64 y1, uint64 x2, uint64 y2, uint64 x3, uint64 y3, uint64 depth, uint64 kind) {
+    uint64 e = fr_stack + sp * 80
+    store64(e, x0)
+    store64(e + 8, y0)
+    store64(e + 16, x1)
+    store64(e + 24, y1)
+    store64(e + 32, x2)
+    store64(e + 40, y2)
+    store64(e + 48, x3)
+    store64(e + 56, y3)
+    store64(e + 64, depth)
+    store64(e + 72, kind)
+}
+
+// Flatten a quadratic (kind 2; x3,y3 unused) or a cubic (kind 3) by midpoint
+// subdivision until the second-difference bound is <= 16 sub-units (1/16 px),
+// depth at most 8. Quadratic: the larger of |dx| and |dy| of P0 - 2P1 + P2, /4
+// -> "larger component <= 64". Cubic: 3/4 of the larger of its two second
+// differences -> "3 * larger <= 64". Segment order does not matter (coverage is a
+// union), so an explicit stack replaces recursion.
+fn fr_flatten(uint64 x0, uint64 y0, uint64 x1, uint64 y1, uint64 x2, uint64 y2, uint64 x3, uint64 y3, uint64 kind) {
+    uint64 sp = 0
+    fr_push(sp, x0, y0, x1, y1, x2, y2, x3, y3, 0, kind)
+    sp = 1
+    while sp > 0 {
+        sp = sp - 1
+        uint64 e = fr_stack + sp * 80
+        uint64 ax = load64(e)
+        uint64 ay = load64(e + 8)
+        uint64 bx = load64(e + 16)
+        uint64 by = load64(e + 24)
+        uint64 cx = load64(e + 32)
+        uint64 cy = load64(e + 40)
+        uint64 dx = load64(e + 48)
+        uint64 dy = load64(e + 56)
+        uint64 depth = load64(e + 64)
+        uint64 kd = load64(e + 72)
+        uint64 flat = 0
+        uint64 ex = cx
+        uint64 ey = cy
+        if kd == 3 {
+            ex = dx
+            ey = dy
+            uint64 m3 = fr_max(fr_max(fr_d2(ax, bx, cx), fr_d2(ay, by, cy)), fr_max(fr_d2(bx, cx, dx), fr_d2(by, cy, dy)))
+            if m3 * 3 <= 64 { flat = 1 }
+        } else {
+            uint64 m2 = fr_max(fr_d2(ax, bx, cx), fr_d2(ay, by, cy))
+            if m2 <= 64 { flat = 1 }
+        }
+        if depth >= 8 { flat = 1 }
+        if flat != 0 {
+            fr_seg(ax, ay, ex, ey)
+        } else {
+            uint64 q0x = (ax + bx) / 2
+            uint64 q0y = (ay + by) / 2
+            uint64 q1x = (bx + cx) / 2
+            uint64 q1y = (by + cy) / 2
+            if kd == 3 {
+                uint64 q2x = (cx + dx) / 2
+                uint64 q2y = (cy + dy) / 2
+                uint64 r0x = (q0x + q1x) / 2
+                uint64 r0y = (q0y + q1y) / 2
+                uint64 r1x = (q1x + q2x) / 2
+                uint64 r1y = (q1y + q2y) / 2
+                uint64 sx = (r0x + r1x) / 2
+                uint64 sy = (r0y + r1y) / 2
+                fr_push(sp, ax, ay, q0x, q0y, r0x, r0y, sx, sy, depth + 1, 3)
+                fr_push(sp + 1, sx, sy, r1x, r1y, q2x, q2y, dx, dy, depth + 1, 3)
+            } else {
+                uint64 rx = (q0x + q1x) / 2
+                uint64 ry = (q0y + q1y) / 2
+                fr_push(sp, ax, ay, q0x, q0y, rx, ry, 0, 0, depth + 1, 2)
+                fr_push(sp + 1, rx, ry, q1x, q1y, cx, cy, 0, 0, depth + 1, 2)
+            }
+            sp = sp + 2
+        }
+    }
+}
+
+// ---- coverage (step 6) -------------------------------------------------------------
+
+// Is the sample (qx, qy) within the pen's radius of segment AB? ONE circle,
+// pen_sub/2, with no division and no rounded radius (the radius is 368.5 at 32 px):
+//   t <= 0:  4 |P-A|^2 <= pen_sub^2          t >= 1:  4 |P-B|^2 <= pen_sub^2
+//   else:    4 cross^2 <= pen_sub^2 |B-A|^2
+// THE `<=` IS LOAD-BEARING: the 1.25 px minimum's profile `1 3 1` rests on the
+// equality 4 * 160^2 = 320^2. Magnitudes: every coordinate is < 18 432 at 32 px, so
+// cross^2 * 4 < 2^61. A zero-length segment (a dot) has dot = 0 and takes the
+// first arm.
+// THE TWO CAP ARMS' `<=` ARE NOT PINNED BY ANY ROW, ON PURPOSE: at a SNAPPED endpoint
+// (an end of a VERTICAL or HORIZONTAL L or Z side, a dot's point, and every point at a stem
+// x; a DIAGONAL L's ends, like x's, are not snapped) the equality 4 d^2 =
+// pen_sub^2 has no solution. A sample sits at 32 + 64 j from a pixel edge, and a snap
+// target is a pixel centre or edge, so both offsets are = 32 (mod 64); a^2 + b^2 = 160^2
+// (the 1.25 px floor), 184^2 or 276^2 then has no solution in such pairs, and 737^2 (32 px)
+// is odd. Only an UNSNAPPED endpoint (a diagonal's end, a curve end off any stem) could tie, and then a tie
+// moves one sample by one level. The body arm's `<=` is the one SPEC calls load-bearing
+// (profile 1 3 1), and X41 pins it.
+fn fr_hit(uint64 ax, uint64 ay, uint64 bx, uint64 by, uint64 qx, uint64 qy) -> uint64 {
+    uint64 ex = bx - ax
+    uint64 ey = by - ay
+    uint64 wx = qx - ax
+    uint64 wy = qy - ay
+    uint64 p2 = fr_pen_sub * fr_pen_sub
+    uint64 dt = wx * ex + wy * ey
+    if signed_le(dt, 0) {
+        if 4 * (wx * wx + wy * wy) <= p2 { return 1 }
+        return 0
+    }
+    uint64 len2 = ex * ex + ey * ey
+    if signed_ge(dt, len2) {
+        uint64 vx = qx - bx
+        uint64 vy = qy - by
+        if 4 * (vx * vx + vy * vy) <= p2 { return 1 }
+        return 0
+    }
+    uint64 cr = wx * ey - wy * ex
+    if 4 * (cr * cr) <= p2 * len2 { return 1 }
+    return 0
+}
+
+fn fr_pop16(uint64 m) -> uint64 {
+    uint64 c = 0
+    uint64 i = 0
+    while i < 16 {
+        c = c + ((m >> i) & 1)
+        i = i + 1
+    }
+    return c
+}
+
+// ---- one glyph -----------------------------------------------------------------------
+
+// Render a vec of strokes (font units, components resolved) with the advance adv
+// (font units). Returns a bm.
+fn fr_render(uint64 strokes, uint64 adv) -> uint64 {
+    uint64 bm = fg_alloc(BM_SIZE)
+    store64(bm + BM_W, 0)
+    store64(bm + BM_H, 0)
+    store64(bm + BM_LSB, 0)
+    store64(bm + BM_TOP, 0)
+    store64(bm + BM_ADV, (adv * fr_S + fr_em / 2) / fr_em)
+    store64(bm + BM_LEV, 0)
+    uint64 ns = fv_len(strokes)
+    if ns == 0 { return bm }
+
+    uint64 bars = fv_new()
+    fr_xs = fv_new()
+    fr_collect_anchors(strokes, bars, fr_xs)
+    fr_build_ymap_cur(bars)
+
+    fr_segs = fv_new()
+    fr_minx = 0xFFFFFFFFFFFFFFFF
+    fr_miny = 0xFFFFFFFFFFFFFFFF
+    fr_maxx = 0
+    fr_maxy = 0
+    uint64 si = 0
+    while si < ns {
+        uint64 s = fv_get(strokes, si)
+        uint64 m = fv_len(s)
+        uint64 k = 0
+        uint64 px = 0
+        uint64 py = 0
+        uint64 mx = 0
+        uint64 my = 0
+        while k < m {
+            uint64 op = fv_get(s, k)
+            k = k + 1
+            if op == 1 {
+                px = fr_mapx(fv_get(s, k))
+                py = fr_mapy(fv_get(s, k + 1))
+                mx = px
+                my = py
+                k = k + 2
+            } else if op == 2 {
+                uint64 nx = fr_mapx(fv_get(s, k))
+                uint64 ny = fr_mapy(fv_get(s, k + 1))
+                fr_seg(px, py, nx, ny)
+                px = nx
+                py = ny
+                k = k + 2
+            } else if op == 3 {
+                uint64 qcx = fr_mapx(fv_get(s, k))
+                uint64 qcy = fr_mapy(fv_get(s, k + 1))
+                uint64 qex = fr_mapx(fv_get(s, k + 2))
+                uint64 qey = fr_mapy(fv_get(s, k + 3))
+                fr_flatten(px, py, qcx, qcy, qex, qey, 0, 0, 2)
+                px = qex
+                py = qey
+                k = k + 4
+            } else if op == 4 {
+                uint64 c1x = fr_mapx(fv_get(s, k))
+                uint64 c1y = fr_mapy(fv_get(s, k + 1))
+                uint64 c2x = fr_mapx(fv_get(s, k + 2))
+                uint64 c2y = fr_mapy(fv_get(s, k + 3))
+                uint64 cex = fr_mapx(fv_get(s, k + 4))
+                uint64 cey = fr_mapy(fv_get(s, k + 5))
+                fr_flatten(px, py, c1x, c1y, c2x, c2y, cex, cey, 3)
+                px = cex
+                py = cey
+                k = k + 6
+            } else if op == 5 {
+                fr_seg(px, py, mx, my)
+                px = mx
+                py = my
+            } else {
+                // DOT: a zero-length segment
+                // The point snaps on both axes, ties toward +infinity: a dot has no stem or bar
+                // for the maps to catch, and unsnapped it lands mid-pixel as a faint smear.
+                uint64 dxs = fr_snap(fr_mapx(fv_get(s, k)))
+                uint64 dys = fr_snap(fr_mapy(fv_get(s, k + 1)))
+                fr_seg(dxs, dys, dxs, dys)
+                k = k + 2
+            }
+        }
+        si = si + 1
+    }
+
+    // A stroke list that yields no segment cannot have ink (the parser's 454 makes this
+    // unreachable today); without the guard the box below would wrap to a 2^64 allocation.
+    if fv_len(fr_segs) == 0 { return bm }
+
+    // pixel range of the ink: the segments' box plus the pen radius (rounded up)
+    uint64 rad = (fr_pen_sub + 1) / 2
+    uint64 gx0 = (fr_minx - rad) / 256
+    uint64 gx1 = (fr_maxx + rad) / 256
+    uint64 gy0 = (fr_miny - rad) / 256
+    uint64 gy1 = (fr_maxy + rad) / 256
+    uint64 gw = gx1 - gx0 + 1
+    uint64 gh = gy1 - gy0 + 1
+    uint64 mask = fg_alloc(gw * gh * 2)
+    uint64 z = 0
+    while z < gw * gh {
+        store16(mask + z * 2, 0)
+        z = z + 1
+    }
+    uint64 nseg = fv_len(fr_segs) / 4
+    uint64 sg = 0
+    while sg < nseg {
+        uint64 ax = fv_get(fr_segs, sg * 4)
+        uint64 ay = fv_get(fr_segs, sg * 4 + 1)
+        uint64 bx = fv_get(fr_segs, sg * 4 + 2)
+        uint64 by = fv_get(fr_segs, sg * 4 + 3)
+        uint64 lox = ax
+        uint64 hix = bx
+        if bx < ax {
+            lox = bx
+            hix = ax
+        }
+        uint64 loy = ay
+        uint64 hiy = by
+        if by < ay {
+            loy = by
+            hiy = ay
+        }
+        uint64 p0 = (lox - rad) / 256
+        uint64 p1 = (hix + rad) / 256
+        uint64 q0 = (loy - rad) / 256
+        uint64 q1 = (hiy + rad) / 256
+        uint64 qy = q0
+        while qy <= q1 {
+            uint64 qx = p0
+            while qx <= p1 {
+                uint64 cell = mask + ((qy - gy0) * gw + (qx - gx0)) * 2
+                uint64 bits = load16(cell)
+                uint64 j = 0
+                while j < 16 {
+                    if ((bits >> j) & 1) == 0 {
+                        uint64 sx = qx * 256 + 32 + (j & 3) * 64
+                        uint64 sy = qy * 256 + 32 + (j >> 2) * 64
+                        if fr_hit(ax, ay, bx, by, sx, sy) != 0 { bits = bits | (1 << j) }
+                    }
+                    j = j + 1
+                }
+                store16(cell, bits)
+                qx = qx + 1
+            }
+            qy = qy + 1
+        }
+        sg = sg + 1
+    }
+
+    // quantise (step 7) and find the ink's extent
+    uint64 lev = fg_alloc(gw * gh)
+    uint64 cmin = gw
+    uint64 cmax = 0
+    uint64 rmin = gh
+    uint64 rmax = 0
+    uint64 ry = 0
+    while ry < gh {
+        uint64 rx = 0
+        while rx < gw {
+            uint64 cov = fr_pop16(load16(mask + (ry * gw + rx) * 2))
+            uint64 lv = (cov * 3 + 8) / 16
+            store8(lev + ry * gw + rx, lv)
+            if lv != 0 {
+                if rx < cmin { cmin = rx }
+                if rx > cmax { cmax = rx }
+                if ry < rmin { rmin = ry }
+                if ry > rmax { rmax = ry }
+            }
+            rx = rx + 1
+        }
+        ry = ry + 1
+    }
+    if cmax < cmin { return bm }
+
+    // trim (step 8): rows are stored top first, so the highest pixel row (rmax,
+    // counting up from the bottom) is bitmap row 0
+    uint64 w = cmax - cmin + 1
+    uint64 h = rmax - rmin + 1
+    uint64 out = fg_alloc(w * h)
+    uint64 r = 0
+    while r < h {
+        uint64 c = 0
+        while c < w {
+            store8(out + r * w + c, load8(lev + (rmax - r) * gw + cmin + c))
+            c = c + 1
+        }
+        r = r + 1
+    }
+    store64(bm + BM_W, w)
+    store64(bm + BM_H, h)
+    // the origin is pixel column 4 (the margin); the baseline is row fr_base_row
+    store64(bm + BM_LSB, gx0 + cmin - 4)
+    store64(bm + BM_TOP, gy0 + rmax - fr_base_row)
+    store64(bm + BM_LEV, out)
+    dealloc(mask)
+    dealloc(lev)
+    return bm
+}
+
+// the per-glyph map is the metrics-only map plus this glyph's bars
+fn fr_build_ymap_cur(uint64 bars) {
+    fr_build_ymap(fr_font_cur, bars)
+}
+
+// ---- the public interface ---------------------------------------------------------------
+
+// Set up size `size` for font: scale, pen, parity, and the baseline row
+// b = r(B + 1), B the snapped baseline.
+fn fr_start(uint64 font, uint64 size) {
+    fr_font_cur = font
+    fr_begin(font, size)
+    fr_build_ymap(font, fv_new())
+    // b = r(B): B is a snapped target, a multiple of 128, so the row containing B (a centre
+    // target) or the row just above it (24 px, a boundary: row k spans 256k .. 256k+255).
+    fr_base_row = fr_mapy(0) / 256
+}
+
+// Glyph i (a non-alias strokes source; an alias renders its target's strokes).
+fn fr_glyph(uint64 font, uint64 i, uint64 size) -> uint64 {
+    fr_start(font, size)
+    return fr_render(fp_ink(font, i), fp_adv(font, i))
+}
+
+// The tofu box: a rectangle path of cap height x 1/2 em, four explicit L's so the
+// two stems and the two bars are anchors like any letter's, drawn with the font's
+// own pen. Centreline x from pen to pen + em/2, y from 0 to cap; the advance is the
+// box plus a pen on each side.
+fn fr_tofu(uint64 font, uint64 size) -> uint64 {
+    fr_start(font, size)
+    uint64 pen = fp_metric(font, FP_PEN)
+    uint64 x0 = pen
+    uint64 x1 = pen + fr_em / 2
+    uint64 y1 = fp_metric(font, FP_CAP)
+    uint64 st = fv_new()
+    fv_push(st, 1)
+    fv_push(st, x0)
+    fv_push(st, 0)
+    fv_push(st, 2)
+    fv_push(st, x1)
+    fv_push(st, 0)
+    fv_push(st, 2)
+    fv_push(st, x1)
+    fv_push(st, y1)
+    fv_push(st, 2)
+    fv_push(st, x0)
+    fv_push(st, y1)
+    fv_push(st, 2)
+    fv_push(st, x0)
+    fv_push(st, 0)
+    uint64 strokes = fv_new()
+    fv_push(strokes, st)
+    return fr_render(strokes, x1 + pen)
+}
+
+// Header rows from the SNAPPED metrics (SPEC 6.3 "Rows and the baseline"):
+// out[0] = ascent = r(top_sub) - b + 1, out[1] = descent = b - r(bottom_sub),
+// out[2] = line height = round((top - bottom) * S / em).
+fn fr_header(uint64 font, uint64 size, uint64 out) {
+    fr_start(font, size)
+    uint64 top = fp_metric(font, FP_TOP)
+    uint64 bot = fp_metric(font, FP_BOTTOM)
+    store64(out, fr_mapy(top) / 256 - fr_base_row + 1)
+    store64(out + 8, fr_base_row - fr_mapy(bot) / 256)
+    store64(out + 16, ((top - bot) * size + fr_em / 2) / fr_em)
+}

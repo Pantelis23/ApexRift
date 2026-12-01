@@ -1,0 +1,1900 @@
+// KernRift Standard Library -- gzip encoder (RFC 1952 framing, RFC 1951 body)
+//
+// Produces a gzip stream with LZ77 matching over a 32 KiB window and Huffman
+// coding, choosing per block between stored, the RFC's fixed code, and a
+// dynamic code built from that block's own contents. It exists so a gzip-only
+// loader -- an arm64 `lk` bootloader that gunzips its kernel -- can consume a
+// KernRift-produced image with no external gzip tool anywhere in the build.
+//
+// TWO ENTRY POINTS, AND THE SIMPLE ONE STAYS. gzip_stored emits nothing but
+// stored blocks: no match search, no Huffman, output the size of the input plus
+// about 0.03%. gzip_deflate is the compressing encoder: it parses each block
+// as a shortest path over the input priced by a cost model it re-derives from
+// its own output, and cuts blocks where cutting prices lower. On begonia's
+// boot image that lands 4.5% BELOW zlib at its highest setting and level with
+// zopfli, in the same format any gunzip reads. The stored path is kept because
+// it is the floor the other is measured against, and because a format whose
+// simplest form still works is worth being able to fall back to.
+//
+// WHAT IT COSTS. About 130 MB of tables for any input size and roughly forty
+// times zlib's time -- 24 s for a 13.5 MB kernel image on a build host. That
+// is the trade: this runs once per build to pack a boot image, and every byte
+// it saves is saved on every boot.
+//
+// PRECEDENCE: KernRift binds `& | ^` TIGHTER than `+ - << >>` (docs/LANGUAGE.md
+// section 4, the opposite of C). Every shift/mask expression below is fully
+// parenthesized on purpose -- do not "simplify" the parens away. All 32-bit
+// values are masked with `& 0xFFFFFFFF` because the host word is 64-bit.
+
+// ---------------------------------------------------------------------------
+// CRC-32 (IEEE 802.3, reflected polynomial 0xEDB88320), table-driven.
+// ---------------------------------------------------------------------------
+
+// Fill a caller-provided 256-entry table (256 * 4 = 1024 bytes) written with
+// store32 and read back with load32, so the in-word byte order is immaterial.
+fn crc32_build_table(uint64 tbl) {
+    uint64 n = 0
+    while n < 256 {
+        uint64 c = n
+        uint64 k = 0
+        while k < 8 {
+            if (c & 1) != 0 {
+                c = 0xEDB88320 ^ (c >> 1)
+            } else {
+                c = c >> 1
+            }
+            k = k + 1
+        }
+        store32(tbl + n * 4, c)
+        n = n + 1
+    }
+}
+
+// CRC-32 over `len` bytes at `data`, using a table built by crc32_build_table.
+fn crc32_compute(uint64 data, uint64 len, uint64 tbl) -> uint64 {
+    uint64 crc = 0xFFFFFFFF
+    uint64 i = 0
+    while i < len {
+        uint64 b = load8(data + i)
+        uint64 idx = (crc ^ b) & 0xFF
+        uint64 e = load32(tbl + idx * 4)
+        crc = ((crc >> 8) ^ e) & 0xFFFFFFFF
+        i = i + 1
+    }
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+}
+
+// ---------------------------------------------------------------------------
+// gzip stream builder.
+// ---------------------------------------------------------------------------
+
+// Compress `len` bytes at `src` into a freshly allocated gzip stream. The
+// output byte-length is written to *out_len_ptr (a u64 cell the caller owns).
+// Returns the output buffer pointer.
+fn gzip_stored(uint64 src, uint64 len, uint64 out_len_ptr) -> uint64 {
+    // Output capacity: 10 header + 5 per 65535-byte stored block + data + 8
+    // trailer. An empty input still emits one (final, empty) block.
+    uint64 nblocks = (len + 65534) / 65535
+    if nblocks == 0 { nblocks = 1 }
+    uint64 cap = (((10 + (nblocks * 5)) + len) + 8)
+    uint64 out = alloc(cap)
+    uint64 o = 0
+
+    // gzip header: magic 1f 8b, CM=8 (deflate), FLG=0, MTIME=0, XFL=0, OS=3 (unix)
+    store8(out + 0, 0x1F)
+    store8(out + 1, 0x8B)
+    store8(out + 2, 0x08)
+    store8(out + 3, 0x00)
+    store8(out + 4, 0x00)
+    store8(out + 5, 0x00)
+    store8(out + 6, 0x00)
+    store8(out + 7, 0x00)
+    store8(out + 8, 0x00)
+    store8(out + 9, 0x03)
+    o = 10
+
+    // DEFLATE stored blocks (BTYPE=00). Each: 1 header byte (BFINAL in bit 0),
+    // LEN (2 LE), NLEN = ~LEN (2 LE), then LEN literal bytes.
+    uint64 pos = 0
+    uint64 remaining = len
+    uint64 done = 0
+    while done == 0 {
+        uint64 chunk = remaining
+        if chunk > 65535 { chunk = 65535 }
+        uint64 is_final = 0
+        if remaining <= 65535 { is_final = 1 }
+
+        uint64 hb = 0
+        if is_final != 0 { hb = 1 }
+        store8(out + o, hb)
+        o = o + 1
+
+        store8(out + o, chunk & 0xFF)
+        o = o + 1
+        store8(out + o, (chunk >> 8) & 0xFF)
+        o = o + 1
+        uint64 nlen = chunk ^ 0xFFFF          // one's complement over 16 bits
+        store8(out + o, nlen & 0xFF)
+        o = o + 1
+        store8(out + o, (nlen >> 8) & 0xFF)
+        o = o + 1
+
+        uint64 j = 0
+        while j < chunk {
+            store8(out + o + j, load8(src + pos + j))
+            j = j + 1
+        }
+        o = o + chunk
+        pos = pos + chunk
+        remaining = remaining - chunk
+        if is_final != 0 { done = 1 }
+    }
+
+    // Trailer: CRC-32 of the uncompressed data (LE), then ISIZE = len mod 2^32 (LE).
+    uint64 tbl = alloc(256 * 4)
+    crc32_build_table(tbl)
+    uint64 crc = crc32_compute(src, len, tbl)
+    store8(out + o, crc & 0xFF)
+    o = o + 1
+    store8(out + o, (crc >> 8) & 0xFF)
+    o = o + 1
+    store8(out + o, (crc >> 16) & 0xFF)
+    o = o + 1
+    store8(out + o, (crc >> 24) & 0xFF)
+    o = o + 1
+
+    uint64 isize = len & 0xFFFFFFFF
+    store8(out + o, isize & 0xFF)
+    o = o + 1
+    store8(out + o, (isize >> 8) & 0xFF)
+    o = o + 1
+    store8(out + o, (isize >> 16) & 0xFF)
+    o = o + 1
+    store8(out + o, (isize >> 24) & 0xFF)
+    o = o + 1
+
+    store64(out_len_ptr, o)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// A COMPRESSING BODY: LZ77 and Huffman, RFC 1951 BTYPE=01 and BTYPE=10.
+//
+// The stored-block encoder above is format-correct and pays about an eighth of
+// its input for the privilege -- on begonia's boot image, 13.5 MB against the
+// 1.6 MB a real encoder produces, because that payload is 59% zero padding
+// between blob slots pinned at fixed addresses. Stored blocks keep every one of
+// those bytes; LZ77 turns each run into a match and the cost collapses.
+//
+// HOW IT BEATS zlib IN zlib's OWN FORMAT. zlib decides each position greedily,
+// with one step of lookahead, and cuts blocks by count. Everything below the
+// Huffman builder replaces those two decisions with measurements:
+//
+//   - every match at every position is found once and kept, as the front of
+//     (length, nearest distance) pairs, so the question "what does a length-5
+//     match here cost" can be asked repeatedly at no further search;
+//   - the parse of a block is the shortest path through it, every literal and
+//     every match an edge weighted by a cost model; the model starts from a
+//     greedy parse's statistics and is re-derived from each parse's output,
+//     fifteen times, and the cheapest parse seen is kept;
+//   - where a block ends is priced: a block is cut wherever two blocks with
+//     their own tables price lower than one, searched by sampling and
+//     narrowing, on the whole parse and again on the refined one.
+//
+// It is the construction zopfli made famous, in KernRift, with the numbers
+// that follow measured rather than assumed.
+//
+// THE FRAMING IS UNCHANGED. Same gzip header, same CRC-32, same ISIZE trailer,
+// so every caller and every test that accepted stored output accepts this.
+// gzip_stored stays exactly as it was -- it is the floor this is measured
+// against, and a format whose simplest form still works is worth keeping.
+
+// --- the bit writer ---------------------------------------------------------
+//
+// DEFLATE packs bits into bytes LEAST significant first, while Huffman codes
+// are defined most significant first. So a code is reversed before it is
+// written and an extra-bits field is not -- the single most common way to write
+// an encoder that produces a stream only its own decoder accepts.
+static uint64 dfl_out = 0
+static uint64 dfl_pos = 0
+static uint64 dfl_acc = 0
+static uint64 dfl_cnt = 0
+
+fn dfl_bits(uint64 v, uint64 n) {
+    dfl_acc = dfl_acc | ((v & ((1 << n) - 1)) << dfl_cnt)
+    dfl_cnt = dfl_cnt + n
+    while dfl_cnt >= 8 {
+        store8(dfl_out + dfl_pos, dfl_acc & 0xFF)
+        dfl_pos = dfl_pos + 1
+        dfl_acc = dfl_acc >> 8
+        dfl_cnt = dfl_cnt - 8
+    }
+}
+
+fn dfl_rev(uint64 v, uint64 n) -> uint64 {
+    uint64 r = 0
+    uint64 i = 0
+    while i < n {
+        r = (r << 1) | ((v >> i) & 1)
+        i = i + 1
+    }
+    return r
+}
+
+fn dfl_code(uint64 c, uint64 n) { dfl_bits(dfl_rev(c, n), n) }
+
+fn dfl_flush() {
+    if dfl_cnt != 0 {
+        store8(dfl_out + dfl_pos, dfl_acc & 0xFF)
+        dfl_pos = dfl_pos + 1
+        dfl_acc = 0
+        dfl_cnt = 0
+    }
+}
+
+// --- the fixed literal/length code, RFC 1951 section 3.2.6 ------------------
+//
+// Split into the code, its width, and the act of writing it, because the first
+// two are the part that can be wrong and the third is the part that cannot be
+// inspected. A round trip through a real gunzip proves the stream decodes; only
+// a direct look at these two proves it decodes for the right reason.
+//
+//   0-143   8 bits  00110000 .. 10111111
+//   144-255 9 bits  110010000 .. 111111111
+//   256-279 7 bits  0000000 .. 0010111
+//   280-287 8 bits  11000000 .. 11000111
+fn dfl_fixed_len(uint64 sym) -> uint64 {
+    if sym < 144 { return 8 }
+    if sym < 256 { return 9 }
+    if sym < 280 { return 7 }
+    return 8
+}
+
+fn dfl_fixed_code(uint64 sym) -> uint64 {
+    if sym < 144 { return 0x30 + sym }
+    if sym < 256 { return 0x190 + (sym - 144) }
+    if sym < 280 { return sym - 256 }
+    return 0xC0 + (sym - 280)
+}
+
+fn dfl_lit(uint64 sym) {
+    dfl_code(dfl_fixed_code(sym), dfl_fixed_len(sym))
+}
+
+// --- length and distance codes, RFC 1951 section 3.2.5 ----------------------
+static uint64[29] DFL_LBASE
+static uint64[29] DFL_LEXT
+static uint64[30] DFL_DBASE
+static uint64[30] DFL_DEXT
+
+// FILLED AT RUN TIME, NOT AS INITIALISERS, and the reason is narrower than this
+// comment used to claim. A static SCALAR initialiser folds fine -- `16 * 1024`
+// really is 16384 (docs/KERNRIFT_GAPS.md G7). What is silently dropped is an
+// initialiser on a static ARRAY: `static uint64[4] T = 1` leaves every element 0,
+// with no diagnostic, measured on the pinned compiler. These are arrays, so the
+// rule bites -- and a zero length base is a stream that decodes to the wrong bytes
+// rather than one that fails to decode.
+fn dfl_tables() {
+    DFL_LBASE[0] = 3    DFL_LBASE[1] = 4    DFL_LBASE[2] = 5    DFL_LBASE[3] = 6
+    DFL_LBASE[4] = 7    DFL_LBASE[5] = 8    DFL_LBASE[6] = 9    DFL_LBASE[7] = 10
+    DFL_LBASE[8] = 11   DFL_LBASE[9] = 13   DFL_LBASE[10] = 15  DFL_LBASE[11] = 17
+    DFL_LBASE[12] = 19  DFL_LBASE[13] = 23  DFL_LBASE[14] = 27  DFL_LBASE[15] = 31
+    DFL_LBASE[16] = 35  DFL_LBASE[17] = 43  DFL_LBASE[18] = 51  DFL_LBASE[19] = 59
+    DFL_LBASE[20] = 67  DFL_LBASE[21] = 83  DFL_LBASE[22] = 99  DFL_LBASE[23] = 115
+    DFL_LBASE[24] = 131 DFL_LBASE[25] = 163 DFL_LBASE[26] = 195 DFL_LBASE[27] = 227
+    DFL_LBASE[28] = 258
+    uint64 i = 0
+    while i < 29 { DFL_LEXT[i] = 0  i = i + 1 }
+    DFL_LEXT[8] = 1   DFL_LEXT[9] = 1   DFL_LEXT[10] = 1  DFL_LEXT[11] = 1
+    DFL_LEXT[12] = 2  DFL_LEXT[13] = 2  DFL_LEXT[14] = 2  DFL_LEXT[15] = 2
+    DFL_LEXT[16] = 3  DFL_LEXT[17] = 3  DFL_LEXT[18] = 3  DFL_LEXT[19] = 3
+    DFL_LEXT[20] = 4  DFL_LEXT[21] = 4  DFL_LEXT[22] = 4  DFL_LEXT[23] = 4
+    DFL_LEXT[24] = 5  DFL_LEXT[25] = 5  DFL_LEXT[26] = 5  DFL_LEXT[27] = 5
+    DFL_LEXT[28] = 0
+
+    DFL_DBASE[0] = 1     DFL_DBASE[1] = 2     DFL_DBASE[2] = 3     DFL_DBASE[3] = 4
+    DFL_DBASE[4] = 5     DFL_DBASE[5] = 7     DFL_DBASE[6] = 9     DFL_DBASE[7] = 13
+    DFL_DBASE[8] = 17    DFL_DBASE[9] = 25    DFL_DBASE[10] = 33   DFL_DBASE[11] = 49
+    DFL_DBASE[12] = 65   DFL_DBASE[13] = 97   DFL_DBASE[14] = 129  DFL_DBASE[15] = 193
+    DFL_DBASE[16] = 257  DFL_DBASE[17] = 385  DFL_DBASE[18] = 513  DFL_DBASE[19] = 769
+    DFL_DBASE[20] = 1025 DFL_DBASE[21] = 1537 DFL_DBASE[22] = 2049 DFL_DBASE[23] = 3073
+    DFL_DBASE[24] = 4097 DFL_DBASE[25] = 6145 DFL_DBASE[26] = 8193 DFL_DBASE[27] = 12289
+    DFL_DBASE[28] = 16385 DFL_DBASE[29] = 24577
+    uint64 j = 0
+    while j < 30 {
+        if j < 4 { DFL_DEXT[j] = 0 } else { DFL_DEXT[j] = (j / 2) - 1 }
+        j = j + 1
+    }
+}
+
+fn dfl_len_code(uint64 l) -> uint64 {
+    uint64 i = 28
+    while i > 0 {
+        if DFL_LBASE[i] <= l { return i }
+        i = i - 1
+    }
+    return 0
+}
+
+fn dfl_dist_code(uint64 d) -> uint64 {
+    uint64 i = 29
+    while i > 0 {
+        if DFL_DBASE[i] <= d { return i }
+        i = i - 1
+    }
+    return 0
+}
+
+fn dfl_emit_match(uint64 len, uint64 dist) {
+    uint64 lc = dfl_len_code(len)
+    dfl_lit(257 + lc)
+    if DFL_LEXT[lc] != 0 { dfl_bits(len - DFL_LBASE[lc], DFL_LEXT[lc]) }
+    uint64 dc = dfl_dist_code(dist)
+    // Distance codes are five fixed bits, and reversed like any other code.
+    dfl_code(dc, 5)
+    if DFL_DEXT[dc] != 0 { dfl_bits(dist - DFL_DBASE[dc], DFL_DEXT[dc]) }
+}
+
+// --- the match finder -------------------------------------------------------
+//
+// A 32 KiB window, which is the most DEFLATE can address, with a hash of three
+// bytes into chained positions. `prev` is indexed by position MASKED to the
+// window, so both tables are fixed-size whatever the input length.
+//
+// EVERY MATCH AT EVERY POSITION, FOUND ONCE AND KEPT. A greedy encoder asks
+// "what is the longest match here"; the parser below asks "for every length I
+// might take here, what is the nearest distance that gives it", and asks it
+// again on every iteration of the cost model. So the answer is recorded per
+// position as the front of (length, distance) pairs where the distance changes
+// -- the nearest candidate to reach 3, the nearest to reach 4, and so on. A
+// longer match at some distance also covers every shorter length, so lengths
+// between two recorded entries take the next entry's distance and the front
+// is exact. The input is handled in master blocks so the cache stays bounded.
+static uint64 DFL_WSIZE = 32768
+static uint64 DFL_WMASK = 32767
+static uint64 DFL_HSIZE = 65536
+static uint64 DFL_MINM  = 3
+static uint64 DFL_MAXM  = 258
+
+// HOW HARD TO LOOK. Each step down a chain is a comparison. zlib -9 walks
+// 4096; this walks 8192 because the walk happens once per position and the
+// candidate is rejected by one byte -- the one just past the best length so
+// far, which any better match must share -- before anything else is compared.
+static uint64 DFL_CHAIN = 8192
+
+// The master block: the input is parsed this many bytes at a time. Matches do
+// not cross the seam (the previous block's bytes are still in the window and
+// may be pointed INTO, but a match may not extend past the seam), which costs
+// a few bytes per seam and bounds every table below by this number.
+static uint64 DFL_MB = 1048576
+
+// (length, distance) pairs kept per position. A front longer than this loses
+// its middle: the last slot is overwritten by the longer match, so the lengths
+// it covered take a farther distance than they need -- still a valid match,
+// just not the nearest -- and the count is kept so the loss can be measured.
+static uint64 DFL_CK = 16
+
+static uint64 dfl_head = 0
+static uint64 dfl_prev = 0
+static uint64 dfl_cache = 0     // DFL_MB * DFL_CK u32: (len << 16) | dist, 0 ends
+static uint64 dfl_same = 0      // DFL_MB u32: run length of the byte at i
+static uint64 dfl_ms = 0        // input offset of the current master block
+static uint64 dfl_me = 0        // and its end
+static uint64 dfl_lcof = 0      // 259 u8: match length -> length code
+static uint64 dfl_dcof = 0      // 32769 u8: distance -> distance code
+static uint64 dfl_overflow = 0  // fronts longer than DFL_CK, for the record
+
+fn dfl_hash(uint64 src, uint64 p) -> uint64 {
+    uint64 a = load8(src + p)
+    uint64 b = load8(src + p + 1)
+    uint64 c = load8(src + p + 2)
+    return (((a << 10) ^ (b << 5)) ^ c) & 0xFFFF
+}
+
+fn dfl_insert(uint64 src, uint64 len, uint64 pos) {
+    if pos + DFL_MINM > len { return }
+    uint64 h = dfl_hash(src, pos)
+    store32(dfl_prev + (pos & DFL_WMASK) * 4, load32(dfl_head + h * 4))
+    store32(dfl_head + h * 4, pos)
+}
+
+// The front at `pos`, into its cache slot. Candidates come off the chain
+// nearest first, so a candidate that beats the best length so far is by
+// construction the nearest one to reach every length it adds, and the front
+// is simply every candidate that ever beat the best, in order.
+fn dfl_search(uint64 src, uint64 len, uint64 pos) {
+    uint64 slot = dfl_cache + ((pos - dfl_ms) * DFL_CK) * 4
+    uint64 n = 0
+    if pos + DFL_MINM > len { store32(slot, 0)  return }
+    uint64 maxlen = len - pos
+    if maxlen > DFL_MAXM { maxlen = DFL_MAXM }
+    uint64 h = dfl_hash(src, pos)
+    uint64 cand = load32(dfl_head + h * 4)
+    uint64 limit = 0
+    if pos > DFL_WSIZE { limit = pos - DFL_WSIZE }
+    uint64 tries = 0
+    uint64 best = DFL_MINM - 1
+    uint64 p = src + pos
+    while tries < DFL_CHAIN {
+        // 0 is "empty" AND a legal position, so the head table is seeded with
+        // 0xFFFFFFFF instead and position 0 is simply never a candidate. The
+        // cost is one missed match at the very start of the input.
+        if cand == 0xFFFFFFFF { break }
+        if cand < limit { break }
+        uint64 c = src + cand
+        // A candidate can only matter if it is LONGER than the best so far,
+        // so the byte at offset `best` must agree before anything else is
+        // read. Most of the chain fails here, at one load.
+        if load8(c + best) == load8(p + best) {
+            uint64 l = 0
+            while l + 8 <= maxlen {
+                if load64(c + l) != load64(p + l) { break }
+                l = l + 8
+            }
+            while l < maxlen {
+                if load8(c + l) != load8(p + l) { break }
+                l = l + 1
+            }
+            if l > best {
+                best = l
+                uint64 e = (l << 16) | (pos - cand)
+                if n < DFL_CK {
+                    store32(slot + n * 4, e)
+                    n = n + 1
+                } else {
+                    store32(slot + (DFL_CK - 1) * 4, e)
+                    dfl_overflow = dfl_overflow + 1
+                }
+                if best >= maxlen { break }
+            }
+        }
+        cand = load32(dfl_prev + (cand & DFL_WMASK) * 4)
+        tries = tries + 1
+    }
+    if n < DFL_CK { store32(slot + n * 4, 0) }
+}
+
+// The longest match at `pos` from the cache: the last entry of the front.
+// Length in the high half, distance in the low; 0 when there is none.
+fn dfl_longest(uint64 pos) -> uint64 {
+    uint64 slot = dfl_cache + ((pos - dfl_ms) * DFL_CK) * 4
+    uint64 last = 0
+    uint64 e = 0
+    while e < DFL_CK {
+        uint64 v = load32(slot + e * 4)
+        if v == 0 { break }
+        last = v
+        e = e + 1
+    }
+    return last
+}
+
+// Fill `same` for the master block: how many bytes from i on equal the byte at
+// i, counted past the block's end so a run that straddles the seam is seen
+// for what it is. Capped: the only question asked of it is "longer than 516".
+fn dfl_fill_same(uint64 src, uint64 len) {
+    uint64 run = 1
+    uint64 i = dfl_me - 1
+    while i + run < len {
+        if run >= 1024 { break }
+        if load8(src + i + run) != load8(src + i) { break }
+        run = run + 1
+    }
+    while 1 {
+        store32(dfl_same + (i - dfl_ms) * 4, run)
+        if i == dfl_ms { break }
+        i = i - 1
+        if load8(src + i) == load8(src + i + 1) {
+            if run < 65535 { run = run + 1 }
+        } else {
+            run = 1
+        }
+    }
+}
+
+// Search and insert every position of the master block, in order, so that a
+// position's chain holds exactly the positions before it. A position deep in
+// a run of one byte -- more than 258 of it before and 516 after -- is not
+// searched at all: the nearest match at every length is at distance 1, which
+// is the whole front, and the search would only walk the run.
+fn dfl_fill_cache(uint64 src, uint64 len) {
+    uint64 pos = dfl_ms
+    while pos < dfl_me {
+        uint64 shortcut = 0
+        if pos > dfl_ms + DFL_MAXM + 1 {
+            if load32(dfl_same + (pos - dfl_ms) * 4) > DFL_MAXM * 2 {
+                if load32(dfl_same + (pos - dfl_ms - DFL_MAXM) * 4) > DFL_MAXM {
+                    shortcut = 1
+                }
+            }
+        }
+        if shortcut != 0 {
+            uint64 slot = dfl_cache + ((pos - dfl_ms) * DFL_CK) * 4
+            store32(slot, (DFL_MAXM << 16) | 1)
+            store32(slot + 4, 0)
+        } else {
+            dfl_search(src, len, pos)
+        }
+        dfl_insert(src, len, pos)
+        pos = pos + 1
+    }
+}
+
+// --- Huffman code construction ---------------------------------------------
+//
+// Fixed codes are a table both ends already agree on; they cost nothing to
+// describe and they fit no particular file. Dynamic codes (BTYPE=10) are built
+// from what a block actually contains and shipped with it, which is the last
+// 15% between this encoder and zlib. Everything below exists to build them.
+//
+// LENGTH-LIMITED, because DEFLATE gives a code length four bits (15 max) and a
+// Huffman tree over 286 symbols can be deeper than that. The distribution is
+// repaired after the fact by the standard transfer: take a leaf from the
+// deepest level that still has room, push it down one, and let two overflowing
+// codes rise to take its place. The result is a complete code of bounded depth
+// -- very slightly worse than optimal, which is the trade every DEFLATE
+// encoder makes.
+static uint64 HB_MAXNODE = 1152
+static uint64 HB_F   = 0        // node frequencies, 2n-1 of them
+static uint64 HB_P   = 0        // node parent, 0xFFFFFFFF at a root
+static uint64 HB_A   = 0        // node still a root and eligible to merge
+static uint64 HB_S   = 0        // leaf -> the symbol it stands for
+static uint64 HB_L   = 0        // leaf -> its depth in the tree
+static uint64 HB_ORD = 0        // leaves ordered by descending frequency
+static uint64 HB_BL  = 0        // how many codes at each length
+static uint64 HB_NC  = 0        // scratch for canonical code assignment
+static uint64 HB_INIT = 0
+
+fn dfl_min(uint64 a, uint64 b) -> uint64 {
+    if a < b { return a }
+    return b
+}
+
+fn hb_init() {
+    if HB_INIT != 0 { return }
+    HB_F   = alloc(HB_MAXNODE * 4)
+    HB_P   = alloc(HB_MAXNODE * 4)
+    HB_A   = alloc(HB_MAXNODE * 4)
+    HB_S   = alloc(HB_MAXNODE * 4)
+    HB_L   = alloc(HB_MAXNODE * 4)
+    HB_ORD = alloc(HB_MAXNODE * 4)
+    HB_BL  = alloc(HB_MAXNODE * 4)
+    HB_NC  = alloc(64 * 4)
+    HB_INIT = 1
+}
+
+// Code lengths for `n` symbols whose counts are at freqp, none longer than
+// maxbits, written to lenp. A symbol that does not occur gets length 0.
+fn hb_build(uint64 freqp, uint64 n, uint64 maxbits, uint64 lenp) {
+    uint64 i = 0
+    while i < n { store32(lenp + i * 4, 0)  i = i + 1 }
+
+    uint64 m = 0
+    i = 0
+    while i < n {
+        if load32(freqp + i * 4) != 0 {
+            store32(HB_S + m * 4, i)
+            store32(HB_F + m * 4, load32(freqp + i * 4))
+            m = m + 1
+        }
+        i = i + 1
+    }
+    // DEFLATE WANTS A COMPLETE CODE. One symbol yields a single one-bit code
+    // whose Kraft sum is a half: decoders differ on whether that is legal and
+    // none of them need it. Padding with the lowest unused symbols at frequency
+    // zero costs a bit or two and is always valid. An empty tree -- a block
+    // with no matches has no distance codes at all -- takes the same path.
+    i = 0
+    while m < 2 {
+        if i >= n { break }
+        if load32(freqp + i * 4) == 0 {
+            store32(HB_S + m * 4, i)
+            store32(HB_F + m * 4, 0)
+            m = m + 1
+        }
+        i = i + 1
+    }
+    if m < 2 { return }
+
+    uint64 nodes = m
+    i = 0
+    while i < nodes {
+        store32(HB_A + i * 4, 1)
+        store32(HB_P + i * 4, 0xFFFFFFFF)
+        i = i + 1
+    }
+    uint64 alive = nodes
+    while alive > 1 {
+        // The two lightest roots. Scanning beats a heap at this size and, more
+        // to the point, ties break on the lower index every time, so the same
+        // input always produces the same tree and the same boot image.
+        uint64 a = 0xFFFFFFFF
+        uint64 b = 0xFFFFFFFF
+        uint64 j = 0
+        while j < nodes {
+            if load32(HB_A + j * 4) != 0 {
+                uint64 fj = load32(HB_F + j * 4)
+                uint64 took = 0
+                if a == 0xFFFFFFFF { b = a  a = j  took = 1 }
+                else {
+                    if fj < load32(HB_F + a * 4) { b = a  a = j  took = 1 }
+                }
+                if took == 0 {
+                    if b == 0xFFFFFFFF { b = j }
+                    else {
+                        if fj < load32(HB_F + b * 4) { b = j }
+                    }
+                }
+            }
+            j = j + 1
+        }
+        store32(HB_F + nodes * 4, load32(HB_F + a * 4) + load32(HB_F + b * 4))
+        store32(HB_A + nodes * 4, 1)
+        store32(HB_P + nodes * 4, 0xFFFFFFFF)
+        store32(HB_P + a * 4, nodes)
+        store32(HB_P + b * 4, nodes)
+        store32(HB_A + a * 4, 0)
+        store32(HB_A + b * 4, 0)
+        nodes = nodes + 1
+        alive = alive - 1
+    }
+
+    i = 0
+    while i < m {
+        uint64 d = 0
+        uint64 p = load32(HB_P + i * 4)
+        while p != 0xFFFFFFFF {
+            d = d + 1
+            p = load32(HB_P + p * 4)
+        }
+        store32(HB_L + i * 4, d)
+        i = i + 1
+    }
+
+    i = 0
+    while i <= maxbits { store32(HB_BL + i * 4, 0)  i = i + 1 }
+    i = 0
+    while i < m {
+        uint64 d = load32(HB_L + i * 4)
+        if d > maxbits { d = maxbits }
+        store32(HB_BL + d * 4, load32(HB_BL + d * 4) + 1)
+        i = i + 1
+    }
+    // REPAIR THE DISTRIBUTION, AND MEASURE IT RATHER THAN COUNT THE OVERFLOW.
+    //
+    // Truncating a code to 15 bits makes it SHORTER, which claims more of the
+    // code space than the tree gave it. Kraft's sum -- 2^-length over every
+    // code, exactly 1 for a complete prefix code -- says how much is claimed,
+    // so it is computed here scaled by 2^maxbits and driven back down to
+    // exactly 2^maxbits.
+    //
+    // COUNTING THE OVERFLOWING LEAVES INSTEAD IS WRONG, and quietly. Each
+    // repair step below buys back exactly 2^-maxbits, but a leaf truncated from
+    // depth d gave away 2^-maxbits - 2^-d, which depends on d. Two steps per
+    // overflowing leaf is right only when every one of them sat at the same
+    // depth. On a Fibonacci-shaped frequency distribution -- the shape that
+    // drives a Huffman tree deepest, which is precisely when the limiter runs
+    // at all -- they do not, and the result is an OVER-subscribed code: more
+    // code space claimed than exists, which no decoder can read. It round-trips
+    // on everything that never triggers it.
+    uint64 kraft = 0
+    i = 1
+    while i <= maxbits {
+        kraft = kraft + (load32(HB_BL + i * 4) << (maxbits - i))
+        i = i + 1
+    }
+    uint64 target = 1 << maxbits
+    while kraft > target {
+        // Move one leaf down from the deepest level that still has one to
+        // spare; two codes that were too deep rise to take its place. The net
+        // effect on the sum is exactly -2^-maxbits, and the number of codes is
+        // unchanged.
+        uint64 h = maxbits - 1
+        while h > 0 {
+            if load32(HB_BL + h * 4) != 0 { break }
+            h = h - 1
+        }
+        if h == 0 { break }
+        if load32(HB_BL + maxbits * 4) == 0 { break }
+        store32(HB_BL + h * 4, load32(HB_BL + h * 4) - 1)
+        store32(HB_BL + (h + 1) * 4, load32(HB_BL + (h + 1) * 4) + 2)
+        store32(HB_BL + maxbits * 4, load32(HB_BL + maxbits * 4) - 1)
+        kraft = kraft - 1
+    }
+
+    // Hand the short codes to the frequent symbols. Sorting by count and then
+    // walking the repaired distribution gives the best assignment that
+    // distribution allows, and ties on the symbol index keep it reproducible.
+    i = 0
+    while i < m { store32(HB_ORD + i * 4, i)  i = i + 1 }
+    i = 0
+    while i < m {
+        uint64 best = i
+        uint64 j = i + 1
+        while j < m {
+            uint64 lj = load32(HB_ORD + j * 4)
+            uint64 lb = load32(HB_ORD + best * 4)
+            uint64 fj = load32(HB_F + lj * 4)
+            uint64 fb = load32(HB_F + lb * 4)
+            uint64 take = 0
+            if fj > fb { take = 1 }
+            else {
+                if fj == fb {
+                    if load32(HB_S + lj * 4) < load32(HB_S + lb * 4) { take = 1 }
+                }
+            }
+            if take != 0 { best = j }
+            j = j + 1
+        }
+        uint64 t = load32(HB_ORD + i * 4)
+        store32(HB_ORD + i * 4, load32(HB_ORD + best * 4))
+        store32(HB_ORD + best * 4, t)
+        i = i + 1
+    }
+
+    uint64 k = 0
+    uint64 bits = 1
+    while bits <= maxbits {
+        uint64 c = load32(HB_BL + bits * 4)
+        uint64 z = 0
+        while z < c {
+            uint64 leaf = load32(HB_ORD + k * 4)
+            store32(lenp + load32(HB_S + leaf * 4) * 4, bits)
+            k = k + 1
+            z = z + 1
+        }
+        bits = bits + 1
+    }
+}
+
+// Canonical codes from code lengths, RFC 1951 section 3.2.2: shortest lengths
+// first, and within a length in increasing symbol order. Both ends run this,
+// which is why only the lengths travel.
+fn hb_codes(uint64 lenp, uint64 n, uint64 maxbits, uint64 codep) {
+    uint64 i = 0
+    while i <= maxbits { store32(HB_NC + i * 4, 0)  i = i + 1 }
+    i = 0
+    while i < n {
+        uint64 l = load32(lenp + i * 4)
+        if l != 0 { store32(HB_NC + l * 4, load32(HB_NC + l * 4) + 1) }
+        i = i + 1
+    }
+    uint64 code = 0
+    uint64 prev = 0
+    uint64 bits = 1
+    while bits <= maxbits {
+        code = (code + prev) << 1
+        prev = load32(HB_NC + bits * 4)
+        store32(HB_NC + bits * 4, code)
+        // HB_NC now holds the NEXT code to hand out at this length, so `prev`
+        // had to be saved before the slot was overwritten.
+        bits = bits + 1
+    }
+    i = 0
+    while i < n {
+        uint64 l = load32(lenp + i * 4)
+        if l != 0 {
+            store32(codep + i * 4, load32(HB_NC + l * 4))
+            store32(HB_NC + l * 4, load32(HB_NC + l * 4) + 1)
+        } else {
+            store32(codep + i * 4, 0)
+        }
+        i = i + 1
+    }
+}
+// --- the symbol stores ------------------------------------------------------
+//
+// Matches and literals are buffered rather than written straight out, because
+// a dynamic block's code table cannot be built until the block's contents are
+// known -- and because where one block ends and the next begins is itself a
+// decision priced against the contents. A store is three parallel arrays over
+// a master block's worth of symbols: the match length (0 for a literal), the
+// literal byte or the distance, and the input offset the symbol starts at.
+// Three stores: the greedy parse, the optimal parse being built, and the
+// parse under trial in the current iteration.
+static uint64 DFL_SCAP = 0      // symbols per store, set at init
+
+static uint64 dfl_gbl = 0       // the greedy parse
+static uint64 dfl_gbv = 0
+static uint64 dfl_gbp = 0
+static uint64 dfl_gn = 0
+static uint64 dfl_obl = 0       // the optimal parse, the one written out
+static uint64 dfl_obv = 0
+static uint64 dfl_obp = 0
+static uint64 dfl_on = 0
+static uint64 dfl_wbl = 0       // one iteration's trial parse
+static uint64 dfl_wbv = 0
+static uint64 dfl_wbp = 0
+static uint64 dfl_wn = 0
+
+static uint64 DFL_LFREQ = 0     // 288 literal/length symbols
+static uint64 DFL_DFREQ = 0     // 30 distance codes
+static uint64 DFL_CLFREQ = 0    // 19 code-length symbols
+static uint64 DFL_LLEN = 0
+static uint64 DFL_DLEN = 0
+static uint64 DFL_CLLEN = 0
+static uint64 DFL_LCODE = 0
+static uint64 DFL_DCODE = 0
+static uint64 DFL_CLCODE = 0
+static uint64 DFL_CLSYM = 0     // the run-length coded tree description
+static uint64 DFL_CLEXT = 0
+static uint64 DFL_CLORDER = 0
+static uint64 dfl_ncl = 0
+
+fn dfl_alloc_store(uint64 which) {
+    uint64 bl = alloc(DFL_SCAP * 4)
+    uint64 bv = alloc(DFL_SCAP * 4)
+    uint64 bp = alloc((DFL_SCAP + 1) * 4)
+    if which == 0 { dfl_gbl = bl  dfl_gbv = bv  dfl_gbp = bp }
+    if which == 1 { dfl_obl = bl  dfl_obv = bv  dfl_obp = bp }
+    if which == 2 { dfl_wbl = bl  dfl_wbv = bv  dfl_wbp = bp }
+}
+
+fn dfl_binit() {
+    DFL_SCAP = DFL_MB + 1
+    dfl_alloc_store(0)
+    dfl_alloc_store(1)
+    dfl_alloc_store(2)
+    DFL_LFREQ = alloc(288 * 4)
+    DFL_DFREQ = alloc(30 * 4)
+    DFL_CLFREQ = alloc(19 * 4)
+    DFL_LLEN = alloc(288 * 4)
+    DFL_DLEN = alloc(30 * 4)
+    DFL_CLLEN = alloc(19 * 4)
+    DFL_LCODE = alloc(288 * 4)
+    DFL_DCODE = alloc(30 * 4)
+    DFL_CLCODE = alloc(19 * 4)
+    DFL_CLSYM = alloc(400 * 4)
+    DFL_CLEXT = alloc(400 * 4)
+    DFL_CLORDER = alloc(19 * 4)
+    // The order the code-length lengths travel in, RFC 1951 section 3.2.7. It
+    // puts the symbols most likely to be unused last, so HCLEN can cut them.
+    store32(DFL_CLORDER +  0 * 4, 16)  store32(DFL_CLORDER +  1 * 4, 17)
+    store32(DFL_CLORDER +  2 * 4, 18)  store32(DFL_CLORDER +  3 * 4, 0)
+    store32(DFL_CLORDER +  4 * 4, 8)   store32(DFL_CLORDER +  5 * 4, 7)
+    store32(DFL_CLORDER +  6 * 4, 9)   store32(DFL_CLORDER +  7 * 4, 6)
+    store32(DFL_CLORDER +  8 * 4, 10)  store32(DFL_CLORDER +  9 * 4, 5)
+    store32(DFL_CLORDER + 10 * 4, 11)  store32(DFL_CLORDER + 11 * 4, 4)
+    store32(DFL_CLORDER + 12 * 4, 12)  store32(DFL_CLORDER + 13 * 4, 3)
+    store32(DFL_CLORDER + 14 * 4, 13)  store32(DFL_CLORDER + 15 * 4, 2)
+    store32(DFL_CLORDER + 16 * 4, 14)  store32(DFL_CLORDER + 17 * 4, 1)
+    store32(DFL_CLORDER + 18 * 4, 15)
+}
+
+// Append one symbol to the work store. `bp` of a symbol is where it starts;
+// the sentinel at index n is where the next one would, so any range's byte
+// extent is bp[end] - bp[start].
+fn dfl_wpush(uint64 l, uint64 v, uint64 pos) {
+    store32(dfl_wbl + dfl_wn * 4, l)
+    store32(dfl_wbv + dfl_wn * 4, v)
+    store32(dfl_wbp + dfl_wn * 4, pos)
+    dfl_wn = dfl_wn + 1
+    if l == 0 { store32(dfl_wbp + dfl_wn * 4, pos + 1) }
+    else { store32(dfl_wbp + dfl_wn * 4, pos + l) }
+}
+
+// Copy the work store's symbols [0, wn) onto the end of store `which`.
+fn dfl_append_work(uint64 which) {
+    uint64 bl = dfl_gbl
+    uint64 bv = dfl_gbv
+    uint64 bp = dfl_gbp
+    uint64 n = dfl_gn
+    if which == 1 { bl = dfl_obl  bv = dfl_obv  bp = dfl_obp  n = dfl_on }
+    uint64 i = 0
+    while i < dfl_wn {
+        store32(bl + (n + i) * 4, load32(dfl_wbl + i * 4))
+        store32(bv + (n + i) * 4, load32(dfl_wbv + i * 4))
+        store32(bp + (n + i) * 4, load32(dfl_wbp + i * 4))
+        i = i + 1
+    }
+    store32(bp + (n + dfl_wn) * 4, load32(dfl_wbp + dfl_wn * 4))
+    if which == 0 { dfl_gn = n + dfl_wn } else { dfl_on = n + dfl_wn }
+}
+
+// Count the symbols of store (bl, bv) over [s, e) into the frequency tables.
+// The end-of-block symbol is NOT counted here; the pricer and the writer both
+// add it, exactly once, because every block emits 256 exactly once.
+fn dfl_count(uint64 bl, uint64 bv, uint64 s, uint64 e) {
+    uint64 i = 0
+    while i < 288 { store32(DFL_LFREQ + i * 4, 0)  i = i + 1 }
+    i = 0
+    while i < 30 { store32(DFL_DFREQ + i * 4, 0)  i = i + 1 }
+    i = s
+    while i < e {
+        uint64 l = load32(bl + i * 4)
+        if l == 0 {
+            uint64 b = load32(bv + i * 4)
+            store32(DFL_LFREQ + b * 4, load32(DFL_LFREQ + b * 4) + 1)
+        } else {
+            uint64 ls = 257 + load8(dfl_lcof + l)
+            uint64 dc = load8(dfl_dcof + load32(bv + i * 4))
+            store32(DFL_LFREQ + ls * 4, load32(DFL_LFREQ + ls * 4) + 1)
+            store32(DFL_DFREQ + dc * 4, load32(DFL_DFREQ + dc * 4) + 1)
+        }
+        i = i + 1
+    }
+}
+
+// --- the tree description ---------------------------------------------------
+
+fn dfl_comb_len(uint64 i, uint64 hlit) -> uint64 {
+    if i < hlit { return load32(DFL_LLEN + i * 4) }
+    return load32(DFL_DLEN + (i - hlit) * 4)
+}
+
+fn dfl_cl_emit(uint64 sym, uint64 ext) {
+    store32(DFL_CLSYM + dfl_ncl * 4, sym)
+    store32(DFL_CLEXT + dfl_ncl * 4, ext)
+    dfl_ncl = dfl_ncl + 1
+    store32(DFL_CLFREQ + sym * 4, load32(DFL_CLFREQ + sym * 4) + 1)
+}
+
+// Run-length code the two trees' lengths into the code-length alphabet, RFC
+// 1951 section 3.2.7: 16 repeats the previous length 3-6 times, 17 runs 3-10
+// zeros and 18 runs 11-138. A tree is mostly zeros -- 286 literal slots of
+// which a block uses a fraction -- so 18 is what makes the description small.
+fn dfl_build_cl(uint64 hlit, uint64 hdist) {
+    dfl_ncl = 0
+    uint64 i = 0
+    while i < 19 { store32(DFL_CLFREQ + i * 4, 0)  i = i + 1 }
+    uint64 total = hlit + hdist
+    i = 0
+    while i < total {
+        uint64 cur = dfl_comb_len(i, hlit)
+        uint64 run = 1
+        while i + run < total {
+            if dfl_comb_len(i + run, hlit) != cur { break }
+            run = run + 1
+        }
+        if cur == 0 {
+            while run >= 3 {
+                uint64 c = dfl_min(run, 138)
+                if c >= 11 { dfl_cl_emit(18, c - 11) } else { dfl_cl_emit(17, c - 3) }
+                run = run - c
+                i = i + c
+            }
+            while run > 0 {
+                dfl_cl_emit(0, 0)
+                run = run - 1
+                i = i + 1
+            }
+        } else {
+            // The first one is spelled out; only repeats of it can use 16.
+            dfl_cl_emit(cur, 0)
+            i = i + 1
+            run = run - 1
+            while run >= 3 {
+                uint64 c2 = dfl_min(run, 6)
+                dfl_cl_emit(16, c2 - 3)
+                run = run - c2
+                i = i + c2
+            }
+            while run > 0 {
+                dfl_cl_emit(cur, 0)
+                run = run - 1
+                i = i + 1
+            }
+        }
+    }
+}
+
+fn dfl_cl_extbits(uint64 sym) -> uint64 {
+    if sym == 16 { return 2 }
+    if sym == 17 { return 3 }
+    if sym == 18 { return 7 }
+    return 0
+}
+// --- pricing a block from its frequencies -----------------------------------
+//
+// THREE WAYS TO SPEND A BLOCK and the cheapest one wins, measured rather than
+// guessed. Stored costs eight bits a byte and describes nothing; fixed costs
+// the RFC's table and describes nothing; dynamic describes its own codes and
+// then beats both on anything with structure. All three are priced from the
+// frequency tables alone -- a symbol's cost is its code length plus its extra
+// bits, so a block's cost is a dot product -- which is what lets the block
+// splitter below ask the price of thousands of candidate blocks.
+static uint64 dfl_hlit = 0
+static uint64 dfl_hdist = 0
+static uint64 dfl_hclen = 0
+
+// The fixed code as a length table, so one cost function serves both.
+static uint64 DFL_FLLEN = 0
+static uint64 DFL_FDLEN = 0
+
+// 288 SYMBOLS, NOT 286, AND THE DIFFERENCE IS NOT COSMETIC. A dynamic block
+// describes at most 286 literal/length codes because 286 and 287 can never
+// occur. The FIXED code in RFC 1951 section 3.2.6 is nonetheless defined over
+// all 288, and those two extra eight-bit codes are counted when the canonical
+// assignment computes where the nine-bit codes start. Build the table over 286
+// and every code for a byte above 143 comes out four too low -- which decodes
+// to the wrong byte, and only for inputs that contain one. ASCII text, and a
+// kernel image whose blocks all go dynamic, both look perfectly fine.
+fn dfl_fixed_tables() {
+    DFL_FLLEN = alloc(288 * 4)
+    DFL_FDLEN = alloc(30 * 4)
+    uint64 i = 0
+    while i < 288 { store32(DFL_FLLEN + i * 4, dfl_fixed_len(i))  i = i + 1 }
+    i = 0
+    while i < 30 { store32(DFL_FDLEN + i * 4, 5)  i = i + 1 }
+}
+
+// Bits to write the counted symbols (plus one end-of-block) with the given
+// code lengths, extra bits included.
+fn dfl_cost_freq(uint64 lenp, uint64 dlenp) -> uint64 {
+    uint64 bits = load32(lenp + 256 * 4)
+    uint64 i = 0
+    while i < 256 {
+        bits = bits + load32(DFL_LFREQ + i * 4) * load32(lenp + i * 4)
+        i = i + 1
+    }
+    i = 0
+    while i < 29 {
+        uint64 f = load32(DFL_LFREQ + (257 + i) * 4)
+        bits = bits + f * (load32(lenp + (257 + i) * 4) + DFL_LEXT[i])
+        i = i + 1
+    }
+    i = 0
+    while i < 30 {
+        uint64 f = load32(DFL_DFREQ + i * 4)
+        bits = bits + f * (load32(dlenp + i * 4) + DFL_DEXT[i])
+        i = i + 1
+    }
+    return bits
+}
+
+// The dynamic block for the counted frequencies: both trees, their
+// description, and the price in bits, header included. Leaves the trees and
+// the description in the tables for the writer.
+fn dfl_price_dynamic() -> uint64 {
+    store32(DFL_LFREQ + 256 * 4, 1)
+    hb_build(DFL_LFREQ, 286, 15, DFL_LLEN)
+    hb_build(DFL_DFREQ, 30, 15, DFL_DLEN)
+    dfl_hlit = 257
+    uint64 i = 286
+    while i > 257 {
+        if load32(DFL_LLEN + (i - 1) * 4) != 0 { dfl_hlit = i  break }
+        i = i - 1
+    }
+    dfl_hdist = 1
+    i = 30
+    while i > 1 {
+        if load32(DFL_DLEN + (i - 1) * 4) != 0 { dfl_hdist = i  break }
+        i = i - 1
+    }
+    dfl_build_cl(dfl_hlit, dfl_hdist)
+    hb_build(DFL_CLFREQ, 19, 7, DFL_CLLEN)
+    dfl_hclen = 4
+    i = 19
+    while i > 4 {
+        if load32(DFL_CLLEN + load32(DFL_CLORDER + (i - 1) * 4) * 4) != 0 {
+            dfl_hclen = i
+            break
+        }
+        i = i - 1
+    }
+    uint64 dyn = (((5 + 5) + 4) + 3 * dfl_hclen) + 3
+    i = 0
+    while i < dfl_ncl {
+        uint64 cs = load32(DFL_CLSYM + i * 4)
+        dyn = dyn + load32(DFL_CLLEN + cs * 4) + dfl_cl_extbits(cs)
+        i = i + 1
+    }
+    return dyn + dfl_cost_freq(DFL_LLEN, DFL_DLEN)
+}
+
+fn dfl_price_fixed() -> uint64 {
+    store32(DFL_LFREQ + 256 * 4, 1)
+    return 3 + dfl_cost_freq(DFL_FLLEN, DFL_FDLEN)
+}
+
+// Stored pays for its own alignment, and for a fresh 5-byte header every
+// 65535 bytes. `cnt` is the bit-writer's fill at the point the block starts.
+fn dfl_price_stored(uint64 nbytes, uint64 cnt) -> uint64 {
+    uint64 chunks = (nbytes + 65534) / 65535
+    if chunks == 0 { chunks = 1 }
+    uint64 pad = 0
+    if ((cnt + 3) & 7) != 0 { pad = 8 - ((cnt + 3) & 7) }
+    return ((3 + pad) + chunks * 40) + nbytes * 8
+}
+
+// --- writing a block --------------------------------------------------------
+
+fn dfl_emit_symbols(uint64 bl, uint64 bv, uint64 s, uint64 e, uint64 lenp, uint64 codep, uint64 dlenp, uint64 dcodep) {
+    uint64 i = s
+    while i < e {
+        uint64 l = load32(bl + i * 4)
+        uint64 v = load32(bv + i * 4)
+        if l == 0 {
+            dfl_code(load32(codep + v * 4), load32(lenp + v * 4))
+        } else {
+            uint64 lc = load8(dfl_lcof + l)
+            dfl_code(load32(codep + (257 + lc) * 4), load32(lenp + (257 + lc) * 4))
+            if DFL_LEXT[lc] != 0 { dfl_bits(l - DFL_LBASE[lc], DFL_LEXT[lc]) }
+            uint64 dc = load8(dfl_dcof + v)
+            dfl_code(load32(dcodep + dc * 4), load32(dlenp + dc * 4))
+            if DFL_DEXT[dc] != 0 { dfl_bits(v - DFL_DBASE[dc], DFL_DEXT[dc]) }
+        }
+        i = i + 1
+    }
+    dfl_code(load32(codep + 256 * 4), load32(lenp + 256 * 4))
+}
+
+fn dfl_align() {
+    if dfl_cnt != 0 { dfl_bits(0, 8 - dfl_cnt) }
+}
+
+// A stored block carries at most 65535 bytes, so a long one becomes several.
+// Only the last of them may be marked final.
+fn dfl_emit_stored_block(uint64 src, uint64 start, uint64 nbytes, uint64 last) {
+    uint64 off = 0
+    while 1 {
+        uint64 n = dfl_min(nbytes - off, 65535)
+        uint64 isfinal = 0
+        if last != 0 {
+            if off + n >= nbytes { isfinal = 1 }
+        }
+        dfl_bits(isfinal, 1)
+        dfl_bits(0, 2)
+        dfl_align()
+        store8(dfl_out + dfl_pos + 0, n & 0xFF)
+        store8(dfl_out + dfl_pos + 1, (n >> 8) & 0xFF)
+        store8(dfl_out + dfl_pos + 2, (n ^ 0xFFFF) & 0xFF)
+        store8(dfl_out + dfl_pos + 3, ((n ^ 0xFFFF) >> 8) & 0xFF)
+        dfl_pos = dfl_pos + 4
+        uint64 k = 0
+        while k < n {
+            store8(dfl_out + dfl_pos + k, load8(src + start + off + k))
+            k = k + 1
+        }
+        dfl_pos = dfl_pos + n
+        off = off + n
+        if off >= nbytes { break }
+    }
+    // An empty final block still needs its three bits and its LEN/NLEN, which
+    // the loop above writes once because it runs before it tests.
+}
+
+// Write symbols [s, e) of the optimal store as one block, whichever way is
+// cheapest, priced per block so one incompressible region in an otherwise
+// compressible file costs only itself.
+fn dfl_write_block(uint64 src, uint64 bl, uint64 bv, uint64 bp, uint64 s, uint64 e, uint64 last) {
+    uint64 bstart = load32(bp + s * 4)
+    uint64 nbytes = load32(bp + e * 4) - bstart
+    dfl_count(bl, bv, s, e)
+    uint64 dyn = dfl_price_dynamic()
+    uint64 fix = dfl_price_fixed()
+    uint64 sto = dfl_price_stored(nbytes, dfl_cnt)
+    if sto <= dyn {
+        if sto <= fix {
+            dfl_emit_stored_block(src, bstart, nbytes, last)
+            return
+        }
+    }
+    if fix <= dyn {
+        dfl_bits(last, 1)
+        dfl_bits(1, 2)
+        hb_codes(DFL_FLLEN, 288, 15, DFL_LCODE)
+        hb_codes(DFL_FDLEN, 30, 15, DFL_DCODE)
+        dfl_emit_symbols(bl, bv, s, e, DFL_FLLEN, DFL_LCODE, DFL_FDLEN, DFL_DCODE)
+        return
+    }
+    dfl_bits(last, 1)
+    dfl_bits(2, 2)
+    dfl_bits(dfl_hlit - 257, 5)
+    dfl_bits(dfl_hdist - 1, 5)
+    dfl_bits(dfl_hclen - 4, 4)
+    uint64 i = 0
+    while i < dfl_hclen {
+        dfl_bits(load32(DFL_CLLEN + load32(DFL_CLORDER + i * 4) * 4), 3)
+        i = i + 1
+    }
+    hb_codes(DFL_CLLEN, 19, 7, DFL_CLCODE)
+    i = 0
+    while i < dfl_ncl {
+        uint64 cs = load32(DFL_CLSYM + i * 4)
+        dfl_code(load32(DFL_CLCODE + cs * 4), load32(DFL_CLLEN + cs * 4))
+        uint64 eb = dfl_cl_extbits(cs)
+        if eb != 0 { dfl_bits(load32(DFL_CLEXT + i * 4), eb) }
+        i = i + 1
+    }
+    hb_codes(DFL_LLEN, 286, 15, DFL_LCODE)
+    hb_codes(DFL_DLEN, 30, 15, DFL_DCODE)
+    dfl_emit_symbols(bl, bv, s, e, DFL_LLEN, DFL_LCODE, DFL_DLEN, DFL_DCODE)
+}
+
+// --- the cost model ---------------------------------------------------------
+//
+// THE PARSER PRICES A SYMBOL AT ITS ENTROPY, NOT ITS CODE LENGTH. A code
+// length is an integer and a whole block's worth of decisions made against
+// integers all tie the same way; -log2(count / total) in 1/256ths of a bit
+// separates them. A symbol the previous parse never produced is charged as if
+// it had appeared once, so it can still be chosen when nothing else fits.
+static uint64 DFL_LCOST = 0     // 288 u64: literal/length symbol
+static uint64 DFL_DCOST = 0     // 30 u64: distance code, extra bits included
+static uint64 DFL_LENC = 0      // 259 u64: match length, extra bits included
+
+// 256 * log2(x) for x >= 1, rounded down, by binary long division on the
+// mantissa: eight squarings, each yielding one fraction bit.
+fn dfl_log2q8(uint64 x) -> uint64 {
+    uint64 n = 0
+    uint64 t = x
+    while t >= 2 { t = t >> 1  n = n + 1 }
+    uint64 m = 0
+    if n <= 28 { m = x << (28 - n) } else { m = x >> (n - 28) }
+    uint64 frac = 0
+    uint64 k = 0
+    while k < 8 {
+        m = (m * m) >> 28
+        frac = frac << 1
+        if m >= (2 << 28) { m = m >> 1  frac = frac | 1 }
+        k = k + 1
+    }
+    return (n << 8) | frac
+}
+
+fn dfl_entropy_costs(uint64 freqp, uint64 n, uint64 costp) {
+    uint64 total = 0
+    uint64 i = 0
+    while i < n { total = total + load32(freqp + i * 4)  i = i + 1 }
+    uint64 lt = 0
+    if total != 0 { lt = dfl_log2q8(total) }
+    i = 0
+    while i < n {
+        uint64 f = load32(freqp + i * 4)
+        uint64 c = lt
+        if f != 0 {
+            uint64 lf = dfl_log2q8(f)
+            if lf < lt { c = lt - lf } else { c = 0 }
+        }
+        store64(costp + i * 8, c)
+        i = i + 1
+    }
+}
+
+// Cost tables from whatever the frequency tables hold.
+fn dfl_set_costs() {
+    dfl_entropy_costs(DFL_LFREQ, 288, DFL_LCOST)
+    dfl_entropy_costs(DFL_DFREQ, 30, DFL_DCOST)
+    uint64 k = 3
+    while k <= 258 {
+        uint64 lc = load8(dfl_lcof + k)
+        store64(DFL_LENC + k * 8, load64(DFL_LCOST + (257 + lc) * 8) + (DFL_LEXT[lc] << 8))
+        k = k + 1
+    }
+    uint64 d = 0
+    while d < 30 {
+        store64(DFL_DCOST + d * 8, load64(DFL_DCOST + d * 8) + (DFL_DEXT[d] << 8))
+        d = d + 1
+    }
+}
+
+// --- the optimal parse ------------------------------------------------------
+//
+// SHORTEST PATH OVER THE BLOCK. Every input offset is a node; a literal is an
+// edge of length one and a match of length L is an edge of length L, each
+// weighted by the cost model. Walking the offsets in order and relaxing every
+// edge out of each gives the cheapest way to reach the block's end, and
+// walking the recorded predecessors back from the end gives the parse. Greedy
+// and lazy matching are heuristics for this; this is the thing itself, for
+// the costs it was given -- and the costs are then re-derived from its own
+// output and it is run again.
+static uint64 dfl_cost = 0      // u64 [DFL_MB + 1]: cheapest arrival
+static uint64 dfl_plen = 0      // u32: the edge that arrived, 1 for a literal
+static uint64 dfl_pdist = 0
+
+fn dfl_parse(uint64 src, uint64 bs, uint64 be) {
+    uint64 n = be - bs
+    store64(dfl_cost, 0)
+    uint64 i = 1
+    while i <= n { store64(dfl_cost + i * 8, 0xFFFFFFFFFFFFFFFF)  i = i + 1 }
+    i = 0
+    while i < n {
+        uint64 pos = bs + i
+        uint64 ci = load64(dfl_cost + i * 8)
+        // A LONG RUN OF ONE BYTE, more than 258 of it behind and 516 ahead,
+        // takes 258-byte matches at distance 1 and nothing else is worth
+        // relaxing. The 258 positions ahead are settled in one sweep.
+        uint64 skip = 0
+        if i > DFL_MAXM + 1 {
+            if i + DFL_MAXM * 2 + 1 < n {
+                if load32(dfl_same + (pos - dfl_ms) * 4) > DFL_MAXM * 2 {
+                    if load32(dfl_same + (pos - dfl_ms - DFL_MAXM) * 4) > DFL_MAXM {
+                        skip = 1
+                    }
+                }
+            }
+        }
+        if skip != 0 {
+            uint64 sc = load64(DFL_LENC + DFL_MAXM * 8) + load64(DFL_DCOST + 0)
+            uint64 q = 0
+            while q < DFL_MAXM {
+                uint64 cq = load64(dfl_cost + (i + q) * 8)
+                uint64 t = i + q + DFL_MAXM
+                if cq != 0xFFFFFFFFFFFFFFFF {
+                    if cq + sc < load64(dfl_cost + t * 8) {
+                        store64(dfl_cost + t * 8, cq + sc)
+                        store32(dfl_plen + t * 4, DFL_MAXM)
+                        store32(dfl_pdist + t * 4, 1)
+                    }
+                }
+                q = q + 1
+            }
+            i = i + DFL_MAXM
+            continue
+        }
+        uint64 c1 = ci + load64(DFL_LCOST + load8(src + pos) * 8)
+        if c1 < load64(dfl_cost + (i + 1) * 8) {
+            store64(dfl_cost + (i + 1) * 8, c1)
+            store32(dfl_plen + (i + 1) * 4, 1)
+        }
+        uint64 slot = dfl_cache + ((pos - dfl_ms) * DFL_CK) * 4
+        uint64 room = n - i
+        uint64 prevl = DFL_MINM - 1
+        uint64 e = 0
+        while e < DFL_CK {
+            uint64 v = load32(slot + e * 4)
+            if v == 0 { break }
+            uint64 l = v >> 16
+            uint64 d = v & 0xFFFF
+            if l > room { l = room }
+            uint64 dc = ci + load64(DFL_DCOST + load8(dfl_dcof + d) * 8)
+            uint64 k = prevl + 1
+            while k <= l {
+                uint64 c = dc + load64(DFL_LENC + k * 8)
+                if c < load64(dfl_cost + (i + k) * 8) {
+                    store64(dfl_cost + (i + k) * 8, c)
+                    store32(dfl_plen + (i + k) * 4, k)
+                    store32(dfl_pdist + (i + k) * 4, d)
+                }
+                k = k + 1
+            }
+            if l > prevl { prevl = l }
+            if prevl >= room { break }
+            e = e + 1
+        }
+        i = i + 1
+    }
+    // Trace the predecessors back from the end, then lay the symbols out
+    // forwards. A path that does not reach 0 is a parser bug, and it exits
+    // rather than write a stream that is wrong somewhere.
+    uint64 cnt = 0
+    i = n
+    while i > 0 {
+        uint64 l = load32(dfl_plen + i * 4)
+        if l == 0 { exit(97) }
+        if l > i { exit(98) }
+        i = i - l
+        cnt = cnt + 1
+    }
+    dfl_wn = cnt
+    store32(dfl_wbp + cnt * 4, be)
+    i = n
+    uint64 w = cnt
+    while i > 0 {
+        uint64 l = load32(dfl_plen + i * 4)
+        w = w - 1
+        i = i - l
+        store32(dfl_wbp + w * 4, bs + i)
+        if l == 1 {
+            store32(dfl_wbl + w * 4, 0)
+            store32(dfl_wbv + w * 4, load8(src + bs + i))
+        } else {
+            store32(dfl_wbl + w * 4, l)
+            store32(dfl_wbv + w * 4, load32(dfl_pdist + (i + l) * 4))
+        }
+    }
+}
+
+// Greedy with one-step lazy matching, from the cache, into the work store.
+// It is the parse the first cost model is derived from, and the parse the
+// first block split is made on; the optimal parse replaces it.
+fn dfl_greedy(uint64 src, uint64 bs, uint64 be) {
+    dfl_wn = 0
+    store32(dfl_wbp, bs)
+    uint64 pos = bs
+    while pos < be {
+        uint64 m = dfl_longest(pos)
+        uint64 l = m >> 16
+        if l > be - pos { l = be - pos }
+        if l >= DFL_MINM {
+            if pos + 1 < be {
+                uint64 nl = dfl_longest(pos + 1) >> 16
+                if nl > be - (pos + 1) { nl = be - (pos + 1) }
+                if nl > l { l = 0 }
+            }
+        }
+        if l >= DFL_MINM {
+            dfl_wpush(l, m & 0xFFFF, pos)
+            pos = pos + l
+        } else {
+            dfl_wpush(0, load8(src + pos), pos)
+            pos = pos + 1
+        }
+    }
+}
+
+// --- iterating the cost model -----------------------------------------------
+//
+// The parse depends on the costs and the costs on the parse, so the two are
+// alternated: parse, count, re-price, parse again. Most of the gain is in the
+// first few rounds; the rest are cheap because the matches are cached. When
+// a round changes nothing the counts are perturbed -- a deterministic
+// shuffle, so the same input still yields the same stream -- and the best
+// parse seen is what is kept, whichever round produced it.
+static uint64 DFL_ITER = 15
+static uint64 dfl_bestbl = 0    // the best parse of the current block
+static uint64 dfl_bestbv = 0
+static uint64 dfl_bestbp = 0
+static uint64 dfl_bestn = 0
+static uint64 dfl_lfq_last = 0  // 288 u32
+static uint64 dfl_dfq_last = 0  // 30 u32
+static uint64 dfl_lfq_best = 0
+static uint64 dfl_dfq_best = 0
+static uint64 dfl_rz = 2
+static uint64 dfl_rw = 1
+
+fn dfl_ran() -> uint64 {
+    dfl_rz = (36969 * (dfl_rz & 65535) + (dfl_rz >> 16)) & 0xFFFFFFFF
+    dfl_rw = (18000 * (dfl_rw & 65535) + (dfl_rw >> 16)) & 0xFFFFFFFF
+    return ((dfl_rz << 16) + dfl_rw) & 0xFFFFFFFF
+}
+
+fn dfl_randomize(uint64 freqp, uint64 n) {
+    uint64 i = 0
+    while i < n {
+        if ((dfl_ran() >> 4) % 3) == 0 {
+            store32(freqp + i * 4, load32(freqp + (dfl_ran() % n) * 4))
+        }
+        i = i + 1
+    }
+}
+
+fn dfl_copy32(uint64 dst, uint64 srcp, uint64 n) {
+    uint64 i = 0
+    while i < n { store32(dst + i * 4, load32(srcp + i * 4))  i = i + 1 }
+}
+
+fn dfl_keep_work_as_best() {
+    dfl_copy32(dfl_bestbl, dfl_wbl, dfl_wn)
+    dfl_copy32(dfl_bestbv, dfl_wbv, dfl_wn)
+    dfl_copy32(dfl_bestbp, dfl_wbp, dfl_wn + 1)
+    dfl_bestn = dfl_wn
+}
+
+// The best parse of [bs, be) over DFL_ITER rounds, left in dfl_best*, and its
+// price. `init` says where the first cost model comes from: 0 derives it from
+// a greedy parse of the range, 1 takes the frequency tables as the caller
+// left them.
+fn dfl_optimal(uint64 src, uint64 bs, uint64 be, uint64 init) -> uint64 {
+    dfl_rz = 2
+    dfl_rw = 1
+    if init == 0 {
+        dfl_greedy(src, bs, be)
+        dfl_count(dfl_wbl, dfl_wbv, 0, dfl_wn)
+    }
+    store32(DFL_LFREQ + 256 * 4, 1)
+    uint64 best = 0xFFFFFFFFFFFFFFFF
+    uint64 lastcost = 0
+    uint64 randomized = 0
+    uint64 it = 0
+    while it < DFL_ITER {
+        dfl_set_costs()
+        dfl_parse(src, bs, be)
+        dfl_count(dfl_wbl, dfl_wbv, 0, dfl_wn)
+        uint64 cost = dfl_price_dynamic()
+        if cost < best {
+            best = cost
+            dfl_keep_work_as_best()
+            dfl_copy32(dfl_lfq_best, DFL_LFREQ, 288)
+            dfl_copy32(dfl_dfq_best, DFL_DFREQ, 30)
+        }
+        if randomized != 0 {
+            // Half of last round's counts folded in, so the model does not
+            // swing between two parses.
+            uint64 j = 0
+            while j < 288 {
+                store32(DFL_LFREQ + j * 4, load32(DFL_LFREQ + j * 4) * 2 + load32(dfl_lfq_last + j * 4))
+                j = j + 1
+            }
+            j = 0
+            while j < 30 {
+                store32(DFL_DFREQ + j * 4, load32(DFL_DFREQ + j * 4) * 2 + load32(dfl_dfq_last + j * 4))
+                j = j + 1
+            }
+        }
+        dfl_copy32(dfl_lfq_last, DFL_LFREQ, 288)
+        dfl_copy32(dfl_dfq_last, DFL_DFREQ, 30)
+        if it > 5 {
+            if cost == lastcost {
+                dfl_copy32(DFL_LFREQ, dfl_lfq_best, 288)
+                dfl_copy32(DFL_DFREQ, dfl_dfq_best, 30)
+                dfl_randomize(DFL_LFREQ, 288)
+                dfl_randomize(DFL_DFREQ, 30)
+                store32(DFL_LFREQ + 256 * 4, 1)
+                randomized = 1
+            }
+        }
+        lastcost = cost
+        it = it + 1
+    }
+    return best
+}
+
+// Append the best parse to store `which` (0 greedy, 1 optimal).
+fn dfl_append_best(uint64 which) {
+    uint64 bl = dfl_gbl
+    uint64 bv = dfl_gbv
+    uint64 bp = dfl_gbp
+    uint64 n = dfl_gn
+    if which == 1 { bl = dfl_obl  bv = dfl_obv  bp = dfl_obp  n = dfl_on }
+    uint64 i = 0
+    while i < dfl_bestn {
+        store32(bl + (n + i) * 4, load32(dfl_bestbl + i * 4))
+        store32(bv + (n + i) * 4, load32(dfl_bestbv + i * 4))
+        store32(bp + (n + i) * 4, load32(dfl_bestbp + i * 4))
+        i = i + 1
+    }
+    store32(bp + (n + dfl_bestn) * 4, load32(dfl_bestbp + dfl_bestn * 4))
+    if which == 0 { dfl_gn = n + dfl_bestn } else { dfl_on = n + dfl_bestn }
+}
+
+// Copy symbols [s, e) of the optimal store onto the end of the greedy store.
+fn dfl_copy_range_to_g(uint64 s, uint64 e) {
+    uint64 i = s
+    while i < e {
+        store32(dfl_gbl + dfl_gn * 4, load32(dfl_obl + i * 4))
+        store32(dfl_gbv + dfl_gn * 4, load32(dfl_obv + i * 4))
+        store32(dfl_gbp + dfl_gn * 4, load32(dfl_obp + i * 4))
+        dfl_gn = dfl_gn + 1
+        i = i + 1
+    }
+    store32(dfl_gbp + dfl_gn * 4, load32(dfl_obp + e * 4))
+}
+
+// --- block splitting --------------------------------------------------------
+//
+// WHERE A BLOCK ENDS IS PRICED, NOT COUNTED. A block's tables fit its
+// contents; when the contents change character, two blocks with two tables
+// beat one block with a compromise, and the only way to know where is to ask
+// the price of both halves. The split point is searched by sampling nine
+// candidates across the range, narrowing around the best, and finishing with
+// a linear scan -- each candidate priced by one pass that accumulates the
+// left half's counts and subtracts them from the whole for the right.
+static uint64 DFL_MAXSPLIT = 64
+static uint64 DFL_NPROBE = 25    // candidates priced per narrowing round
+static uint64 dfl_splits = 0    // sorted split points, symbol indices
+static uint64 dfl_nsplit = 0
+static uint64 dfl_lfq_tot = 0   // 288 u32: counts of the whole range
+static uint64 dfl_dfq_tot = 0
+static uint64 dfl_lfq_acc = 0   // running counts of the left part
+static uint64 dfl_dfq_acc = 0
+static uint64 dfl_probe = 0     // the candidate points of one round
+static uint64 dfl_probev = 0
+static uint64 dfl_splitv = 0
+
+fn dfl_acc_sym(uint64 bl, uint64 bv, uint64 i) {
+    uint64 l = load32(bl + i * 4)
+    if l == 0 {
+        uint64 b = load32(bv + i * 4)
+        store32(dfl_lfq_acc + b * 4, load32(dfl_lfq_acc + b * 4) + 1)
+    } else {
+        uint64 ls = 257 + load8(dfl_lcof + l)
+        uint64 dc = load8(dfl_dcof + load32(bv + i * 4))
+        store32(dfl_lfq_acc + ls * 4, load32(dfl_lfq_acc + ls * 4) + 1)
+        store32(dfl_dfq_acc + dc * 4, load32(dfl_dfq_acc + dc * 4) + 1)
+    }
+}
+
+// Price of splitting here: the left part is the accumulator, the right part
+// is the total less the accumulator.
+fn dfl_price_two() -> uint64 {
+    dfl_copy32(DFL_LFREQ, dfl_lfq_acc, 288)
+    dfl_copy32(DFL_DFREQ, dfl_dfq_acc, 30)
+    uint64 v = dfl_price_dynamic()
+    uint64 i = 0
+    while i < 288 {
+        store32(DFL_LFREQ + i * 4, load32(dfl_lfq_tot + i * 4) - load32(dfl_lfq_acc + i * 4))
+        i = i + 1
+    }
+    i = 0
+    while i < 30 {
+        store32(DFL_DFREQ + i * 4, load32(dfl_dfq_tot + i * 4) - load32(dfl_dfq_acc + i * 4))
+        i = i + 1
+    }
+    return v + dfl_price_dynamic()
+}
+
+// Price every probe point in dfl_probe[0..np) (ascending) in one pass over
+// the symbols; the results land in dfl_probev.
+fn dfl_price_probes(uint64 bl, uint64 bv, uint64 s, uint64 np) {
+    uint64 i = 0
+    while i < 288 { store32(dfl_lfq_acc + i * 4, 0)  i = i + 1 }
+    i = 0
+    while i < 30 { store32(dfl_dfq_acc + i * 4, 0)  i = i + 1 }
+    uint64 cur = s
+    uint64 k = 0
+    while k < np {
+        uint64 p = load64(dfl_probe + k * 8)
+        while cur < p { dfl_acc_sym(bl, bv, cur)  cur = cur + 1 }
+        store64(dfl_probev + k * 8, dfl_price_two())
+        k = k + 1
+    }
+}
+
+// The cheapest split point of [s, e), with its price in dfl_splitv.
+fn dfl_find_split(uint64 bl, uint64 bv, uint64 s, uint64 e) -> uint64 {
+    dfl_count(bl, bv, s, e)
+    dfl_copy32(dfl_lfq_tot, DFL_LFREQ, 288)
+    dfl_copy32(dfl_dfq_tot, DFL_DFREQ, 30)
+    uint64 lo = s + 1
+    uint64 hi = e - 1
+    uint64 bestp = lo
+    uint64 bestv = 0xFFFFFFFFFFFFFFFF
+    while 1 {
+        uint64 width = hi - lo + 1
+        if width <= DFL_NPROBE + 7 {
+            uint64 k = 0
+            while k < width { store64(dfl_probe + k * 8, lo + k)  k = k + 1 }
+            dfl_price_probes(bl, bv, s, width)
+            k = 0
+            while k < width {
+                uint64 v = load64(dfl_probev + k * 8)
+                if v < bestv { bestv = v  bestp = lo + k }
+                k = k + 1
+            }
+            break
+        }
+        uint64 step = width / (DFL_NPROBE + 1)
+        uint64 k = 0
+        while k < DFL_NPROBE { store64(dfl_probe + k * 8, lo + (k + 1) * step)  k = k + 1 }
+        dfl_price_probes(bl, bv, s, DFL_NPROBE)
+        uint64 bi = 0
+        uint64 bv2 = 0xFFFFFFFFFFFFFFFF
+        k = 0
+        while k < DFL_NPROBE {
+            uint64 v = load64(dfl_probev + k * 8)
+            if v < bv2 { bv2 = v  bi = k }
+            k = k + 1
+        }
+        if bv2 >= bestv { break }
+        bestv = bv2
+        bestp = lo + (bi + 1) * step
+        uint64 nlo = lo
+        uint64 nhi = hi
+        if bi > 0 { nlo = lo + bi * step }
+        if bi + 1 < DFL_NPROBE { nhi = lo + (bi + 2) * step }
+        lo = nlo
+        hi = nhi
+    }
+    dfl_splitv = bestv
+    return bestp
+}
+
+fn dfl_add_split(uint64 p) {
+    uint64 i = dfl_nsplit
+    while i > 0 {
+        if load32(dfl_splits + (i - 1) * 4) < p { break }
+        store32(dfl_splits + i * 4, load32(dfl_splits + (i - 1) * 4))
+        i = i - 1
+    }
+    store32(dfl_splits + i * 4, p)
+    dfl_nsplit = dfl_nsplit + 1
+}
+
+// Split [s, e) wherever splitting is cheaper than not, recursively.
+fn dfl_split_range(uint64 bl, uint64 bv, uint64 s, uint64 e) {
+    if e - s < 4 { return }
+    if dfl_nsplit >= DFL_MAXSPLIT { return }
+    uint64 m = dfl_find_split(bl, bv, s, e)
+    uint64 two = dfl_splitv
+    dfl_count(bl, bv, s, e)
+    uint64 one = dfl_price_dynamic()
+    if two >= one { return }
+    dfl_add_split(m)
+    dfl_split_range(bl, bv, s, m)
+    dfl_split_range(bl, bv, m, e)
+}
+
+// Total price of store [0, n) cut at the split points, dynamic throughout.
+fn dfl_price_split(uint64 bl, uint64 bv, uint64 n) -> uint64 {
+    uint64 total = 0
+    uint64 s = 0
+    uint64 k = 0
+    while k <= dfl_nsplit {
+        uint64 e = n
+        if k < dfl_nsplit { e = load32(dfl_splits + k * 4) }
+        dfl_count(bl, bv, s, e)
+        total = total + dfl_price_dynamic()
+        s = e
+        k = k + 1
+    }
+    return total
+}
+
+// --- the stream -------------------------------------------------------------
+static uint64 DFL_INIT = 0
+static uint64 dfl_bounds = 0    // byte boundaries of the blocks in progress
+static uint64 dfl_splits2 = 0
+static uint64 dfl_refine_kept = 0      // blocks whose own-statistics parse priced lower
+static uint64 dfl_refine_rejected = 0  // and blocks that kept the whole-block parse
+
+fn dfl_init_all() {
+    if DFL_INIT != 0 { return }
+    dfl_tables()
+    hb_init()
+    dfl_binit()
+    dfl_fixed_tables()
+    dfl_head = alloc(DFL_HSIZE * 4)
+    dfl_prev = alloc(DFL_WSIZE * 4)
+    dfl_cache = alloc((DFL_MB * DFL_CK) * 4)
+    dfl_same = alloc(DFL_MB * 4)
+    dfl_cost = alloc((DFL_MB + 1) * 8)
+    dfl_plen = alloc((DFL_MB + 1) * 4)
+    dfl_pdist = alloc((DFL_MB + 1) * 4)
+    dfl_bestbl = alloc(DFL_SCAP * 4)
+    dfl_bestbv = alloc(DFL_SCAP * 4)
+    dfl_bestbp = alloc((DFL_SCAP + 1) * 4)
+    DFL_LCOST = alloc(288 * 8)
+    DFL_DCOST = alloc(30 * 8)
+    DFL_LENC = alloc(259 * 8)
+    dfl_lfq_last = alloc(288 * 4)
+    dfl_dfq_last = alloc(30 * 4)
+    dfl_lfq_best = alloc(288 * 4)
+    dfl_dfq_best = alloc(30 * 4)
+    dfl_lfq_tot = alloc(288 * 4)
+    dfl_dfq_tot = alloc(30 * 4)
+    dfl_lfq_acc = alloc(288 * 4)
+    dfl_dfq_acc = alloc(30 * 4)
+    dfl_probe = alloc(64 * 8)
+    dfl_probev = alloc(64 * 8)
+    dfl_splits = alloc((DFL_MAXSPLIT + 2) * 4)
+    dfl_splits2 = alloc((DFL_MAXSPLIT + 2) * 4)
+    dfl_bounds = alloc((DFL_MAXSPLIT + 2) * 4)
+    // Direct lookups for the hot loops: length -> code, distance -> code.
+    dfl_lcof = alloc(259)
+    dfl_dcof = alloc(32769)
+    uint64 k = 0
+    while k < 259 { store8(dfl_lcof + k, 0)  k = k + 1 }
+    k = 3
+    while k <= 258 { store8(dfl_lcof + k, dfl_len_code(k))  k = k + 1 }
+    k = 0
+    while k <= 32768 { store8(dfl_dcof + k, 0)  k = k + 1 }
+    k = 1
+    while k <= 32768 { store8(dfl_dcof + k, dfl_dist_code(k))  k = k + 1 }
+    DFL_INIT = 1
+}
+
+fn gzip_deflate(uint64 src, uint64 len, uint64 out_len_ptr) -> uint64 {
+    dfl_init_all()
+    // Worst case is an input that defeats every block type, which the stored
+    // path bounds at one byte per byte plus a header per 65535. Twice the input
+    // is generous and always enough.
+    uint64 cap = ((len * 2) + 1024) + 64
+    dfl_out = alloc(cap)
+    dfl_pos = 0
+    dfl_acc = 0
+    dfl_cnt = 0
+
+    store8(dfl_out + 0, 0x1F)
+    store8(dfl_out + 1, 0x8B)
+    store8(dfl_out + 2, 0x08)
+    store8(dfl_out + 3, 0x00)
+    store8(dfl_out + 4, 0x00)
+    store8(dfl_out + 5, 0x00)
+    store8(dfl_out + 6, 0x00)
+    store8(dfl_out + 7, 0x00)
+    store8(dfl_out + 8, 0x00)
+    store8(dfl_out + 9, 0x03)
+    dfl_pos = 10
+
+    uint64 i = 0
+    while i < DFL_HSIZE { store32(dfl_head + i * 4, 0xFFFFFFFF)  i = i + 1 }
+    i = 0
+    while i < DFL_WSIZE { store32(dfl_prev + i * 4, 0xFFFFFFFF)  i = i + 1 }
+    dfl_overflow = 0
+    dfl_refine_kept = 0
+    dfl_refine_rejected = 0
+
+    uint64 ms = 0
+    while 1 {
+        uint64 me = ms + DFL_MB
+        if me > len { me = len }
+        dfl_ms = ms
+        dfl_me = me
+        dfl_on = 0
+        dfl_nsplit = 0
+        store32(dfl_obp, ms)
+        dfl_gn = 0
+        store32(dfl_gbp, ms)
+        if me > ms {
+            dfl_fill_same(src, len)
+            dfl_fill_cache(src, len)
+            // ONE MODEL FOR THE WHOLE MASTER BLOCK FIRST. Statistics over a
+            // megabyte are stable; statistics over a block of four hundred
+            // symbols are not, and a parse tuned to them lands in whichever
+            // local optimum it started nearest. So the parse that decides
+            // the block boundaries is made under one model, and each block
+            // is then re-parsed on its own statistics only if that prices
+            // lower than what it already has.
+            dfl_optimal(src, ms, me, 0)
+            dfl_append_best(1)
+            dfl_nsplit = 0
+            dfl_split_range(dfl_obl, dfl_obv, 0, dfl_on)
+            uint64 nb = dfl_nsplit + 1
+            store32(dfl_bounds, 0)
+            uint64 k = 0
+            while k < dfl_nsplit {
+                store32(dfl_bounds + (k + 1) * 4, load32(dfl_splits + k * 4))
+                k = k + 1
+            }
+            store32(dfl_bounds + nb * 4, dfl_on)
+            // Refine per block into the greedy store, which is free now, and
+            // record where each block starts there as this round's splits.
+            dfl_nsplit = 0
+            k = 0
+            while k < nb {
+                uint64 bs = load32(dfl_bounds + k * 4)
+                uint64 be = load32(dfl_bounds + (k + 1) * 4)
+                if k > 0 { store32(dfl_splits + (k - 1) * 4, dfl_gn)  dfl_nsplit = k }
+                dfl_count(dfl_obl, dfl_obv, bs, be)
+                uint64 before = dfl_price_dynamic()
+                uint64 after = dfl_optimal(src, load32(dfl_obp + bs * 4), load32(dfl_obp + be * 4), 1)
+                if after < before {
+                    dfl_append_best(0)
+                    dfl_refine_kept = dfl_refine_kept + 1
+                } else {
+                    dfl_copy_range_to_g(bs, be)
+                    dfl_refine_rejected = dfl_refine_rejected + 1
+                }
+                k = k + 1
+            }
+            // Splitting the refined parse afresh sometimes finds better seams;
+            // keep whichever set prices lower.
+            uint64 cost1 = dfl_price_split(dfl_gbl, dfl_gbv, dfl_gn)
+            dfl_copy32(dfl_splits2, dfl_splits, dfl_nsplit)
+            uint64 nsplit1 = dfl_nsplit
+            dfl_nsplit = 0
+            dfl_split_range(dfl_gbl, dfl_gbv, 0, dfl_gn)
+            uint64 cost2 = dfl_price_split(dfl_gbl, dfl_gbv, dfl_gn)
+            if cost1 <= cost2 {
+                dfl_copy32(dfl_splits, dfl_splits2, nsplit1)
+                dfl_nsplit = nsplit1
+            }
+        }
+        // Write the blocks; only the last block of the last master block is
+        // marked final.
+        uint64 ws = 0
+        uint64 wb = 0
+        while wb <= dfl_nsplit {
+            uint64 we = dfl_gn
+            if wb < dfl_nsplit { we = load32(dfl_splits + wb * 4) }
+            uint64 last = 0
+            if me >= len {
+                if wb == dfl_nsplit { last = 1 }
+            }
+            dfl_write_block(src, dfl_gbl, dfl_gbv, dfl_gbp, ws, we, last)
+            ws = we
+            wb = wb + 1
+        }
+        if me >= len { break }
+        ms = me
+    }
+    dfl_flush()
+
+    uint64 tbl = alloc(1024)
+    crc32_build_table(tbl)
+    uint64 crc = crc32_compute(src, len, tbl)
+    store8(dfl_out + dfl_pos + 0, crc & 0xFF)
+    store8(dfl_out + dfl_pos + 1, (crc >> 8) & 0xFF)
+    store8(dfl_out + dfl_pos + 2, (crc >> 16) & 0xFF)
+    store8(dfl_out + dfl_pos + 3, (crc >> 24) & 0xFF)
+    uint64 isize = len & 0xFFFFFFFF
+    store8(dfl_out + dfl_pos + 4, isize & 0xFF)
+    store8(dfl_out + dfl_pos + 5, (isize >> 8) & 0xFF)
+    store8(dfl_out + dfl_pos + 6, (isize >> 16) & 0xFF)
+    store8(dfl_out + dfl_pos + 7, (isize >> 24) & 0xFF)
+    dfl_pos = dfl_pos + 8
+
+    store64(out_len_ptr, dfl_pos)
+    return dfl_out
+}

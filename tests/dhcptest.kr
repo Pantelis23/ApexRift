@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// dhcptest.kr — the DHCP client's parsing and the broadcast paths under it.
+//
+// WHY THIS EXISTS, in the same terms nettest.kr states its own case. A live DHCP
+// server only ever sends well-formed messages, so every bound in the option
+// walker is unreachable from a real exchange -- and the option walker parses a
+// buffer written by someone else's server, which is exactly the input that must
+// not be trusted. MEASURED: with the `(i + 2 + l) > n` bound deleted, an
+// exchange against this network's router still succeeds and reports the right
+// address.
+//
+// It also covers the two IP-layer defects the DHCP client uncovered, because
+// both are invisible to every other test in this tree:
+//
+//   * ip_handle dropped every datagram not addressed to our own unicast
+//     address, so IP BROADCAST did not work in the receive direction at all.
+//     Nothing noticed because ARP has its own ethertype and never reaches
+//     ip_handle, and ICMP and TCP are unicast.
+//   * udp_handle verified the checksum against net_ip() rather than the
+//     datagram's own destination, so a broadcast datagram -- addressed to
+//     255.255.255.255 -- failed verification and was counted as corrupt.
+//
+// Both are reached here through net_dispatch, the same entry point net_poll
+// uses, so only the DMA is skipped.
+
+static uint64 DH_SRV_IP = 0x0A000202             // 10.0.2.2, the usual gateway
+static u8[6]  dh_srv_mac
+static uint64 dh_pass = 0
+static uint64 dh_fail = 0
+
+fn dh_check(uint64 name, uint64 got, uint64 want) {
+    if got == want {
+        dh_pass = dh_pass + 1
+        return
+    }
+    dh_fail = dh_fail + 1
+    puts("  dhcptest FAIL: ")
+    puts(name)
+    puts(" (got ")
+    print(got)
+    puts(", want ")
+    print(want)
+    putsn(")")
+}
+
+// A DHCP message with a hand-laid option block, so a test can write a block a
+// server never would. `optlen` bytes are copied from `opts` after the cookie.
+fn dh_msg(uint64 m, uint64 xid, uint64 yiaddr, uint64 opts, uint64 optlen) -> uint64 {
+    memset(m, 0, DHCP_FIXED + 4 + optlen)
+    store8(m + 0, 2)                       // BOOTREPLY
+    store8(m + 1, 1)
+    store8(m + 2, 6)
+    net_put32(m + 4, xid)
+    net_put32(m + 16, yiaddr)
+    store8(m + DHCP_FIXED + 0, 0x63)
+    store8(m + DHCP_FIXED + 1, 0x82)
+    store8(m + DHCP_FIXED + 2, 0x53)
+    store8(m + DHCP_FIXED + 3, 0x63)
+    if optlen != 0 { memcpy(m + DHCP_FIXED + 4, opts, optlen) }
+    return DHCP_FIXED + 4 + optlen
+}
+
+// An ethernet + IPv4 + UDP frame from the server, carrying `plen` bytes of
+// payload from `pay`, addressed to `dstip`. Returns the frame length.
+//
+// `ckbreak` is exclusive-ored into the UDP checksum so a test can corrupt it
+// where a real sender would have put a correct value.
+fn dh_udp(uint64 f, uint64 dstip, uint64 sport, uint64 dport,
+          uint64 pay, uint64 plen, uint64 ckbreak) -> uint64 {
+    uint64 dlen = 8 + plen
+    uint64 iplen = IP_HDR_LEN + dlen
+    uint64 total = ETH_HDR_LEN + iplen
+    uint64 wire = total
+    if wire < 60 { wire = 60 }
+    memset(f, 0, wire)
+
+    uint64 i = 0
+    // A broadcast datagram arrives in a BROADCAST ethernet frame; a unicast one
+    // is addressed to us. Which it is follows from the IP destination, so the
+    // frame is built to be consistent with itself rather than always unicast.
+    if dstip == IP_BROADCAST {
+        while i < 6 { store8(f + i, 0xFF)  i = i + 1 }
+    } else {
+        while i < 6 { store8(f + i, e1k_mac_byte(i))  i = i + 1 }
+    }
+    i = 0
+    while i < 6 { store8(f + 6 + i, load8(dh_srv_mac + i))  i = i + 1 }
+    net_put16(f + 12, ETHERTYPE_IPV4)
+
+    uint64 h = f + ETH_HDR_LEN
+    store8(h + 0, IP_VER_IHL)
+    net_put16(h + 2, iplen)
+    net_put16(h + 4, 0x4321)
+    store8(h + 8, 64)
+    store8(h + 9, IP_PROTO_UDP)
+    net_put16(h + 10, 0)
+    net_put32(h + 12, DH_SRV_IP)
+    net_put32(h + 16, dstip)
+    net_put16(h + 10, ip_checksum(h, IP_HDR_LEN))
+
+    uint64 d = h + IP_HDR_LEN
+    net_put16(d + 0, sport)
+    net_put16(d + 2, dport)
+    net_put16(d + 4, dlen)
+    net_put16(d + 6, 0)
+    if plen != 0 { memcpy(d + 8, pay, plen) }
+    // The pseudo-header goes in the twelve bytes before the datagram, which is
+    // the tail of the IP header -- the same place udp_checksum uses. It is
+    // rebuilt below because writing it destroys the header.
+    uint64 save = alloc(12)
+    memcpy(save, d - 12, 12)
+    uint64 ck = udp_checksum(d, DH_SRV_IP, dstip, dlen)
+    memcpy(d - 12, save, 12)
+    dealloc(save)
+    net_put16(d + 6, udp_ck_wire(ck) ^ ckbreak)
+    return wire
+}
+
+fn cmd_dhcptest() {
+    dh_pass = 0
+    dh_fail = 0
+    store8(dh_srv_mac + 0, 0x52)  store8(dh_srv_mac + 1, 0x54)
+    store8(dh_srv_mac + 2, 0x00)  store8(dh_srv_mac + 3, 0x12)
+    store8(dh_srv_mac + 4, 0x34)  store8(dh_srv_mac + 5, 0x56)
+
+    uint64 m = alloc(1024)
+    uint64 o = alloc(256)
+    uint64 f = alloc(2048)
+
+    // --- the option walker ---------------------------------------------------
+    //
+    // A WELL-FORMED BLOCK FIRST, so the failures below are failures of the
+    // walker and not of the fixture.
+    uint64 n = 0
+    store8(o + 0, 53)  store8(o + 1, 1)  store8(o + 2, 2)          // type OFFER
+    store8(o + 3, 1)   store8(o + 4, 4)                            // subnet mask
+    store8(o + 5, 255) store8(o + 6, 255) store8(o + 7, 255) store8(o + 8, 0)
+    store8(o + 9, 54)  store8(o + 10, 4)                           // server id
+    store8(o + 11, 10) store8(o + 12, 0) store8(o + 13, 2) store8(o + 14, 2)
+    store8(o + 15, 3)  store8(o + 16, 4)                           // router
+    store8(o + 17, 10) store8(o + 18, 0) store8(o + 19, 2) store8(o + 20, 1)
+    store8(o + 21, 51) store8(o + 22, 4)                           // lease
+    store8(o + 23, 0)  store8(o + 24, 0) store8(o + 25, 14) store8(o + 26, 16)
+    // OPTION 6 IS A LIST, and a server that offers two resolvers sends eight
+    // bytes here. The reader takes the first, so the case carries two: a reader
+    // that took the last, or the whole field, would pass a one-entry fixture.
+    store8(o + 27, 6)  store8(o + 28, 8)
+    store8(o + 29, 10) store8(o + 30, 0) store8(o + 31, 2) store8(o + 32, 3)
+    store8(o + 33, 8)  store8(o + 34, 8) store8(o + 35, 8) store8(o + 36, 8)
+    store8(o + 37, 255)
+    n = dh_msg(m, 0x11223344, 0x0A00020F, o, 38)
+
+    dh_check("the message type is read", dhcp_message_type(m, n), 2)
+    dh_check("the subnet mask is read", dhcp_opt_u32(m, n, 1), 0xFFFFFF00)
+    dh_check("the server identifier is read", dhcp_opt_u32(m, n, 54), 0x0A000202)
+    dh_check("the router is read", dhcp_opt_u32(m, n, 3), 0x0A000201)
+    dh_check("the lease time is read", dhcp_opt_u32(m, n, 51), 3600)
+    dh_check("the first name server is read", dhcp_opt_u32(m, n, 6), 0x0A000203)
+    dh_check("an absent option reads as zero", dhcp_opt_u32(m, n, 42), 0)
+
+    // PAD BYTES CARRY NO LENGTH, and a walker that reads one anyway steps by a
+    // byte of the NEXT option's code and desynchronises from there on.
+    store8(o + 0, 0)  store8(o + 1, 0)  store8(o + 2, 0)
+    store8(o + 3, 53) store8(o + 4, 1)  store8(o + 5, 5)           // type ACK
+    store8(o + 6, 255)
+    n = dh_msg(m, 1, 0, o, 7)
+    dh_check("pad bytes are skipped without a length", dhcp_message_type(m, n), 5)
+
+    // END STOPS THE WALK. Anything after it is not options, and a walker that
+    // keeps going reads the padding a server left behind as option codes.
+    store8(o + 0, 255)
+    store8(o + 1, 53) store8(o + 2, 1) store8(o + 3, 9)
+    n = dh_msg(m, 1, 0, o, 4)
+    dh_check("nothing is read past End", dhcp_message_type(m, n), 0)
+
+    // A LENGTH THAT RUNS OFF THE END OF THE MESSAGE. This is the bound whose
+    // deletion a live server cannot detect: the walker would read, and then
+    // return a pointer into, memory past the datagram.
+    store8(o + 0, 53) store8(o + 1, 200)                           // 200 bytes of 1
+    store8(o + 2, 7)
+    n = dh_msg(m, 1, 0, o, 3)
+    dh_check("an option longer than the message is refused", dhcp_message_type(m, n), 0)
+
+    // A CODE WITH NO LENGTH BYTE AT ALL -- the block ends between the two.
+    store8(o + 0, 53)
+    n = dh_msg(m, 1, 0, o, 1)
+    dh_check("a truncated option header is refused", dhcp_message_type(m, n), 0)
+
+    // A FOUR-BYTE OPTION READ AS A WORD MUST ACTUALLY BE FOUR BYTES. A server
+    // sending a short option is malformed; taking it anyway reads three bytes
+    // of it and one of whatever follows.
+    store8(o + 0, 54) store8(o + 1, 2) store8(o + 2, 10) store8(o + 3, 0)
+    store8(o + 4, 255)
+    n = dh_msg(m, 1, 0, o, 5)
+    dh_check("a short word option is refused", dhcp_opt_u32(m, n, 54), 0)
+
+    // --- what the IP layer does with a broadcast -----------------------------
+    dh_check("255.255.255.255 is broadcast", ip_is_broadcast(0xFFFFFFFF), 1)
+    dh_check("the directed broadcast of our /24 is too",
+             ip_is_broadcast((net_ip() & 0xFFFFFF00) | 0xFF), 1)
+    dh_check("an ordinary address is not", ip_is_broadcast(DH_SRV_IP), 0)
+
+    // A BROADCAST UDP DATAGRAM MUST BE ACCEPTED AND MUST VERIFY. Before the
+    // fixes this exercises, this frame was dropped twice over: by ip_handle for
+    // not being addressed to us, and by udp_handle for a checksum computed
+    // against the wrong destination.
+    udp_bind(68)
+    udp_forget()
+    uint64 dropped0 = udp_dropped_count()
+    store8(o + 0, 53) store8(o + 1, 1) store8(o + 2, 2)
+    store8(o + 3, 255)
+    n = dh_msg(m, 0x55667788, 0x0A00021E, o, 4)
+    uint64 w = dh_udp(f, IP_BROADCAST, 67, 68, m, n, 0)
+    net_dispatch(f, w)
+    dh_check("a broadcast datagram is delivered", udp_have_datagram(), 1)
+    dh_check("... and was not counted as corrupt", udp_dropped_count(), dropped0)
+    dh_check("... with its payload intact",
+             net_get32(udp_rx_base() + 4), 0x55667788)
+
+    // AND A CORRUPT ONE IS STILL REFUSED. The point of passing the real
+    // destination in is to make verification correct, not to skip it -- a fix
+    // that accepted everything would pass the case above just as well.
+    udp_forget()
+    uint64 dropped1 = udp_dropped_count()
+    w = dh_udp(f, IP_BROADCAST, 67, 68, m, n, 0x0F0F)
+    net_dispatch(f, w)
+    dh_check("a broadcast datagram with a bad checksum is refused",
+             udp_have_datagram(), 0)
+    dh_check("... and is counted", udp_dropped_count(), dropped1 + 1)
+
+    // A UNICAST DATAGRAM TO SOMEBODY ELSE IS STILL SOMEBODY ELSE'S. Accepting
+    // broadcast must not have opened the receive path to every address on the
+    // segment.
+    udp_forget()
+    w = dh_udp(f, DH_SRV_IP, 67, 68, m, n, 0)
+    net_dispatch(f, w)
+    dh_check("a datagram for another address is not ours", udp_have_datagram(), 0)
+
+    // EXCEPT DURING AN ACQUISITION, which is the one window ip_accept_foreign
+    // opens: a DHCP server that is not asked to broadcast replies to the
+    // address it is OFFERING, which is not ours yet by definition.
+    udp_forget()
+    ip_accept_foreign_set(1)
+    w = dh_udp(f, 0x0A00021E, 67, 68, m, n, 0)
+    net_dispatch(f, w)
+    dh_check("an offered address is accepted while acquiring", udp_have_datagram(), 1)
+    ip_accept_foreign_set(0)
+    udp_forget()
+    w = dh_udp(f, 0x0A00021E, 67, 68, m, n, 0)
+    net_dispatch(f, w)
+    dh_check("and not once the window has closed", udp_have_datagram(), 0)
+    udp_unbind()
+
+    // --- retransmission, against a real server -------------------------------
+    //
+    // QEMU's user network has a DHCP server at 10.0.2.2, so these are whole
+    // acquisitions rather than parses. dhcp_drop_mask swallows chosen messages
+    // after reporting them sent, which is a server that missed them. The send
+    // count is checked on every case, because "it leased" alone passes whether
+    // the lease needed a retransmission or not.
+    //
+    // The address, gateway and resolver are put back after each case: a failed
+    // acquisition leaves the address zero on purpose, and every later section
+    // of the gate talks to this network from 10.0.2.15.
+    uint64 sip = net_ip()
+    uint64 sgw = net_gw()
+    uint64 sdns = dns_server_of()
+
+    dhcp_drop_mask_set(0)
+    dh_check("a lease with nothing lost", dhcp_acquire(100), 1)
+    dh_check("... is DISCOVER and REQUEST, once each", dhcp_sends_v(), 2)
+    dh_check("... for the address QEMU hands out", dhcp_offered_ip(), 0x0A00020F)
+    net_set_ip(sip)  net_set_gw(sgw)  dns_set_server(sdns)
+
+    // THE DEFECT THE HANDSET FOUND: one lost DISCOVER was a failed acquisition.
+    dhcp_drop_mask_set(1)
+    dh_check("a lost DISCOVER is sent again and still leases", dhcp_acquire(100), 1)
+    dh_check("... in three messages", dhcp_sends_v(), 3)
+    net_set_ip(sip)  net_set_gw(sgw)  dns_set_server(sdns)
+
+    // The REQUEST is a separate exchange with its own retransmission, and a
+    // retry loop around the DISCOVER alone would pass the case above.
+    dhcp_drop_mask_set(2)
+    dh_check("a lost REQUEST is sent again and still leases", dhcp_acquire(100), 1)
+    dh_check("... in three messages", dhcp_sends_v(), 3)
+    net_set_ip(sip)  net_set_gw(sgw)  dns_set_server(sdns)
+
+    // AND IT GIVES UP. Retrying forever is a hang with extra steps; the tries
+    // are bounded and the error still names the missing OFFER. Waits of 20, 40
+    // and 80 ticks keep this case under two seconds.
+    //
+    // THE WAIT DOUBLES, and nothing but the clock can see that: equal waits
+    // send the same three messages and fail with the same error. 20 + 40 + 80
+    // is 140 ticks; three equal waits would be 60. The bound sits between the
+    // two, with room for the time a live exchange takes on top.
+    dhcp_drop_mask_set(7)
+    uint64 gt0 = sys_ticks()
+    dh_check("every DISCOVER lost is still a failure", dhcp_acquire(20), 0)
+    uint64 gel = sys_ticks() - gt0
+    dh_check("... reported as no OFFER", ar_errno(), 278)
+    dh_check("... after exactly three tries", dhcp_sends_v(), 3)
+    uint64 gdoubled = 0
+    if gel >= 140 { gdoubled = 1 }
+    dh_check("... waiting twice as long each time", gdoubled, 1)
+    net_set_ip(sip)  net_set_gw(sgw)  dns_set_server(sdns)
+
+    // THE KNOB IS ONE ACQUISITION'S WORTH. Set, used, and gone -- a mask that
+    // outlived its case would drop the first real exchange after the gate.
+    dhcp_drop_mask_set(1)
+    dhcp_acquire(100)
+    net_set_ip(sip)  net_set_gw(sgw)  dns_set_server(sdns)
+    dh_check("the next acquisition loses nothing", dhcp_acquire(100), 1)
+    dh_check("... and needs no retransmission", dhcp_sends_v(), 2)
+    net_set_ip(sip)  net_set_gw(sgw)  dns_set_server(sdns)
+
+    dealloc(f)
+    dealloc(o)
+    dealloc(m)
+    puts("  dhcptest: ")
+    print(dh_pass)
+    puts(" passed, ")
+    print(dh_fail)
+    nl()
+    if dh_fail == 0 { putsn("DHCPTEST OK") } else { putsn("DHCPTEST FAILED") }
+}

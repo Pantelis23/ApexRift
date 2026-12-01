@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// bignum.kr — fixed-width modular arithmetic, enough to verify an RSA signature.
+//
+// PUBLIC-KEY OPERATIONS ONLY. There is no private key here and there never will be: this
+// exists to check signatures, so every value it touches is public and none of the usual
+// constant-time obligations apply. That is worth saying explicitly, because the same
+// routines with a secret exponent would be a timing oracle, and the difference is not
+// visible in the code -- it is in what the caller passes.
+//
+// THIRTY-TWO-BIT LIMBS IN SIXTY-FOUR-BIT WORDS, which looks wasteful and is the reason this
+// file needs no 128-bit arithmetic at all. The identity that makes it work is exact:
+//
+//     (2^32 - 1)^2 + 2*(2^32 - 1)  =  2^64 - 1
+//
+// so a limb product plus two carries is the largest value a 64-bit word can hold, with
+// nothing to spare and nothing lost. Sixty-four-bit limbs would need the high half of a
+// 64x64 product, which x86_64 has and KernRift does not expose -- and reaching for inline
+// assembly here would make the file architecture-specific for a factor of two.
+//
+// MONTGOMERY, not schoolbook division. Reduction by division needs a quotient estimate and
+// a correction loop; Montgomery replaces it with a multiply and a shift, at the cost of
+// keeping numbers in a transformed domain. The transform is the part that gets forgotten:
+// a value entering the domain must be multiplied by R^2 and one leaving it by 1, and a
+// missing transform produces a result that is wrong by a factor of R -- deterministically,
+// so it looks like a stable bug rather than an occasional one.
+
+// 4096 bits. Real certificates use 2048 and 3072; 4096 exists and is not rare.
+
+fn bn_zero(uint64 a, uint64 limbs) {
+    uint64 i = 0
+    while i < limbs { store64(a + i * 8, 0); i = i + 1 }
+}
+
+fn bn_copy(uint64 dst, uint64 src, uint64 limbs) {
+    uint64 i = 0
+    while i < limbs { store64(dst + i * 8, load64(src + i * 8)); i = i + 1 }
+}
+
+fn bn_set_u32(uint64 a, uint64 limbs, uint64 v) {
+    bn_zero(a, limbs)
+    store64(a, v & 0xFFFFFFFF)
+}
+
+fn bn_is_zero(uint64 a, uint64 limbs) -> uint64 {
+    uint64 acc = 0
+    uint64 i = 0
+    while i < limbs { acc = acc | load64(a + i * 8); i = i + 1 }
+    if acc == 0 { return 1 }
+    return 0
+}
+
+// -1, 0 or 1 as 2, 0, 1 -- unsigned returns, since there are no negative numbers here.
+fn bn_cmp(uint64 a, uint64 b, uint64 limbs) -> uint64 {
+    uint64 i = limbs
+    while i > 0 {
+        i = i - 1
+        uint64 x = load64(a + i * 8)
+        uint64 y = load64(b + i * 8)
+        if x > y { return 1 }
+        if x < y { return 2 }
+    }
+    return 0
+}
+
+// a = a - b, assuming a >= b. Returns the final borrow, which must be zero.
+fn bn_sub(uint64 a, uint64 b, uint64 limbs) -> uint64 {
+    uint64 borrow = 0
+    uint64 i = 0
+    while i < limbs {
+        uint64 x = load64(a + i * 8)
+        uint64 y = load64(b + i * 8) + borrow
+        // A 64-bit word holding a 32-bit limb has room for the borrow above the limb, so
+        // the comparison decides the borrow without any signed arithmetic.
+        if x < y {
+            store64(a + i * 8, (x + 0x100000000) - y)
+            borrow = 1
+        } else {
+            store64(a + i * 8, x - y)
+            borrow = 0
+        }
+        i = i + 1
+    }
+    return borrow
+}
+
+// There was no bn_add here for a while, on purpose. One was written, nothing called it --
+// the doubling below carries its own addition and the modexp needs no other -- and mutation
+// testing is what noticed: a mutant that dropped its carry could not be killed, because the
+// function was never reached. Dead arithmetic in a bignum is worse than none, since a reader
+// assumes it is used and correct.
+//
+// It is back because P-256 needs it. Curve arithmetic is full of `X + Y mod p` and
+// `X - Y mod p` in a way RSA's modexp simply is not, so these three now have callers in
+// std/p256.kr and mutants in tools/mutate_p256.sh that reach them.
+
+// a = a + b, returning the carry out of the top limb. The carry is a RETURN VALUE rather
+// than an internal detail because both callers below need it: a sum that overflowed the
+// top limb is larger than n even when its limbs compare small.
+fn bn_add(uint64 a, uint64 b, uint64 limbs) -> uint64 {
+    uint64 carry = 0
+    uint64 i = 0
+    while i < limbs {
+        uint64 s = load64(a + i * 8) + load64(b + i * 8) + carry
+        store64(a + i * 8, s & 0xFFFFFFFF)
+        carry = s >> 32
+        i = i + 1
+    }
+    return carry
+}
+
+// a = a + b mod n, for a and b already below n.
+fn bn_add_mod(uint64 a, uint64 b, uint64 n, uint64 limbs) {
+    if bn_add(a, b, limbs) != 0 {
+        bn_sub(a, n, limbs)
+        return
+    }
+    if bn_cmp(a, n, limbs) != 2 { bn_sub(a, n, limbs) }
+}
+
+// a = a - b mod n, for a and b already below n.
+//
+// The borrow does the work. bn_sub wraps modulo 2^(32*limbs) and says so by returning 1, and
+// adding n back to the wrapped value lands on the right answer -- the add's own carry out is
+// the borrow cancelling, which is why it is discarded here and nowhere else.
+fn bn_sub_mod(uint64 a, uint64 b, uint64 n, uint64 limbs) {
+    if bn_sub(a, b, limbs) != 0 { bn_add(a, n, limbs) }
+}
+
+// a = 2a mod n, for a < n. The carry out of the doubling matters: a value that overflowed
+// the top limb is larger than n even when its low limbs compare small, and dropping that
+// bit is a reduction that is right most of the time.
+fn bn_dbl_mod(uint64 a, uint64 n, uint64 limbs) {
+    uint64 carry = 0
+    uint64 i = 0
+    while i < limbs {
+        uint64 s = (load64(a + i * 8) << 1) | carry
+        store64(a + i * 8, s & 0xFFFFFFFF)
+        carry = s >> 32
+        i = i + 1
+    }
+    if carry != 0 {
+        bn_sub(a, n, limbs)
+        return
+    }
+    if bn_cmp(a, n, limbs) != 2 { bn_sub(a, n, limbs) }
+}
+
+// Big-endian bytes to limbs. Returns 0 if the value does not fit.
+fn bn_from_bytes(uint64 a, uint64 limbs, uint64 bytes, uint64 blen) -> uint64 {
+    if blen > (limbs * 4) { return 0 }
+    bn_zero(a, limbs)
+    uint64 i = 0
+    while i < blen {
+        // Byte i from the END is bits 8*i upward: limb i/4, shifted by 8*(i%4).
+        uint64 b = load8(bytes + blen - 1 - i)
+        uint64 li = i >> 2
+        uint64 sh = (i & 3) * 8
+        store64(a + li * 8, load64(a + li * 8) | (b << sh))
+        i = i + 1
+    }
+    return 1
+}
+
+// Limbs to big-endian bytes, left-padded to exactly blen.
+fn bn_to_bytes(uint64 bytes, uint64 blen, uint64 a, uint64 limbs) -> uint64 {
+    if (limbs * 4) < blen { return 0 }
+    uint64 i = 0
+    while i < blen {
+        uint64 li = i >> 2
+        uint64 sh = (i & 3) * 8
+        store8(bytes + blen - 1 - i, (load64(a + li * 8) >> sh) & 0xFF)
+        i = i + 1
+    }
+    // Anything above blen must be zero, or the value has been silently truncated.
+    uint64 j = blen
+    while j < (limbs * 4) {
+        uint64 li = j >> 2
+        uint64 sh = (j & 3) * 8
+        if ((load64(a + li * 8) >> sh) & 0xFF) != 0 { return 0 }
+        j = j + 1
+    }
+    return 1
+}
+
+// -n[0]^-1 mod 2^32, by Newton's iteration. Each step DOUBLES the number of correct bits, and
+// starting from n0 itself gives three, so k steps give 3*2^k: four steps already reach 48
+// bits and cover the 32 needed. The fifth is margin, and mutation testing says so out loud --
+// removing it changes nothing, which is the arithmetic being checked rather than a gap.
+//
+// The modulus must be ODD, which every RSA modulus is -- it is a product of two odd primes.
+// An even modulus has no inverse mod 2^32 and Montgomery cannot be used at all, so that is
+// a refusal rather than an edge case.
+fn bn_n0inv(uint64 n0) -> uint64 {
+    uint64 inv = n0 & 0xFFFFFFFF
+    uint64 i = 0
+    while i < 5 {
+        uint64 t = (n0 * inv) & 0xFFFFFFFF
+        t = (2 - t) & 0xFFFFFFFF
+        inv = (inv * t) & 0xFFFFFFFF
+        i = i + 1
+    }
+    return (0 - inv) & 0xFFFFFFFF
+}
+
+// out = a * b * R^-1 mod n, the CIOS form of Montgomery multiplication.
+//
+// `t` is scratch of limbs+2 words, supplied by the caller so this allocates nothing.
+fn bn_mont_mul(uint64 out, uint64 a, uint64 b, uint64 n, uint64 n0inv,
+               uint64 limbs, uint64 t) {
+    bn_zero(t, limbs + 2)
+    uint64 i = 0
+    while i < limbs {
+        uint64 bi = load64(b + i * 8)
+        uint64 c = 0
+        uint64 j = 0
+        while j < limbs {
+            // The exact bound: t[j] + a[j]*bi + c is at most 2^64 - 1, and never more.
+            uint64 p = load64(t + j * 8) + load64(a + j * 8) * bi + c
+            store64(t + j * 8, p & 0xFFFFFFFF)
+            c = p >> 32
+            j = j + 1
+        }
+        uint64 s = load64(t + limbs * 8) + c
+        store64(t + limbs * 8, s & 0xFFFFFFFF)
+        store64(t + (limbs + 1) * 8, s >> 32)
+
+        uint64 m = (load64(t) * n0inv) & 0xFFFFFFFF
+        uint64 p0 = load64(t) + m * load64(n)
+        c = p0 >> 32
+        j = 1
+        while j < limbs {
+            uint64 p = load64(t + j * 8) + m * load64(n + j * 8) + c
+            store64(t + (j - 1) * 8, p & 0xFFFFFFFF)
+            c = p >> 32
+            j = j + 1
+        }
+        uint64 s2 = load64(t + limbs * 8) + c
+        store64(t + (limbs - 1) * 8, s2 & 0xFFFFFFFF)
+        store64(t + limbs * 8, load64(t + (limbs + 1) * 8) + (s2 >> 32))
+        i = i + 1
+    }
+    // One conditional subtraction. The CIOS result is below 2n, not below n.
+    bn_copy(out, t, limbs)
+    if load64(t + limbs * 8) != 0 {
+        bn_sub(out, n, limbs)
+        return
+    }
+    if bn_cmp(out, n, limbs) != 2 { bn_sub(out, n, limbs) }
+}
+
+// R^2 mod n, where R = 2^(32*limbs). Computed by doubling 1 exactly 64*limbs times, which
+// is slow and needs no division: 4096 doublings for a 2048-bit modulus, once per signature.
+fn bn_mont_rr(uint64 rr, uint64 n, uint64 limbs) {
+    bn_set_u32(rr, limbs, 1)
+    uint64 i = 0
+    uint64 total = 64 * limbs
+    while i < total {
+        bn_dbl_mod(rr, n, limbs)
+        i = i + 1
+    }
+}
+
+// out = base^e mod n, with the exponent as big-endian bytes.
+//
+// Square and multiply, most significant bit first. NOT constant time and it does not need to
+// be: e is a public exponent from a certificate. `t1`, `t2` and `ts` are scratch of limbs,
+// limbs and limbs+2 words.
+fn bn_modexp(uint64 out, uint64 base, uint64 n, uint64 limbs,
+             uint64 e, uint64 elen, uint64 t1, uint64 t2, uint64 ts) -> uint64 {
+    if (load64(n) & 1) == 0 { return 0 }              // Montgomery needs an odd modulus
+    uint64 n0inv = bn_n0inv(load64(n))
+
+    // rr = R^2 mod n, and the base enters the Montgomery domain by multiplying by it. A
+    // missing transform here is wrong by a factor of R on every input, deterministically,
+    // which reads as a stable bug rather than an occasional one.
+    //
+    // `out` is NOT initialised to R mod n, though that is the domain's 1. Square-and-multiply
+    // from the most significant bit overwrites `out` at the first set bit and never reads it
+    // before, and the e == 0 case below sets it explicitly -- so the initialisation was dead.
+    // Mutation testing found that: replacing it with a literal 1 changed nothing.
+    bn_mont_rr(t1, n, limbs)
+    bn_mont_mul(t2, base, t1, n, n0inv, limbs, ts)    // t2  = base * R mod n
+
+    uint64 started = 0
+    uint64 i = 0
+    while i < elen {
+        uint64 byte = load8(e + i)
+        uint64 b = 8
+        while b > 0 {
+            b = b - 1
+            uint64 bit = (byte >> b) & 1
+            if started == 1 {
+                bn_mont_mul(t1, out, out, n, n0inv, limbs, ts)
+                bn_copy(out, t1, limbs)
+            }
+            if bit == 1 {
+                if started == 0 {
+                    bn_copy(out, t2, limbs)
+                    started = 1
+                } else {
+                    bn_mont_mul(t1, out, t2, n, n0inv, limbs, ts)
+                    bn_copy(out, t1, limbs)
+                }
+            }
+        }
+        i = i + 1
+    }
+    if started == 0 {
+        // e is zero: the answer is 1, and 1 mod n is 1 for any n above one.
+        bn_set_u32(out, limbs, 1)
+        return 1
+    }
+    // Leave the Montgomery domain: multiply by 1.
+    bn_set_u32(t2, limbs, 1)
+    bn_mont_mul(t1, out, t2, n, n0inv, limbs, ts)
+    bn_copy(out, t1, limbs)
+    return 1
+}

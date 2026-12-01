@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// rtctest.kr — what the guest prints about the clock, for something else to judge.
+//
+// NO EXPECTED VALUE LIVES HERE. tools/rtc_ref.py computes the calendar rows with Python's
+// datetime -- a different algorithm from the era arithmetic in std/cmos.kr -- and test.sh
+// compares. The live row is judged against the HOST's clock, since QEMU's RTC is the
+// host's: that is the only way to check the BCD conversion and the register offsets, which
+// no amount of pure arithmetic can reach.
+//
+// The dates are chosen for what each can break. 2000-03-01 is the day after a leap day
+// that only the 400-year rule produces; 2100-03-01 is the day after a February that is NOT
+// 29 days long, which is the case a month table plus "divisible by 4" gets wrong four
+// years at a time; 2024-02-29T23:59:59 is the last second of a leap day.
+
+fn rtc_row(uint64 name, uint64 v) {
+    puts("rtc "); puts(name); puts(": "); print(v); nl()
+}
+
+fn cmd_rtctest() {
+    uint64 N1 = "civil_epoch"
+    rtc_row(N1, civil_unix(1970, 1, 1, 0, 0, 0))
+    uint64 N2 = "civil_1999"
+    rtc_row(N2, civil_unix(1999, 12, 31, 23, 59, 59))
+    uint64 N3 = "civil_2000"
+    rtc_row(N3, civil_unix(2000, 3, 1, 0, 0, 0))
+    uint64 N4 = "civil_leap"
+    rtc_row(N4, civil_unix(2024, 2, 29, 23, 59, 59))
+    uint64 N5 = "civil_mar"
+    rtc_row(N5, civil_unix(2024, 3, 1, 0, 0, 0))
+    uint64 N6 = "civil_now"
+    rtc_row(N6, civil_unix(2026, 8, 17, 12, 34, 56))
+    uint64 N7 = "civil_2100"
+    rtc_row(N7, civil_unix(2100, 3, 1, 0, 0, 0))
+    uint64 N8 = "civil_2099"
+    rtc_row(N8, civil_unix(2099, 12, 31, 23, 59, 59))
+    uint64 N9 = "civil_2199"
+    rtc_row(N9, civil_unix(2199, 12, 31, 23, 59, 59))
+
+    // BCD, including 0x99 -- the value that distinguishes a shift-and-add conversion from
+    // one that only ever sees small digits.
+    uint64 B1 = "bcd_00"
+    rtc_row(B1, cmos_bcd_to_bin(0x00))
+    uint64 B2 = "bcd_09"
+    rtc_row(B2, cmos_bcd_to_bin(0x09))
+    uint64 B3 = "bcd_10"
+    rtc_row(B3, cmos_bcd_to_bin(0x10))
+    uint64 B4 = "bcd_59"
+    rtc_row(B4, cmos_bcd_to_bin(0x59))
+    uint64 B5 = "bcd_99"
+    rtc_row(B5, cmos_bcd_to_bin(0x99))
+
+
+    // The reverse direction, as text. Compared against Python's datetime formatting, and
+    // then round-tripped back through civil_unix -- two checks that fail differently: a
+    // wrong month name fails the first, a self-consistent pair of inverse mistakes fails
+    // only the second.
+    puts("rtc civ_0: "); put_civil(0); nl()
+    puts("rtc civ_1: "); put_civil(951868800); nl()
+    puts("rtc civ_2: "); put_civil(1709251199); nl()
+    puts("rtc civ_3: "); put_civil(1786970096); nl()
+    puts("rtc civ_4: "); put_civil(4107542400); nl()
+    puts("rtc civ_5: "); put_civil(1789475696); nl()
+
+    // Round trip: seconds -> fields -> seconds, for every one of those instants.
+    u64[6] rt
+    uint64 prt = rt
+    uint64 rtok = 1
+    uint64 k = 0
+    u64[6] eps
+    uint64 pe = eps
+    store64(pe + 0, 0)
+    store64(pe + 8, 951868800)
+    store64(pe + 16, 1709251199)
+    store64(pe + 24, 1786970096)
+    store64(pe + 32, 4107542400)
+    store64(pe + 40, 1789475696)
+    while k < 6 {
+        uint64 tt = load64(pe + k * 8)
+        unix_civil(tt, prt)
+        uint64 back = civil_unix(load64(prt + CIV_YEAR), load64(prt + CIV_MONTH),
+                                 load64(prt + CIV_DAY), load64(prt + CIV_HOUR),
+                                 load64(prt + CIV_MIN), load64(prt + CIV_SEC))
+        if back != tt { rtok = 0 }
+        k = k + 1
+    }
+    uint64 RT = "roundtrip"
+    rtc_row(RT, rtok)
+
+    // The agreement test the snapshot loop depends on, driven directly. Its WIDTH is the
+    // thing worth checking: a comparison that stops after the seconds would still catch
+    // most straddled reads, so only a pair differing in the LAST field can tell the two
+    // apart -- and the year is the field a once-a-year straddle would corrupt.
+    u64[6] sa
+    u64[6] sb
+    uint64 psa = sa
+    uint64 psb = sb
+    uint64 i = 0
+    while i < 6 {
+        store64(psa + i * 8, 10 + i)
+        store64(psb + i * 8, 10 + i)
+        i = i + 1
+    }
+    uint64 E1 = "same_eq"
+    rtc_row(E1, rtc_same(psa, psb))
+    store64(psb + RTC_SEC, 99)
+    uint64 E2 = "same_sec"
+    rtc_row(E2, rtc_same(psa, psb))
+    store64(psb + RTC_SEC, load64(psa + RTC_SEC))
+    store64(psb + RTC_YEAR, 99)
+    uint64 E3 = "same_year"
+    rtc_row(E3, rtc_same(psa, psb))
+
+    // A whole register set at a time, driven directly. EVERY REFUSAL IN rtc_decode IS A
+    // CASE A REAL CLOCK CANNOT PRODUCE: an absent device reads 0xFF in every register,
+    // which is a well-formed "month 165"; a dead battery reads zeros, which is "month 0".
+    // Both would otherwise yield a number that a certificate check would believe. The
+    // decode being a pure function is what turns those into rows instead of hopes.
+    //
+    // 2026-06-15T12:34:56Z in BCD, in binary, and in 12-hour mode -- all three must give
+    // the same instant. The hour is 12 deliberately: the value the original bug zeroed.
+    uint64 D0 = "dec_bcd24"
+    rtc_row(D0, rtc_decode(0x02, 0x20, 0x56, 0x34, 0x12, 0x15, 0x06, 0x26))
+    uint64 D1 = "dec_bin24"
+    rtc_row(D1, rtc_decode(0x06, 0x14, 0x38, 0x22, 0x0C, 0x0F, 0x06, 0x1A))
+    uint64 D2 = "dec_bcd12"
+    rtc_row(D2, rtc_decode(0x00, 0x20, 0x56, 0x34, 0x92, 0x15, 0x06, 0x26))
+    uint64 D3 = "dec_ff"
+    rtc_row(D3, rtc_decode(0x02, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF))
+    uint64 D4 = "dec_zero"
+    rtc_row(D4, rtc_decode(0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
+    uint64 D5 = "dec_mon13"
+    rtc_row(D5, rtc_decode(0x02, 0x20, 0x56, 0x34, 0x12, 0x15, 0x13, 0x26))
+    uint64 D6 = "dec_mon00"
+    rtc_row(D6, rtc_decode(0x02, 0x20, 0x56, 0x34, 0x12, 0x15, 0x00, 0x26))
+    uint64 D7 = "dec_day32"
+    rtc_row(D7, rtc_decode(0x02, 0x20, 0x56, 0x34, 0x12, 0x32, 0x06, 0x26))
+    uint64 D8 = "dec_day00"
+    rtc_row(D8, rtc_decode(0x02, 0x20, 0x56, 0x34, 0x12, 0x00, 0x06, 0x26))
+    uint64 D9 = "dec_hour24"
+    rtc_row(D9, rtc_decode(0x02, 0x20, 0x56, 0x34, 0x24, 0x15, 0x06, 0x26))
+    uint64 D10 = "dec_min60"
+    rtc_row(D10, rtc_decode(0x02, 0x20, 0x56, 0x60, 0x12, 0x15, 0x06, 0x26))
+    uint64 D11 = "dec_sec60"
+    rtc_row(D11, rtc_decode(0x02, 0x20, 0x60, 0x34, 0x12, 0x15, 0x06, 0x26))
+    uint64 D12 = "dec_sec61"
+    rtc_row(D12, rtc_decode(0x02, 0x20, 0x61, 0x34, 0x12, 0x15, 0x06, 0x26))
+    uint64 D13 = "dec_cent21"
+    rtc_row(D13, rtc_decode(0x02, 0x21, 0x56, 0x34, 0x12, 0x15, 0x06, 0x01))
+    uint64 D14 = "dec_cent19"
+    rtc_row(D14, rtc_decode(0x02, 0x19, 0x56, 0x34, 0x12, 0x15, 0x06, 0x71))
+    uint64 D15 = "dec_cent18"
+    rtc_row(D15, rtc_decode(0x02, 0x18, 0x56, 0x34, 0x12, 0x15, 0x06, 0x26))
+    uint64 D16 = "dec_centff"
+    rtc_row(D16, rtc_decode(0x02, 0xFF, 0x56, 0x34, 0x12, 0x15, 0x06, 0x26))
+    uint64 D17 = "dec_1969"
+    rtc_row(D17, rtc_decode(0x02, 0x19, 0x56, 0x34, 0x12, 0x15, 0x06, 0x69))
+
+    // The hour register, in every mode it can be in. THIS IS THE BLOCK THAT EXISTS BECAUSE
+    // OF A BUG: the first version of std/cmos.kr applied the 12-hour PM correction in
+    // 24-hour mode as well, so an hour register reading 12 became 0 -- a clock twelve hours
+    // wrong between 12:00 and 12:59 every day, and green in a live test that ran at 17:43.
+    // A hardware read can only be tested at whatever time it is; a pure function can be
+    // asked about noon.
+    uint64 H0 = "h24_bcd_00"
+    rtc_row(H0, rtc_hour24(0x02, 0x00))
+    uint64 H1 = "h24_bcd_09"
+    rtc_row(H1, rtc_hour24(0x02, 0x09))
+    uint64 H2 = "h24_bcd_12"
+    rtc_row(H2, rtc_hour24(0x02, 0x12))
+    uint64 H3 = "h24_bcd_13"
+    rtc_row(H3, rtc_hour24(0x02, 0x13))
+    uint64 H4 = "h24_bcd_23"
+    rtc_row(H4, rtc_hour24(0x02, 0x23))
+    uint64 H5 = "h24_bin_00"
+    rtc_row(H5, rtc_hour24(0x06, 0x00))
+    uint64 H6 = "h24_bin_12"
+    rtc_row(H6, rtc_hour24(0x06, 0x0C))
+    uint64 H7 = "h24_bin_23"
+    rtc_row(H7, rtc_hour24(0x06, 0x17))
+    uint64 H8 = "h24_bin_25"
+    rtc_row(H8, rtc_hour24(0x06, 0x19))
+    uint64 H9 = "h12_bcd_12a"
+    rtc_row(H9, rtc_hour24(0x00, 0x12))
+    uint64 H10 = "h12_bcd_12p"
+    rtc_row(H10, rtc_hour24(0x00, 0x92))
+    uint64 H11 = "h12_bcd_01a"
+    rtc_row(H11, rtc_hour24(0x00, 0x01))
+    uint64 H12 = "h12_bcd_01p"
+    rtc_row(H12, rtc_hour24(0x00, 0x81))
+    uint64 H13 = "h12_bcd_11p"
+    rtc_row(H13, rtc_hour24(0x00, 0x91))
+    uint64 H14 = "h12_bin_11p"
+    rtc_row(H14, rtc_hour24(0x04, 0x8B))
+    uint64 H15 = "h12_bcd_00"
+    rtc_row(H15, rtc_hour24(0x00, 0x00))
+    uint64 H16 = "h12_bcd_13"
+    rtc_row(H16, rtc_hour24(0x00, 0x13))
+
+    // The floor, driven directly. Expressed so the expected values do not depend on the
+    // build stamp: the inputs are computed here from the constant itself, so bumping it
+    // cannot make these rows stale.
+    uint64 F1 = "floor_zero"
+    rtc_row(F1, ar_unix_apply_floor(0))
+    uint64 F2 = "floor_below"
+    rtc_row(F2, ar_unix_apply_floor(ar_build_unix() - 1))
+    uint64 F3 = "floor_at"
+    // `at_floor`, not `at`: `at` is a RESERVED WORD in this language, alongside `type`
+    // and `end`, and the parse error it produces points at the FOLLOWING line.
+    uint64 at_floor = ar_unix_apply_floor(ar_build_unix())
+    uint64 ok3 = 0
+    if at_floor == ar_build_unix() { ok3 = 1 }
+    rtc_row(F3, ok3)
+    uint64 F4 = "floor_above"
+    uint64 above = ar_unix_apply_floor(ar_build_unix() + 1)
+    uint64 ok4 = 0
+    if above == (ar_build_unix() + 1) { ok4 = 1 }
+    rtc_row(F4, ok4)
+
+    // The live clock. Printed raw for the host to compare against its own -- the guest has
+    // nothing to check it against, which is exactly why the comparison happens outside.
+    uint64 L1 = "unix"
+    uint64 t1 = ar_unix_now()
+    rtc_row(L1, t1)
+
+    // Two reads a moment apart must not go backwards. A snapshot that mixed registers
+    // across an update could produce a time in the past, and this is the only row that
+    // would notice.
+    uint64 spins = 0
+    while spins < 200000 { spins = spins + 1 }
+    uint64 t2 = ar_unix_now()
+    uint64 mono = 0
+    if t2 >= t1 { mono = 1 }
+    uint64 L2 = "mono"
+    rtc_row(L2, mono)
+
+    // And the build stamp itself, so the gate can see which floor was in force.
+    uint64 L3 = "build"
+    rtc_row(L3, ar_build_unix())
+
+    putsn("RTCTEST DONE")
+}

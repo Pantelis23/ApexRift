@@ -1,0 +1,16 @@
+# neg_wide: pen 130, so a stem is 3 pixels at 24 px and 4 at 32 px: LONGER than the
+# pen-90 profile (3 3 at 24, 3 3 3 at 32) with the same leading levels. font_check
+# `quality` must refuse it, so a run that only differs by being longer cannot pass
+# (row H5.4-neg). Valid only under --partial.
+font "Wide Face"
+em 1000
+metrics bottom -250 descender -210 xheight 500 cap 700 ascender 740 top 960
+pen 130 round round
+
+glyph U+006C adv 260
+  stroke M 90 0 L 90 740
+end
+
+glyph U+002D adv 380
+  stroke M 80 250 L 300 250
+end

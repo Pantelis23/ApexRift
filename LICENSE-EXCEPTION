@@ -1,0 +1,35 @@
+ApexRift: the system-call and ARX service boundary
+====================================================
+
+Copyright (c) 2025–2026 Panteleimon-Panagiotis ("Pantelis") Christou
+
+ApexRift is licensed under the GNU General Public License, version 3 only
+(GPL-3.0-only); the full text is in the file LICENSE. This note is part of
+ApexRift's licensing terms and is given by the copyright holder.
+
+NOTE: a program that uses ApexRift only through its system-call interface or
+its ARX service interface -- the documented ways a program asks the kernel to
+do something on its behalf -- is not, by that use alone, a derivative work of
+ApexRift. Building such a program, loading it as an ARX container, and running
+it on ApexRift do not place the program under the GPL, whatever licence its
+author chooses for it.
+
+This is the same boundary the Linux kernel draws in the note at the top of its
+COPYING file, and it is meant in the same spirit: ordinary programs that run
+on the system are their authors' own.
+
+What the note does NOT cover:
+
+  * Code copied out of ApexRift into a program. Any GPL-3.0-only source that
+    ends up inside a program stays under the GPL. The pieces a program is
+    expected to link in are licensed separately so that this does not arise:
+    the app toolkit (std/ui.kr and the files tools/build-app.sh links with it)
+    and the Apex Sans font are Apache-2.0 -- see NOTICE.
+  * Code that runs inside the kernel -- including loadable kernel modules (ARX
+    containers with the MODULE flag, entered at kernel privilege) -- or that
+    links against the kernel's internals rather than calling it through those
+    interfaces. Such code is outside this note: whether it is a derivative work
+    is decided by the GPL and copyright law in the ordinary way.
+
+The SPDX identifier of the files this note accompanies stays GPL-3.0-only: the
+note states where the GPL's reach ends; it does not change the licence.

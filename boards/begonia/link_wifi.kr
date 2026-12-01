@@ -1,0 +1,884 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// boards/begonia/link_wifi.kr — the WiFi radio as a net/link.kr carrier.
+//
+// THE FOUR NAMES IN net/link.kr, prefixed. begonia is the first entry with two
+// carriers, so this file does not define the contract names itself; it defines
+// wifi_link_* and boards/begonia/link_begonia.kr chooses. net/link.kr's
+// rationale for refusing runtime dispatch is about a unit that FORGETS to
+// select a backend, and that failure cannot happen here: both carriers are
+// always linked in, so there is no missing definition to catch, only a choice
+// to make, and a phone with a radio and a USB cable genuinely has two.
+//
+// --- translating between ethernet and 802.11 -------------------------------
+//
+// The stack above hands down and expects back ETHERNET frames. An infrastructure
+// station puts a THREE-address 802.11 header on the air instead, with an
+// LLC/SNAP header carrying the EtherType, so this file is that translation and
+// almost nothing else.
+//
+// Transmit, to the access point (ToDS):
+//
+//     addr1 = BSSID     the receiver, always the access point
+//     addr2 = us        the transmitter, and the ethernet source
+//     addr3 = DA        the ethernet destination, which the access point
+//                       forwards to -- broadcast included
+//
+// Receive, from the access point (FromDS):
+//
+//     addr1 = DA        us, or a group address
+//     addr2 = BSSID     the transmitter
+//     addr3 = SA        the original sender, and the ethernet source
+//
+// so the ethernet source on receive is addr3 and NOT addr2. Reading addr2 gives
+// every frame the access point's address as its sender, which makes ARP learn
+// one entry for the whole network and quietly breaks everything above it.
+//
+// --- where the frame starts, which is not a constant ------------------------
+//
+// The receive descriptor is 16 bytes (CONNAC_RX_DESC_LENGTH) followed by
+// whichever status groups the firmware chose to attach, and the 802.11 header
+// begins after them. nic_rxd_v1_fill_rfb walks exactly this and nothing here
+// may do less:
+//
+//     offset = rxd_size
+//     if GROUP_VLD & BIT(4)  offset += sizeof(GROUP_4)   16
+//     if GROUP_VLD & BIT(1)  offset += sizeof(GROUP_1)   16   (the PN)
+//     if GROUP_VLD & BIT(2)  offset += sizeof(GROUP_2)    8
+//     if GROUP_VLD & BIT(3)  offset += sizeof(GROUP_3)   24   (the RX vector)
+//     if HEADER_OFFSET       offset += 2
+//
+// GROUP_VLD is BITS(9,12) of u2PktTYpe, the upper half of DW0, so bits 25..28
+// of the word. HEADER_OFFSET is BIT(6) of ucHeaderLen, DW1 byte 2.
+//
+// AND THE 802.11 HEADER LENGTH IS IN THE DESCRIPTOR TOO -- BITS(0,5) of that
+// same byte. It has to be read rather than assumed: a QoS data frame carries a
+// two-byte QoS Control field and is 26 bytes, not 24, and a reader that assumes
+// 24 finds the LLC/SNAP header two bytes late and hands the stack two bytes of
+// garbage in front of every packet. This access point is a QoS access point.
+//
+// The hardware STRIPS the CCMP header before delivery, so a decrypted frame has
+// the same shape as an unencrypted one and there is no eight-byte shift here.
+
+import "wpdma.kr"
+import "consys.kr"
+
+// A LOCALLY ADMINISTERED ADDRESS, for the reason link_eem.kr gives for its own:
+// this handset's assigned address lives in NVRAM this tree does not read yet.
+// Bit 1 of the first byte set means locally administered, bit 0 clear unicast.
+//
+// EVERY FRAME THIS RADIO HAS EVER SENT USED THIS ADDRESS -- it is what the
+// access point authenticated, associated and keyed -- so it is the station's
+// identity and not a detail. It lives here because the link owns its address.
+static uint64 WIFI_MAC0 = 0x02
+static uint64 WIFI_MAC1 = 0x00
+static uint64 WIFI_MAC2 = 0x00
+static uint64 WIFI_MAC3 = 0x00
+static uint64 WIFI_MAC4 = 0x00
+static uint64 WIFI_MAC5 = 0x17
+
+fn wifi_link_mac_byte(uint64 i) -> uint64 {
+    if i == 0 { return WIFI_MAC0 }
+    if i == 1 { return WIFI_MAC1 }
+    if i == 2 { return WIFI_MAC2 }
+    if i == 3 { return WIFI_MAC3 }
+    if i == 4 { return WIFI_MAC4 }
+    if i == 5 { return WIFI_MAC5 }
+    return 0
+}
+
+// The access point this station is attached to, and whether it is attached at
+// all. Set by wifi_link_attach once the join has completed and both keys are
+// installed; nothing above may transmit before that, because a data frame sent
+// to an access point that has not keyed us is discarded after being
+// acknowledged, which reads from here as a success.
+static u8[6]   WIFI_LINK_BSSID
+static uint64  wifi_link_up = 0
+
+fn wifi_link_attach(uint64 bssid) {
+    uint64 i = 0
+    while i < 6 { store8(WIFI_LINK_BSSID + i, load8(bssid + i))  i = i + 1 }
+    // A new association numbers its frames afresh.
+    if wifi_rr == 0 {
+        wifi_rr = rr_new()
+        rr_set_timeout(wifi_rr, wifi_rr_wait)
+    }
+    rr_reset(wifi_rr)
+    data_ring_reset()
+    wifi_link_up = 1
+}
+fn wifi_link_detach() { wifi_link_up = 0 }
+fn wifi_link_rx_ready() -> uint64 { return wifi_link_up }
+
+// THE RADIO'S WINDOW IS NOT THE e1000's, and 65535 was costing it. Measured on a
+// 1 MiB fetch over the hotspot: RX ring 0's peak occupancy was ONE frame across
+// eight fetches -- every frame was taken the moment it landed -- so the ring is
+// not what bounds the window here. What bounded it was the 16-bit field: 65535
+// over a ~100 ms round trip is ~650 KB/s before slow start, and the fetches sat
+// at 470. A megabyte is half of TCP_RXCAP, so a whole window always fits the
+// buffer twice.
+fn wifi_link_rx_window() -> uint64 { return 1048576 }
+
+fn wifi_link_bssid_byte(uint64 i) -> uint64 { return load8(WIFI_LINK_BSSID + i) }
+
+// Counted rather than silently dropped, so the shell can say whether the radio
+// is seeing traffic this file does not understand.
+static uint64 wifi_rx_nondata = 0
+static uint64 wifi_rx_badsnap = 0
+static uint64 wifi_rx_oversize = 0
+static uint64 wifi_rx_runt = 0
+static uint64 wifi_tx_refused = 0
+// WITHOUT THESE TWO, A SILENT LINK HAS NO DIAGNOSIS. Every rejection counter
+// reading zero is the same reading whether nothing arrived or everything
+// arrived and was delivered, and those send you to opposite ends of the driver.
+static uint64 wifi_rx_seen = 0
+static uint64 wifi_rx_delivered = 0
+static uint64 wifi_tx_frames = 0
+fn wifi_rx_seen_v() -> uint64      { return wifi_rx_seen }
+fn wifi_rx_delivered_v() -> uint64 { return wifi_rx_delivered }
+fn wifi_tx_frames_v() -> uint64    { return wifi_tx_frames }
+fn wifi_rx_nondata_v() -> uint64  { return wifi_rx_nondata }
+fn wifi_rx_badsnap_v() -> uint64  { return wifi_rx_badsnap }
+fn wifi_rx_oversize_v() -> uint64 { return wifi_rx_oversize }
+fn wifi_rx_runt_v() -> uint64     { return wifi_rx_runt }
+fn wifi_tx_refused_v() -> uint64  { return wifi_tx_refused }
+
+// WHERE THE FRAME IS, ASKED OF THE DESCRIPTOR RATHER THAN COMPUTED.
+//
+// DW0's u2PktTYpe carries ETH_TYPE_OFFSET in BITS(0,6): the offset of the
+// EtherType field, IN WORDS, from the start of the receive buffer. The hardware
+// has already done the arithmetic and it is right about its own layout.
+//
+// The first version of this file walked the status groups the way
+// nic_rxd_v1_fill_rfb does -- descriptor 16, plus group 4, 1, 2, 3, plus the
+// two-byte header offset -- and got 82 where the frame was at 86. Every earlier
+// reader in this tree used a hardcoded 68 and got the EtherType right by
+// coincidence. The descriptor said 49 words, which is 98, which is exactly
+// where the EtherType was in both cases:
+//
+//   translated frame   byte count 128, EtherType at 98
+//                      -> payload 128 - 100 = 28, an ARP packet exactly
+//   802.11 frame       EtherType at 98, header length 26 (QoS)
+//                      -> header at 98 - 6 - 26 = 66
+//
+// Two frames of completely different shape, one field, no constants.
+fn wifi_rx_eth_off(uint64 b) -> uint64 { return ((load32(b) >> 16) & 0x7F) * 2 }
+
+// The hardware can build an 802.3 header for us and usually does: HEADER_TRAN,
+// BIT(7) of ucHeaderLen. When it is set there is no 802.11 header in the buffer
+// at all -- the frame control lives in status group 4 -- and what is there is
+// already an ethernet frame. When it is clear the 802.11 header is present and
+// its length is in the same byte, BITS(0,5); it is 26 for a QoS data frame and
+// 24 for a plain one, which is why it must be read rather than assumed.
+fn wifi_rx_translated(uint64 b) -> uint64 { return (load8(b + 6) >> 7) & 1 }
+fn wifi_rx_hdr_len(uint64 b) -> uint64 { return load8(b + 6) & 0x3F }
+
+// The whole received length, descriptor included.
+fn wifi_rx_byte_count(uint64 b) -> uint64 {
+    return load32(b) & 0xFFFF
+}
+
+// Kept only for `net rx`, which prints it beside the descriptor's own answer so
+// the two can be compared. It is the group walk, and it does NOT agree with the
+// hardware -- see above.
+fn wifi_rx_hdr_off(uint64 b) -> uint64 {
+    uint64 grp = (load32(b) >> 25) & 0x0F
+    uint64 off = 16
+    if (grp & 8) != 0 { off = off + 16 }
+    if (grp & 1) != 0 { off = off + 16 }
+    if (grp & 2) != 0 { off = off + 8 }
+    if (grp & 4) != 0 { off = off + 24 }
+    if (load8(b + 6) & 0x40) != 0 { off = off + 2 }
+    return off
+}
+
+// --- transmit ---------------------------------------------------------------
+//
+// The frame goes on the COMMAND ring, which is where this chip takes a data
+// frame composed by the host: nic_txd_v1_compose_security_frame is the vendor's
+// one such path and it uses TC4, the MCU port, and TXD_PKT_FORMAT_COMMAND.
+//
+// The Protected bit is set in BOTH the frame control and the descriptor
+// (TX_DESC_PROTECTED_FRAME, BIT(1) of u2TxCountLimit at byte 12), which is what
+// nicTxFillDescByPktOption does for an 802.11-normal-mode frame it wants
+// encrypted. The hardware inserts the CCMP header and does the cipher.
+static uint64 WIFI_LINK_MTU = 1514
+
+static u8[96]  wifi_txlast
+static uint64  wifi_txlast_len = 0
+fn wifi_txlast_len_v() -> uint64 { return wifi_txlast_len }
+fn wifi_txlast_byte(uint64 i) -> uint64 { return load8(wifi_txlast + i) }
+
+// DRAIN THE EVENT RING, and it is the link's job because the link is what
+// fills it.
+//
+// The firmware posts events on ring 1 and there are only eight descriptors. A
+// ring nobody returns descriptors to stops the firmware delivering -- and it
+// stops it delivering on RING 0 TOO, which is how a receive path with nothing
+// wrong in it reads as a dead link.
+//
+// MEASURED, and the measurement is what found this. A hand-built DHCP exchange
+// in the `fw` command family worked at exactly the moment `net ping` could not
+// resolve an address, and the counters said the radio was associated, keyed and
+// transmitting. The one difference between the two loops was that the `fw` one
+// polled ring 1 as well as ring 0. The desktop's neighbour table settled the
+// rest: it had learned 192.168.2.99 at this station's address, so our ARP
+// request had arrived and been answered, and only the answer was missing.
+//
+// Bounded at eight because that is the whole ring; a loop that drains "until
+// empty" against a firmware that is filling it is a hang.
+static uint64 wifi_events_drained = 0
+fn wifi_events_drained_v() -> uint64 { return wifi_events_drained }
+
+// WAS A SMALL FRAME ACKNOWLEDGED ON THE AIR? A diagnostic, off by default.
+//
+// Half of the LAN fetches paid a 600 ms retransmission for our own FIN: the
+// close waited out the timer, and the one frame that came back arrived after
+// the resend. Whether that FIN was lost on the air or answered and lost later
+// is something only the chip knows, and it will say so in a TX_DONE event if the
+// descriptor asks for one. Bulk data never asks (an event per packet on an
+// eight-descriptor ring), so `fw txs 1` asks only for frames with no TCP payload
+// -- ACKs and FINs -- and remembers the TCP flags each packet id carried.
+static uint64 wifi_txs_diag = 0
+static u8[128] WIFI_TXS_FLAGS          // TCP flags by packet id (1..127)
+static uint64 wifi_txs_fin_acked = 0
+static uint64 wifi_txs_fin_lost = 0
+static uint64 wifi_txs_fin_status = 0
+static uint64 wifi_txs_fin_tries = 0
+static uint64 wifi_txs_small_lost = 0
+fn wifi_txs_set(uint64 on) { wifi_txs_diag = on }
+fn wifi_txs_on() -> uint64 { return wifi_txs_diag }
+fn wifi_txs_fin_acked_v() -> uint64 { return wifi_txs_fin_acked }
+fn wifi_txs_fin_lost_v() -> uint64 { return wifi_txs_fin_lost }
+fn wifi_txs_fin_status_v() -> uint64 { return wifi_txs_fin_status }
+fn wifi_txs_fin_tries_v() -> uint64 { return wifi_txs_fin_tries }
+fn wifi_txs_small_lost_v() -> uint64 { return wifi_txs_small_lost }
+// The last eight reports, oldest first when read from wifi_txs_hist_at(0):
+// flags << 32 | 802.11 sequence number << 16 | status << 8 | attempts.
+static u64[8] WIFI_TXS_HIST
+static uint64 wifi_txs_hist_n = 0
+fn wifi_txs_hist_count() -> uint64 { return wifi_txs_hist_n }
+// And the Ethernet frames themselves, the first 60 bytes of the last four bare
+// ones handed to the link, so a first FIN and its retransmission can be
+// compared byte for byte -- checksum included.
+static u8[240] WIFI_TXS_PKT
+static uint64 wifi_txs_pkt_n = 0
+fn wifi_txs_pkt_count() -> uint64 { return wifi_txs_pkt_n }
+fn wifi_txs_pkt_byte(uint64 k, uint64 i) -> uint64 {
+    uint64 c = wifi_txs_pkt_n
+    if c > 4 { c = 4 }
+    return load8(WIFI_TXS_PKT + ((wifi_txs_pkt_n - c + k) % 4) * 60 + i)
+}
+fn wifi_txs_hist_at(uint64 k) -> uint64 {
+    uint64 c = wifi_txs_hist_n
+    if c > 8 { c = 8 }
+    return WIFI_TXS_HIST[(wifi_txs_hist_n - c + k) % 8]
+}
+
+// EVENT_ID_TX_DONE (0x0F) at the normal-event payload offset 32: ucPacketSeq,
+// ucStatus (0 = acknowledged), u2SequenceNumber, ucWlanIndex, ucTxCount.
+fn wifi_txs_event(uint64 hb) {
+    if (load8(hb + 22) | (load8(hb + 23) << 8)) != 0xE000 { return }
+    if load8(hb + 24) != 0x0F { return }
+    uint64 pid = load8(hb + 32) & 127
+    uint64 st = load8(hb + 33)
+    uint64 fl = load8(WIFI_TXS_FLAGS + pid)
+    if st != 0 { wifi_txs_small_lost = wifi_txs_small_lost + 1 }
+    uint64 sn = load8(hb + 34) | (load8(hb + 35) << 8)
+    WIFI_TXS_HIST[wifi_txs_hist_n % 8] = (fl << 32) | (sn << 16) | (st << 8) | load8(hb + 37)
+    wifi_txs_hist_n = wifi_txs_hist_n + 1
+    if (fl & 1) != 0 {
+        if st == 0 { wifi_txs_fin_acked = wifi_txs_fin_acked + 1 }
+        else { wifi_txs_fin_lost = wifi_txs_fin_lost + 1 }
+        wifi_txs_fin_status = st
+        wifi_txs_fin_tries = load8(hb + 37)
+    }
+}
+
+fn wifi_link_service() {
+    uint64 n = 0
+    while n < 8 {
+        uint64 e = wpdma_rx_next(1)
+        if wpdma_rx_ready(1, e) == 0 { return }
+        uint64 hb = wpdma_rxbuf_mem() + 8 * 2048 + e * 2048
+        // MSDU reports on this ring are read by wpdma_rx_recycle below.
+        if wifi_txs_diag != 0 {
+            conn_emi_invalidate(hb, 64)
+            wifi_txs_event(hb)
+        }
+        wpdma_rx_recycle(1, e)
+        wifi_events_drained = wifi_events_drained + 1
+        n = n + 1
+    }
+}
+
+// WHERE A FRAME'S TIME GOES, in counter ticks (CNTFRQ per second). A 1 MiB
+// fetch took 6.5 s with no segment lost at a 16 KB window and 5.4 s with sixty
+// lost at 64 KB, so loss is not the ceiling -- and the millisecond tick cannot
+// resolve a per-frame cost, which is the other candidate.
+static uint64 wifi_rx_cost = 0
+static uint64 wifi_tx_cost = 0
+fn wifi_rx_cost_v() -> uint64 { return wifi_rx_cost }
+fn wifi_tx_cost_v() -> uint64 { return wifi_tx_cost }
+
+fn wifi_link_send(uint64 buf, uint64 len) -> uint64 {
+    uint64 ct0 = a64_cntvct()
+    uint64 r = wifi_link_send_timed(buf, len)
+    wifi_tx_cost = wifi_tx_cost + (a64_cntvct() - ct0)
+    return r
+}
+
+// The TCP flags of an Ethernet frame carrying IPv4/TCP with no payload, or 0.
+fn wifi_tcp_flags_if_bare(uint64 buf, uint64 len) -> uint64 {
+    if len < 54 { return 0 }
+    if load8(buf + 12) != 0x08 { return 0 }
+    if load8(buf + 13) != 0x00 { return 0 }
+    if load8(buf + 23) != 6 { return 0 }
+    uint64 ihl = (load8(buf + 14) & 15) * 4
+    // The TCP header's flags must be inside the frame before they are read.
+    if ihl < 20 { return 0 }
+    if (14 + ihl + 20) > len { return 0 }
+    uint64 iplen = (load8(buf + 16) << 8) | load8(buf + 17)
+    uint64 thl = (load8(buf + 14 + ihl + 12) >> 4) * 4
+    if iplen != ihl + thl { return 0 }
+    uint64 fl = load8(buf + 14 + ihl + 13)
+    if fl == 0 { return 0 }
+    return fl
+}
+
+fn wifi_link_send_timed(uint64 buf, uint64 len) -> uint64 {
+    if wifi_link_up == 0 { wifi_tx_refused = wifi_tx_refused + 1  return 0 }
+    if len < 14 { wifi_tx_refused = wifi_tx_refused + 1  return 0 }
+    if len > WIFI_LINK_MTU { wifi_tx_refused = wifi_tx_refused + 1  return 0 }
+
+    // Whatever is already queued, before adding to it.
+    wifi_link_service()
+
+    // `fw dataring 1`: TX ring 0, the LMAC, as the vendor sends station data.
+    if wifi_dataring != 0 {
+        // Under `fw txs 1` every data-ring frame asks for a TX_DONE, filed
+        // under flags 0xFF: whether the LMAC path reaches the air at all.
+        uint64 dpid = 0
+        if wifi_txs_diag != 0 {
+            dpid = tx_pid_next()
+            store8(WIFI_TXS_FLAGS + (dpid & 127), 0xFF)
+            tx_pid_advance()
+        }
+        if data_post(buf, len, dpid) == 0 {
+            wifi_tx_refused = wifi_tx_refused + 1
+            return 0
+        }
+        wifi_tx_frames = wifi_tx_frames + 1
+        return 1
+    }
+
+    uint64 payload = len - 14
+    uint64 total = 24 + 8 + payload
+    // COMPOSED IN THE DESCRIPTOR'S OWN SLOT, not the shared command buffer --
+    // see cmd_post_async for what waiting on the shared one cost.
+    uint64 tb = cmd_async_slot()
+    uint64 tot = mgmt_build_txd(tb, total, 0, 1)
+    // Ether-type offset in words: (NIC_TX_PSE_HEADER_LENGTH 4 + header 24 +
+    // LLC/SNAP 8) >> 1. Type DATA, subtype 0. And the protection bit.
+    store8(tb + 2, 18)
+    store8(tb + 8, (2 << 4) | 0)
+    store8(tb + 12, load8(tb + 12) | 2)
+    // NO TX STATUS REPORT. mgmt_build asks for one because for a management
+    // frame the TX_DONE event IS the diagnostic -- it is how this tree learned
+    // that the access point acknowledged an authentication. A data path is the
+    // opposite case: nic_txd_v1 sets TXS_TO_MCU only `if
+    // (prMsduInfo->pfTxDoneHandler)`, and bulk traffic has no handler. Asking
+    // the MCU to report every frame puts an event on ring 1 per packet, which
+    // is a ring with eight descriptors in it.
+    store8(tb + 20, 0)            // no PID
+    store8(tb + 21, 0)            // no TXS to MCU
+    // `fw txs 1`: frames with no TCP payload do ask, see wifi_txs_event.
+    if wifi_txs_diag != 0 {
+        uint64 tflags = wifi_tcp_flags_if_bare(buf, len)
+        if tflags != 0 {
+            uint64 pid = tx_pid_next()
+            store8(WIFI_TXS_FLAGS + (pid & 127), tflags)
+            uint64 pk = WIFI_TXS_PKT + (wifi_txs_pkt_n % 4) * 60
+            uint64 pj = 0
+            while pj < 60 {
+                uint64 pv = 0
+                if pj < len { pv = load8(buf + pj) }
+                store8(pk + pj, pv)
+                pj = pj + 1
+            }
+            wifi_txs_pkt_n = wifi_txs_pkt_n + 1
+            store8(tb + 20, pid)
+            store8(tb + 21, 2)
+            tx_pid_advance()
+        }
+    }
+
+    uint64 f = tb + 32
+    store8(f + 0, 0x08)                       // data, subtype 0
+    store8(f + 1, 0x41)                       // ToDS, Protected
+    store8(f + 2, 0)  store8(f + 3, 0)        // duration, the hardware's
+    uint64 i = 0
+    while i < 6 {
+        store8(f + 4 + i, load8(WIFI_LINK_BSSID + i))   // addr1 = BSSID
+        store8(f + 10 + i, wifi_link_mac_byte(i))       // addr2 = us
+        store8(f + 16 + i, load8(buf + i))              // addr3 = the DA
+        i = i + 1
+    }
+    store8(f + 22, 0)  store8(f + 23, 0)      // sequence, the hardware's
+    store8(f + 24, 0xAA)  store8(f + 25, 0xAA)  store8(f + 26, 0x03)
+    store8(f + 27, 0)  store8(f + 28, 0)  store8(f + 29, 0)
+    store8(f + 30, load8(buf + 12))           // the EtherType, unchanged
+    store8(f + 31, load8(buf + 13))
+    // BYTE AT A TIME, and not memcpy. Every one of these buffers is in the
+    // Device-nGnRE window the rings live in, where an unaligned or multi-word
+    // access is not merely slow -- it is architecturally not allowed. Every
+    // part of this driver that has ever worked writes bytes; memcpy's word
+    // copies are a difference from the proven path with nothing to gain.
+    uint64 c = 0
+    while c < payload { store8(f + 32 + c, load8(buf + 14 + c))  c = c + 1 }
+
+    if cmd_post_async(tot, 2000) == 0 {
+        wifi_tx_refused = wifi_tx_refused + 1
+        return 0
+    }
+    wifi_tx_frames = wifi_tx_frames + 1
+    // A COPY OF WHAT WENT OUT, for the reason link_eem.kr keeps one: a link the
+    // far end ignores has to be diagnosable from the bytes rather than from
+    // inference about them. Taken from the DMA window after composition, so it
+    // is what the hardware was actually handed.
+    uint64 keep = 32 + total
+    if keep > 96 { keep = 96 }
+    uint64 t = 0
+    while t < keep { store8(wifi_txlast + t, load8(tb + t))  t = t + 1 }
+    wifi_txlast_len = keep
+    return 1
+}
+
+// --- receive ----------------------------------------------------------------
+//
+// Ring 0 is the data ring. Anything that is not a data frame with an LLC/SNAP
+// header the stack above cannot use, so it is counted and the descriptor
+// recycled -- never left in place, because a descriptor that is not returned
+// stops the ring.
+fn wifi_link_recv(uint64 out, uint64 cap) -> uint64 {
+    uint64 ct0 = a64_cntvct()
+    uint64 r = wifi_link_recv_timed(out, cap)
+    if r != 0 { wifi_rx_cost = wifi_rx_cost + (a64_cntvct() - ct0) }
+    return r
+}
+
+// HOW FULL RING 0 WAS WHEN WE CAME FOR A FRAME. Seven filled means the chip had
+// nowhere left to write (one slot is held back), so anything the radio received
+// in that moment was dropped before this driver could see it -- a loss TCP then
+// pays a whole retransmission for.
+static uint64 wifi_rx_full_seen = 0
+static uint64 wifi_rx_peak = 0
+fn wifi_rx_full_seen_v() -> uint64 { return wifi_rx_full_seen }
+fn wifi_rx_peak_v() -> uint64 { return wifi_rx_peak }
+fn wifi_rx_peak_reset() { wifi_rx_peak = 0  wifi_rx_full_seen = 0 }
+
+// RECEIVE REORDERING, core/rxreorder.kr. `fw reorder [0|1]`, on by default;
+// off hands frames to the stack in the order the radio delivered them, which
+// is how the reordering was measured to be the problem.
+// Which ring data frames take once the link is attached: 1 the data ring (TX
+// ring 0, the LMAC), 0 the command ring, where every frame is an MCU command.
+// The handshake itself still goes down the command ring -- it happens before
+// attach. `fw dataring [0|1]`.
+static uint64 wifi_dataring = 1
+fn wifi_dataring_set(uint64 v) { wifi_dataring = v }
+fn wifi_dataring_get() -> uint64 { return wifi_dataring }
+
+static uint64 wifi_reorder = 1
+fn wifi_reorder_set(uint64 v) { wifi_reorder = v }
+fn wifi_reorder_get() -> uint64 { return wifi_reorder }
+// The radio's reorder instance, made at the first attach, and the hole timeout
+// in ticks it is given (vendor: 200 ms).
+static uint64 wifi_rr = 0
+static uint64 wifi_rr_wait = 20
+fn wifi_rr_of() -> uint64 { return wifi_rr }
+fn wifi_rr_wait_set(uint64 t) {
+    wifi_rr_wait = t
+    rr_set_timeout(wifi_rr, t)
+}
+fn wifi_rr_wait_get() -> uint64 { return wifi_rr_wait }
+
+// Where a received data frame sits in its identifier's sequence: 0 when it has
+// no place in one (not QoS data, a fragment, or no header to read it from), else
+// BIT(16) | TID << 12 | sequence number.
+//
+// A translated frame carries no 802.11 header; the hardware copies the fields a
+// receiver needs into status group 4 (HW_MAC_RX_STS_GROUP_4, present when bit 12
+// of u2PktType is set), the first group nic_rxd_v1_fill_rfb walks, so it sits
+// immediately after the descriptor.
+//
+// THE DESCRIPTOR IS 20 BYTES ON THIS HANDSET, NOT 16. The gen4m tree this was
+// written from sets rxd_size = CONNAC_RX_DESC_LENGTH = 16 for its chips, and
+// reading group 4 at +16 found a frame control of 0 on every frame -- so every
+// unicast frame was passed through unordered. `net rx` on a ping showed where
+// it really is, at +20, with HW_MAC_RX_DESC's fifth word in front of it:
+//   +0x10 00000000  +0x14 8842 xxxxxxxxxxxx f000 0700
+//         DW4       frame control, TA, SeqFrag (SN 15), QoS
+// The same four bytes are the gap between the group walk (82) and the frame
+// (86) that `net rx` has reported since the first receive worked.
+//   +20 u2FrameCtl  +22 aucTA[6]  +28 u2SeqFrag  +30 u2Qos  +32 u4HTC
+// An untranslated one has its own header, where the same fields are at +22 and
+// +24. Bytes only: the buffer is in the DMA window.
+fn wifi_rx_seq_at(uint64 f, uint64 sq) -> uint64 {
+    // Type data (bits 2-3 = 2) with the QoS subtype bit (7).
+    if (load8(f) & 0x8C) != 0x88 { return 0 }
+    uint64 seq = load8(sq) | (load8(sq + 1) << 8)
+    if (seq & 15) != 0 { return 0 }
+    // More Fragments, bit 2 of the second frame-control byte.
+    if (load8(f + 1) & 4) != 0 { return 0 }
+    return 0x10000 | ((load8(sq + 2) & 15) << 12) | (seq >> 4)
+}
+fn wifi_rx_seq(uint64 b) -> uint64 {
+    if wifi_rx_translated(b) != 0 {
+        // Group 4 valid: u2PktType bit 12, DW0 bit 28, byte 3 bit 4.
+        if ((load8(b + 3) >> 4) & 1) == 0 { return 0 }
+        return wifi_rx_seq_at(b + 20, b + 28)
+    }
+    // The EtherType offset in words, DW0 bits 16-22: byte 2.
+    uint64 eoff = (load8(b + 2) & 0x7F) * 2
+    uint64 hl = wifi_rx_hdr_len(b)
+    if hl < 26 { return 0 }
+    if (eoff - 6) < hl { return 0 }
+    uint64 h = b + eoff - 6 - hl
+    return wifi_rx_seq_at(h, h + 22)
+}
+// The first 112 bytes of the last ring-0 frame that was not delivered, and how
+// many there were: what the radio sends that this driver has no use for.
+static u8[112] WIFI_RX_ODD
+static uint64 wifi_rx_odd_n = 0
+fn wifi_rx_odd_count() -> uint64 { return wifi_rx_odd_n }
+fn wifi_rx_odd_reset() { wifi_rx_odd_n = 0 }
+fn wifi_rx_odd_byte(uint64 i) -> uint64 { return load8(WIFI_RX_ODD + i) }
+static uint64 wifi_rx_unsequenced = 0
+fn wifi_rx_unsequenced_v() -> uint64 { return wifi_rx_unsequenced }
+fn wifi_rx_unsequenced_reset() { wifi_rx_unsequenced = 0 }
+
+// COPY OUT OF THE DMA WINDOW, a word at a time where the source is aligned.
+//
+// With frames sent through the data ring costing 8 us each, receive was the
+// cost left: ~250 us per frame, and nearly all of it this copy, one load8 and
+// one store8 per byte of a 1500-byte payload. The window is Device-nGnRE, which
+// forbids what memcpy does -- unaligned and multi-word vector accesses -- but
+// not an aligned 64-bit load: the ring code reads aligned 32-bit words from the
+// same window. So: bytes until the source is on an 8-byte boundary, whole
+// aligned words, then the tail in bytes. The destination is ordinary memory.
+// The two-word argument block a64_cp16 reads: [0] destination, [8] source.
+// Eight-byte aligned because `ldp` needs it; a static of exactly two words is
+// aligned by construction here, but the rounding costs nothing and does not
+// depend on that.
+static u8[32] wifi_cp16_raw
+fn wifi_cp16_scratch() -> uint64 {
+    uint64 wp = wifi_cp16_raw
+    return (wp + 7) & 0xFFFFFFFFFFFFFFF8
+}
+
+// COPY OUT OF THE DMA WINDOW, SHAPED BY WHAT THE READS ACTUALLY COST.
+//
+// `src` is inside the Device-nGnRE block, and dmabench measured what that
+// means: every access is one serialized round trip of about 296 cycles
+// REGARDLESS OF ITS WIDTH. A byte load and an 8-byte load cost the same; a
+// load every 64 bytes costs the same as a load every 8. Two consequences
+// shape this function, and the version before it got both wrong.
+//
+// 1. BYTE LOADS FROM `src` ARE RUINOUS, and the old alignment prologue did up
+//    to seven of them -- 1.2 us to save a misalignment. They are unavoidable
+//    below 8-byte alignment, so they are held to that and no more.
+//
+// 2. WIDER IS CHEAPER PER BYTE. `ldp` moves sixteen bytes for 247.9 ns against
+//    348.7 for the two 8-byte loads it replaces, so the main run is 16 bytes
+//    at a time and the 8-byte loop is demoted to a tail. Reaching 16-byte
+//    alignment uses ONE 8-BYTE COPY rather than eight byte copies, because
+//    eight byte copies cost eight transactions and the 8-byte copy costs one.
+//
+// `dst` is ordinary Normal memory and needs no alignment care: SCTLR.A is 0 on
+// this board, so the unaligned `stp` is fine, and stores into cached DRAM are
+// not what this function is spending its time on.
+fn wifi_rx_copy(uint64 dst, uint64 src, uint64 n) -> uint64 {
+    uint64 c = 0
+    // Up to seven byte transactions, and only because Device memory faults on
+    // an unaligned access -- there is no cheaper way to reach 8.
+    while c < n && ((src + c) & 7) != 0 {
+        store8(dst + c, load8(src + c))
+        c = c + 1
+    }
+    // One 8-byte copy to reach 16, not eight byte copies.
+    if ((src + c) & 15) != 0 {
+        if (c + 8) <= n {
+            store64(dst + c, load64(src + c))
+            c = c + 8
+        }
+    }
+    uint64 cp = wifi_cp16_scratch()
+    while (c + 16) <= n {
+        store64(cp, dst + c)
+        store64(cp + 8, src + c)
+        a64_cp16(cp)
+        c = c + 16
+    }
+    while (c + 8) <= n {
+        store64(dst + c, load64(src + c))
+        c = c + 8
+    }
+    while c < n {
+        store8(dst + c, load8(src + c))
+        c = c + 1
+    }
+    return n
+}
+
+// --- WHERE THE RECEIVE PATH'S TIME GOES ---------------------------------------
+//
+// Clock scaling proved the 5 GHz ceiling is CPU-bound -- 600/1200/1701 MHz give
+// 8297/10994/13601 KB/s, and a fit over those says 589 MHz*s of CPU and a 0.65 s
+// floor for a 13.5 MB body (docs/RADIO.md). What it could NOT say is WHICH work:
+// the ring, the cache maintenance, the copy, the reorder queue and the sink's
+// own hash were five candidates and a clock cannot separate them.
+//
+// So each stage is timed in CNTVCT, accumulated per boot, and reported by
+// `wifi prof`. CNTVCT because it is the fixed-rate counter a64_cntfrq()
+// describes -- sys_ticks() is a 100 Hz interrupt count and would round every
+// one of these to zero.
+//
+// THE INSTRUMENT COSTS ABOUT ONE PERCENT. Eight counter reads per frame at a
+// few tens of cycles each, against a budget that clock scaling puts near 40 us
+// of CPU per frame. It is left in rather than removed: a number nobody can
+// re-measure is a number that goes stale silently, and `wifi prof` costs
+// nothing when it is not read.
+static uint64 wifi_p_service = 0
+static uint64 wifi_p_inval   = 0
+static uint64 wifi_p_parse   = 0
+static uint64 wifi_p_reorder = 0
+static uint64 wifi_p_recycle = 0
+static uint64 wifi_p_frames  = 0
+// POLLS, NOT FRAMES, AND THEY ARE NOT THE SAME DENOMINATOR.
+//
+// wifi_link_recv_timed services the event ring and THEN returns early when the
+// data ring has nothing, so wifi_p_service accumulates on every call while
+// wifi_p_frames only counts the calls that found a descriptor. Dividing the
+// first by the second gives "event-ring time spent per frame DELIVERED", which
+// aggregates every empty poll in between -- a completely different quantity
+// from the copy or the reorder, which only ever run when a frame is present.
+//
+// Reported side by side without saying so, the two read as comparable costs of
+// the same shape and they are not: one is per-frame work, the other is
+// per-poll work charged to whatever frame happens to arrive next. Counting the
+// polls is what makes both figures mean something.
+static uint64 wifi_p_polls   = 0
+// Actual event-ring probes, as against polls of this function. The two were the
+// same number until the backoff below; reporting both is what shows whether it
+// is doing anything.
+static uint64 wifi_p_probes  = 0
+// Polls still owed before the event ring is probed again. Only ever set by a
+// probe that found the ring EMPTY.
+static uint64 wifi_ev_skip   = 0
+// One probe in this many while the ring is idle. Eight is deliberately well
+// inside the ring's own eight entries: even if an event arrived on every single
+// poll -- which is orders of magnitude beyond what a data-heavy link produces --
+// the ring could not overflow before the next probe drains it.
+static uint64 WIFI_EVQ_EVERY = 8
+// THE COPY, SEPARATELY, because `decode + copy` came out at 21 ns/byte and
+// fnvtime measures 117 MB/s -- 8.5 ns/byte -- for ordinary memory on this same
+// handset. Either the copy is two and a half times slower than memory, which
+// would point at the DMA window's memory type, or most of that region is not
+// the copy at all. The two answers lead to completely different work, so the
+// region is split rather than guessed at. Bytes are counted too: a per-frame
+// figure hides a varying payload, and ns/byte is the number that compares
+// against fnvtime at all.
+static uint64 wifi_p_copy    = 0
+static uint64 wifi_p_copyb   = 0
+fn wifi_p_service_v() -> uint64 { return wifi_p_service }
+fn wifi_p_inval_v()   -> uint64 { return wifi_p_inval }
+fn wifi_p_parse_v()   -> uint64 { return wifi_p_parse }
+fn wifi_p_reorder_v() -> uint64 { return wifi_p_reorder }
+fn wifi_p_recycle_v() -> uint64 { return wifi_p_recycle }
+fn wifi_p_frames_v()  -> uint64 { return wifi_p_frames }
+fn wifi_p_polls_v()   -> uint64 { return wifi_p_polls }
+fn wifi_p_probes_v()  -> uint64 { return wifi_p_probes }
+fn wifi_p_copy_v()    -> uint64 { return wifi_p_copy }
+fn wifi_p_copyb_v()   -> uint64 { return wifi_p_copyb }
+fn wifi_p_reset() {
+    wifi_p_service = 0
+    wifi_p_inval   = 0
+    wifi_p_parse   = 0
+    wifi_p_reorder = 0
+    wifi_p_recycle = 0
+    wifi_p_frames  = 0
+    wifi_p_polls   = 0
+    wifi_p_probes  = 0
+    wifi_p_copy    = 0
+    wifi_p_copyb   = 0
+}
+
+fn wifi_link_recv_timed(uint64 out, uint64 cap) -> uint64 {
+    if wifi_link_up == 0 { return 0 }
+    // Whatever the reorder buffer can now release goes first: it arrived
+    // earlier than anything still in the ring.
+    if wifi_reorder != 0 {
+        uint64 rel = rr_pop(wifi_rr, out, cap, sys_ticks())
+        if rel != 0 { return rel }
+    }
+    uint64 occ = 7 - wpdma_rx_room(0)
+    if occ > wifi_rx_peak { wifi_rx_peak = occ }
+    if occ >= 7 { wifi_rx_full_seen = wifi_rx_full_seen + 1 }
+    // The event ring first. It is not this function's output, but a full one
+    // stops the firmware delivering anything at all -- including the data ring
+    // this function is about to read.
+    // COUNTED HERE, beside the stage it is the denominator for, and BEFORE the
+    // early return below -- which is the whole distinction this counter exists
+    // to make.
+    wifi_p_polls = wifi_p_polls + 1
+    // SERVICED LESS OFTEN, NOT MADE CHEAPER, and the split between ns/poll and
+    // ns/frame is what says which of those to do.
+    //
+    // One probe of the event ring costs 773 ns -- measured, and unremarkable.
+    // What made it the largest figure in the receive path is that it ran 33.8
+    // TIMES PER DELIVERED FRAME: this function is called in a poll loop and
+    // serviced the ring on every call, whether or not a data frame was waiting.
+    // 33.8 x 773 = 26,100 ns against the 26,113 measured, so the whole of that
+    // stage is the repetition and none of it is the work.
+    //
+    // WHY IT CANNOT SIMPLY BE SKIPPED: a FULL event ring stops the firmware
+    // delivering on ring 0 as well, so missing events is a throughput cliff and
+    // not a saving. The ring holds eight entries.
+    //
+    // SO THE BACKOFF IS ADAPTIVE RATHER THAN FIXED. Whenever a service pass
+    // actually drains something the ring is busy and the next poll services it
+    // again; only a pass that finds it EMPTY earns the right to skip, and then
+    // only WIFI_EVQ_EVERY - 1 polls. A ring with traffic in it is therefore
+    // serviced exactly as often as before, which is the property the cliff
+    // argument needs, and an idle one stops being asked 33 times a frame.
+    if wifi_ev_skip != 0 {
+        wifi_ev_skip = wifi_ev_skip - 1
+    } else {
+        uint64 pt0 = rdtsc()
+        uint64 drained0 = wifi_events_drained
+        wifi_link_service()
+        wifi_p_service = wifi_p_service + (rdtsc() - pt0)
+        wifi_p_probes = wifi_p_probes + 1
+        if wifi_events_drained == drained0 { wifi_ev_skip = WIFI_EVQ_EVERY - 1 }
+    }
+    uint64 idx = wpdma_rx_next(0)
+    if wpdma_rx_ready(0, idx) == 0 { return 0 }
+
+    uint64 b = wpdma_rxbuf_mem() + idx * 2048
+    uint64 pt1 = rdtsc()
+    conn_emi_invalidate(b, 2048)
+    wifi_p_inval = wifi_p_inval + (rdtsc() - pt1)
+    wifi_rx_seen = wifi_rx_seen + 1
+    wifi_p_frames = wifi_p_frames + 1
+    // An MSDU report is not a frame; recycling it is what reads it.
+    if data_is_report(b) != 0 {
+        wpdma_rx_recycle(0, idx)
+        return 0
+    }
+
+    uint64 pt2 = rdtsc()
+    uint64 result = 0
+    uint64 total = wifi_rx_byte_count(b)
+    // The descriptor's byte count is the chip's claim; the buffer is 2048.
+    if total > 2048 { total = 0 }
+    uint64 eoff = wifi_rx_eth_off(b)
+
+    // The EtherType must be inside the frame and have room for a source and
+    // destination address in front of it. A descriptor that says otherwise is
+    // not describing an ethernet-carrying frame, whatever else it is.
+    if eoff < 14 {
+        wifi_rx_runt = wifi_rx_runt + 1
+    } else {
+        if (eoff + 2) > total {
+            wifi_rx_runt = wifi_rx_runt + 1
+        } else {
+            uint64 payload = total - (eoff + 2)
+            uint64 wire = payload + 14
+            uint64 da = 0
+            uint64 sa = 0
+            uint64 ok = 0
+            if wifi_rx_translated(b) != 0 {
+                // Already an 802.3 header, sitting immediately before the
+                // EtherType the descriptor pointed at.
+                da = b + eoff - 12
+                sa = b + eoff - 6
+                ok = 1
+            } else {
+                // An 802.11 header, six bytes of LLC/SNAP, then the EtherType.
+                uint64 hl = wifi_rx_hdr_len(b)
+                if (eoff - 6) < hl {
+                    wifi_rx_runt = wifi_rx_runt + 1
+                } else {
+                    uint64 h = eoff - 6 - hl
+                    uint64 fc = load8(b + h)
+                    // Type is bits 2..3; 2 is data. Bit 6 of the first byte
+                    // marks the Null subtypes, which carry no payload.
+                    if (fc & 0x0C) != 0x08 {
+                        wifi_rx_nondata = wifi_rx_nondata + 1
+                    } else {
+                        if (fc & 0x40) != 0 {
+                            wifi_rx_nondata = wifi_rx_nondata + 1
+                        } else {
+                            if load8(b + h + hl) != 0xAA {
+                                wifi_rx_badsnap = wifi_rx_badsnap + 1
+                            } else {
+                                // FromDS: addr1 is the destination, addr3 the
+                                // ORIGINAL SENDER. addr2 is the access point,
+                                // and using it makes ARP learn one entry for
+                                // the whole network.
+                                da = b + h + 4
+                                sa = b + h + 16
+                                ok = 1
+                            }
+                        }
+                    }
+                }
+            }
+            if ok != 0 {
+                if wire > cap {
+                    // DROPPED, NOT TRUNCATED -- net/link.kr's contract. A
+                    // truncated frame parses as a valid short one.
+                    wifi_rx_oversize = wifi_rx_oversize + 1
+                } else {
+                    uint64 i = 0
+                    while i < 6 {
+                        store8(out + i, load8(da + i))
+                        store8(out + 6 + i, load8(sa + i))
+                        i = i + 1
+                    }
+                    store8(out + 12, load8(b + eoff + 0))
+                    store8(out + 13, load8(b + eoff + 1))
+                    uint64 pc0 = rdtsc()
+                    wifi_rx_copy(out + 14, b + eoff + 2, payload)
+                    wifi_p_copy = wifi_p_copy + (rdtsc() - pc0)
+                    wifi_p_copyb = wifi_p_copyb + payload
+                    result = wire
+                    wifi_rx_delivered = wifi_rx_delivered + 1
+                }
+            }
+        }
+    }
+    if result == 0 {
+        wifi_rx_odd_n = wifi_rx_odd_n + 1
+        uint64 ok2 = 0
+        while ok2 < 112 { store8(WIFI_RX_ODD + ok2, load8(b + ok2))  ok2 = ok2 + 1 }
+    }
+    wifi_p_parse = wifi_p_parse + (rdtsc() - pt2)
+    uint64 pt3 = rdtsc()
+    // Unicast frames only: group-addressed ones are outside any Block Ack
+    // agreement and number their frames separately.
+    if result != 0 && wifi_reorder != 0 && (load8(out) & 1) == 0 {
+        uint64 sqv = wifi_rx_seq(b)
+        if sqv == 0 {
+            wifi_rx_unsequenced = wifi_rx_unsequenced + 1
+        } else {
+            // Which piece of an A-MSDU this is: RXD ucBssid (byte 7) bits 0-1.
+            uint64 pfmt = load8(b + 7) & 3
+            if rr_input(wifi_rr, (sqv >> 12) & 15, sqv & 0xFFF, pfmt, out, result, sys_ticks()) == 0 { result = 0 }
+        }
+    }
+    wifi_p_reorder = wifi_p_reorder + (rdtsc() - pt3)
+    uint64 pt4 = rdtsc()
+    wpdma_rx_recycle(0, idx)
+    wifi_p_recycle = wifi_p_recycle + (rdtsc() - pt4)
+    return result
+}

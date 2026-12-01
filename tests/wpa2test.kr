@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// wpa2test.kr — the guest prints, tools/wpa2_ref.py judges.
+//
+// HMAC-SHA1, PBKDF2, the WPA2 PMK, AES-128 and AES-CCM in one command, because
+// they are one dependency chain: CCM is built on AES, the PMK on PBKDF2 on
+// HMAC on SHA-1. A break anywhere shows up here, and the ref script names which
+// row disagreed.
+//
+// No expected values in this file, for the reason sha512test.kr gives: a
+// constant sitting beside the code it checks proves only that nobody edited
+// both. The reference derives everything independently -- Python's hmac,
+// hashlib.pbkdf2_hmac and the `cryptography` module -- and anchors itself
+// against the published RFC 2202 / RFC 6070 / RFC 3610 / FIPS-197 vectors
+// before it will judge anything.
+
+fn w2_hex(uint64 p, uint64 n) {
+    uint64 i = 0
+    while i < n { put_hex2(load8(p + i)); i = i + 1 }
+    nl()
+}
+
+fn w2_fill(uint64 p, uint64 n, uint64 b) {
+    uint64 i = 0
+    while i < n { store8(p + i, b); i = i + 1 }
+}
+
+fn cmd_wpa2test() {
+    u8[128] key
+    u8[256] msg
+    u8[64]  out
+    uint64 pk = key
+    uint64 pm = msg
+    uint64 po = out
+
+    // --- HMAC-SHA1, RFC 2202 -------------------------------------------------
+    w2_fill(pk, 20, 0x0b)
+    hmac_sha1(pk, 20, "Hi There", 8, po)
+    puts("wpa2 hmac1: ")  w2_hex(po, 20)
+
+    hmac_sha1("Jefe", 4, "what do ya want for nothing?", 28, po)
+    puts("wpa2 hmac2: ")  w2_hex(po, 20)
+
+    // Case 6's key is 80 bytes -- LONGER THAN THE BLOCK, so it must be hashed
+    // rather than truncated. This is the row that catches that.
+    w2_fill(pk, 80, 0xaa)
+    hmac_sha1(pk, 80, "Test Using Larger Than Block-Size Key - Hash Key First", 54, po)
+    puts("wpa2 hmac6: ")  w2_hex(po, 20)
+
+    // --- PBKDF2-HMAC-SHA1, RFC 6070 -----------------------------------------
+    pbkdf2_hmac_sha1("password", 8, "salt", 4, 1, po, 20)
+    puts("wpa2 pbkdf2_1: ")  w2_hex(po, 20)
+    pbkdf2_hmac_sha1("password", 8, "salt", 4, 4096, po, 20)
+    puts("wpa2 pbkdf2_4096: ")  w2_hex(po, 20)
+
+    // --- the WPA2 PMK, IEEE 802.11i -----------------------------------------
+    // The SSID is the SALT. These two are the standard's own vectors.
+    wpa2_pmk("password", 8, "IEEE", 4, po)
+    puts("wpa2 pmk_ieee: ")  w2_hex(po, 32)
+    wpa2_pmk("ThisIsAPassword", 15, "ThisIsASSID", 11, po)
+    puts("wpa2 pmk_thisis: ")  w2_hex(po, 32)
+
+    // --- AES-128, FIPS-197 ---------------------------------------------------
+    u8[256] ek
+    u8[16]  ct
+    uint64 pe = ek
+    uint64 pc = ct
+    uint64 i = 0
+    while i < 16 { store8(pk + i, i)  store8(pm + i, (i * 17) & 0xFF)  i = i + 1 }
+    if aes128_expand(pk, pe) == 0 { puts("aes: EXPAND FAILED")  nl() }
+    aes128_encrypt_block(pe, pm, pc)
+    puts("wpa2 aes_c1: ")  w2_hex(pc, 16)
+    // The last round key, so a schedule that is wrong in a way the ciphertext
+    // happens to survive is still caught.
+    puts("wpa2 aes_rk10: ")  w2_hex(pe + 160, 16)
+
+    // --- AES-CCM, RFC 3610 packet vector 1 -----------------------------------
+    u8[16] nonce
+    u8[32] aad
+    u8[64] ccmct
+    u8[16] mac
+    u8[64] back
+    uint64 pn = nonce
+    uint64 pa = aad
+    uint64 pcc = ccmct
+    uint64 pmac = mac
+    uint64 pb = back
+
+    i = 0
+    while i < 16 { store8(pk + i, 0xC0 + i)  i = i + 1 }
+    store8(pn+0,0)  store8(pn+1,0)  store8(pn+2,0)  store8(pn+3,3)
+    store8(pn+4,2)  store8(pn+5,1)  store8(pn+6,0)  store8(pn+7,0xA0)
+    store8(pn+8,0xA1) store8(pn+9,0xA2) store8(pn+10,0xA3) store8(pn+11,0xA4)
+    store8(pn+12,0xA5)
+    i = 0
+    while i < 8 { store8(pa + i, i)  i = i + 1 }
+    i = 0
+    while i < 23 { store8(pm + i, 8 + i)  i = i + 1 }
+    ccm_encrypt(pk, pn, pa, 8, pm, 23, pcc, pmac, 8)
+    puts("wpa2 ccm_ct: ")  w2_hex(pcc, 23)
+    puts("wpa2 ccm_mac: ")  w2_hex(pmac, 8)
+
+    // The round trip, and then a FORGERY. Without the forgery row a decrypt
+    // that never checks the MAC passes everything above.
+    uint64 ok = ccm_decrypt(pk, pn, pa, 8, pcc, 23, pmac, 8, pb)
+    puts("wpa2 ccm_verify: ")  putc(48 + ok)  nl()
+    puts("wpa2 ccm_plain: ")  w2_hex(pb, 23)
+    store8(pmac + 0, load8(pmac + 0) ^ 1)
+    uint64 bad = ccm_decrypt(pk, pn, pa, 8, pcc, 23, pmac, 8, pb)
+    puts("wpa2 ccm_forged: ")  putc(48 + bad)  nl()
+
+    // --- the 802.11i PRF and PTK --------------------------------------------
+    u8[64] pmk
+    u8[64] ptk
+    u8[6]  aa
+    u8[6]  spa
+    u8[32] an
+    u8[32] sn
+    uint64 ppmk = pmk
+    uint64 pptk = ptk
+    uint64 paa = aa
+    uint64 pspa = spa
+    uint64 pan = an
+    uint64 psn = sn
+
+    wpa2_pmk("ThisIsAPassword", 15, "ThisIsASSID", 11, ppmk)
+    store8(paa+0,0xa0) store8(paa+1,0xa1) store8(paa+2,0xa1)
+    store8(paa+3,0xa3) store8(paa+4,0xa4) store8(paa+5,0xa5)
+    store8(pspa+0,0xb0) store8(pspa+1,0xb1) store8(pspa+2,0xb2)
+    store8(pspa+3,0xb3) store8(pspa+4,0xb4) store8(pspa+5,0xb5)
+    i = 0
+    while i < 32 { store8(pan + i, i)  store8(psn + i, 32 + i)  i = i + 1 }
+
+    wpa2_ptk(ppmk, paa, pspa, pan, psn, pptk)
+    puts("wpa2 ptk: ")  w2_hex(pptk, 48)
+
+    // THE SAME PTK FROM THE OTHER END. Swapping both the addresses and the
+    // nonces is exactly what the peer does, and the sort must make the result
+    // identical. Without this row a supplicant that concatenated in local order
+    // would pass every other check and never complete a handshake.
+    wpa2_ptk(ppmk, pspa, paa, psn, pan, pptk)
+    puts("wpa2 ptk_swapped: ")  w2_hex(pptk, 48)
+
+    // --- AES Key Wrap, RFC 3394 ---------------------------------------------
+    // The GTK in message 3 arrives wrapped under the KEK. Unwrapping needs the
+    // AES INVERSE cipher, which crypto/aes.kr does not have -- see
+    // crypto/keywrap.kr for why it lives there instead.
+    u8[32]  kwkey
+    u8[64]  wrapped
+    u8[64]  unwrapped
+    u8[176] kwek
+    u8[16]  kwpt
+    u8[16]  kwct
+    uint64 pkk = kwkey
+    uint64 pw = wrapped
+    uint64 pu = unwrapped
+    uint64 pek = kwek
+    uint64 ppt = kwpt
+    uint64 pct = kwct
+
+    // The inverse cipher must invert the forward one before anything above it
+    // means a thing.
+    i = 0
+    while i < 16 { store8(pkk + i, i)  store8(ppt + i, (i * 17) & 0xFF)  i = i + 1 }
+    aes128_expand(pkk, pek)
+    aes128_encrypt_block(pek, ppt, pct)
+    aes128_decrypt_block(pek, pct, pct)
+    puts("wpa2 aes_roundtrip: ")  w2_hex(pct, 16)
+
+    aes_key_wrap(pkk, ppt, 2, pw)
+    puts("wpa2 kw_wrapped: ")  w2_hex(pw, 24)
+    uint64 kwok = aes_key_unwrap(pkk, pw, 2, pu)
+    puts("wpa2 kw_verify: ")  putc(48 + kwok)  nl()
+    puts("wpa2 kw_plain: ")  w2_hex(pu, 16)
+    // A corrupted wrap must be REFUSED. Without this row an unwrap that never
+    // checks the 0xA6 IV passes everything above and installs garbage as a GTK.
+    store8(pw + 3, load8(pw + 3) ^ 1)
+    uint64 kwbad = aes_key_unwrap(pkk, pw, 2, pu)
+    puts("wpa2 kw_corrupt: ")  putc(48 + kwbad)  nl()
+
+    putsn("WPA2TEST DONE")
+}

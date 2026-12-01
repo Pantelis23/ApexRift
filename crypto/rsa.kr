@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// rsa.kr — RSASSA-PSS verification with SHA-256, RFC 8017 s8.1.2 and s9.1.2.
+//
+// VERIFICATION ONLY. There is no private key, no CRT, and no secret to leak by timing --
+// every value here comes off the wire or out of a certificate. Signing would be a different
+// file with different rules, and the difference would not be visible in the arithmetic.
+//
+// PSS IS NOT PKCS#1 v1.5, and TLS 1.3 removed the choice: RFC 8446 s4.2.3 forbids the v1.5
+// schemes in CertificateVerify, so a server with an RSA key signs with rsa_pss_rsae_sha256
+// and nothing else. The two encodings are not distinguishable by length -- both fill the
+// modulus -- so a verifier that checks the wrong one rejects every signature and looks like
+// it has a maths bug.
+//
+// WHAT THE ENCODING IS FOR, since the checks below look arbitrary without it. The signature
+// is s^e mod n reinterpreted as a byte string EM, and EM is not a hash: it is a hash mixed
+// with a random salt, masked, with a fixed tail. Each piece is checked because each piece
+// is a way to forge:
+//
+//   * THE 0xBC TRAILER. Its absence is the cheapest possible rejection and the reason a
+//     random s cannot be a signature by accident.
+//   * THE LEFTMOST BITS. emBits is modBits - 1, so when the modulus is a whole number of
+//     bytes the top bit of EM must be zero. Skipping that check accepts a second encoding
+//     of the same value, which is exactly the ambiguity signatures cannot afford.
+//   * THE PS PADDING AND ITS 0x01. The recovered DB must be zeros then a single 0x01 then
+//     the salt. Without it, any DB that happens to end in the right salt verifies.
+//   * M' HAS EIGHT LEADING ZERO BYTES. Not the message, not the hash: a fixed prefix that
+//     domain-separates this signature from anything else the same key signs.
+//
+// Anchored on signatures made by python-cryptography, which is a different implementation
+// of the same RFC, and on the modexp itself matching Python's pow(s, e, n).
+
+static uint64 RSA_HLEN = 32                 // SHA-256
+static uint64 RSA_MAX_BYTES = 512           // 4096-bit modulus
+
+// Scratch, one static per buffer.
+//
+// Statics rather than locals because these are a kilobyte apiece and a verifier called from
+// a handshake has no business putting four of them on the stack.
+//
+// These were briefly a single `rsa_arena` addressed by RSA_O_* byte offsets, to spend fewer
+// entries in KernRift's 1024-entry static table. That did not work, and the measurement is
+// worth recording: a file-scope `const` costs a table entry exactly as a `static` does, so
+// one array plus ten named offsets was ELEVEN entries where ten named buffers are ten. The
+// workaround cost a slot to save slots. KernRift e12a004 raised the cap to 2048 and the tree
+// sits near 1020, so the arithmetic is moot now either way -- but it was never the arithmetic
+// that justified the arena, and it never had anything else going for it.
+//
+// Sizes are bytes. Every offset the arena used was a multiple of 8 and array statics are
+// aligned to 8, so the limb buffers are as aligned as they were.
+static u8[1024] rsa_n                       // 128 limbs, the modulus
+static u8[1024] rsa_s                       // 128 limbs, the signature
+static u8[1024] rsa_m                       // 128 limbs, s^e mod n
+static u8[1024] rsa_t1                      // 128 limbs, scratch
+static u8[1024] rsa_t2                      // 128 limbs, scratch
+static u8[1040] rsa_ts                      // 130 limbs, the CIOS accumulator
+static u8[512]  rsa_em                      // the encoded message
+static u8[512]  rsa_db                      // the recovered DB
+static u8[512]  rsa_mk                      // the MGF1 mask
+static u8[128]  rsa_mp                      // M'
+
+// MGF1 with SHA-256, RFC 8017 appendix B.2.1: the concatenation of H(seed || counter) for
+// counter = 0, 1, 2, ... with the counter as FOUR big-endian bytes.
+//
+// One byte of counter would be the natural mistake and would agree with the reference for
+// every output under 8160 bytes, which is every output that occurs here.
+fn rsa_mgf1(uint64 seed, uint64 seedlen, uint64 out, uint64 outlen) {
+    u8[4] ctr
+    uint64 pc = ctr
+    u8[32] h
+    uint64 ph = h
+    u8[112] sc
+    uint64 psc = sc
+    uint64 done = 0
+    uint64 counter = 0
+    while done < outlen {
+        store8(pc, (counter >> 24) & 0xFF)
+        store8(pc + 1, (counter >> 16) & 0xFF)
+        store8(pc + 2, (counter >> 8) & 0xFF)
+        store8(pc + 3, counter & 0xFF)
+        sha256_init(psc)
+        sha256_update(psc, seed, seedlen)
+        sha256_update(psc, pc, 4)
+        sha256_final(psc, ph)
+        uint64 take = outlen - done
+        if take > RSA_HLEN { take = RSA_HLEN }
+        uint64 i = 0
+        while i < take { store8(out + done + i, load8(ph + i)); i = i + 1 }
+        done = done + take
+        counter = counter + 1
+    }
+}
+
+// Verify an RSASSA-PSS signature over `msg`, with a salt of exactly hLen bytes -- which is
+// what TLS 1.3 requires and what every implementation this will meet produces.
+//
+// `n` and `e` are the modulus and exponent as big-endian bytes, unpadded.
+fn rsa_pss_verify_sha256(uint64 n, uint64 nlen, uint64 e, uint64 elen,
+                         uint64 msg, uint64 mlen, uint64 sig, uint64 siglen) -> uint64 {
+    if nlen < 64 { return 0 }                       // below 512 bits is not a key
+    if nlen > RSA_MAX_BYTES { return 0 }
+    // The signature is an integer modulo n, so it is exactly as long as the modulus. A
+    // shorter one is not "the same number with fewer digits" here: RFC 8017 s8.1.2 says a
+    // signature whose length differs from the modulus is invalid, full stop.
+    if siglen != nlen { return 0 }
+    if elen == 0 { return 0 }
+    if elen > 8 { return 0 }
+
+    uint64 limbs = (nlen + 3) / 4
+    if limbs > 128 { return 0 }
+    if bn_from_bytes(rsa_n, limbs, n, nlen) == 0 { return 0 }
+    if bn_from_bytes(rsa_s, limbs, sig, siglen) == 0 { return 0 }
+    // s must be strictly below n. An s >= n is a different integer with the same residue,
+    // so accepting it would accept several signatures for one message.
+    if bn_cmp(rsa_s, rsa_n, limbs) != 2 { return 0 }
+    if bn_is_zero(rsa_s, limbs) == 1 { return 0 }
+
+    if bn_modexp(rsa_m, rsa_s, rsa_n, limbs, e, elen, rsa_t1, rsa_t2, rsa_ts) == 0 { return 0 }
+
+    // emLen = ceil(emBits/8) where emBits = modBits - 1. For a modulus whose top bit is set
+    // -- every real one -- modBits is 8*nlen, so emLen is nlen and the top bit of EM must be
+    // zero. That zero bit is checked below and is not decoration.
+    uint64 emlen = nlen
+    if bn_to_bytes(rsa_em, emlen, rsa_m, limbs) == 0 { return 0 }
+
+    if emlen < (RSA_HLEN + RSA_HLEN + 2) { return 0 }
+    if load8(rsa_em + emlen - 1) != 0xBC { return 0 }
+
+    uint64 dblen = emlen - RSA_HLEN - 1
+    uint64 hp = rsa_em + dblen
+
+    // The leftmost 8*emLen - emBits bits of the masked DB must be zero. With emBits =
+    // 8*nlen - 1 that is exactly one bit.
+    if (load8(rsa_em) & 0x80) != 0 { return 0 }
+
+    rsa_mgf1(hp, RSA_HLEN, rsa_mk, dblen)
+    uint64 i = 0
+    while i < dblen {
+        store8(rsa_db + i, load8(rsa_em + i) ^ load8(rsa_mk + i))
+        i = i + 1
+    }
+    // The same leading bit, cleared after unmasking, as RFC 8017 s9.1.2 step 9 requires.
+    store8(rsa_db, load8(rsa_db) & 0x7F)
+
+    // DB is PS || 0x01 || salt, with PS all zero. The salt is hLen bytes, so the 0x01 sits
+    // at a known position -- but the zeros before it must be CHECKED, not assumed.
+    uint64 psend = dblen - RSA_HLEN - 1
+    i = 0
+    while i < psend {
+        if load8(rsa_db + i) != 0 { return 0 }
+        i = i + 1
+    }
+    if load8(rsa_db + psend) != 0x01 { return 0 }
+    uint64 salt = rsa_db + psend + 1
+
+    // M' = eight zero bytes || mHash || salt, and H' = SHA-256(M'). The eight zeros are a
+    // domain separator, not padding: without them the signature would be over something an
+    // attacker could also get signed elsewhere.
+    u8[32] mhash
+    uint64 pmh = mhash
+    sha256_hash(msg, mlen, pmh)
+    i = 0
+    while i < 8 { store8(rsa_mp + i, 0); i = i + 1 }
+    i = 0
+    while i < RSA_HLEN { store8(rsa_mp + 8 + i, load8(pmh + i)); i = i + 1 }
+    i = 0
+    while i < RSA_HLEN { store8(rsa_mp + 8 + RSA_HLEN + i, load8(salt + i)); i = i + 1 }
+
+    u8[32] hprime
+    uint64 phh = hprime
+    sha256_hash(rsa_mp, 8 + RSA_HLEN + RSA_HLEN, phh)
+
+    // Constant time, for the same reason the Finished MAC comparison is: an early return
+    // says how many leading bytes matched.
+    uint64 diff = 0
+    i = 0
+    while i < RSA_HLEN {
+        diff = diff | (load8(phh + i) ^ load8(hp + i))
+        i = i + 1
+    }
+    if diff == 0 { return 1 }
+    return 0
+}
+
+// --- reading the key out of a certificate -----------------------------------------
+
+// RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }
+//
+// Inside the SPKI's BIT STRING, which is why this takes the key bits rather than the
+// certificate. Returns 1 and writes pointers and lengths for both integers.
+//
+// A DER INTEGER IS SIGNED. A modulus with its top bit set -- every RSA modulus, since the
+// top bit of the top byte is what makes it the right size -- is therefore written with a
+// leading 0x00, and that byte is not part of the number. Leaving it on makes the modulus
+// one byte longer than the signature and every verification fails.
+fn rsa_pubkey_parse(uint64 bits, uint64 blen, uint64 out_n, uint64 out_nlen,
+                    uint64 out_e, uint64 out_elen) -> uint64 {
+    uint64 end = bits + blen
+    u8[32] outer
+    uint64 po = outer
+    if der_expect(bits, end, DER_SEQUENCE, po) == 0 { return 0 }
+    uint64 p = load64(po + TLV_VAL)
+    uint64 iend = p + load64(po + TLV_LEN)
+
+    u8[32] mod
+    u8[32] exp
+    uint64 pm = mod
+    uint64 pe = exp
+    if der_expect(p, iend, DER_INTEGER, pm) == 0 { return 0 }
+    if der_expect(load64(pm + TLV_NEXT), iend, DER_INTEGER, pe) == 0 { return 0 }
+    // Nothing may follow the exponent: an RSAPublicKey has exactly two fields, and extra
+    // ones would mean this is some other structure being read as a key.
+    if load64(pe + TLV_NEXT) != iend { return 0 }
+
+    uint64 np = load64(pm + TLV_VAL)
+    uint64 nl = load64(pm + TLV_LEN)
+    if nl == 0 { return 0 }
+    if load8(np) == 0 {
+        // DER requires the minimal encoding, so a leading zero is present only to keep the
+        // number positive -- and then only one, and only when the next bit is set.
+        if nl < 2 { return 0 }
+        if (load8(np + 1) & 0x80) == 0 { return 0 }
+        np = np + 1
+        nl = nl - 1
+    } else {
+        // No leading zero means the top bit is clear -- and this refuses such a modulus
+        // outright rather than accepting a key of a size it does not admit to.
+        //
+        // A k-bit RSA modulus has bit k-1 set by construction: it is the product of two
+        // primes each with their own top bit set. A modulus whose top byte has bit 7 clear
+        // is therefore not 8*nlen bits, and the PSS verifier above assumes it is -- it takes
+        // emLen = nlen and forces exactly ONE leftmost bit of maskedDB to zero, where RFC
+        // 8017 would derive emBits from the real modulus length and force more. Rather than
+        // carry a second, untested arithmetic path for keys that do not occur, the shape the
+        // code assumes is now required. It fails closed: such a key is refused, not misread.
+        return 0
+    }
+    // An even modulus is not a product of two odd primes, and Montgomery cannot reduce
+    // modulo it at all.
+    if (load8(np + nl - 1) & 1) == 0 { return 0 }
+
+    uint64 ep = load64(pe + TLV_VAL)
+    uint64 el = load64(pe + TLV_LEN)
+    if el == 0 { return 0 }
+    // THE SAME RULES AS THE MODULUS TEN LINES UP. This branch used to strip a leading zero
+    // without asking whether one was needed, and never refused a negative encoding -- so
+    // `00 00 01 00 01` and a top-bit-set single byte both parsed. Neither is a forgery, since
+    // e is consumed as a number and still has to be odd and at least 3; it is the key
+    // ENCODING malleability the rest of this file exists to refuse, and there is no reason
+    // for the exponent to be the lax one.
+    if load8(ep) == 0 {
+        if el < 2 { return 0 }
+        if (load8(ep + 1) & 0x80) == 0 { return 0 }
+        ep = ep + 1
+        el = el - 1
+    } else {
+        if (load8(ep) & 0x80) != 0 { return 0 }
+    }
+    if el > 8 { return 0 }
+    // An even exponent has no inverse modulo phi(n); 1 is the identity. Neither is a key.
+    if (load8(ep + el - 1) & 1) == 0 { return 0 }
+    if el == 1 { if load8(ep) < 3 { return 0 } }
+
+    store64(out_n, np)
+    store64(out_nlen, nl)
+    store64(out_e, ep)
+    store64(out_elen, el)
+    return 1
+}
+
+// --- PKCS#1 v1.5 signature verification, RFC 8017 s8.2.2 -----------------------------
+//
+// WHY THIS EXISTS WHEN TLS 1.3 BANNED IT. RFC 8446 s4.2.3 forbids the v1.5 schemes in
+// CertificateVerify, which is why the handshake above needs only PSS. CERTIFICATE
+// signatures are a different question entirely: sha256WithRSAEncryption is v1.5 and it is
+// what most of the web PKI is signed with, so a chain cannot be validated without it.
+// Refusing v1.5 in the handshake and requiring it for certificates is not inconsistent --
+// they are different signatures, made at different times, by different keys.
+//
+// THE ENCODING IS BUILT AND COMPARED, NEVER PARSED. That is the whole design and it is not
+// a style choice:
+//
+//     EM = 0x00 || 0x01 || PS || 0x00 || DigestInfo,  PS = 0xFF repeated
+//
+// A verifier that walks EM looking for the digest is how Bleichenbacher's 2006 forgeries
+// worked: with e = 3, an attacker who can get the parser to ignore trailing bytes, accept a
+// short PS, or skip the length in DigestInfo can construct a perfect cube whose beginning
+// looks right. Every one of those is a parser being lenient. Building the one encoding this
+// key and this hash must produce, and comparing all of it, has no lenient path to find.
+//
+// The DigestInfo for SHA-256 is a constant, so it is written as one:
+//
+//     30 31 30 0d 06 09 60 86 48 01 65 03 04 02 01 05 00 04 20 || H
+//     SEQ    SEQ   OID  2.16.840.1.101.3.4.2.1        NULL  OCTETSTRING(32)
+//
+// The NULL parameters are PRESENT. RFC 4055 s2.1 allows them absent for these algorithms
+// and RFC 8017 requires them present; both encodings exist in the wild for some digests, but
+// for a signature over a certificate the issuer chose one. Accepting either would mean two
+// encodings verify, which is the ambiguity this whole function is shaped to avoid. Only the
+// RFC 8017 form is accepted, and that is a deliberate narrowing rather than an oversight.
+fn rsa_digestinfo_sha256() -> uint64 {
+    return "\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20"
+}
+
+// Verify an RSASSA-PKCS1-v1_5 signature over `msg` with SHA-256.
+//
+// `n` and `e` are the modulus and exponent as big-endian bytes, unpadded.
+fn rsa_pkcs1_verify_sha256(uint64 n, uint64 nlen, uint64 e, uint64 elen,
+                           uint64 msg, uint64 mlen, uint64 sig, uint64 siglen) -> uint64 {
+    if nlen < 64 { return 0 }
+    if nlen > RSA_MAX_BYTES { return 0 }
+    if siglen != nlen { return 0 }
+    if elen == 0 { return 0 }
+    if elen > 8 { return 0 }
+
+    uint64 limbs = (nlen + 3) / 4
+    if limbs > 128 { return 0 }
+    if bn_from_bytes(rsa_n, limbs, n, nlen) == 0 { return 0 }
+    if bn_from_bytes(rsa_s, limbs, sig, siglen) == 0 { return 0 }
+    if bn_cmp(rsa_s, rsa_n, limbs) != 2 { return 0 }
+    if bn_is_zero(rsa_s, limbs) == 1 { return 0 }
+
+    // The shortest legal EM is 11 bytes of overhead plus the DigestInfo, RFC 8017 s9.2:
+    // 0x00, 0x01, at least eight 0xFF, 0x00, then 19 + 32 = 62 bytes.
+    //
+    // IMPLIED BY THE 64-BYTE FLOOR ABOVE, and kept anyway. It is the guard on the
+    // subtraction two lines below: pslen is unsigned, so if that floor is ever lowered
+    // -- 62 is only two bytes away -- the subtraction wraps and the fill loop runs for
+    // 2^64 iterations. Mutation testing reports it as equivalent, correctly, and it stays.
+    if nlen < (11 + 19 + RSA_HLEN) { return 0 }
+
+    if bn_modexp(rsa_m, rsa_s, rsa_n, limbs, e, elen, rsa_t1, rsa_t2, rsa_ts) == 0 { return 0 }
+    if bn_to_bytes(rsa_em, nlen, rsa_m, limbs) == 0 { return 0 }
+
+    // Build the expected encoding into rsa_db, which is free at this point and large enough
+    // for any modulus this file accepts.
+    store8(rsa_db, 0)
+    store8(rsa_db + 1, 1)
+    uint64 pslen = nlen - 3 - 19 - RSA_HLEN
+    uint64 i = 0
+    while i < pslen { store8(rsa_db + 2 + i, 0xFF); i = i + 1 }
+    store8(rsa_db + 2 + pslen, 0)
+    uint64 di = rsa_digestinfo_sha256()
+    i = 0
+    while i < 19 { store8(rsa_db + 3 + pslen + i, load8(di + i)); i = i + 1 }
+    sha256_hash(msg, mlen, rsa_db + 3 + pslen + 19)
+
+    // Constant time, for the same reason the PSS comparison is: an early return says how
+    // many leading bytes matched, and the leading bytes are the ones an attacker controls
+    // least. It costs nothing here.
+    uint64 diff = 0
+    i = 0
+    while i < nlen {
+        diff = diff | (load8(rsa_em + i) ^ load8(rsa_db + i))
+        i = i + 1
+    }
+    if diff == 0 { return 1 }
+    return 0
+}

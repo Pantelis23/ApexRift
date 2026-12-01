@@ -1,0 +1,11 @@
+ISRG Root X1 and ISRG Root X2
+
+roots/isrg-root-x1.pem and roots/isrg-root-x2.pem are the root certificates of
+the Internet Security Research Group (ISRG), the operator of Let's Encrypt,
+exactly as ISRG publishes them at https://letsencrypt.org/certificates/ for
+anyone to install as trust anchors. ApexRift redistributes them unmodified so
+that its TLS client can validate certificate chains (see roots/README.md).
+
+They are not ApexRift's work and are not covered by ApexRift's licence. No
+licence is granted for them by ApexRift's copyright holder; whatever terms ISRG
+attaches to its published certificates apply.

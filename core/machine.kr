@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// machine.kr — what am I running on, and what should the UI assume?
+//
+// TWO QUESTIONS, DELIBERATELY SEPARATE, and conflating them is the mistake this
+// file exists to avoid:
+//
+//   1. WHICH INPUTS ARE LIVE. Every input that is present, always. Nothing here
+//      ever disables a working device.
+//   2. WHAT THE UI OPTIMISES FOR. Hit-target size, whether a cursor is drawn,
+//      whether menus may assume hover. Exactly one primary model, and it is a
+//      LAYOUT decision.
+//
+// "Touch detected, so turn off keyboard and mouse" fails on every machine that
+// has both -- a convertible, a touchscreen laptop, a Pi with a touch panel and
+// a USB keyboard, a handset with a keyboard plugged in. Those are common, and
+// under that rule detecting touch makes them WORSE than detecting nothing.
+// Keeping (1) and (2) apart means a phone with a keyboard attached still takes
+// keystrokes while staying touch-shaped, and it falls out rather than being
+// special-cased.
+//
+// ARCHITECTURE IS NOT THE SIGNAL. arm64 spans handset, Pi, Snapdragon laptop
+// and server; x86_64 spans desktop and tablet. Nothing below branches on arch.
+// What differs by architecture is only WHERE the firmware answer comes from,
+// and that is one function.
+//
+// Standalone for now. The form-factor and display facts here are the same class
+// of question as "where is my memory" and "where is my framebuffer", which
+// ApexRift already answers three different ways depending on boot path -- see
+// BOOT_PROTOCOL.md. When that handoff structure is built, this subsystem should
+// read from it instead of probing, and mach_firmware_form() becomes a field
+// read. It is written so that is a small change: one function, not a rewrite.
+
+// --- capabilities ------------------------------------------------------------
+static uint64 MC_KEYBOARD = 1
+static uint64 MC_POINTER  = 2
+static uint64 MC_TOUCH    = 4
+
+// --- form factors ------------------------------------------------------------
+// The Device Tree `chassis-type` vocabulary, deliberately: it is the one
+// standard list that already says what we need, arm64 boards increasingly
+// publish it, and SMBIOS/ACPI values map onto it cleanly. Inventing our own
+// would mean translating into it later anyway.
+static uint64 MF_UNKNOWN     = 0
+static uint64 MF_DESKTOP     = 1
+static uint64 MF_LAPTOP      = 2
+static uint64 MF_CONVERTIBLE = 3
+static uint64 MF_TABLET      = 4
+static uint64 MF_HANDSET     = 5
+static uint64 MF_SERVER      = 6
+static uint64 MF_EMBEDDED    = 7
+
+// --- UI mode -----------------------------------------------------------------
+static uint64 MU_POINTER_FIRST = 1
+static uint64 MU_TOUCH_FIRST   = 2
+
+// --- which rung of the ladder answered ---------------------------------------
+// RECORDED AND REPORTED, not internal bookkeeping. When someone says the mode is
+// wrong, "inferred, no chassis data" is a diagnosis and "touch mode" is a
+// shrug. It is also what keeps this honest: a machine we cannot identify says
+// so and takes the default, rather than claiming a form factor.
+static uint64 MR_NONE     = 0
+static uint64 MR_DEFAULT  = 1
+static uint64 MR_INFERRED = 2
+static uint64 MR_FIRMWARE = 3
+static uint64 MR_BSP      = 4
+static uint64 MR_OVERRIDE = 5
+
+// Error codes 177-178 — see docs/ERRORS.md (source of truth).
+static uint64 E_MACH_OVERRIDE_INVALID = 177
+static uint64 E_MACH_PROFILE_CONFLICT = 178
+
+static uint64 mach_caps      = 0
+static uint64 mach_form      = 0
+static uint64 mach_form_rung = 0
+static uint64 mach_mode      = 0
+static uint64 mach_mode_rung = 0
+static uint64 mach_override  = 0        // 0 = none; else an MU_ value
+static uint64 mach_probed    = 0
+// Set when a declared form factor implied touch-first but no touch device was
+// found. Reported rather than only stamped: the user sees firmware claiming a
+// tablet and a pointer-first UI, and this is the sentence that explains why.
+static uint64 mach_conflict  = 0
+
+fn mach_caps_bits() -> uint64 { return mach_caps }
+fn mach_form_factor() -> uint64 { return mach_form }
+fn mach_form_rung_of() -> uint64 { return mach_form_rung }
+fn mach_ui_mode() -> uint64 { return mach_mode }
+fn mach_mode_rung_of() -> uint64 { return mach_mode_rung }
+fn mach_override_of() -> uint64 { return mach_override }
+fn mach_had_conflict() -> uint64 { return mach_conflict }
+
+// THE INVARIANT, AS A FUNCTION RATHER THAN A COMMENT. Liveness is answered from
+// capabilities alone and never consults mach_mode, so no future edit can make
+// the UI mode switch an input off without deleting this and meaning it.
+fn mach_input_live(uint64 bit) -> uint64 {
+    if (mach_caps & bit) != 0 { return 1 }
+    return 0
+}
+
+// --- probing -----------------------------------------------------------------
+
+// Is there a PS/2 keyboard? The controller answers two questions and both are
+// asked, because they fail differently: 0xAA is "is there a controller at all"
+// (a machine with no 8042 -- most UEFI laptops -- answers nothing) and 0xAB is
+// "is the first port usable" (controller present, nothing plugged in).
+//
+// Treating a missing controller as a missing keyboard is correct here and would
+// not be on a machine with USB HID, which we cannot enumerate yet. That gap is
+// why a wrong answer must stay overridable.
+fn mach_probe_keyboard() -> uint64 {
+    if ps2_ctl_write(0xAA) == 0 { return 0 }
+    if ps2_wait_read() != 0x55 { return 0 }
+    if ps2_ctl_write(0xAB) == 0 { return 0 }
+    if ps2_wait_read() != 0x00 { return 0 }
+    return 1
+}
+
+// Touch. Nothing on this platform yet: ApexRift x86_64 has no touch driver, and
+// the phone's NT36672A lives in another tree. Returning 0 is the honest answer,
+// NOT a claim that no touch hardware exists -- which is exactly why the
+// inference below refuses to conclude anything from a zero here.
+fn mach_probe_touch() -> uint64 {
+    return 0
+}
+
+// The aux port, via controller test 0xA9. THIS ESTABLISHES A PORT, NOT A
+// DEVICE -- a machine with a working 8042 and nothing plugged into it answers
+// 0x00 just the same. Proving a device is there means sending it a command and
+// getting an ACK, which is what mouse_init() does; but mouse_init() also
+// enables streaming, and it runs from wm_run() on the GUI path only. Doing it
+// here would either double-initialise the mouse or drag the window manager's
+// startup order into a probe.
+//
+// So this is the optimistic answer, refined by mach_note_pointer() once a real
+// handshake has happened. It is the right way round: over-reporting a pointer
+// costs a cursor nobody moves, while under-reporting one on the text path would
+// make the profile disagree with a mouse that plainly works.
+fn mach_probe_pointer() -> uint64 {
+    if ps2_ctl_write(0xA9) == 0 { return 0 }
+    if ps2_wait_read() != 0x00 { return 0 }
+    return 1
+}
+
+// Called after a real device handshake -- see wm_run(). Narrows the port-level
+// guess above to what actually answered.
+fn mach_note_pointer(uint64 present) {
+    if present != 0 {
+        mach_caps = mach_caps | MC_POINTER
+    } else {
+        mach_caps = mach_caps & ~MC_POINTER
+    }
+}
+
+// The PCI inventory's one high-confidence conclusion, surfaced through the
+// profile. Kept as its own axis rather than folded into the form factor: "runs
+// under a hypervisor" and "is a desktop" are different questions, and merging
+// them is how the first silently becomes the second.
+fn mach_platform_kind() -> uint64 {
+    return dev_platform_kind()
+}
+
+fn mach_probe() -> uint64 {
+    mach_caps = 0
+    if mach_probe_keyboard() != 0 { mach_caps = mach_caps | MC_KEYBOARD }
+    if mach_probe_pointer() != 0 { mach_caps = mach_caps | MC_POINTER }
+    if mach_probe_touch() != 0 { mach_caps = mach_caps | MC_TOUCH }
+    mach_probed = 1
+    return mach_caps
+}
+
+// --- rung 4: the board support package ---------------------------------------
+// A port that KNOWS. begonia does not need to detect that it is a handset. There
+// is no such port in this tree, so the generic answer is "no opinion" -- which
+// is a different thing from a wrong guess, and the ladder treats it that way.
+fn mach_bsp_form() -> uint64 {
+    return MF_UNKNOWN
+}
+
+// --- rung 3: what firmware declares ------------------------------------------
+// NOT IMPLEMENTED, AND SAYS SO. The mechanisms exist and differ per platform:
+// SMBIOS type 3 chassis type and the ACPI FADT preferred-PM-profile byte on
+// x86_64, the Device Tree root `chassis-type` property on arm64. Each needs a
+// table walk this kernel does not have yet.
+//
+// It returns MF_UNKNOWN rather than guessing, so the ladder falls through to
+// inference and REPORTS that it did. A stub that returned MF_DESKTOP would be
+// indistinguishable from a real answer in every log and every test.
+fn mach_firmware_form() -> uint64 {
+    return smbios_form_factor()
+}
+
+// --- the ladder ---------------------------------------------------------------
+
+// What a form factor implies about layout, where it implies anything. Server and
+// embedded deliberately imply nothing about a UI.
+fn mach_mode_for_form(uint64 f) -> uint64 {
+    if f == MF_TABLET { return MU_TOUCH_FIRST }
+    if f == MF_HANDSET { return MU_TOUCH_FIRST }
+    if f == MF_DESKTOP { return MU_POINTER_FIRST }
+    if f == MF_LAPTOP { return MU_POINTER_FIRST }
+    if f == MF_CONVERTIBLE { return MU_POINTER_FIRST }
+    return 0
+}
+
+// Inference, rung 2. ONLY A POSITIVE TOUCH SIGNAL MOVES US.
+//
+// "No touch device" is indistinguishable from "no touch driver in this build",
+// and on x86_64 today it is always the second. Reporting INFERRED for the
+// absence of evidence would dress the default up as a measurement, so the
+// no-touch case returns 0 and the ladder falls to MR_DEFAULT.
+//
+// Touch AND a keyboard means pointer-first with touch still live -- the
+// convertible case, and the reason (1) and (2) are separate at the top of this
+// file. A handset with a keyboard attached gets touch-first from its BSP rung,
+// which outranks this.
+//
+// A better rule needs PHYSICAL display size, not pixels: 1080x2340 is a phone
+// and 1080p is a monitor, and nothing here can currently tell them apart.
+fn mach_infer_mode() -> uint64 {
+    if (mach_caps & MC_TOUCH) == 0 { return 0 }
+    if (mach_caps & MC_KEYBOARD) != 0 { return MU_POINTER_FIRST }
+    return MU_TOUCH_FIRST
+}
+
+fn mach_resolve() -> uint64 {
+    if mach_probed == 0 { mach_probe() }
+
+    mach_conflict = 0
+    mach_form = MF_UNKNOWN
+    mach_form_rung = MR_NONE
+    uint64 f = mach_bsp_form()
+    if f != MF_UNKNOWN {
+        mach_form = f
+        mach_form_rung = MR_BSP
+    }
+    if mach_form == MF_UNKNOWN {
+        f = mach_firmware_form()
+        if f != MF_UNKNOWN {
+            mach_form = f
+            mach_form_rung = MR_FIRMWARE
+        }
+    }
+
+    // Rung 5. Unconditional and never second-guessed: detection is fallible and
+    // this is the escape hatch, so a validated override wins even against a BSP
+    // that is certain.
+    if mach_override != 0 {
+        mach_mode = mach_override
+        mach_mode_rung = MR_OVERRIDE
+        return mach_mode
+    }
+
+    // Rungs 4 and 3, via the form factor either of them supplied.
+    uint64 m = mach_mode_for_form(mach_form)
+    if m != 0 {
+        // CONTRADICTION CHECK. Firmware saying "tablet" on a machine with no
+        // touch device is a real and common lie (bad SMBIOS tables), and
+        // honouring it strands the user with touch-sized targets and no touch.
+        // Capabilities win, the disagreement gets a code of its own, and the
+        // ladder falls through rather than pretending the rung answered.
+        if m == MU_TOUCH_FIRST {
+            if (mach_caps & MC_TOUCH) == 0 {
+                ar_set_err(E_MACH_PROFILE_CONFLICT)
+                mach_conflict = 1
+                m = 0
+            }
+        }
+    }
+    if m != 0 {
+        mach_mode = m
+        mach_mode_rung = mach_form_rung
+        return mach_mode
+    }
+
+    // Rung 2.
+    m = mach_infer_mode()
+    if m != 0 {
+        mach_mode = m
+        mach_mode_rung = MR_INFERRED
+        return mach_mode
+    }
+
+    // Rung 1. Pointer-first is the conservative end: it assumes nothing about
+    // hit-target size and every input stays live regardless.
+    mach_mode = MU_POINTER_FIRST
+    mach_mode_rung = MR_DEFAULT
+    return mach_mode
+}
+
+// --- the override -------------------------------------------------------------
+
+fn mach_set_override(uint64 mode) -> uint64 {
+    if mode != MU_POINTER_FIRST {
+        if mode != MU_TOUCH_FIRST {
+            return ar_set_err(E_MACH_OVERRIDE_INVALID)
+        }
+    }
+    mach_override = mode
+    mach_resolve()
+    return 1
+}
+
+fn mach_clear_override() -> uint64 {
+    mach_override = 0
+    mach_resolve()
+    return 1
+}
+
+// Persisted as ONE ASCII TOKEN, not a binary struct. The file is a user's escape
+// hatch from a wrong detection, so it has to be readable and writable with the
+// shell that ships -- `cat` it, and `write` it back if the override itself is
+// what is broken.
+static uint64 MACH_CFG_MAX = 32
+
+fn mach_save_override() -> uint64 {
+    u8[32] buf
+    uint64 b = buf
+    uint64 n = 0
+    if mach_override == MU_TOUCH_FIRST {
+        n = cstr_copy(b, "touch\n", MACH_CFG_MAX)
+    } else {
+        if mach_override == MU_POINTER_FIRST {
+            n = cstr_copy(b, "pointer\n", MACH_CFG_MAX)
+        } else {
+            n = cstr_copy(b, "auto\n", MACH_CFG_MAX)
+        }
+    }
+    uint64 ino = fs_resolve(1, "/machine.cfg")
+    if ino == 0 { ino = fs_create(1, "/machine.cfg") }
+    if ino == 0 { return 0 }
+    // TRUNCATE FIRST. "auto\n" is shorter than "pointer\n", so writing over the
+    // old contents without this leaves a trailing "t\n" and the next load reads
+    // a token that is neither.
+    fs_truncate(ino)
+    if fs_write(ino, 0, b, n) != n { return 0 }
+    return 1
+}
+
+fn mach_load_override() -> uint64 {
+    uint64 ino = fs_resolve(1, "/machine.cfg")
+    if ino == 0 { return 0 }
+    u8[32] buf
+    uint64 b = buf
+    memset(b, 0, MACH_CFG_MAX)
+    uint64 got = fs_read(ino, 0, b, MACH_CFG_MAX - 1)
+    if got == 0 { return 0 }
+    // Trim one trailing newline so a hand-edited file works.
+    if load8(b + got - 1) == 10 { store8(b + got - 1, 0) }
+    if cstr_eq(b, "touch") != 0 { return mach_set_override(MU_TOUCH_FIRST) }
+    if cstr_eq(b, "pointer") != 0 { return mach_set_override(MU_POINTER_FIRST) }
+    if cstr_eq(b, "auto") != 0 { return mach_clear_override() }
+    // A file naming a mode this build does not know is REFUSED, not ignored.
+    // Silently falling back would leave a user editing a file that does nothing
+    // and no way to find out why.
+    return ar_set_err(E_MACH_OVERRIDE_INVALID)
+}
+
+// --- names --------------------------------------------------------------------
+
+fn mach_form_name(uint64 f) -> uint64 {
+    if f == MF_DESKTOP { return "desktop" }
+    if f == MF_LAPTOP { return "laptop" }
+    if f == MF_CONVERTIBLE { return "convertible" }
+    if f == MF_TABLET { return "tablet" }
+    if f == MF_HANDSET { return "handset" }
+    if f == MF_SERVER { return "server" }
+    if f == MF_EMBEDDED { return "embedded" }
+    return "unknown"
+}
+
+fn mach_mode_name(uint64 m) -> uint64 {
+    if m == MU_TOUCH_FIRST { return "touch-first" }
+    if m == MU_POINTER_FIRST { return "pointer-first" }
+    return "unset"
+}
+
+fn mach_rung_name(uint64 r) -> uint64 {
+    if r == MR_OVERRIDE { return "override" }
+    if r == MR_BSP { return "bsp" }
+    if r == MR_FIRMWARE { return "firmware" }
+    if r == MR_INFERRED { return "inferred" }
+    if r == MR_DEFAULT { return "default" }
+    return "none"
+}

@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/mkbootimg.kr -- repack an Android boot image, ours.
+//
+// WHY THIS EXISTS. tools/build-begonia-boot.sh packaged every phone image by
+// importing a Python script out of phone-os-project -- a tree that cannot be
+// vendored here because it holds a proprietary stock boot.img and the NT36672A
+// firmware. So the last step between this repository and a phone that starts
+// lived outside the repository, in a language this project is otherwise rid of,
+// and a fresh clone could compile a kernel it could not package.
+//
+// It takes the stock image apart, puts our kernel in place of the vendor's, and
+// writes the result. Everything else -- the ramdisk, the second stage, the
+// device tree, the command line, the load addresses -- is carried across
+// untouched, because the bootloader's own idea of where things go is the only
+// one known to work on this handset and guessing at it has cost this project a
+// bricked boot before.
+//
+// HEADER VERSION 2 ONLY, and it refuses anything else rather than guessing.
+// v0/v1/v3 move the fields this file writes, and a repack that puts a size at
+// the wrong offset produces an image the bootloader accepts and then loads
+// wrong -- a splash screen forever with nothing to read.
+//
+// Layout (boot_img_hdr_v2, 1660 bytes; every multi-byte field little-endian):
+//
+//   offset  size  field
+//   0       8     magic "ANDROID!"
+//   8       4     kernel_size          <- rewritten
+//   12      4     kernel_addr
+//   16      4     ramdisk_size         <- rewritten (to the stock value)
+//   20      4     ramdisk_addr
+//   24      4     second_size          <- rewritten (to the stock value)
+//   28      4     second_addr
+//   32      4     tags_addr
+//   36      4     page_size
+//   40      4     header_version
+//   44      4     os_version
+//   48      16    name
+//   64      512   cmdline
+//   576     32    id                   <- rewritten: SHA-1, then 12 zero bytes
+//   608     1024  extra_cmdline
+//   1632    4     recovery_dtbo_size   <- rewritten
+//   1636    8     recovery_dtbo_offset <- rewritten
+//   1644    4     header_size
+//   1648    4     dtb_size             <- rewritten
+//   1652    8     dtb_addr
+
+import "../std/cstr.kr"
+import "../crypto/sha1.kr"
+
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+
+static u8[64] mb_nbuf
+
+// Everything here goes through KernRift's own file built-ins rather than
+// tools/hostsys.kr. hostsys carries a private copy of the string helpers to
+// avoid colliding with the compiler's own cstr.kr, and this file wants the real
+// one for cstr_u64_dec; importing both links two definitions of the same names.
+// A failing Linux syscall returns -errno, which as an unsigned word lands in
+// the top 4096 values. std/io.kr spells this is_errno; importing that file for
+// one predicate would drag in the whole string layer and collide with cstr.
+fn mb_is_err(uint64 r) -> uint64 {
+    if r > 0xFFFFFFFFFFFFF000 { return 1 }
+    return 0
+}
+
+fn mb_write_all(uint64 fd, uint64 buf, uint64 n) -> uint64 {
+    uint64 done = 0
+    while done < n {
+        uint64 w = file_write(fd, buf + done, n - done)
+        if mb_is_err(w) != 0 { return done }
+        if w == 0 { return done }
+        done = done + w
+    }
+    return done
+}
+
+fn mb_say(uint64 s) {
+    uint64 n = 0
+    while load8(s + n) != 0 { n = n + 1 }
+    mb_write_all(2, s, n)
+}
+
+fn mb_dec(uint64 v) {
+    cstr_u64_dec(mb_nbuf, 64, v)
+    mb_say(mb_nbuf)
+}
+
+fn mb_die(uint64 msg) {
+    mb_say("mkbootimg: ")
+    mb_say(msg)
+    mb_say("\n")
+    exit(1)
+}
+
+// Little-endian loads spelled out rather than taken from a cast, because this
+// file's whole job is to agree with a format about byte order.
+fn mb_u32(uint64 b, uint64 off) -> uint64 {
+    uint64 v = load8(b + off)
+    v = v | (load8(b + off + 1) << 8)
+    v = v | (load8(b + off + 2) << 16)
+    v = v | (load8(b + off + 3) << 24)
+    return v
+}
+
+fn mb_put32(uint64 b, uint64 off, uint64 v) {
+    store8(b + off + 0, v & 0xFF)
+    store8(b + off + 1, (v >> 8) & 0xFF)
+    store8(b + off + 2, (v >> 16) & 0xFF)
+    store8(b + off + 3, (v >> 24) & 0xFF)
+}
+
+fn mb_put64(uint64 b, uint64 off, uint64 v) {
+    mb_put32(b, off, v & 0xFFFFFFFF)
+    mb_put32(b, off + 4, (v >> 32) & 0xFFFFFFFF)
+}
+
+fn mb_align_up(uint64 n, uint64 a) -> uint64 {
+    return (n + (a - 1)) & ~(a - 1)
+}
+
+// Read a whole file. Returns the buffer; the length goes to len_ptr. Not
+// std/io.kr's read_file, which null-terminates for string use and cannot report
+// a length -- a boot image is binary and contains zeros everywhere.
+fn mb_slurp(uint64 path, uint64 len_ptr) -> uint64 {
+    uint64 fd = file_open(path, 0)
+    if mb_is_err(fd) != 0 { return 0 }
+    // file_size seeks to the end and back, so the buffer is allocated once.
+    // Growing by doubling would copy tens of megabytes repeatedly.
+    uint64 sz = file_size(fd)
+    uint64 buf = alloc(sz + 1)
+    uint64 got = 0
+    while got < sz {
+        uint64 n = file_read(fd, buf + got, sz - got)
+        if mb_is_err(n) != 0 { file_close(fd)  return 0 }
+        if n == 0 { break }
+        got = got + n
+    }
+    file_close(fd)
+    store64(len_ptr, got)
+    return buf
+}
+
+fn mb_zero(uint64 p, uint64 n) {
+    uint64 i = 0
+    while i < n { store8(p + i, 0)  i = i + 1 }
+}
+
+fn mb_copy(uint64 dst, uint64 src, uint64 n) {
+    uint64 i = 0
+    while i < n { store8(dst + i, load8(src + i))  i = i + 1 }
+}
+
+// The `id` field, which the format defines as SHA-1 over each section followed
+// by that section's length as a 32-bit little-endian word.
+//
+// ON USING A BROKEN HASH HERE: see the argument at the top of crypto/sha1.kr.
+// This is the same situation as WPA2 -- the digest is not ours to choose, it is
+// what boot_img_hdr_v2 says the field contains, and nothing in ApexRift reads it
+// back to decide whether to trust an image. Trust is Ed25519 over ARX, which is
+// a separate mechanism with its own keys. What this produces is a format field,
+// not a security claim.
+fn mb_update_id(uint64 hdr, uint64 k, uint64 klen, uint64 r, uint64 rlen,
+                uint64 s, uint64 slen, uint64 rd, uint64 rdlen,
+                uint64 d, uint64 dlen) {
+    uint64 ctx = alloc(SHA1_CTX_SIZE)
+    uint64 lenbuf = alloc(4)
+    sha1_init(ctx)
+    sha1_update(ctx, k, klen)
+    mb_put32(lenbuf, 0, klen)
+    sha1_update(ctx, lenbuf, 4)
+    sha1_update(ctx, r, rlen)
+    mb_put32(lenbuf, 0, rlen)
+    sha1_update(ctx, lenbuf, 4)
+    sha1_update(ctx, s, slen)
+    mb_put32(lenbuf, 0, slen)
+    sha1_update(ctx, lenbuf, 4)
+    sha1_update(ctx, rd, rdlen)
+    mb_put32(lenbuf, 0, rdlen)
+    sha1_update(ctx, lenbuf, 4)
+    sha1_update(ctx, d, dlen)
+    mb_put32(lenbuf, 0, dlen)
+    sha1_update(ctx, lenbuf, 4)
+    // The field is 32 bytes and the digest is 20. The remaining 12 are zero,
+    // which is what the vendor's packer leaves and what a diff against a stock
+    // image shows.
+    mb_zero(hdr + 576, 32)
+    sha1_final(ctx, hdr + 576)
+}
+
+// `--info` prints the header fields a build script needs as `key value` lines,
+// so the load address the bootloader itself uses can be read out of the image
+// it already boots rather than hardcoded in a script. Hardcoding it is how this
+// project shipped an image placed somewhere the kernel was not linked for.
+fn mb_info(uint64 blob) {
+    mb_say("page_size ")      mb_dec(mb_u32(blob, 36))   mb_say("\n")
+    mb_say("kernel_addr ")    mb_dec(mb_u32(blob, 12))   mb_say("\n")
+    mb_say("ramdisk_addr ")   mb_dec(mb_u32(blob, 20))   mb_say("\n")
+    mb_say("second_addr ")    mb_dec(mb_u32(blob, 28))   mb_say("\n")
+    mb_say("tags_addr ")      mb_dec(mb_u32(blob, 32))   mb_say("\n")
+    mb_say("kernel_size ")    mb_dec(mb_u32(blob, 8))    mb_say("\n")
+    mb_say("ramdisk_size ")   mb_dec(mb_u32(blob, 16))   mb_say("\n")
+    mb_say("second_size ")    mb_dec(mb_u32(blob, 24))   mb_say("\n")
+    mb_say("dtb_size ")       mb_dec(mb_u32(blob, 1648)) mb_say("\n")
+    mb_say("header_version ") mb_dec(mb_u32(blob, 40))   mb_say("\n")
+    // Where the kernel section starts, so a caller can pull it out with dd and
+    // hand it to something that knows what to do with it.
+    uint64 hdr_bytes = mb_align_up(mb_u32(blob, 1644), mb_u32(blob, 36))
+    mb_say("kernel_offset ")  mb_dec(hdr_bytes)          mb_say("\n")
+}
+
+fn main() -> uint64 {
+    if cli_argc < 3 {
+        mb_say("usage: mkbootimg <stock-boot.img> <kernel> <out.img>\n")
+        mb_say("       mkbootimg --info <boot.img>\n")
+        mb_say("  Replaces the kernel section; every other section is carried\n")
+        mb_say("  across from the stock image untouched.\n")
+        exit(2)
+    }
+    uint64 a1 = load64(cli_argv + 8)
+    uint64 info = 0
+    if load8(a1 + 0) == 45 {
+        if load8(a1 + 1) == 45 { info = 1 }
+    }
+    if info != 0 {
+        uint64 ip = alloc(8)
+        uint64 ib = mb_slurp(load64(cli_argv + 16), ip)
+        if ib == 0 { mb_die("cannot read the boot image") }
+        if load64(ip) < 1660 { mb_die("shorter than a v2 header") }
+        mb_info(ib)
+        exit(0)
+    }
+    if cli_argc < 4 {
+        mb_say("usage: mkbootimg <stock-boot.img> <kernel> <out.img>\n")
+        exit(2)
+    }
+    uint64 stock_path = load64(cli_argv + 8)
+    uint64 kern_path = load64(cli_argv + 16)
+    uint64 out_path = load64(cli_argv + 24)
+
+    uint64 lp = alloc(8)
+    uint64 blob = mb_slurp(stock_path, lp)
+    if blob == 0 { mb_die("cannot read the stock boot image") }
+    uint64 bloblen = load64(lp)
+    if bloblen < 1660 { mb_die("stock image is shorter than a v2 header") }
+
+    // "ANDROID!" or nothing. A file that is not a boot image would otherwise be
+    // read as one, and every offset below would be garbage.
+    if load8(blob + 0) != 65 { mb_die("not an Android boot image (bad magic)") }
+    if load8(blob + 1) != 78 { mb_die("not an Android boot image (bad magic)") }
+    if load8(blob + 2) != 68 { mb_die("not an Android boot image (bad magic)") }
+    if load8(blob + 3) != 82 { mb_die("not an Android boot image (bad magic)") }
+    if load8(blob + 4) != 79 { mb_die("not an Android boot image (bad magic)") }
+    if load8(blob + 5) != 73 { mb_die("not an Android boot image (bad magic)") }
+    if load8(blob + 6) != 68 { mb_die("not an Android boot image (bad magic)") }
+    if load8(blob + 7) != 33 { mb_die("not an Android boot image (bad magic)") }
+
+    uint64 ramdisk_size = mb_u32(blob, 16)
+    uint64 second_size = mb_u32(blob, 24)
+    uint64 page_size = mb_u32(blob, 36)
+    uint64 hdr_version = mb_u32(blob, 40)
+    uint64 rdtbo_size = mb_u32(blob, 1632)
+    uint64 header_size = mb_u32(blob, 1644)
+    uint64 dtb_size = mb_u32(blob, 1648)
+    uint64 kernel_size = mb_u32(blob, 8)
+
+    if hdr_version != 2 {
+        mb_say("mkbootimg: header version ")
+        mb_dec(hdr_version)
+        mb_say(", only version 2 is understood -- the fields this repacks move\n")
+        exit(1)
+    }
+    if page_size == 0 { mb_die("page size is zero") }
+
+    // Walk the stock sections. Each is padded up to a page boundary.
+    uint64 hdr_bytes = mb_align_up(header_size, page_size)
+    uint64 off = hdr_bytes
+    off = off + mb_align_up(kernel_size, page_size)
+    uint64 ramdisk = blob + off
+    off = off + mb_align_up(ramdisk_size, page_size)
+    uint64 second = blob + off
+    off = off + mb_align_up(second_size, page_size)
+    uint64 rdtbo = blob + off
+    if rdtbo_size != 0 { off = off + mb_align_up(rdtbo_size, page_size) }
+    uint64 dtb = blob + off
+    off = off + mb_align_up(dtb_size, page_size)
+    if off > bloblen {
+        mb_say("mkbootimg: the stock image's sections run past its end (")
+        mb_dec(off)
+        mb_say(" > ")
+        mb_dec(bloblen)
+        mb_say("), so the header disagrees with the file\n")
+        exit(1)
+    }
+
+    uint64 klp = alloc(8)
+    uint64 kernel = mb_slurp(kern_path, klp)
+    if kernel == 0 { mb_die("cannot read the kernel") }
+    uint64 klen = load64(klp)
+    if klen == 0 { mb_die("the kernel is empty") }
+
+    // Build the new header from the stock one, so every field this file does
+    // not understand survives exactly as the vendor wrote it.
+    uint64 hdr = alloc(hdr_bytes)
+    mb_copy(hdr, blob, hdr_bytes)
+    mb_put32(hdr, 8, klen)
+    mb_put32(hdr, 16, ramdisk_size)
+    mb_put32(hdr, 24, second_size)
+    mb_put32(hdr, 1632, rdtbo_size)
+    mb_put32(hdr, 1648, dtb_size)
+
+    // recovery_dtbo_offset counts pages, and the header is one page by
+    // definition here -- not align_up(header_size, page_size) / page_size,
+    // which is the same number for this device and would silently differ on a
+    // header larger than a page.
+    uint64 kpages = (klen + (page_size - 1)) / page_size
+    uint64 rpages = (ramdisk_size + (page_size - 1)) / page_size
+    uint64 spages = (second_size + (page_size - 1)) / page_size
+    uint64 rdoff = page_size * (((1 + kpages) + rpages) + spages)
+    if rdtbo_size == 0 { rdoff = 0 }
+    mb_put64(hdr, 1636, rdoff)
+
+    mb_update_id(hdr, kernel, klen, ramdisk, ramdisk_size, second, second_size,
+                 rdtbo, rdtbo_size, dtb, dtb_size)
+
+    // Assemble. Every section is written at its page-aligned size with the tail
+    // zeroed, because the bootloader reads whole pages and whatever was in that
+    // memory otherwise travels to the phone.
+    uint64 kpad = mb_align_up(klen, page_size)
+    uint64 rpad = mb_align_up(ramdisk_size, page_size)
+    uint64 spad = mb_align_up(second_size, page_size)
+    uint64 rdpad = mb_align_up(rdtbo_size, page_size)
+    uint64 dpad = mb_align_up(dtb_size, page_size)
+    uint64 total = ((((hdr_bytes + kpad) + rpad) + spad) + rdpad) + dpad
+    uint64 out = alloc(total)
+    mb_zero(out, total)
+    uint64 p = 0
+    mb_copy(out + p, hdr, hdr_bytes)      p = p + hdr_bytes
+    mb_copy(out + p, kernel, klen)        p = p + kpad
+    mb_copy(out + p, ramdisk, ramdisk_size)  p = p + rpad
+    mb_copy(out + p, second, second_size)    p = p + spad
+    mb_copy(out + p, rdtbo, rdtbo_size)      p = p + rdpad
+    mb_copy(out + p, dtb, dtb_size)          p = p + dpad
+
+    // mode 1 is krc's write mode: O_WRONLY|O_CREAT|O_TRUNC.
+    uint64 fd = file_open(out_path, 1)
+    if mb_is_err(fd) != 0 { mb_die("cannot open the output image") }
+    if mb_write_all(fd, out, total) != total { file_close(fd)  mb_die("short write") }
+    file_close(fd)
+
+    mb_say("mkbootimg: kernel ")
+    mb_dec(klen)
+    mb_say(" B, image ")
+    mb_dec(total)
+    mb_say(" B, page ")
+    mb_dec(page_size)
+    mb_say("\n")
+    exit(0)
+}

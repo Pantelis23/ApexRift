@@ -1,0 +1,1023 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tcptest.kr — synthesised TCP segments, fed to the real receive path.
+//
+// SAME REASON AS nettest.kr, one layer up. A live server only ever sends
+// correct, in-order segments with correct checksums to the right port, so the
+// entire rejection and ordering half of tcp_handle is unreachable from any test
+// that involves a peer. MEASURED: with the inbound TCP checksum check deleted,
+// the whole tcp+http gate passes unchanged, and so does a real fetch of
+// kernrift.org.
+//
+// The connection is fabricated with tcp_test_arm rather than negotiated,
+// because arranging a hostile peer for each case is a great deal of machinery
+// to answer questions that are entirely local.
+
+static uint64 TT_PEER = 0x0A000258            // 10.0.2.88
+static uint64 TT_PPORT = 4444
+static uint64 TT_LPORT = 55555
+
+static uint64 tt_pass = 0
+static uint64 tt_fail = 0
+
+// The window every synthesised segment advertises. A static rather than another
+// parameter on tt_seg: it is the same value for every case but the handful that
+// exercise the peer's window, and threading it through eleven call sites to
+// vary it in four would be the worse trade.
+static uint64 tt_win = 65535
+
+fn tt_check(uint64 name, uint64 got, uint64 want) {
+    if got == want {
+        tt_pass = tt_pass + 1
+        return
+    }
+    tt_fail = tt_fail + 1
+    puts("  tcptest FAIL: ")
+    puts(name)
+    puts(" (got ")
+    print(got)
+    puts(", want ")
+    print(want)
+    putsn(")")
+}
+
+// Build an ethernet+IP+TCP frame from the fake peer. Returns the frame length.
+//
+// The whole frame is built, not just the segment, so the path under test is the
+// real one: net_dispatch -> ip_handle -> tcp_handle, including every check IP
+// makes on the way.
+fn tt_seg(uint64 f, uint64 sport, uint64 dport, uint64 seq, uint64 ack,
+          uint64 flags, uint64 plen, uint64 ckbreak) -> uint64 {
+    return tt_seg_ws(f, sport, dport, seq, ack, flags, plen, ckbreak, 255)
+}
+
+// The same, with a window-scale option (NOP + kind 3, length 3, `ws`) in front
+// of the payload when `ws` is not 255. Two hostile shapes instead, each one
+// defeating a different bound in the option walker, with a payload that begins
+// 3, 7 so that reading past the header finds something that parses:
+//   254  NOP NOP 3 3  -- the length byte is inside the header, the value is not
+//   253  NOP NOP NOP 3 -- the kind is the header's last byte, the length is not
+fn tt_seg_ws(uint64 f, uint64 sport, uint64 dport, uint64 seq, uint64 ack,
+             uint64 flags, uint64 plen, uint64 ckbreak, uint64 ws) -> uint64 {
+    uint64 optlen = 0
+    if ws != 255 { optlen = 4 }
+    uint64 seglen = 20 + optlen + plen
+    uint64 iplen = IP_HDR_LEN + seglen
+    uint64 wire = ETH_HDR_LEN + iplen
+    if wire < 60 { wire = 60 }
+    memset(f, 0, wire)
+
+    uint64 i = 0
+    while i < 6 { store8(f + i, e1k_mac_byte(i)); i = i + 1 }
+    i = 0
+    while i < 6 { store8(f + 6 + i, 0x88); i = i + 1 }
+    net_put16(f + 12, ETHERTYPE_IPV4)
+
+    uint64 h = f + ETH_HDR_LEN
+    store8(h + 0, IP_VER_IHL)
+    net_put16(h + 2, iplen)
+    net_put16(h + 4, 0x2222)
+    store8(h + 8, 64)
+    store8(h + 9, IP_PROTO_TCP)
+    net_put16(h + 10, 0)
+    net_put32(h + 12, TT_PEER)
+    net_put32(h + 16, net_ip())
+    net_put16(h + 10, ip_checksum(h, IP_HDR_LEN))
+
+    uint64 seg = h + IP_HDR_LEN
+    net_put16(seg + 0, sport)
+    net_put16(seg + 2, dport)
+    net_put32(seg + 4, seq)
+    net_put32(seg + 8, ack)
+    store8(seg + 12, ((20 + optlen) / 4) << 4)
+    store8(seg + 13, flags)
+    net_put16(seg + 14, tt_win)
+    net_put16(seg + 16, 0)
+    net_put16(seg + 18, 0)
+    if optlen != 0 {
+        store8(seg + 20, 1)
+        store8(seg + 21, 3)
+        store8(seg + 22, 3)
+        store8(seg + 23, ws)
+    }
+    i = 0
+    while i < plen { store8(seg + 20 + optlen + i, 97 + (i % 26)); i = i + 1 }
+    if ws == 254 {
+        store8(seg + 20, 1)  store8(seg + 21, 1)  store8(seg + 22, 3)  store8(seg + 23, 3)
+        if plen >= 2 { store8(seg + 24, 3)  store8(seg + 25, 7) }
+    }
+    if ws == 253 {
+        store8(seg + 20, 1)  store8(seg + 21, 1)  store8(seg + 22, 1)  store8(seg + 23, 3)
+        if plen >= 2 { store8(seg + 24, 3)  store8(seg + 25, 7) }
+    }
+    // 250: an MSS of 9000, as a jumbo-frame peer advertises it.
+    if ws == 250 {
+        store8(seg + 20, 2)  store8(seg + 21, 4)  store8(seg + 22, 0x23)  store8(seg + 23, 0x28)
+    }
+    // 252: SACK-permitted and nothing else, NOP NOP 4 2.
+    if ws == 252 {
+        store8(seg + 20, 1)  store8(seg + 21, 1)  store8(seg + 22, 4)  store8(seg + 23, 2)
+    }
+    // 251: a SACK-permitted option with the wrong length, 4 3 0 NOP -- three
+    // bytes that END inside the header, so the header bound passes it and only
+    // the length check can refuse it.
+    if ws == 251 {
+        store8(seg + 20, 4)  store8(seg + 21, 3)  store8(seg + 22, 0)  store8(seg + 23, 1)
+    }
+
+    // The checksum must be computed BEFORE the IP header is handed over, since
+    // tcp_pseudo will overwrite the header's tail when the segment is verified.
+    // Computing it here and letting the receiver clobber the header afterwards
+    // is exactly the sequence a real frame goes through.
+    uint64 ck = tcp_checksum(seg, TT_PEER, net_ip(), seglen)
+    // tcp_checksum wrote a pseudo-header over the IP header; put it back.
+    store8(h + 0, IP_VER_IHL)
+    store8(h + 1, 0)
+    net_put16(h + 2, iplen)
+    net_put16(h + 4, 0x2222)
+    net_put16(h + 6, 0)
+    store8(h + 8, 64)
+    store8(h + 9, IP_PROTO_TCP)
+    net_put16(h + 10, 0)
+    net_put32(h + 12, TT_PEER)
+    net_put32(h + 16, net_ip())
+    net_put16(h + 10, ip_checksum(h, IP_HDR_LEN))
+    net_put16(seg + 16, ck ^ ckbreak)
+    return wire
+}
+
+// Four option bytes of the last emitted segment, big-endian, from offset `i`.
+fn tt_opt32(uint64 i) -> uint64 {
+    return (tcp_last_opt_byte(i) << 24) | (tcp_last_opt_byte(i + 1) << 16) | (tcp_last_opt_byte(i + 2) << 8) | tcp_last_opt_byte(i + 3)
+}
+
+fn cmd_tcptest() {
+    tt_pass = 0
+    tt_fail = 0
+    uint64 f = alloc(2048)
+    if f == 0 { putsn("tcptest: out of memory"); return }
+
+    // THE FAKE PEER HAS AN ARP ENTRY. Every case acknowledges something, and an
+    // acknowledgement to an address nobody owns waited out the whole 3 s ARP
+    // timeout: 39 s for 32 cases, and the reassembly rows would have taken it
+    // past the gate's 60. What the cases check -- the ack number, the emit
+    // count -- is recorded before ip_send, so delivery was never under test.
+    uint64 tmac = alloc(6)
+    uint64 tmi = 0
+    while tmi < 6 { store8(tmac + tmi, 0x88)  tmi = tmi + 1 }
+    arp_cache_put(TT_PEER, tmac)
+
+    // --- the checksum ---------------------------------------------------------
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    uint64 n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 10, 0x0001)
+    net_dispatch(f, n)
+    tt_check("a corrupt tcp checksum is refused", tcp_total_rx(), 0)
+    tt_check("... and nothing is acknowledged", tcp_emit_count(), 0)
+
+    // --- the four-tuple -------------------------------------------------------
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT + 1, 5000, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    // A segment for a port we are not using belongs to somebody else. Accepting
+    // it is how one connection's data lands in another's buffer.
+    tt_check("a segment for another local port is refused", tcp_total_rx(), 0)
+
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT + 1, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("a segment from another peer port is refused", tcp_total_rx(), 0)
+
+    // --- in-order data --------------------------------------------------------
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("in-order data is accepted", tcp_total_rx(), 10)
+    tt_check("... and acknowledged", tcp_emit_count(), 1)
+    // THE ACK NUMBER IS THE POINT. An ACK that names the wrong byte is worse
+    // than no ACK: the peer either retransmits forever or believes data arrived
+    // that did not.
+    tt_check("... with the right acknowledgement", tcp_last_ack_of(), 5010)
+
+    // --- out of order ---------------------------------------------------------
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5100, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("a gap is not filled with the wrong bytes", tcp_total_rx(), 0)
+    // Re-acknowledging what we DO have is what tells the peer where the hole
+    // starts. Silence here stalls the connection instead of repairing it.
+    tt_check("... but the peer is told where we are", tcp_last_ack_of(), 5000)
+    tt_check("... by an actual segment", tcp_emit_count(), 1)
+
+    // --- REASSEMBLY -------------------------------------------------------------
+    //
+    // A segment past a hole is KEPT, at the offset its bytes belong to. The
+    // lengths are uneven on purpose: tt_seg starts every payload at 'a', so
+    // a thirteen-byte segment at +7 behind a seven-byte one puts 'g' at 6 and
+    // 'a' at 7 -- and a copy that wrote the kept bytes at tcp_rx_len instead
+    // of at their distance past it leaves 'h' at 7 after the fill overwrites
+    // the front.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5007, 1000, TCP_ACK | TCP_PSH, 13, 0)
+    net_dispatch(f, n)
+    tt_check("a segment past a hole delivers nothing yet", tcp_total_rx(), 0)
+    tt_check("... is re-acknowledged at the hole", tcp_last_ack_of(), 5000)
+    tt_check("... and is remembered", tcp_ooo_count(), 1)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 7, 0)
+    net_dispatch(f, n)
+    tt_check("filling the hole delivers both", tcp_total_rx(), 20)
+    tt_check("... and acknowledges past the kept segment", tcp_last_ack_of(), 5020)
+    tt_check("... and forgets the range", tcp_ooo_count(), 0)
+    tt_check("... the fill's last byte is where it was sent", tcp_rx_at(6), 103)
+    tt_check("... the kept segment starts right after it", tcp_rx_at(7), 97)
+    tt_check("... and ends where it was sent", tcp_rx_at(19), 109)
+
+    // OVERLAPPING RANGES ARE ONE HOLE, not two, or the table fills with
+    // retransmitted copies of the same bytes.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5020, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5010, 1000, TCP_ACK | TCP_PSH, 15, 0)
+    net_dispatch(f, n)
+    tt_check("overlapping kept segments merge", tcp_ooo_count(), 1)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("... and one fill takes all of it", tcp_last_ack_of(), 5030)
+
+    // DISJOINT RANGES ARE TAKEN ONLY WHEN REACHED. A fill that closes the first
+    // hole must not jump the second.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5010, 1000, TCP_ACK | TCP_PSH, 5, 0)
+    net_dispatch(f, n)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5030, 1000, TCP_ACK | TCP_PSH, 5, 0)
+    net_dispatch(f, n)
+    tt_check("two holes are two ranges", tcp_ooo_count(), 2)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("closing the first stops at the second", tcp_last_ack_of(), 5015)
+    tt_check("... which is still remembered", tcp_ooo_count(), 1)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5015, 1000, TCP_ACK | TCP_PSH, 15, 0)
+    net_dispatch(f, n)
+    tt_check("closing the second takes the rest", tcp_last_ack_of(), 5035)
+    tt_check("... all of it", tcp_total_rx(), 35)
+
+    // ONLY WHAT THE WINDOW OFFERED. The last byte the window allows is kept;
+    // the first byte past it is not, or a peer writes wherever it likes in a
+    // two-megabyte buffer by choosing a sequence number.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000 + 65535, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("a segment past the window is not kept", tcp_ooo_count(), 0)
+    // Far past it, where the arithmetic would wrap if the guard were gone.
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000 + 70000, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("... nor one far beyond it", tcp_ooo_count(), 0)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000 + 65534, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("the window's last byte is", tcp_ooo_count(), 1)
+
+    // THE TABLE IS BOUNDED, and a segment that would need one more range is
+    // dropped the way every hole used to be -- not written, not counted.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    uint64 oq = 0
+    while oq < 17 {
+        n = tt_seg(f, TT_PPORT, TT_LPORT, 5010 + oq * 20, 1000, TCP_ACK | TCP_PSH, 5, 0)
+        net_dispatch(f, n)
+        oq = oq + 1
+    }
+    tt_check("sixteen ranges fit", tcp_ooo_count(), 16)
+    tt_check("... and the seventeenth is not kept", tcp_ooo_kept_of(), 16)
+
+    // A FIN KEPT PAST A HOLE closes the connection when the hole does, instead
+    // of costing the peer a retransmission to say it again.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5010, 1000, TCP_ACK | TCP_PSH | TCP_FIN, 10, 0)
+    net_dispatch(f, n)
+    tt_check("a FIN past a hole is not honoured yet", tcp_saw_fin(), 0)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("... and is once the hole closes", tcp_saw_fin(), 1)
+    tt_check("... consuming its sequence number", tcp_last_ack_of(), 5021)
+
+    // A FIN THE WINDOW CUT OFF WAITS FOR THE BYTES IT CUT. With the window
+    // lowered to 100, a 20-byte segment at +90 keeps its first ten bytes and
+    // not the other ten -- and the FIN comes after those, so honouring it at
+    // the fill would close the connection ten bytes early. The fill also proves
+    // the trim kept exactly ten: the acknowledgement lands on the window's
+    // edge. When the missing ten arrive, the FIN is where it always was.
+    tcp_win_cap_set(100)
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5090, 1000, TCP_ACK | TCP_PSH | TCP_FIN, 20, 0)
+    net_dispatch(f, n)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 90, 0)
+    net_dispatch(f, n)
+    tt_check("a segment the window cuts is kept up to its edge", tcp_last_ack_of(), 5100)
+    tt_check("... and its FIN is not honoured", tcp_saw_fin(), 0)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5100, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("... until the bytes before it arrive", tcp_saw_fin(), 1)
+    tt_check("... and then consumes its sequence number", tcp_last_ack_of(), 5111)
+    tcp_win_cap_set(0)
+    tt_check("the window cap goes back to its ceiling", tcp_win_cap_of(), 65535)
+
+    // --- DELAYED ACKNOWLEDGEMENT -------------------------------------------------
+    //
+    // Every case above sends PSH, and PSH is acknowledged at once. Bulk data
+    // mostly does not carry it, and that is where the delay applies.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK, 10, 0)
+    net_dispatch(f, n)
+    tt_check("a lone in-order segment is taken", tcp_total_rx(), 10)
+    tt_check("... and its acknowledgement waits", tcp_emit_count(), 0)
+    tt_check("... pending", tcp_ack_pending_of(), 1)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5010, 1000, TCP_ACK, 10, 0)
+    net_dispatch(f, n)
+    tt_check("the second one is acknowledged together with the first", tcp_emit_count(), 1)
+    tt_check("... at the end of both", tcp_last_ack_of(), 5020)
+    tt_check("... and nothing is left pending", tcp_ack_pending_of(), 0)
+
+    // A LONE ONE IS NOT HELD FOREVER: the next tick sends it.
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5020, 1000, TCP_ACK, 10, 0)
+    net_dispatch(f, n)
+    tt_check("a third lone segment waits too", tcp_emit_count(), 1)
+    uint64 dt0 = sys_ticks()
+    while sys_ticks() == dt0 { tcp_tick() }
+    tcp_tick()
+    tt_check("... until the tick after it", tcp_emit_count(), 2)
+    tt_check("... which acknowledges it", tcp_last_ack_of(), 5030)
+
+    // NOT DELAYED: out of order (the peer is counting duplicate ACKs), and
+    // behind a hole even when the segment itself is in order.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5020, 1000, TCP_ACK, 10, 0)
+    net_dispatch(f, n)
+    tt_check("an out-of-order segment is acknowledged at once", tcp_emit_count(), 1)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK, 10, 0)
+    net_dispatch(f, n)
+    tt_check("so is the in-order one that has a hole in front of it", tcp_emit_count(), 2)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5010, 1000, TCP_ACK, 10, 0)
+    net_dispatch(f, n)
+    tt_check("and the one that closes it", tcp_emit_count(), 3)
+    tt_check("... acknowledging everything", tcp_last_ack_of(), 5030)
+    // A duplicate, and a segment the window cut, are answered now as well.
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK, 10, 0)
+    net_dispatch(f, n)
+    tt_check("a duplicate is acknowledged at once", tcp_emit_count(), 4)
+    tcp_win_cap_set(15)
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK, 20, 0)
+    net_dispatch(f, n)
+    tt_check("a segment the window cut is acknowledged at once", tcp_emit_count(), 1)
+    tcp_win_cap_set(0)
+
+    // --- WINDOW SCALING -----------------------------------------------------------
+    //
+    // A carrier that takes a megabyte, which the e1000 does not: 1048576 >> 4 is
+    // 65536, one past the field, so the shift is 5 and the scaled field 32768.
+    tcp_test_link_window(1048576)
+
+    // OUR SYN OFFERS IT, with a window of its own that is not scaled.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_state(TCP_SYN_SENT)
+    tcp_ws_rcv_set_for_test()
+    tcp_emit(TCP_SYN, 999, 0, 0)
+    tt_check("a SYN offers window scaling with the carrier's shift", tcp_last_wsopt_of(), 5)
+    tt_check("... in a SYN whose own window is not scaled", tcp_last_win_of(), 65535)
+
+    // THE PEER AGREES: every window after the handshake is scaled.
+    n = tt_seg_ws(f, TT_PPORT, TT_LPORT, 7000, 1000, TCP_SYN | TCP_ACK, 0, 0, 7)
+    net_dispatch(f, n)
+    tt_check("a SYN+ACK carrying the option turns scaling on", tcp_ws_on_of(), 1)
+    tt_check("... and the ACK after it advertises the megabyte, scaled", tcp_last_win_of(), 32768)
+    // And the window is ENFORCED at its real size, not the field's: a segment
+    // 100 KB ahead is inside a megabyte and outside 65535.
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 7001 + 100000, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("... and a segment past 65535 but inside it is kept", tcp_ooo_count(), 1)
+
+    // THE PEER DOES NOT: nothing was agreed, and nothing is scaled.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_state(TCP_SYN_SENT)
+    tcp_ws_rcv_set_for_test()
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 7000, 1000, TCP_SYN | TCP_ACK, 0, 0)
+    net_dispatch(f, n)
+    tt_check("a SYN+ACK without the option leaves scaling off", tcp_ws_on_of(), 0)
+    tt_check("... and the window stays inside the field", tcp_last_win_of(), 65535)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 7001 + 100000, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("... so a segment 100 KB ahead is past it", tcp_ooo_count(), 0)
+
+    // A LISTENER ANSWERS THE OPTION ONLY IF IT WAS OFFERED.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_state(TCP_LISTEN)
+    n = tt_seg_ws(f, TT_PPORT, TT_LPORT, 9000, 0, TCP_SYN, 0, 0, 2)
+    net_dispatch(f, n)
+    tt_check("a SYN+ACK answers an offered scale", tcp_last_wsopt_of(), 5)
+    tt_check("... with its own window unscaled", tcp_last_win_of(), 65535)
+    tt_check("... and scaling in force", tcp_ws_on_of(), 1)
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_state(TCP_LISTEN)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 9000, 0, TCP_SYN, 0, 0)
+    net_dispatch(f, n)
+    tt_check("a SYN+ACK to a client that did not offer carries no scale", tcp_last_wsopt_of(), 255)
+    tt_check("... and scaling stays off", tcp_ws_on_of(), 0)
+    // An option cannot borrow its length from the payload.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_state(TCP_LISTEN)
+    n = tt_seg_ws(f, TT_PPORT, TT_LPORT, 9000, 0, TCP_SYN, 4, 0, 254)
+    net_dispatch(f, n)
+    tt_check("an option whose value is past the header is not an offer", tcp_ws_on_of(), 0)
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_state(TCP_LISTEN)
+    n = tt_seg_ws(f, TT_PPORT, TT_LPORT, 9000, 0, TCP_SYN, 4, 0, 253)
+    net_dispatch(f, n)
+    tt_check("an option whose length is past the header is not an offer", tcp_ws_on_of(), 0)
+
+    // THE e1000 KEEPS ITS 65535, and a SYN on it offers shift 0 -- which says
+    // "I understand scaling" and scales nothing.
+    tcp_test_link_window(0)
+    tt_check("the e1000's window is still 65535", tcp_win_cap_of(), 65535)
+    tt_check("... so its shift is zero", tcp_ws_shift_for(tcp_win_cap_of()), 0)
+    tt_check("a two-megabyte window is shift 5, not 6", tcp_ws_shift_for(2097152 - 1), 5)
+    tt_check("the shift never passes RFC 7323's 14", tcp_ws_shift_for(0xFFFFFFFFFF), 14)
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+
+    // --- SELECTIVE ACKNOWLEDGEMENT --------------------------------------------------
+    //
+    // Read back from the option bytes the segment actually carried.
+    tcp_test_link_window(0)
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_state(TCP_SYN_SENT)
+    tcp_ws_rcv_set_for_test()
+    tcp_emit(TCP_SYN, 999, 0, 0)
+    tt_check("a SYN offers SACK-permitted: NOP NOP 4 2 after MSS and scale", tt_opt32(8), 0x01010402)
+    tt_check("... in a 12-byte option area", tcp_last_optlen_of(), 12)
+    n = tt_seg_ws(f, TT_PPORT, TT_LPORT, 7000, 1000, TCP_SYN | TCP_ACK, 0, 0, 252)
+    net_dispatch(f, n)
+    tt_check("a SYN+ACK that permits it turns SACK on", tcp_sack_on_of(), 1)
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_state(TCP_SYN_SENT)
+    tcp_ws_rcv_set_for_test()
+    n = tt_seg_ws(f, TT_PPORT, TT_LPORT, 7000, 1000, TCP_SYN | TCP_ACK, 0, 0, 7)
+    net_dispatch(f, n)
+    tt_check("one that does not leaves it off", tcp_sack_on_of(), 0)
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_state(TCP_SYN_SENT)
+    tcp_ws_rcv_set_for_test()
+    n = tt_seg_ws(f, TT_PPORT, TT_LPORT, 7000, 1000, TCP_SYN | TCP_ACK, 0, 0, 251)
+    net_dispatch(f, n)
+    tt_check("a SACK-permitted of the wrong length is not permission", tcp_sack_on_of(), 0)
+    // A listener answers it only when offered.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_state(TCP_LISTEN)
+    n = tt_seg_ws(f, TT_PPORT, TT_LPORT, 9000, 0, TCP_SYN, 0, 0, 252)
+    net_dispatch(f, n)
+    tt_check("a SYN+ACK answers an offered SACK-permitted", tt_opt32(4), 0x01010402)
+    tt_check("... and SACK is on", tcp_sack_on_of(), 1)
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_state(TCP_LISTEN)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 9000, 0, TCP_SYN, 0, 0)
+    net_dispatch(f, n)
+    tt_check("a SYN+ACK to a client that did not offer carries only MSS", tcp_last_optlen_of(), 4)
+    tt_check("... and SACK stays off", tcp_sack_on_of(), 0)
+
+    // THE BLOCKS. rcv_nxt 5000; 5020-5030 arrives past a hole.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_sack_on_set_for_test(1)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5020, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("a duplicate ACK names the range past the hole: NOP NOP 5 10", tt_opt32(0), 0x0101050A)
+    tt_check("... from 5020", tt_opt32(4), 5020)
+    tt_check("... to 5030", tt_opt32(8), 5030)
+    tt_check("... and still acknowledges only up to the hole", tcp_last_ack_of(), 5000)
+    // A second range: the newest goes first.
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5050, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("two ranges are two blocks", tcp_last_opt_byte(3), 18)
+    tt_check("... the newest first: 5050", tt_opt32(4), 5050)
+    tt_check("... to 5060", tt_opt32(8), 5060)
+    tt_check("... then 5020", tt_opt32(12), 5020)
+    tt_check("... to 5030", tt_opt32(16), 5030)
+    // Growing the older range makes IT the newest.
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5030, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("a range that grew is reported first: 5020", tt_opt32(4), 5020)
+    tt_check("... to 5040, merged", tt_opt32(8), 5040)
+    tt_check("... then 5050", tt_opt32(12), 5050)
+    // The hole fills: what was absorbed is no longer reported.
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 20, 0)
+    net_dispatch(f, n)
+    tt_check("after the first hole fills, the ACK moves to 5040", tcp_last_ack_of(), 5040)
+    tt_check("... and one block is left: 5050", tt_opt32(4), 5050)
+    tt_check("... alone", tcp_last_optlen_of(), 12)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5040, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("with no hole left, no SACK option at all", tcp_last_optlen_of(), 0)
+    tt_check("... and everything acknowledged", tcp_last_ack_of(), 5060)
+    // The newest range is not always the table's last. Three ranges, then the
+    // hole before the first fills: absorbing it moves the newest (5080) into
+    // the table's first slot, and the second block must still be the OTHER
+    // range, not the newest again.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_sack_on_set_for_test(1)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5020, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5050, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5080, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 20, 0)
+    net_dispatch(f, n)
+    tt_check("after an absorb, the newest range still leads: 5080", tt_opt32(4), 5080)
+    tt_check("... and the second block is the other range: 5050", tt_opt32(12), 5050)
+    // At most four blocks fit beside nothing else.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_sack_on_set_for_test(1)
+    uint64 sk = 0
+    while sk < 5 {
+        n = tt_seg(f, TT_PPORT, TT_LPORT, 5100 + sk * 100, 1000, TCP_ACK | TCP_PSH, 10, 0)
+        net_dispatch(f, n)
+        sk = sk + 1
+    }
+    tt_check("five ranges are reported as four blocks", tcp_last_opt_byte(3), 34)
+    tt_check("... newest first", tt_opt32(4), 5500)
+    // Blocks give way to data: with those ranges still held, a 1440-byte data
+    // segment has room for two blocks inside 1480 bytes of TCP, and a full
+    // 1460-byte one for none.
+    uint64 sd = alloc(1460)
+    memset(sd, 0x5A, 1460)
+    tcp_emit(TCP_PSH | TCP_ACK, 1000, sd, 1440)
+    tt_check("a 1440-byte data segment carries two blocks", tcp_last_optlen_of(), 20)
+    tcp_emit(TCP_PSH | TCP_ACK, 1000, sd, 1460)
+    tt_check("a full-MSS data segment carries none", tcp_last_optlen_of(), 0)
+    tcp_emit(TCP_PSH | TCP_ACK, 1000, sd, 1428)
+    tt_check("... and 1428 bytes leave room for three", tcp_last_optlen_of(), 28)
+    dealloc(sd)
+    // Without agreement, nothing.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5020, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("without SACK agreed, a duplicate ACK carries no option", tcp_last_optlen_of(), 0)
+    tt_check("... though the range is kept", tcp_ooo_count(), 1)
+
+    // OUR SEGMENTS FIT THE LINK whatever the peer advertises.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_state(TCP_SYN_SENT)
+    tcp_ws_rcv_set_for_test()
+    n = tt_seg_ws(f, TT_PPORT, TT_LPORT, 7000, 1000, TCP_SYN | TCP_ACK, 0, 0, 250)
+    net_dispatch(f, n)
+    tt_check("a jumbo peer's MSS is read", tcp_mss_of(), 9000)
+    tt_check("... and our segments stay at 1460", tcp_send_mss(), 1460)
+
+    // --- DISCARDING WHAT WAS READ ------------------------------------------------
+    //
+    // Twenty bytes in order, ten of them dropped: the rest move to the front,
+    // and the next byte to read is the eleventh the peer sent ('k').
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_sack_on_set_for_test(1)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 20, 0)
+    net_dispatch(f, n)
+    tt_check("discarding ten of twenty reports ten", tcp_rx_discard(10), 10)
+    tt_check("... leaves ten to read", tcp_available(), 10)
+    tt_check("... starting with the eleventh byte sent", tcp_rx_at(0), 107)
+    tt_check("... and the last one moved too", tcp_rx_at(9), 116)
+    // Data held past a hole moves down with it, and so does its range: SACK
+    // still names the right sequence numbers, and filling the hole joins the
+    // moved bytes up in the right place.
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5030, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tcp_rx_discard(10)
+    tcp_emit(TCP_ACK, 1000, 0, 0)
+    tt_check("after a discard, a fresh ACK still offers the held range from 5030", tt_opt32(4), 5030)
+    tt_check("... to 5040", tt_opt32(8), 5040)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5020, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("filling the hole joins everything up: twenty to read", tcp_available(), 20)
+    tt_check("... the moved segment's first byte where it belongs", tcp_rx_at(10), 97)
+    tt_check("... and the acknowledgement reaches 5040", tcp_last_ack_of(), 5040)
+    tt_check("discarding more than is there drops what is there", tcp_rx_discard(99), 20)
+    tt_check("... leaving nothing", tcp_available(), 0)
+    // The move goes a word at a time, then byte by byte for the tail; both must
+    // land every byte where it belongs (byte i is 'a' + i % 26). Forty bytes, nine dropped: three words,
+    // then a tail of seven.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 40, 0)
+    net_dispatch(f, n)
+    tcp_rx_discard(9)
+    tt_check("a nine-byte gap moves the tenth byte to the front", tcp_rx_at(0), 106)
+    tt_check("... the byte a word in", tcp_rx_at(8), 114)
+    tt_check("... and the last byte, from the byte tail", tcp_rx_at(30), 110)
+    // A three-byte gap: each word overlaps the next one's source, which is safe
+    // only because a word is read whole before it is written.
+    tcp_rx_discard(3)
+    tt_check("a three-byte gap moves the thirteenth byte to the front", tcp_rx_at(0), 109)
+    tt_check("... and the last byte to 27", tcp_rx_at(27), 110)
+    // The last-segment witnesses belong to one connection: a re-arm clears them.
+    tt_check("the witness names the last segment's length", tcp_last_in_len_of(), 40)
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tt_check("... and a re-armed connection has none", tcp_last_in_len_of(), 0)
+    tt_check("... nor its sequence number", tcp_last_in_seq_of(), 0)
+
+    // A NEW CONNECTION STARTS WITH NO RANGES. One left over from the last would
+    // be absorbed as data this connection was never sent.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5010, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("a re-armed connection absorbs nothing stale", tcp_total_rx(), 10)
+
+    // --- A RETRANSMIT THAT STARTS BEHIND US -----------------------------------
+    //
+    // The case that used to stall a connection between two correct ends. Our
+    // ACK is lost, so the peer retransmits from ITS snd_una -- behind our
+    // rcv_nxt -- and Linux COALESCES on retransmit, so the segment carries ten
+    // bytes we already have followed by ten we still need. Dropping it whole
+    // meant re-acknowledging, receiving the same coalesced segment again, and
+    // dropping it again, forever.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("ten bytes in order", tcp_total_rx(), 10)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 20, 0)
+    net_dispatch(f, n)
+    tt_check("a coalesced retransmit gives up its new bytes", tcp_total_rx(), 20)
+    tt_check("... and the acknowledgement moves", tcp_last_ack_of(), 5020)
+
+    // A PURE DUPLICATE STILL TAKES NOTHING. The trim must not become "accept
+    // anything that starts behind us": bytes already delivered, delivered
+    // twice, is data corruption rather than a slow connection.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    tt_check("a pure duplicate adds nothing", tcp_total_rx(), 10)
+    tt_check("... and re-acknowledges where we are", tcp_last_ack_of(), 5010)
+
+    // AND THE BYTES TAKEN ARE THE RIGHT ONES. A trim that copied from the START
+    // of the segment instead of past the duplicate prefix would deliver the
+    // correct COUNT of bytes and the wrong content, which no length check can
+    // see. tt_seg fills payload byte i with 'a' + (i % 26), so the eleventh
+    // byte received must be 'k' -- and 'a' is exactly what an untrimmed copy
+    // would put there.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 10, 0)
+    net_dispatch(f, n)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 20, 0)
+    net_dispatch(f, n)
+    tt_check("the trimmed segment delivers its TAIL", tcp_rx_at(10), 107)
+    tt_check("... all of it", tcp_rx_at(19), 116)
+    tt_check("... and left the head it already had", tcp_rx_at(0), 97)
+
+    // A DUPLICATE THAT LIES ENTIRELY BEHIND US, which is where the trim turns
+    // dangerous rather than merely wrong. A delayed copy of an old segment has
+    // `skip` LARGER than its own length, and `dlen - skip` on unsigned
+    // arithmetic underflows to an enormous number that the room clamp then
+    // turns into a copy of the whole receive buffer from past the end of the
+    // frame. Not a stall -- an over-read and a receive buffer full of whatever
+    // followed the packet.
+    //
+    // THIS ROW EXISTS BECAUSE A MUTATION DID NOT FIRE. Relaxing the guard from
+    // `skip < dlen` to `skip <= dlen` changed no result, because at skip ==
+    // dlen the length comes out zero and the copy is skipped anyway. The guard
+    // earns its place at skip > dlen, and nothing here reached that.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_PSH, 20, 0)
+    net_dispatch(f, n)
+    tt_check("twenty bytes in order", tcp_total_rx(), 20)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 4990, 1000, TCP_ACK | TCP_PSH, 5, 0)
+    net_dispatch(f, n)
+    tt_check("a segment wholly behind us takes nothing", tcp_total_rx(), 20)
+    tt_check("... and does not move the acknowledgement", tcp_last_ack_of(), 5020)
+
+    // --- FIN ------------------------------------------------------------------
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5100, 1000, TCP_ACK | TCP_FIN, 0, 0)
+    net_dispatch(f, n)
+    // A FIN that arrives before the data it follows must not close anything:
+    // acting on it discards bytes the peer believes were delivered.
+    tt_check("an out-of-order FIN is not honoured", tcp_saw_fin(), 0)
+
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_FIN, 0, 0)
+    net_dispatch(f, n)
+    tt_check("an in-order FIN is honoured", tcp_saw_fin(), 1)
+    // A FIN OCCUPIES A SEQUENCE NUMBER even though it carries no data. Not
+    // counting it makes our final acknowledgement one short, and a peer that
+    // cares will retransmit its FIN until it gives up.
+    tt_check("... and consumes one sequence number", tcp_rcv_nxt_of(), 5001)
+    tt_check("... and is acknowledged", tcp_last_ack_of(), 5001)
+
+    // --- our own FIN ----------------------------------------------------------
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_close(0)
+    tt_check("our FIN consumes one sequence number", tcp_snd_nxt_of(), 1001)
+
+    // --- the handshake --------------------------------------------------------
+    //
+    // A SYN+ACK acknowledges our SYN by naming the byte after it. One that names
+    // anything else is answering a different connection -- a late reply to a
+    // previous attempt on the same port pair, or somebody guessing. Accepting it
+    // establishes a connection whose sequence spaces disagree from the first
+    // byte onward.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 0)
+    tcp_test_state(TCP_SYN_SENT)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 7000, 1005, TCP_SYN | TCP_ACK, 0, 0)
+    net_dispatch(f, n)
+    tt_check("a SYN+ACK for the wrong sequence is refused", tcp_state_of(), TCP_SYN_SENT)
+
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 0)
+    tcp_test_state(TCP_SYN_SENT)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 7000, 1000, TCP_SYN | TCP_ACK, 0, 0)
+    net_dispatch(f, n)
+    tt_check("the right SYN+ACK establishes", tcp_state_of(), TCP_ESTABLISHED)
+    // The peer's SYN occupies a sequence number too.
+    tt_check("... and the peer SYN consumes one", tcp_rcv_nxt_of(), 7001)
+
+    // --- the wrap -------------------------------------------------------------
+    //
+    // THE ONE CASE A LIVE CONNECTION CANNOT REACH without moving four gigabytes.
+    // snd_una sits just below 2^32 and snd_nxt has wrapped past zero; an
+    // acknowledgement for the wrapped value is NEWER, and an unsigned compare
+    // says it is four billion bytes older and ignores it. The connection then
+    // hangs, once, after 4 GiB, on a machine somebody else is running.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 0xFFFFFFF0, 5000)
+    tcp_test_bump_nxt(0x20)                    // snd_nxt = 0x10, wrapped
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 0x10, TCP_ACK, 0, 0)
+    net_dispatch(f, n)
+    tt_check("an acknowledgement across the wrap is accepted", tcp_snd_una_of(), 0x10)
+
+    // THE PSEUDO-HEADER SCRATCH IS PUT BACK. tcp_checksum builds the twelve-byte
+    // pseudo-header in the bytes immediately before the segment, which on the
+    // receive path is the tail of the live IP header. It used to leave them
+    // written, and the damage is not obvious scribble: the pseudo-header puts
+    // the SOURCE address at IP offset 8 and the DESTINATION at offset 12, so the
+    // IP header's source-address field came out holding the destination -- a
+    // well-formed wrong answer for anything that reads it afterwards.
+    //
+    // Checked as bytes rather than through a protocol path, because no protocol
+    // path in this tree reads the IP header after the TCP checksum today. That
+    // is the premise the old code relied on, and it is the premise this row
+    // exists to stop depending on.
+    uint64 pb = alloc(64)
+    memset(pb, 0, 64)
+    store64(pb + 0, 0x1122334455667788)
+    store32(pb + 8, 0x99AABBCC)
+    tcp_checksum(pb + 12, 0x0A000202, 0x0A00020F, 20)
+    tt_check("the checksum restores the eight bytes before the segment", load64(pb + 0), 0x1122334455667788)
+    tt_check("and the remaining four", load32(pb + 8), 0x99AABBCC)
+    dealloc(pb)
+
+    // --- the peer's window, which nothing read until 2026-09-26 ---------------
+    //
+    // A stop-and-wait sender never needed it: one MSS is inside any window a
+    // peer can legally advertise. A sender that keeps several segments in
+    // flight has to honour it, and the three ways to get it wrong are all
+    // silent -- ignore it and overrun the peer, scale a SYN and read 64 KiB as
+    // a gigabyte, or take a hostile shift at face value.
+    tt_win = 4096
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK, 0, 0)
+    net_dispatch(f, n)
+    tt_check("the peer's window is read off the segment", tcp_peer_wnd_of(), 4096)
+
+    // UNSCALED WHEN NOTHING WAS NEGOTIATED. tcp_test_arm leaves ws off.
+    tt_win = 65535
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK, 0, 0)
+    net_dispatch(f, n)
+    tt_check("... and not scaled when no shift was agreed", tcp_peer_wnd_of(), 65535)
+
+    // A SYN'S WINDOW IS NEVER SCALED, even once a shift is in force -- RFC 7323
+    // is explicit, because the option establishing the shift rides that same
+    // segment. This is the case that reads a 64 KiB offer as a gigabyte.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_ws_on(7)
+    tt_win = 65535
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK | TCP_SYN, 0, 0)
+    net_dispatch(f, n)
+    tt_check("a SYN's window is not scaled", tcp_peer_wnd_of(), 65535)
+
+    // ...and a segment that is not a SYN is.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_ws_on(7)
+    tt_win = 1000
+    n = tt_seg(f, TT_PPORT, TT_LPORT, 5000, 1000, TCP_ACK, 0, 0)
+    net_dispatch(f, n)
+    tt_check("a non-SYN window is shifted by the peer's scale", tcp_peer_wnd_of(), 128000)
+    tt_win = 65535
+
+    // THE SHIFT IS CLAMPED AT 14. A peer offering 20 would otherwise shift our
+    // arithmetic into nonsense; RFC 7323 caps it and a receiver must too.
+    //
+    // THROUGH THE LISTEN PATH, because that is where a SYN's options are parsed
+    // at all -- a SYN arriving in ESTABLISHED is not a handshake and its
+    // options are never read, so the first version of this case asserted
+    // against a connection that had never looked. (255 is also the fixture's
+    // sentinel for "no option at all", which is what it actually sent.)
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_state(TCP_LISTEN)
+    n = tt_seg_ws(f, TT_PPORT, TT_LPORT, 9000, 0, TCP_SYN, 0, 0, 20)
+    net_dispatch(f, n)
+    tt_check("a window scale above 14 is clamped", tcp_ws_snd_of(), 14)
+    // And a legal one is taken as offered.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_state(TCP_LISTEN)
+    n = tt_seg_ws(f, TT_PPORT, TT_LPORT, 9000, 0, TCP_SYN, 0, 0, 7)
+    net_dispatch(f, n)
+    tt_check("... and a legal one is kept", tcp_ws_snd_of(), 7)
+    tt_check("... with the client's SYN window unscaled", tcp_peer_wnd_of(), 65535)
+
+    // --- how much may be in flight -------------------------------------------
+    //
+    // Pure arithmetic, so it is checked here rather than inferred from a
+    // transfer. Every way of getting it wrong is a stall or an overrun of the
+    // peer's buffer, and neither is visible in a send that fits in one segment
+    // -- which is every send this stack makes today.
+    tt_check("an empty pipe may use the whole window", tcp_usable_window(4000, 8000, 0), 4000)
+    tt_check("the smaller of the two bounds wins", tcp_usable_window(8000, 3000, 0), 3000)
+    tt_check("what is already in flight is subtracted", tcp_usable_window(4000, 8000, 1500), 2500)
+    tt_check("a full window yields nothing", tcp_usable_window(4000, 8000, 4000), 0)
+    tt_check("and an over-full one does not underflow", tcp_usable_window(4000, 8000, 9000), 0)
+    // THE ZERO-WINDOW PROBE. A peer that advertises zero and then loses the
+    // update reopening it waits to be asked; a sender that respects the zero
+    // never asks, and the connection is deadlocked. One byte is the question.
+    tt_check("a zero window still permits a probe", tcp_usable_window(0, 8000, 0), 1)
+    tt_check("... but only while nothing is outstanding", tcp_usable_window(0, 8000, 1), 0)
+    tt_check("a zero congestion window probes too", tcp_usable_window(8000, 0, 0), 1)
+
+    // --- the send accounting -------------------------------------------------
+    //
+    // tcp_send sets this up from the caller's buffer, so these cases drive it
+    // directly: partial acknowledgement, exact acknowledgement, and the one a
+    // healthy transfer never reaches -- an acknowledgement covering MORE than
+    // is on the wire, which happens after a retransmission when the same bytes
+    // are acknowledged twice. An in-flight count that went negative there would
+    // wrap to an enormous number and stop the sender for ever.
+    tcp_test_tx_setup(1000, 600)
+    tcp_tx_ack(200)
+    tt_check("a partial ack leaves the rest to send", tcp_txlen_of(), 800)
+    tt_check("... and reduces what is on the wire", tcp_txsent_of(), 400)
+    tt_check("... by advancing the acknowledged mark", tcp_test_tx_acked(), 200)
+
+    tcp_test_tx_setup(1000, 600)
+    tcp_tx_ack(600)
+    tt_check("an ack of everything sent leaves nothing outstanding", tcp_txsent_of(), 0)
+    tt_check("... but the unsent remainder is still to go", tcp_txlen_of(), 400)
+
+    tcp_test_tx_setup(1000, 600)
+    tcp_tx_ack(900)
+    tt_check("an ack past what was sent does not wrap the counter", tcp_txsent_of(), 0)
+    tt_check("... and leaves only what is left", tcp_txlen_of(), 100)
+
+    tcp_test_tx_setup(1000, 1000)
+    tcp_tx_ack(1000)
+    tt_check("an ack of all of it finishes the send", tcp_txlen_of(), 0)
+
+    tcp_test_tx_setup(1000, 0)
+    tcp_tx_ack(0)
+    tt_check("an ack of nothing changes nothing", tcp_txlen_of(), 1000)
+
+    // AN ACK BEYOND THE WHOLE TRANSFER IS CLAMPED. A peer acknowledging more
+    // than was ever sent is malformed, and an unclamped mark would run off the
+    // end of the caller's buffer on the next retransmission.
+    tcp_test_tx_setup(1000, 1000)
+    tcp_tx_ack(5000)
+    tt_check("an ack beyond the transfer is clamped", tcp_txlen_of(), 0)
+    tt_check("... to the total, not past it", tcp_test_tx_acked(), 1000)
+
+    // THE BYTES SENT ARE THE UNACKNOWLEDGED ONES. The send reads straight from
+    // the caller's buffer at the acknowledged offset -- there is no copy -- so
+    // getting that offset wrong resends data the peer already has.
+    tcp_test_tx_fill(64, 100)
+    tcp_test_tx_setup(64, 0)
+    tcp_tx_ack(16)
+    tt_check("the next byte to send is the first unacknowledged one",
+             tcp_test_tx_byte(0), (100 + 16) & 0xFF)
+    tt_check("... and the last is still the last", tcp_test_tx_byte(47), (100 + 63) & 0xFF)
+
+    // --- the congestion window ------------------------------------------------
+    //
+    // RFC 5681. Slow start opens by at most a segment per acknowledgement --
+    // AT MOST, because an ACK covering a whole flight would otherwise open the
+    // window by that flight and undo the point of starting slowly.
+    tcp_test_cc_set(2920, 65535)
+    tcp_cc_on_ack(1460, 1460)
+    tt_check("slow start opens by a segment", tcp_cwnd_of(), 4380)
+    tcp_test_cc_set(2920, 65535)
+    tcp_cc_on_ack(14600, 1460)
+    tt_check("... by at most a segment, however much was acked", tcp_cwnd_of(), 4380)
+    tcp_test_cc_set(2920, 65535)
+    tcp_cc_on_ack(500, 1460)
+    tt_check("... and by less when less was acked", tcp_cwnd_of(), 3420)
+    tcp_test_cc_set(2920, 65535)
+    tcp_cc_on_ack(0, 1460)
+    tt_check("an ack of nothing opens nothing", tcp_cwnd_of(), 2920)
+
+    // Above the threshold it is about a segment per ROUND TRIP, not per ack.
+    tcp_test_cc_set(14600, 10000)
+    tcp_cc_on_ack(1460, 1460)
+    tt_check("congestion avoidance opens by mss*mss/cwnd", tcp_cwnd_of(), 14600 + 146)
+    // A window larger than mss*mss would grow by nothing at all in integer
+    // arithmetic, so the floor of one byte is what keeps it moving.
+    tcp_test_cc_set(3000000, 10000)
+    tcp_cc_on_ack(1460, 1460)
+    tt_check("... and never by nothing", tcp_cwnd_of(), 3000001)
+
+    // A TIMEOUT HALVES THE THRESHOLD AND COLLAPSES THE WINDOW, with a floor of
+    // two segments: a threshold below that would put the connection into
+    // congestion avoidance immediately and it would never recover its rate.
+    tcp_test_cc_set(29200, 65535)
+    tcp_cc_on_timeout(29200, 1460)
+    tt_check("a timeout collapses the window to one segment", tcp_cwnd_of(), 1460)
+    tt_check("... and halves the threshold", tcp_ssthresh_of(), 14600)
+    tcp_test_cc_set(2000, 65535)
+    tcp_cc_on_timeout(1000, 1460)
+    tt_check("... but never below two segments", tcp_ssthresh_of(), 2920)
+
+    // --- WINDOW UPDATE ON REOPEN ----------------------------------------------
+    // A receiver whose window shuts as its buffer fills must TELL the peer the
+    // instant a discard reopens it. Without it the peer -- stopped on the zero
+    // window -- learns only from its own zero-window probe, whose timer backs off
+    // 200/400/800 ms..., so a transfer that filled the 2 MiB buffer stalls in
+    // growing steps (measured: a 13.5 MB handset push crawling at ~112 KB/s).
+    // Fill the window shut with a few large in-order segments, discard, and prove
+    // an update segment goes out carrying an open window.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    uint64 bigf = alloc(65536)
+    uint64 fseq = 5000
+    uint64 fguard = 0
+    loop {
+        uint64 w = tcp_win_now()
+        if w < tcp_mss_of() { break }
+        uint64 chunk = w
+        if chunk > 60000 { chunk = 60000 }
+        uint64 fn2 = tt_seg(bigf, TT_PPORT, TT_LPORT, fseq, 1000, TCP_ACK, chunk, 0)
+        net_dispatch(bigf, fn2)
+        fseq = fseq + chunk
+        fguard = fguard + 1
+        if fguard > 200 { break }
+    }
+    uint64 tt_shut = 0
+    if tcp_win_now() < tcp_mss_of() { tt_shut = 1 }
+    tt_check("the receive window shuts as the buffer fills", tt_shut, 1)
+    uint64 wu0 = tcp_win_updates_of()
+    uint64 em0 = tcp_emit_count()
+    tcp_rx_discard(1000000)
+    tt_check("a discard that reopens a shut window sends an update", tcp_win_updates_of(), wu0 + 1)
+    uint64 tt_emitted = 0
+    if tcp_emit_count() > em0 { tt_emitted = 1 }
+    tt_check("... as an actual emitted segment", tt_emitted, 1)
+    uint64 tt_open = 0
+    if tcp_win_now() >= tcp_mss_of() { tt_open = 1 }
+    tt_check("... and the window it now advertises is open", tt_open, 1)
+    // AND IT DOES NOT FIRE WHEN THE WINDOW WAS NEVER SHUT. A discard on an
+    // already-open window is not a reopen; re-advertising every discard would be
+    // a segment per record on every transfer, not just the stalled ones.
+    uint64 wu1 = tcp_win_updates_of()
+    tcp_rx_discard(1000)
+    tt_check("a discard on an already-open window sends no update", tcp_win_updates_of(), wu1)
+    dealloc(bigf)
+
+    // AND THE CROSSING IS JUDGED ON THE SCALED WINDOW THE PEER SEES, not the raw
+    // byte count. With window scaling on, our advertised window is rounded DOWN
+    // to a multiple of 2^shift, so a raw window at or above one MSS can advertise
+    // below it; firing there tells the peer a sub-MSS window and leaves it in
+    // persist. An exaggerated 2048-byte granularity and a 1460 MSS make the band
+    // wide and deterministic: raw 1460 advertises 0, raw >= 2048 advertises 2048.
+    tcp_test_arm(TT_PEER, TT_PPORT, TT_LPORT, 1000, 5000)
+    tcp_test_ws_rcv(11, 1460)
+    uint64 bigf2 = alloc(65536)
+    uint64 sf2 = 5000
+    uint64 g2 = 0
+    loop {
+        uint64 w = tcp_win_now()
+        if w < 1460 { break }
+        uint64 c = w
+        if c > 60000 { c = 60000 }
+        uint64 nn = tt_seg(bigf2, TT_PPORT, TT_LPORT, sf2, 1000, TCP_ACK, c, 0)
+        net_dispatch(bigf2, nn)
+        sf2 = sf2 + c
+        g2 = g2 + 1
+        if g2 > 200 { break }
+    }
+    uint64 w0 = tcp_win_now()
+    uint64 wu2 = tcp_win_updates_of()
+    // Reopen the RAW window to exactly one MSS: 1460 >= MSS, but rounded down to
+    // 2048 it advertises 0, still below one MSS -- so NO update yet.
+    tcp_rx_discard(1460 - w0)
+    tt_check("no update while the advertised (scaled) window is below one MSS", tcp_win_updates_of(), wu2)
+    // Cross the next scale boundary: raw 3508, advertised 2048 >= one MSS -> fire.
+    tcp_rx_discard(2048)
+    tt_check("an update once the advertised (scaled) window clears one MSS", tcp_win_updates_of(), wu2 + 1)
+    dealloc(bigf2)
+
+    tcp_test_disarm()
+    dealloc(f)
+    puts("  tcptest: ")
+    print(tt_pass)
+    puts(" passed, ")
+    print(tt_fail)
+    nl()
+    if tt_fail == 0 { putsn("TCPTEST OK") } else { putsn("TCPTEST FAILED") }
+}
