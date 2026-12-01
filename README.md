@@ -13,6 +13,10 @@ it, and **Apache-2.0** for
 the app toolkit, the Apex Sans font and the files copied from KernRift — see
 [Licence](#licence).
 
+Related: [KernRift](https://github.com/Heniokhos-Systems/KernRift), the language
+and compiler; [Morgana_VM](https://github.com/Pantelis23/Morgana_VM), the
+emulators ApexRift is checked under before it goes onto real hardware.
+
 ## Where it runs
 
 | target | how it boots | proven by |
@@ -223,7 +227,11 @@ I/O is **dual**: output goes to screen *and* serial, input comes from keyboard
   agree byte for byte. The x86_64 half runs the real kernel
   from its first instruction and, since 2026-09-25, at a real privilege level —
   both `int 0x80` and `SYSCALL`/`SYSRET` execute at ring 3. See
-  [docs/EMULATOR.md](docs/EMULATOR.md). The x86_64 half now carries an
+  [docs/EMULATOR.md](docs/EMULATOR.md). These in-tree copies are the
+  ancestors of **[Morgana_VM](https://github.com/Pantelis23/Morgana_VM)**
+  (morgana-x86 and morgana-a64, GPL-3.0-only), where the emulators are developed
+  now: it adds machine profiles for the two physical targets and a phone-kernel
+  preflight. ApexRift's gate still runs the in-tree copies. The x86_64 half now carries an
   interrupt controller of its own — remapped PICs, the PIT, a real IDT — an
   **e1000** answering ARP and ICMP through a modelled gateway, a file-backed
   **virtio-blk** (`--disk`, 77ace59) and QEMU's **ramfb** (`--fb`, b041621). It exists because
