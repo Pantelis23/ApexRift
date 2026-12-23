@@ -1,0 +1,677 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_obs_witness.kr -- the pure halves of phone observability (phone-observe).
+// Task 1: core/txpush.kr, the bounded and latched console push. Later tasks add
+// proglive and kimg rows here; the label list in test-arm64.sh grows with them.
+//
+// The fakes stand in for the ring and the USB endpoint. fake_svc moves up to one
+// 512-byte packet when a reader exists and nothing when it does not, which is
+// exactly the two behaviours the bound and the latch exist for.
+
+import "../../std/uart_pl011.kr"
+import "../../std/cstr.kr"
+import "../../core/txpush.kr"
+import "../../core/txreplay.kr"
+import "../../core/txwedge.kr"
+import "../../core/proglive.kr"
+import "../../boards/begonia/kimg.kr"
+
+static u8[32] NB
+static u8[8] ONEC
+fn putc(uint64 c) { store8(ONEC, c)  write(1, ONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+fn dec(uint64 v) { uint64 n = fmt_uint(NB, v)  write(1, NB, n) }
+@builtin_override
+fn print(uint64 v) -> uint64 { dec(v)  return 0 }
+
+static uint64 bad = 0
+static u8[32] LST
+static u8[160] LB
+
+// 1 when LB holds exactly `want` and n is its length.
+fn fmt_is(uint64 want, uint64 n) -> uint64 {
+    if n != str_len(want) { return 0 }
+    if cstr_len(LB) != n { return 0 }
+    uint64 i = 0
+    while i < n {
+        if load8(LB + i) != load8(want + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+static uint64 fk_count = 0
+static uint64 fk_reader = 0
+static uint64 fk_calls = 0
+
+fn fake_count() -> uint64 { return fk_count }
+fn fake_svc() -> uint64 {
+    fk_calls = fk_calls + 1
+    if fk_reader != 0 {
+        uint64 n = 512
+        if fk_count < n { n = fk_count }
+        fk_count = fk_count - n
+    }
+    return 0
+}
+
+// THE RESTART-MODELLING FAKE (Task 4 review C1/I2). A line-for-line model of
+// the TX half of begonia's mtu3_bulk_service: a packet in flight (rs_busy) is
+// either collected by a reader after rs_delay calls -- a DELIVERY, which the
+// mover reports -- or, with no reader, counts a stuck run that restarts the
+// queue at rs_kick and re-arms in the SAME call. That re-arm is what made a
+// give-up read as "nothing queued" when the push counted the ring alone.
+// Since USER STOP 5 step 2 the restart re-offers the packet in flight
+// (core/txreplay.kr, the same calls mtu3.kr makes) instead of abandoning it.
+static uint64 rs_ring = 0
+static uint64 rs_busy = 0
+static uint64 rs_infl = 0
+static uint64 rs_run = 0
+static uint64 rs_reader = 0
+static uint64 rs_delay = 0
+static uint64 rs_kick = 1000
+static uint64 rs_calls = 0
+static uint64 rs_restarts = 0
+static uint64 rs_delivered = 0
+static u8[32] RSR
+static u8[16] TWS
+// THE POLLING MODEL (swap BAD, 2026-12-07). One main-loop pass at a time, with
+// the same pure calls mtu3_bulk_service makes (core/txwedge.kr), KICK scaled to
+// 1000 (RESUME at 1000, restart at 4000, verdict past 8000). A packet is armed
+// before any host (prefix detached passes), then a host opens the port for
+// `win` passes and closes it for `gap`, `cycles` times -- begonia-swap's
+// `version` poll. A healthy engine completes the packet `lat` passes into an
+// open window; a wedged one never does, unless `cure` and a restart happened.
+static u8[16] PMS
+static u8[16] PMA
+static uint64 pm_ok = 0
+static uint64 pm_restarts = 0
+static uint64 pm_rekicks = 0
+// period: a healthy engine completes on every period-th pass of an open window
+// (1 = at once; larger = a slow reader), each completion 64 B. cure: how many
+// restarts it takes to cure a wedged engine (0 = never); clat: passes from the
+// curing restart to the completion (a USB frame, scaled).
+static uint64 pm_cured_at = 0
+fn pm_sim(uint64 prefix, uint64 cycles, uint64 win, uint64 gap, uint64 healthy, uint64 cure, uint64 period, uint64 clat) -> uint64 {
+    txw_progress(PMS)
+    store64(PMA, 0)
+    store64(PMA + 8, 0)
+    pm_ok = healthy
+    pm_cured_at = 0
+    pm_restarts = 0
+    pm_rekicks = 0
+    uint64 wedged = 0
+    uint64 i = 0
+    while i < prefix { txw_stuck_pass(PMS, 0, 1000)  i = i + 1 }
+    uint64 c = 0
+    while c < cycles {
+        uint64 k = 0
+        while k < win {
+            if pm_ok != 0 && k >= 100 && k >= pm_cured_at && (k % period) == 0 {
+                txw_progress(PMS)
+                txw_att_add(PMA, c + 1, 64)
+            } else {
+                uint64 a = txw_stuck_pass(PMS, 1, 1000)
+                if a == 1 { pm_rekicks = pm_rekicks + 1 }
+                if a == 2 {
+                    txw_restarted(PMS)
+                    pm_restarts = pm_restarts + 1
+                    if cure != 0 && pm_restarts >= cure {
+                        pm_ok = 1
+                        pm_cured_at = k + clat
+                    }
+                }
+                if txw_verdict_due(PMS, 1000) != 0 {
+                    if txw_judge(txw_att_bytes(PMA, c + 1), 2048) == 1 { wedged = 1 }
+                }
+            }
+            k = k + 1
+        }
+        pm_cured_at = 0
+        k = 0
+        while k < gap { txw_stuck_pass(PMS, 0, 1000)  k = k + 1 }
+        c = c + 1
+    }
+    return wedged
+}
+static u8[16] TXST
+// THE IDLE-QUEUE LADDER (tx-wedge). The handset's wedge, 2026-12-08: the TX queue
+// reads INACTIVE while it holds a descriptor the engine owns, from boot, and
+// neither RESUME (78 of them) nor START from the ring's top (77) moved a packet.
+// pi_sim: a packet armed before any host (prefix passes, no host) and then a host
+// that stays open and reads (win passes). The idle check samples every `sample`
+// stuck passes, whether or not a host is attached -- an INACTIVE queue holding an
+// owned descriptor is never a healthy state, attached or not. `cure`: how many
+// re-inits it takes to revive the MODEL engine (0 = none does; no real one has
+// been seen to); it then completes 50
+// passes later and on every pass after.
+static u8[16] PIS
+static uint64 pi_resumes = 0
+static uint64 pi_reinits = 0
+static uint64 pi_cured_at = 0
+fn pi_sim(uint64 prefix, uint64 win, uint64 sample, uint64 cure) -> uint64 {
+    txw_progress(PMS)
+    store64(PMA, 0)
+    store64(PMA + 8, 0)
+    txw_idle_clear(PIS)
+    pi_resumes = 0
+    pi_reinits = 0
+    pi_cured_at = 0
+    uint64 alive = 0
+    uint64 wedged = 0
+    uint64 p = 0
+    while p < prefix + win {
+        uint64 att = 0
+        if p >= prefix { att = 1 }
+        if alive != 0 && p >= pi_cured_at {
+            txw_progress(PMS)
+            txw_idle_clear(PIS)
+            if att != 0 { txw_att_add(PMA, 1, 64) }
+        } else {
+            uint64 a = txw_stuck_pass(PMS, att, 1000)
+            if a == 2 { txw_restarted(PMS) }
+            if (p % sample) == 0 {
+                uint64 s = txw_idle_sample(PIS, 1)
+                if s == 1 { pi_resumes = pi_resumes + 1 }
+                if s == 2 {
+                    pi_reinits = pi_reinits + 1
+                    txw_restarted(PMS)
+                    if cure != 0 && pi_reinits >= cure && alive == 0 {
+                        alive = 1
+                        pi_cured_at = p + 50
+                    }
+                }
+            }
+            if att != 0 && txw_verdict_due(PMS, 1000) != 0 {
+                if txw_judge(txw_att_bytes(PMA, 1), 2048) == 1 { wedged = 1 }
+            }
+        }
+        p = p + 1
+    }
+    return wedged
+}
+
+// run: the stuck run already counted on entry (R-M2: on the phone it is
+// usually non-zero after latched single calls, so the restart lands mid-push).
+fn rs_reset(uint64 ring, uint64 busy, uint64 reader, uint64 delay, uint64 run) {
+    rs_ring = ring
+    rs_busy = busy
+    rs_infl = 0
+    if busy != 0 { rs_infl = 512 }
+    rs_run = run
+    rs_reader = reader
+    rs_delay = delay
+    rs_calls = 0
+    rs_restarts = 0
+    rs_delivered = 0
+    store64(RSR, 0)
+    store64(RSR + 8, 0)
+    store64(RSR + 16, 0)
+    store64(RSR + 24, 0)
+}
+fn rs_svc() -> uint64 {
+    rs_calls = rs_calls + 1
+    uint64 d = 0
+    if rs_busy != 0 {
+        uint64 done = 0
+        if rs_reader != 0 { if rs_run + 1 >= rs_delay { done = 1 } }
+        if done != 0 {
+            txr_completed(RSR)
+            rs_delivered = rs_delivered + rs_infl
+            rs_busy = 0
+            rs_run = 0
+            d = 1
+        } else {
+            rs_run = rs_run + 1
+            if rs_run == rs_kick {
+                // mtu3_tx_restart: the packet in flight is noted for re-offer
+                // (core/txreplay.kr), not abandoned.
+                txr_note_restart(RSR, rs_busy, rs_infl)
+                rs_restarts = rs_restarts + 1
+                rs_busy = 0
+                rs_run = 0
+            }
+        }
+    }
+    if rs_busy == 0 {
+        // The arm: a noted packet is re-offered from the buffer as it stands;
+        // otherwise the next <= 512 bytes come off the ring.
+        uint64 m = txr_replay_take(RSR)
+        if m == 0 {
+            m = 512
+            if rs_ring < m { m = rs_ring }
+            rs_ring = rs_ring - m
+        }
+        if m != 0 {
+            rs_infl = m
+            rs_busy = 1
+            rs_run = 0
+        }
+    }
+    return d
+}
+// PENDING: what is queued plus a packet the engine still owns.
+fn rs_pending() -> uint64 { return rs_ring + rs_busy }
+// One tx_push_run against the restart fake.
+fn rs_push(uint64 full) -> uint64 {
+    return tx_push_run(TXST, fn_addr("rs_pending"), fn_addr("rs_svc"), 1000, full)
+}
+fn st_set(uint64 latch, uint64 gaveups) {
+    store64(TXST, latch)
+    store64(TXST + 8, gaveups)
+}
+
+// One push scenario: set the fakes, run one step, return the new latch.
+fn scene(uint64 blocked, uint64 count, uint64 reader, uint64 maxc) -> uint64 {
+    fk_count = count
+    fk_reader = reader
+    fk_calls = 0
+    return tx_push_step(blocked, fn_addr("fake_count"), fn_addr("fake_svc"), maxc)
+}
+
+// One label per scenario: it passes only if the returned latch AND the call count
+// (AND, where it matters, the ring depth) are all as expected.
+fn rowc(uint64 name, uint64 ok, uint64 latch, uint64 calls, uint64 left) {
+    if ok != 0 { puts("PASS ") }
+    else { puts("FAIL ")  bad = bad + 1 }
+    puts(name)
+    puts(" latch=")
+    dec(latch)
+    puts(" calls=")
+    dec(calls)
+    puts(" left=")
+    dec(left)
+    nl()
+}
+
+fn main() -> uint64 {
+    putsn("OBS witness start")
+    uint64 r = 0
+    uint64 ok = 0
+    uint64 n = 0
+
+    r = scene(0, 0, 1, 1000)
+    ok = 0
+    if r == 0 { if fk_calls == 0 { ok = 1 } }
+    rowc("txp-empty-no-call", ok, r, fk_calls, fk_count)
+
+    r = scene(1, 0, 0, 1000)
+    ok = 0
+    if r == 0 { if fk_calls == 0 { ok = 1 } }
+    rowc("txp-empty-unlatches", ok, r, fk_calls, fk_count)
+
+    r = scene(0, 1500, 1, 1000)
+    ok = 0
+    if r == 0 { if fk_calls == 3 { if fk_count == 0 { ok = 1 } } }
+    rowc("txp-reader-drains", ok, r, fk_calls, fk_count)
+
+    r = scene(0, 1500, 0, 1000)
+    ok = 0
+    if r == 1 { if fk_calls == 1000 { ok = 1 } }
+    rowc("txp-no-reader-bounded", ok, r, fk_calls, fk_count)
+
+    r = scene(1, 1500, 0, 1000)
+    ok = 0
+    if r == 1 { if fk_calls == 1 { ok = 1 } }
+    rowc("txp-blocked-one-call", ok, r, fk_calls, fk_count)
+
+    r = scene(1, 400, 1, 1000)
+    ok = 0
+    if r == 0 { if fk_calls == 1 { ok = 1 } }
+    rowc("txp-blocked-resumed", ok, r, fk_calls, fk_count)
+
+    r = scene(1, 1500, 1, 1000)
+    ok = 0
+    if r == 1 { if fk_calls == 1 { if fk_count == 988 { ok = 1 } } }
+    rowc("txp-blocked-partial", ok, r, fk_calls, fk_count)
+
+    // --- tx_push_run: the push's own latch and give-up count, against a host
+    // that restarts the queue (Task 4 review C1, I2). rowc prints latch, calls,
+    // and in the last column the give-ups (or, where named, the restarts).
+    // A packet in flight, 100 B queued, nobody reading: the 1000th call restarts
+    // the queue and re-arms the 100 B in the same call. The push must still
+    // read that as a give-up: latched, counted once, exactly 1000 calls.
+    st_set(0, 0)
+    rs_reset(100, 1, 0, 0, 0)
+    r = rs_push(0)
+    ok = 0
+    if r == 1 { if tx_push_latched(TXST) == 1 { if tx_push_gaveups(TXST) == 1 {
+        if rs_calls == 1000 { if rs_restarts == 1 { ok = 1 } } } } }
+    rowc("txr-restart-stays-latched", ok, r, rs_calls, tx_push_gaveups(TXST))
+    // R-M2: the usual phone state, a stuck run already counted (400 of 1000).
+    // The restart lands mid-push at call 600 and re-arms the 100 B; the push
+    // still reads that as a give-up: exactly 1000 calls, 1 restart, latched,
+    // counted once. (Counted by the ring alone it would return at call 600.)
+    // Run here, then the aligned case is restored for the next row.
+    st_set(0, 0)
+    rs_reset(100, 1, 0, 0, 400)
+    r = rs_push(0)
+    ok = 0
+    if r == 1 { if tx_push_latched(TXST) == 1 { if tx_push_gaveups(TXST) == 1 {
+        if rs_calls == 1000 { if rs_restarts == 1 { ok = 1 } } } } }
+    rowc("txr-stuck-run-entered", ok, r, rs_calls, rs_restarts)
+    st_set(0, 0)
+    rs_reset(100, 1, 0, 0, 0)
+    rs_push(0)
+    // The next printing service: ONE call, still latched, not a new give-up.
+    rs_ring = rs_ring + 64
+    rs_calls = 0
+    r = rs_push(0)
+    ok = 0
+    if r == 1 { if rs_calls == 1 { if tx_push_gaveups(TXST) == 1 { ok = 1 } } }
+    rowc("txr-latched-next-push-one-call", ok, r, rs_calls, tx_push_gaveups(TXST))
+    // `flood 1024`: 1024 services each printing 64 B to a host that never reads.
+    // K pushes cost at most max_calls + K calls, ONE give-up is counted, and the
+    // queue restarts twice (the review's model: 1000 + 1023 calls, 2 restarts).
+    st_set(0, 0)
+    rs_reset(0, 0, 0, 0, 0)
+    uint64 k = 0
+    while k < 1024 {
+        rs_ring = rs_ring + 64
+        if rs_ring > 16384 { rs_ring = 16384 }
+        rs_push(0)
+        k = k + 1
+    }
+    ok = 0
+    if rs_calls <= 1000 + 1024 { if tx_push_gaveups(TXST) == 1 { if rs_restarts == 2 {
+        if tx_push_latched(TXST) == 1 { ok = 1 } } } }
+    rowc("txr-flood-bounded", ok, rs_restarts, rs_calls, tx_push_gaveups(TXST))
+    // A reader: the push waits for its own packets, then unlatches. No give-up.
+    st_set(0, 0)
+    rs_reset(2000, 0, 1, 50, 0)
+    r = rs_push(0)
+    ok = 0
+    if r == 0 { if rs_pending() == 0 { if tx_push_gaveups(TXST) == 0 { if rs_restarts == 0 { ok = 1 } } } }
+    rowc("txr-reader-drains-pending", ok, r, rs_calls, tx_push_gaveups(TXST))
+    // M5: a FULL ring plus a packet in flight to a healthy but slow host (one
+    // packet per 300 calls: 33 packets is 9900 calls, ten times the bound). A
+    // delivery restarts the budget, so the full flush finishes and counts no
+    // give-up -- and it ignores the latch it was handed.
+    st_set(1, 0)
+    rs_reset(16384, 1, 1, 300, 0)
+    r = rs_push(1)
+    ok = 0
+    if r == 0 { if rs_pending() == 0 { if tx_push_gaveups(TXST) == 0 { if tx_push_latched(TXST) == 0 { ok = 1 } } } }
+    rowc("txr-full-flush-healthy-host", ok, r, rs_calls, tx_push_gaveups(TXST))
+    // A latched push that stays latched is not a new give-up.
+    st_set(1, 5)
+    rs_reset(600, 1, 0, 0, 0)
+    r = rs_push(0)
+    ok = 0
+    if r == 1 { if rs_calls == 1 { if tx_push_gaveups(TXST) == 5 { ok = 1 } } }
+    rowc("txr-latched-stays-uncounted", ok, r, rs_calls, tx_push_gaveups(TXST))
+    // A full flush that gives up while latched IS a full attempt: counted, and
+    // it pays the whole bound rather than one call.
+    st_set(1, 5)
+    rs_reset(600, 1, 0, 0, 0)
+    r = rs_push(1)
+    ok = 0
+    if r == 1 { if rs_calls == 1000 { if tx_push_gaveups(TXST) == 6 { if tx_push_latched(TXST) == 1 { ok = 1 } } } }
+    rowc("txr-full-counts-while-latched", ok, r, rs_calls, tx_push_gaveups(TXST))
+
+
+    // --- core/proglive.kr -------------------------------------------------
+    live_begin(LST, 1000, 100)
+    r = live_step(LST, 1099, 0)
+    rowc("live-not-due-before", r == 0, r, 0, 0)
+    r = live_step(LST, 1100, 0)
+    rowc("live-due-at-period", r == 1, r, 0, 0)
+    r = live_step(LST, 1101, 0)
+    rowc("live-not-twice", r == 0, r, 0, 0)
+
+    live_begin(LST, 0, 100)
+    uint64 a = live_step(LST, 350, 0)
+    uint64 b = live_step(LST, 449, 0)
+    uint64 c = live_step(LST, 450, 0)
+    ok = 0
+    if a == 1 { if b == 0 { if c == 1 { ok = 1 } } }
+    rowc("live-next-from-now", ok, a, b, c)
+
+    live_begin(LST, 0, 100)
+    live_step(LST, 50, 7)
+    r = live_since(LST, 80)
+    rowc("live-svc-change-resets-since", r == 30, r, 0, 0)
+    live_step(LST, 90, 7)
+    r = live_since(LST, 95)
+    rowc("live-svc-same-keeps-since", r == 45, r, 0, 0)
+
+    live_begin(LST, 0, 0)
+    r = live_step(LST, 1000000000, 0)
+    rowc("live-period-zero-off", r == 0, r, 0, 0)
+
+    n = live_fmt(LB, 128, "upload", 120000, 1154, 100, 61 * 1048576 + 5)
+    ok = fmt_is("[run upload] 120 s  svcs 1154  last svc 0.1 s ago  arena peak 61 MiB", n)
+    rowc("live-fmt-exact", ok, n, 0, 0)
+    n = live_fmt(LB, 128, "upload", 120000, 1154, 19750, 61 * 1048576 + 5)
+    ok = fmt_is("[run upload] 120 s  svcs 1154  last svc 19.7 s ago  arena peak 61 MiB", n)
+    rowc("live-fmt-tenths", ok, n, 0, 0)
+    n = live_fmt(LB, 128, "x", 0, 0, 0, 0)
+    ok = fmt_is("[run x] 0 s  svcs 0  last svc 0.0 s ago  arena peak 0 MiB", n)
+    rowc("live-fmt-zero", ok, n, 0, 0)
+    n = live_fmt(LB, 128, "krc", 5000000000000, 1000000000000, 25000, 268435456)
+    ok = fmt_is("[run krc] 5000000000 s  svcs 1000000000000  last svc 25.0 s ago  arena peak 256 MiB", n)
+    rowc("live-fmt-large", ok, n, 0, 0)
+
+    // cap 16: the guard byte just past the window must survive, and the text
+    // must be NUL-terminated inside it.
+    store8(LB + 16, 165)
+    n = live_fmt(LB, 16, "upload", 120000, 1154, 100, 61 * 1048576)
+    ok = 0
+    if fmt_is("[run upload] 12", n) == 1 { if load8(LB + 16) == 165 { ok = 1 } }
+    // cap 0: nothing is written at all (the guard byte at LB survives).
+    store8(LB, 165)
+    uint64 z = live_fmt(LB, 0, "upload", 120000, 1154, 100, 61 * 1048576)
+    if z != 0 { ok = 0 }
+    if load8(LB) != 165 { ok = 0 }
+    rowc("live-fmt-cap", ok, n, load8(LB + 16), 0)
+
+    // --- boards/begonia/kimg.kr ------------------------------------------
+    // A 128-byte "image": the arm64 magic at 0x38, image_size at +16.
+    u8[128] kb
+    memset(kb, 0, 128)
+    store32(kb + 56, 0x644d5241)
+    store64(kb + 16, 128)
+    r = kimg_size_check(kb, 128)
+    rowc("kimg-equal-ok", r == 0, r, 0, 0)
+    store64(kb + 16, 100)
+    r = kimg_size_check(kb, 128)
+    rowc("kimg-longer-ok", r == 0, r, 0, 0)
+    store64(kb + 16, 129)
+    r = kimg_size_check(kb, 128)
+    rowc("kimg-short-refused", r == 484, r, 0, 0)
+    store64(kb + 16, 0)
+    r = kimg_size_check(kb, 128)
+    rowc("kimg-zero-refused", r == 485, r, 0, 0)
+    store64(kb + 16, 16)
+    r = kimg_size_check(kb, 63)
+    rowc("kimg-header-cut", r == 484, r, 0, 0)
+    r = kimg_size_check(kb, 64)
+    rowc("kimg-header-whole-ok", r == 0, r, 0, 0)
+    store64(kb + 8, 4096)
+    store64(kb + 16, 64)
+    r = kimg_size_check(kb, 128)
+    rowc("kimg-offset-16", r == 0, r, 0, 0)
+    ok = cstr_eq(kimg_refusal_text(485), "the image header declares no image_size")
+    rowc("kimg-text-485", ok, 485, 0, 0)
+    ok = cstr_eq(kimg_refusal_text(484), "the image is shorter than its header's image_size")
+    rowc("kimg-text-484", ok, 484, 0, 0)
+
+    // USER STOP 5 step 2 (2026-12-07): an attached host that has stopped
+    // reading is not a wedge, and the main loop keeps restarting the queue
+    // every rs_kick calls for as long as it stays that way. A restart that
+    // abandons its packet therefore drains the WHOLE ring into loss, the
+    // newest bytes (a run's exit line) included. 2000 B queued + 512 in
+    // flight, nobody reading, five restarts: nothing may be lost, and every
+    // byte must arrive once a reader comes back.
+    rs_reset(2000, 1, 0, 0, 0)
+    uint64 k5 = 0
+    while k5 < 5000 { rs_svc()  k5 = k5 + 1 }
+    ok = 0
+    if rs_restarts == 5 { if rs_busy == 1 { if rs_ring + rs_infl == 2512 { ok = 1 } } }
+    rowc("txr-restart-loses-nothing", ok, rs_restarts, rs_ring + rs_infl, rs_ring)
+    rs_reader = 1
+    rs_delay = 1
+    k5 = 0
+    while k5 < 100 { if rs_pending() != 0 { rs_svc() }  k5 = k5 + 1 }
+    ok = 0
+    if rs_pending() == 0 { if rs_delivered == 2512 { ok = 1 } }
+    rowc("txr-replay-then-delivers-all", ok, rs_pending(), rs_delivered, rs_ring)
+    // Every restart was one re-offer, and the count says so.
+    ok = 0
+    if txr_replays(RSR) == 5 { ok = 1 }
+    rowc("txr-replay-counted", ok, txr_replays(RSR), rs_restarts, 0)
+    // A restart with nothing in flight (or a synthetic wedge, length 0)
+    // re-offers nothing: the next arm takes from the ring.
+    store64(RSR, 0)
+    txr_note_restart(RSR, 0, 512)
+    uint64 n0 = txr_replay_take(RSR)
+    txr_note_restart(RSR, 1, 0)
+    uint64 n1 = txr_replay_take(RSR)
+    txr_note_restart(RSR, 1, 300)
+    uint64 n2 = txr_replay_take(RSR)
+    uint64 n3 = txr_replay_take(RSR)
+    ok = 0
+    if n0 == 0 { if n1 == 0 { if n2 == 300 { if n3 == 0 { ok = 1 } } } }
+    rowc("txr-replay-only-a-real-packet", ok, n0 + n1, n2, n3)
+    // Review M-1: consecutive re-offers with no completion between them are
+    // counted (a packet-specific wedge would replay forever), uncapped, and a
+    // completion ends the run but not the maximum.
+    rs_reset(0, 0, 0, 0, 0)
+    uint64 q3 = 0
+    while q3 < 3 { txr_note_restart(RSR, 1, 64)  txr_replay_take(RSR)  q3 = q3 + 1 }
+    uint64 ra = txr_replay_run(RSR)
+    uint64 ma = txr_replay_max(RSR)
+    txr_completed(RSR)
+    uint64 rb = txr_replay_run(RSR)
+    txr_note_restart(RSR, 1, 64)
+    txr_replay_take(RSR)
+    ok = 0
+    if ra == 3 { if ma == 3 { if rb == 0 { if txr_replay_run(RSR) == 1 { if txr_replay_max(RSR) == 3 { ok = 1 } } } } }
+    rowc("txr-replay-run-counts-and-resets", ok, ra, rb, txr_replay_max(RSR))
+    // Re-review M-a: a new configuration ends the run too (the longest stays).
+    txr_note_restart(RSR, 1, 64)
+    txr_replay_take(RSR)
+    txr_new_session(RSR)
+    ok = 0
+    if txr_replay_run(RSR) == 0 { if txr_replay_max(RSR) == 3 { if txr_replay_take(RSR) == 0 { ok = 1 } } }
+    rowc("txr-new-session-ends-run", ok, txr_replay_run(RSR), txr_replay_max(RSR), 0)
+    // Re-review C-1: the health check may call a stall a wedge only while the
+    // host CANNOT have throttled -- cdc_acm stops reading only after ~3,968 B
+    // since its open -- so below the 2,048 B floor it is a wedge (1), at or
+    // above it the device cannot tell (2), never a wedge.
+    ok = 0
+    if txw_judge(0, 2048) == 1 { if txw_judge(2047, 2048) == 1 { ok = 1 } }
+    rowc("txw-below-floor-is-wedge", ok, txw_judge(0, 2048), txw_judge(2047, 2048), 0)
+    ok = 0
+    if txw_judge(2048, 2048) == 2 { if txw_judge(5200, 2048) == 2 { ok = 1 } }
+    rowc("txw-at-floor-cannot-tell", ok, txw_judge(2048, 2048), txw_judge(5200, 2048), 0)
+    // Bytes delivered since the last attach: a new attach (a DTR rising edge,
+    // a new generation) starts from 0, and so does a reset (a new configuration).
+    store64(TWS, 0)
+    store64(TWS + 8, 0)
+    txw_att_add(TWS, 1, 1000)
+    txw_att_add(TWS, 1, 1000)
+    txw_att_add(TWS, 1, 1000)
+    uint64 wa = txw_att_bytes(TWS, 1)
+    uint64 wb = txw_att_bytes(TWS, 2)
+    txw_att_add(TWS, 2, 100)
+    uint64 wc = txw_att_bytes(TWS, 2)
+    txw_att_reset(TWS)
+    uint64 wd = txw_att_bytes(TWS, 2)
+    ok = 0
+    if wa == 3000 { if wb == 0 { if wc == 100 { if wd == 0 { ok = 1 } } } }
+    rowc("txw-attach-bytes-reset", ok, wa, wb, wc)
+    // A healthy engine and a host that polls (opens, reads, closes) never
+    // reach a wedge verdict, however long the packet sat before the first open.
+    ok = 0
+    uint64 pw = pm_sim(100000, 100, 9400, 4700, 1, 0, 1, 0)
+    if pw == 0 { ok = 1 }
+    rowc("txw-poll-healthy-never-wedged", ok, pw, pm_restarts, pm_rekicks)
+    // A host that stays open and reads slowly (one 64 B packet per 5,000
+    // passes, over 100,000): each completion is progress and ends nocomp, so
+    // it never reaches the verdict either.
+    ok = 0
+    pw = pm_sim(0, 1, 100000, 0, 1, 0, 5000, 0)
+    if pw == 0 { ok = 1 }
+    rowc("txw-slow-reader-never-wedged", ok, pw, pm_restarts, pm_rekicks)
+    // A packet stuck since before the first open still gets the recovery once
+    // a host attaches -- RESUME at KICK, restart at 4 * KICK of ATTACHED passes.
+    // With the old trigger (a run counted while detached, compared by equality)
+    // it never did: the swap's BAD boot had rekick 0, restart 0. Cured by it,
+    // there is no wedge verdict.
+    ok = 0
+    pw = pm_sim(100000, 10, 9400, 4700, 0, 1, 1, 50)
+    if pw == 0 { if pm_restarts == 1 { if pm_rekicks == 1 { ok = 1 } } }
+    rowc("txw-poll-restart-reaches-old-packet", ok, pw, pm_restarts, pm_rekicks)
+    // A genuine "answers nothing" wedge, which restarts do not cure, is still
+    // judged a wedge inside one open window -- after exactly two restarts
+    // (at 4,000 and 8,000 attached passes; each restart starts the run again).
+    ok = 0
+    pw = pm_sim(100000, 1, 9400, 4700, 0, 0, 1, 0)
+    if pw == 1 { if pm_restarts == 2 { ok = 1 } }
+    rowc("txw-poll-true-wedge-judged", ok, pw, pm_restarts, pm_rekicks)
+    // Re-review 3 M-1: the SECOND restart gets its grace. A wedge only the
+    // second restart cures completes a frame (clat 50) after it; the verdict
+    // must not land in that frame. It is due past 9 x KICK, a RESUME-length
+    // (1 x KICK) after the second restart at 8 x KICK.
+    ok = 0
+    pw = pm_sim(100000, 1, 9400, 4700, 0, 2, 1, 50)
+    if pw == 0 { if pm_restarts == 2 { ok = 1 } }
+    rowc("txw-second-restart-gets-grace", ok, pw, pm_restarts, pm_rekicks)
+    // C1 after the re-offer (T6): with nothing queued and one packet in flight
+    // to a host that is not reading, the push must still wait for it -- the
+    // in-flight packet is pending -- and give up at the bound, latched.
+    st_set(0, 0)
+    rs_reset(0, 1, 0, 0, 0)
+    r = rs_push(0)
+    ok = 0
+    if r == 1 { if rs_calls == 1000 { if tx_push_latched(TXST) == 1 { ok = 1 } } }
+    rowc("txr-inflight-only-is-pending", ok, r, rs_calls, tx_push_gaveups(TXST))
+    // THE IDLE LADDER, step by step: an active queue asks for nothing; the first
+    // inactive sample asks for the vendor's RESUME, the second for the TX re-init,
+    // and while it stays inactive the re-init is asked again every fourth sample.
+    txw_idle_clear(PIS)
+    uint64 i0 = txw_idle_sample(PIS, 0)
+    uint64 i1 = txw_idle_sample(PIS, 0)
+    ok = 0
+    if i0 == 0 { if i1 == 0 { ok = 1 } }
+    rowc("txw-idle-active-asks-nothing", ok, i0, i1, 0)
+    txw_idle_clear(PIS)
+    uint64 l1 = txw_idle_sample(PIS, 1)
+    uint64 l2 = txw_idle_sample(PIS, 1)
+    uint64 l3 = txw_idle_sample(PIS, 1)
+    uint64 l4 = txw_idle_sample(PIS, 1)
+    uint64 l5 = txw_idle_sample(PIS, 1)
+    uint64 l6 = txw_idle_sample(PIS, 1)
+    ok = 0
+    if l1 == 1 { if l2 == 2 { if l3 == 0 { if l4 == 0 { if l5 == 0 { if l6 == 2 { ok = 1 } } } } } }
+    rowc("txw-idle-resume-then-reinit", ok, l1, l2, l6)
+    // An ACTIVE sample in between starts the ladder again from RESUME.
+    txw_idle_clear(PIS)
+    txw_idle_sample(PIS, 1)
+    txw_idle_sample(PIS, 1)
+    txw_idle_sample(PIS, 0)
+    uint64 la = txw_idle_sample(PIS, 1)
+    ok = 0
+    if la == 1 { ok = 1 }
+    rowc("txw-idle-active-restarts-ladder", ok, la, 0, 0)
+    // A MODEL engine that comes back on the first re-init: the ladder asks for one
+    // during the prefix, before any host opens the port, and the verdict is never
+    // reached. It says nothing about whether the handset's engine comes back.
+    ok = 0
+    uint64 pv = pi_sim(100000, 20000, 100, 1)
+    if pv == 0 { if pi_reinits == 1 { if pi_resumes == 1 { if pi_cured_at < 100000 { ok = 1 } } } }
+    rowc("txw-idle-model-revived-without-a-host", ok, pv, pi_reinits, pi_cured_at)
+    // A wedge that outlasts the re-init is still judged a wedge: the new path
+    // never hides a dead console from the health check.
+    ok = 0
+    pv = pi_sim(0, 20000, 100, 0)
+    if pv == 1 { if pi_reinits > 1 { ok = 1 } }
+    rowc("txw-idle-uncured-still-judged", ok, pv, pi_reinits, pi_resumes)
+    // THE TALLY COMES LAST, after every row -- it used to sit before the
+    // tx-replay and wedge rows, so their failures never reached it.
+    if bad == 0 { putsn("OBS OK") }
+    else { puts("OBS FAILURES ")  dec(bad)  nl() }
+    putsn("OBS DONE")
+    return 0
+}

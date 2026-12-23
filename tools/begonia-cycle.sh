@@ -11,6 +11,7 @@
 # fastboot -- that is the one state this cannot get itself out of.
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$DIR/tools/handset_guard.sh" flash || exit 5
 cd "$DIR" || exit 1
 
 in_fastboot() { [ -n "$(timeout 8 fastboot devices 2>/dev/null)" ]; }

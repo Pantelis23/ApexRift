@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/txwedge.kr -- may the boot health check call a stalled USB console a WEDGE?
+// (phone-observe, tx-replay re-review C-1)
+//
+// A STALL IS NOT ENOUGH. The check's answer feeds a BAD verdict, and BAD resets a
+// jumped kernel into the flashed one, which then bad-lists the image -- and a
+// persisting cause cascades into the known-good slot and fastboot. A host that
+// holds /dev/apexrift open and stops reading (a reader stopped by job control, a
+// paused `cat | less`, a SIGSTOPped krconsole) makes the TX queue stall exactly
+// as a wedged engine does: cdc_acm stops issuing IN tokens and DTR stays set. The
+// device cannot tell the two apart by DTR or by how long the stall lasts.
+//
+// IT CAN TELL BY HOW MUCH THE HOST HAS TAKEN SINCE IT OPENED THE PORT. n_tty
+// throttles only once its per-open buffer is nearly full -- N_TTY_BUF_SIZE 4096
+// minus TTY_THRESHOLD_THROTTLE 128, about 3,968 bytes since the open -- and a
+// re-enumeration or a last close starts a new one. A host that has taken fewer
+// bytes than that is still issuing IN tokens, so if the engine completes nothing
+// then, the engine is wedged. That is the failure the check was written for: a
+// kernel that enumerates and answers nothing. 2,048 B leaves margin under 3,968.
+// Above the floor the honest answer is "cannot tell" (UNKNOWN), never FAIL.
+//
+// THE ONE KNOWN EXCEPTION (re-review M-1). The premise is that DTR rising means a
+// new open and so a new, empty host buffer. A process can instead drop and raise
+// DTR WITHOUT closing (TIOCMBIC/TIOCMBIS, `stty -F ... 0` and back, a terminal
+// program's hang-up, a board-reset tool aimed at the wrong port) while another
+// process holds the port open and unread. The count then restarts at 0 against a
+// host that is still throttled, and a stall there reads as a wedge (FAIL). It is
+// improbable and the device cannot tell it apart; it is stated, not handled.
+//
+// PURE. The attach state is the caller's (u8[16]): +0 the DTR rising-edge
+// generation it belongs to, +8 bytes completed since that attach.
+
+// 1 = wedged (fewer than `floor` bytes since the attach), 2 = cannot tell.
+fn txw_judge(uint64 att_bytes, uint64 floor) -> uint64 {
+    if att_bytes < floor { return 1 }
+    return 2
+}
+
+// A new attach generation (DTR rose again) starts the count from zero.
+fn txw_att_sync(uint64 st, uint64 gen) {
+    if load64(st) != gen {
+        store64(st, gen)
+        store64(st + 8, 0)
+    }
+}
+
+// A packet of n bytes completed during attach generation gen.
+fn txw_att_add(uint64 st, uint64 gen, uint64 n) {
+    txw_att_sync(st, gen)
+    store64(st + 8, load64(st + 8) + n)
+}
+
+// Bytes completed since the attach whose generation is gen (0 if none yet).
+fn txw_att_bytes(uint64 st, uint64 gen) -> uint64 {
+    txw_att_sync(st, gen)
+    return load64(st + 8)
+}
+
+// A new configuration: the host's tty is new, so nothing it took before counts.
+fn txw_att_reset(uint64 st) { store64(st + 8, 0) }
+
+// THE STUCK RUN THE RECOVERY AND THE VERDICT READ (swap BAD, 2026-12-07).
+// +0 the run that times the recovery (RESUME at kick, restart at 4 * kick),
+// +8 nocomp: stuck passes since the last progress, NOT reset by a restart.
+// Returns 0, 1 (RESUME due) or 2 (restart due).
+//
+// BOTH COUNT ONLY WHILE A HOST HAS THE PORT OPEN, and both are zeroed while it
+// has not. The recovery used to be timed by mtu3_d_txstuckrun, which counts
+// from the moment a packet is armed whether or not anyone is listening, and
+// fires on EQUALITY. A packet armed at boot, before any host -- the boot log --
+// therefore had a run far past both thresholds by the time a host opened the
+// port, and the recovery never fired for it at all. The handset showed exactly
+// that after a swap (kind-12 witness: txpkts 0, rekick 0, restart 0, stuckmax
+// ~35 M): the engine completed nothing for the whole boot while begonia-swap
+// polled `version` every 2 s, the recovery made no attempt, and the health
+// check -- correctly, by its own rule -- called it a wedge. Counted from the
+// attach, a packet stuck since boot gets RESUME 50,000 and a restart 200,000
+// attached passes after the host opens, every time it opens.
+fn txw_stuck_pass(uint64 st, uint64 attached, uint64 kick) -> uint64 {
+    if attached == 0 {
+        store64(st, 0)
+        store64(st + 8, 0)
+        return 0
+    }
+    uint64 run = load64(st) + 1
+    store64(st, run)
+    store64(st + 8, load64(st + 8) + 1)
+    if kick == 0 { return 0 }
+    if run == kick { return 1 }
+    if run == kick * 4 { return 2 }
+    return 0
+}
+// A restart: the recovery's run starts again; nocomp does not (the verdict's
+// two-restart-cycles test).
+fn txw_restarted(uint64 st) { store64(st, 0) }
+// Progress -- a completion, an idle queue, a new configuration: both end.
+fn txw_progress(uint64 st) {
+    store64(st, 0)
+    store64(st + 8, 0)
+}
+fn txw_nocomp(uint64 st) -> uint64 { return load64(st + 8) }
+fn txw_run(uint64 st) -> uint64 { return load64(st) }
+
+// IS THE VERDICT DUE? nocomp past 9 x kick: two full restart cycles (restarts at
+// 4 x and 8 x kick of attached passes) that did not cure it, PLUS a RESUME-
+// length grace (1 x kick) after the second restart, so a wedge only that
+// restart cures has time to complete its re-offered packet before it can be
+// judged (re-review 3 M-1). At 8 x the verdict could land on the pass right
+// after restart #2, a frame before its packet completes.
+fn txw_verdict_due(uint64 st, uint64 kick) -> uint64 {
+    if load64(st + 8) > kick * 9 { return 1 }
+    return 0
+}
+
+// THE IDLE QUEUE: A STOPPED ENGINE HOLDING A PACKET (tx-wedge, 2026-12-08).
+//
+// The handset's post-swap wedge, measured with the kind-12 witness on a padded
+// layout that reproduces it: txpkts 0 for the whole boot, TXQCSR2 reading 0 --
+// the queue INACTIVE -- while the descriptor it should be sending is still
+// owned by the engine, EP2-IN's own CSR healthy (DMAREQEN, FIFO empty, no
+// stall), and the timed recovery above firing RESUME 78 times and START-from-
+// the-top 77 times without moving a single packet. Two lessons:
+//
+//   * AN INACTIVE QUEUE HOLDING AN OWNED DESCRIPTOR IS NEVER HEALTHY, attached
+//     or not. A healthy queue with nobody reading is ACTIVE, parked on the
+//     descriptor (txcsrlive 0x8000 on every healthy boot). So this test needs no
+//     host and no run length: the vendor driver's rule (mtu3_qmu_resume: RESUME
+//     whenever the queue reads inactive) applies the moment it is seen.
+//   * RESUME AND START DO NOT REVIVE THIS ENGINE. What is left below START is
+//     the endpoint itself: stop and flush, EP_RST of EP2-IN, its CSRs, the QMU's
+//     checksum enable and latched TX error status -- the TX re-init in mtu3.kr.
+//
+// The caller samples TXQCSR2 every few thousand stuck passes, and passes
+// inactive = 1 only when the queue reads inactive AND the descriptor is STILL
+// owned when re-read after that (a completion between the two reads is not a
+// stall). The ladder: the first inactive sample asks for RESUME (1); the
+// second, and every fourth after it while it stays inactive, for the re-init
+// (2). An active sample, a completion or a new configuration starts it again.
+// Nothing here touches the stuck run above or the verdict: a wedge that outlasts
+// the re-init is still judged one.
+//
+// DIAGNOSTICS ONLY, NOT A FIX. No wedged phone has been seen to come back because of it; the
+// one unopened boot that looks like the wedge with this in the image stayed mute.
+// The witness counts what it did (kind 12, 22 and 23) so that can be judged.
+//
+// PURE. st is the caller's u8[16]: +0 consecutive inactive samples.
+fn txw_idle_sample(uint64 st, uint64 inactive) -> uint64 {
+    if inactive == 0 {
+        store64(st, 0)
+        return 0
+    }
+    uint64 c = load64(st) + 1
+    store64(st, c)
+    if c == 1 { return 1 }
+    if ((c - 2) % 4) == 0 { return 2 }
+    return 0
+}
+fn txw_idle_clear(uint64 st) { store64(st, 0) }

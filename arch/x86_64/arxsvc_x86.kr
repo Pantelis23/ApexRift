@@ -311,6 +311,8 @@ fn apex_fault_dispatch(uint64 vec, uint64 err, uint64 rip, uint64 cs) {
     if (cs & 3) == 3 {
         if svc_kernel_rsp != 0 {
             fault_report(vec, err, rip)
+            // the reason first (SP1 Plan B, D4): a tick after this unwind must not kill again
+            prog_kill_mark(FAULT_EXIT_BASE + vec)
             svc_proc_exit(FAULT_EXIT_BASE + vec)
         }
     }

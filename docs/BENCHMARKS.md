@@ -444,6 +444,44 @@ The fat/single ratio is **7.14x** on the desktop (3900/546 ms). The pair
 measured earlier under Android is 19.68/2.76 = **7.13x**, which is what
 identifies those two numbers as these two cases.
 
+## CRC32C against one block read (`crcbench`)
+
+ArFS integrity stage 1 puts a CRC32C on every block, and its budget is the CRC
+of one 4 KiB block costing at most **25%** of reading that block from the
+device. `crcbench` measures exactly that ratio on the mounted volume: the median
+of 64 timed CRCs (`crc_ns`) against the median of 64 uncached block reads
+(`read_ns`), `ratio_pct = crc_ns * 100 / read_ns`, judged WITHIN or OVER. It
+refuses the RAM disk (E520), whose "read" is a memcpy, and refuses to print a
+figure for a CRC that does not equal the table's (E521).
+
+**The phone (begonia, UFS `userdata`), 2026-12-23**, on the table
+(`crypto/crc32c_nohw.kr`), twice:
+
+```
+CRCBENCH crc_ns=35076 read_ns=~829000 ratio_pct=4 budget=25 WITHIN
+```
+
+`read_ns` varied around 829 µs between the two runs; the verdict did not. **This
+is the decision record for arm64**: the table is 4% of a read against a budget
+of 25%, so the phone stays on the table and the `crc32cb`/`crc32cx` encoders
+KernRift has (e360a6bf) stay unused.
+
+**x86_64 under KVM** (`-accel kvm -cpu max`, a 16 MiB virtio disk), the SSE4.2
+`crc32` path (`crypto/crc32c_x86.kr`), three runs:
+
+```
+CRCBENCH crc_ns=477 read_ns=20120 ratio_pct=2 budget=25 WITHIN
+CRCBENCH crc_ns=487 read_ns=18545 ratio_pct=2 budget=25 WITHIN
+CRCBENCH crc_ns=487 read_ns=19643 ratio_pct=2 budget=25 WITHIN
+```
+
+The table fallback, on a CPU model without SSE4.2 (`-accel kvm -cpu qemu64`), is
+`crc_ns=6860 ratio_pct=37 OVER` against a virtio read that is itself a memory
+copy through the hypervisor; a real disk's read is slower, so this is the worst
+case, and only pre-SSE4.2 CPUs take it. Under TCG every figure is emulation
+(`crc_ns=28826 ratio_pct=150 OVER` for the emulated `crc32`), which is why the
+gate row checks the line and E521, never the speed.
+
 ## Traps this measurement walks into
 
 * **The core, before the clock.** Read `midr_el1` before comparing anything. Two
@@ -454,7 +492,7 @@ identifies those two numbers as these two cases.
   reason.
 * **The begonia watchdog fires at ~44 s** and is petted only from kernel loops,
   never while a program runs at EL0 -- so a local program run DISABLES it for
-  the duration and re-arms it after (`beg_run_blob`), and under `runon` the boot
+  the duration and re-arms it after (`beg_launch`), and under `runon` the boot
   core pets it until 30 s pass with no forwarded call. A kernel loop that does
   not pet it for longer than that resets the phone mid-measurement.
 * **Nothing services USB while a core spins.** A command that prints and then

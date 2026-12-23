@@ -343,6 +343,7 @@ fn mach_load_override() -> uint64 {
     uint64 b = buf
     memset(b, 0, MACH_CFG_MAX)
     uint64 got = fs_read(ino, 0, b, MACH_CFG_MAX - 1)
+    if got == FS_ERR { return 0 }              // its code is already in ar_errno
     if got == 0 { return 0 }
     // Trim one trailing newline so a hand-edited file works.
     if load8(b + got - 1) == 10 { store8(b + got - 1, 0) }

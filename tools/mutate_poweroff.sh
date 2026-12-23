@@ -28,6 +28,7 @@
 #     tools/mutate_poweroff.sh M5       # just one
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$DIR/tools/handset_guard.sh" flash || exit 5
 cd "$DIR" || exit 1
 
 WANT="$*"
@@ -41,7 +42,7 @@ restore() { cp /tmp/mutpo-begonia.orig "$B"; cp /tmp/mutpo-pwrap.orig "$P"; }
 trap restore EXIT
 
 KRCON="$(tools/build-krconsole.sh)" || exit 1
-KILLED=0; SURVIVED=0
+KILLED=0; SURVIVED=0; ERRORS=0
 
 # The handset has to be a live system before a round can flash it. If a previous
 # round left it off, say so rather than looping on `fastboot devices`.
@@ -86,10 +87,13 @@ run_case() {
     }
     clear_request
     if ! timeout 400 tools/begonia-cycle.sh >/tmp/mutpo-cycle.txt 2>&1; then
-        # A build this mutation broke is a kill: the defect is not reachable.
+        # A MUTANT THAT DOES NOT BUILD IS AN ERROR, NOT A KILL. The compiler refusing it
+        # says nothing about the check (M5's note below is why), so the round is void
+        # and the campaign cannot pass until the mutant is fixed. The handset still holds
+        # the last build that did flash; the reflash at the end puts the clean one back.
         if grep -q 'BUILD FAILED' /tmp/mutpo-cycle.txt; then
-            echo "  $name: killed (build failed)"
-            KILLED=$((KILLED+1)); return
+            echo "  $name: ERROR -- the mutant does not build, so this round proves nothing"
+            ERRORS=$((ERRORS+1)); return
         fi
         echo "  $name: SURVIVED -- could not flash ($(tail -1 /tmp/mutpo-cycle.txt))"
         SURVIVED=$((SURVIVED+1)); return
@@ -135,7 +139,7 @@ echo "=== M1: the RTC stay-off write is refused ==="
 restore
 python3 - <<'PY'
 p='boards/begonia/pwrap.kr'; s=open(p).read()
-old="""fn rtc_stay_off_write(uint64 on, uint64 tries) -> uint64 {
+old="""fn rtc_stay_off_write_why(uint64 on, uint64 tries, uint64 why) -> uint64 {
     if pwrap_read_test_raw() != MT6359_READ_TEST_VAL { return 0 }"""
 assert s.count(old)==1
 open(p,'w').write(s.replace(old, old+"\n    if on != 0 { return 0 }"))
@@ -167,9 +171,9 @@ echo "=== M4: the entry cap forbids the charge state ==="
 restore
 python3 - <<'PY'
 p='boards/begonia/pwrap.kr'; s=open(p).read()
-old="static uint64 RTC_STAY_OFF_TRIES_CAP   = 1"
+old="fn rtc_stay_off_tries_cap() -> uint64 { return 1 }"
 assert s.count(old)==1
-open(p,'w').write(s.replace(old,"static uint64 RTC_STAY_OFF_TRIES_CAP   = 0"))
+open(p,'w').write(s.replace(old,"fn rtc_stay_off_tries_cap() -> uint64 { return 0 }"))
 PY
 run_case "M4" "came back after"
 
@@ -181,9 +185,9 @@ p='boards/begonia/begonia.kr'; s=open(p).read()
 # kills the mutant at the compiler and never exercises a single assertion in the
 # check script. A kill that never ran the test is not evidence. Emptying the
 # loop instead compiles, boots, and lets the charge state hand the machine back.
-old = "    uint64 low = 0\n    while 1 {"
+old = "    uint64 seen = 0\n    while 1 {"
 assert s.count(old)==1
-open(p,'w').write(s.replace(old, "    uint64 low = 0\n    while 0 {"))
+open(p,'w').write(s.replace(old, "    uint64 seen = 0\n    while 0 {"))
 PYM5
 run_case "M5" "came back after"
 
@@ -194,5 +198,5 @@ require_up && timeout 400 tools/begonia-cycle.sh >/tmp/mutpo-cycle.txt 2>&1 \
     && echo "  the handset is back on the unmutated build" \
     || echo "  COULD NOT REFLASH -- reflash by hand before trusting the phone"
 
-echo "=== $KILLED killed / $SURVIVED survived ==="
-[ "$SURVIVED" -eq 0 ]
+echo "=== $KILLED killed / $SURVIVED survived / $ERRORS did not build ==="
+[ "$SURVIVED" -eq 0 ] && [ "$ERRORS" -eq 0 ]

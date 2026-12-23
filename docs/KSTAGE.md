@@ -87,7 +87,10 @@ cleared.
 
 **A failed staged image is unchanged.** Its latch is *not* cleared (the verdict
 was BAD, so `kstage_arrived` never runs), the reset lands in the flashed kernel,
-and the settle writes it to `bad.lst` so later boots refuse it by content.
+and the set latch stops it from being entered again until a cold boot. **It is not
+put in `bad.lst`**: `fb_settle` needs the target record, and the jumped kernel took
+that record as its first act. Only an image that died before reaching `main` is
+listed, because then the record is still there for the flashed kernel.
 
 ## The console can fail after it has passed
 

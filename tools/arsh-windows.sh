@@ -37,6 +37,11 @@ PFX=
 WINE=
 CLEANED=
 cleanup() {
+    # ONCE IT HAS STARTED, NO FURTHER SIGNAL CUTS IT SHORT. A second TERM ran this
+    # again inside the first call, which returned at once, and `exit 143` then left
+    # before the rm below. First line, so a signal before CLEANED is set still cleans
+    # up in full. Children inherit the ignored TERM, so the timeouts below need -k.
+    trap '' INT TERM HUP
     # IDEMPOTENT: a signal runs it, then the `exit` in that trap runs it again
     # through the EXIT trap. The second call must find nothing to do.
     [ -n "$CLEANED" ] && return 0
@@ -44,14 +49,25 @@ cleanup() {
     [ -n "$SRVPID" ] && kill "$SRVPID" 2>/dev/null
     [ -n "$HOLDPID" ] && kill "$HOLDPID" 2>/dev/null
     SRVPID=; HOLDPID=
-    # The store block's throwaway prefix has a wineserver of its own; it must be
+    # The run's throwaway prefix has a wineserver of its own; it must be
     # gone before the prefix is deleted under it. -k first: a killed launcher
     # leaves its Windows process running (hold.exe is re-parented away from the
     # PID we saved), and only this prefix's wineserver can reach it. The prefix
     # is ours alone, so -k touches nothing else; -w then waits for the end.
-    if [ -n "$PFX" ] && [ -d "$PFX" ] && [ -x "$(dirname -- "$WINE")/wineserver" ]; then
-        WINEPREFIX="$PFX" timeout 60 "$(dirname -- "$WINE")/wineserver" -k 2>/dev/null
-        WINEPREFIX="$PFX" timeout 60 "$(dirname -- "$WINE")/wineserver" -w
+    # WHERE wineserver IS: beside wine in an upstream install, but Debian and
+    # Ubuntu keep it in the library folder and put no link beside /usr/bin/wine,
+    # so looking only there skipped this step in silence. -k and -w find the
+    # server by the prefix, so any of these answers for it.
+    local ws=
+    if [ -n "$PFX" ] && [ -d "$PFX" ]; then
+        for ws in "$(dirname -- "$WINE")/wineserver" "$(dirname -- "$(readlink -f -- "$WINE")")/wineserver" \
+                  /usr/lib/*/wine/wineserver /usr/lib/wine/wineserver ""; do
+            [ -n "$ws" ] && [ -x "$ws" ] && break
+        done
+    fi
+    if [ -n "$ws" ]; then
+        WINEPREFIX="$PFX" timeout -k 5 60 "$ws" -k 2>/dev/null
+        WINEPREFIX="$PFX" timeout -k 5 60 "$ws" -w
     fi
     rm -rf "$W"
 }
@@ -64,7 +80,9 @@ trap 'cleanup; exit 143' INT TERM
 
 NP=0; NF=0
 ok()  { echo "PASS $1"; NP=$((NP+1)); }
-bad() { echo "FAIL $1: $2"; NF=$((NF+1)); }
+# WHY: what srv_done saw of the last client run and its server, for the rows judged from them.
+WHY=
+bad() { echo "FAIL $1: $2$WHY"; NF=$((NF+1)); }
 finish() { echo "COUNT $NP $NF"; exit 0; }
 
 # The claims the Wine half makes, in order. Listed once so that a run that
@@ -293,31 +311,57 @@ if [ ! -f "$EXE" ] || [ ! -x "$LIN" ]; then
     finish
 fi
 
+# --- a Wine prefix of this run's own, before the first Windows process ----------
+#
+# WINE OPENS SOCKETS IN THE WINESERVER, NOT IN THE CLIENT, and every process of
+# one prefix shares one wineserver. So a client in a shared prefix connects from
+# wherever THAT server was started. INFERRED, NOT SEEN: on 2026-12-14 three rows
+# here failed with "connect failed" at a server that was listening, while another
+# suite ran Wine under `bwrap --unshare-net`. If that run had started ~/.wine's
+# wineserver, this script's clients were in its private network. A replay of
+# exactly that failed the same three rows every time, with errno 111; the failed
+# run itself recorded no errno. Nothing here may touch the caller's prefix: the
+# export covers every Wine call in this script, whatever the caller had set.
+#
+# The same prefix is the throwaway USERPROFILE of the saved-profile rows below.
+# FIRST, and with the long timeout: this run creates the prefix (~20 s). wrun's
+# timeout 90 assumes it exists -- reorder this and the first wrun may hit 124.
+PFX="$W/pfx"; mkdir -p "$PFX"
+export WINEPREFIX="$PFX"
+UP=$(cd "$W" && WINEDEBUG=-all timeout 180 "$WINE" cmd /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r' | tail -1)
+
 # Run the Windows client: wrun <stdin-file> <stdout-file> <stderr-file> args...
 # WINEDEBUG=-all and a bounded run. One retry on Wine's own launch failure
 # (status 53 with nothing printed), the flake KernRift's suite has seen: that is
 # Wine failing to start the process, not the program answering.
-# Two optional variables, read here and nowhere else: WRUN_PFX runs it in that
-# Wine prefix instead of the ambient one (the store block's throwaway profile),
-# and WRUN_EXE runs another build than ./arsh.exe (the short-write mutant).
+# One optional variable, read here and nowhere else: WRUN_EXE runs another build
+# than ./arsh.exe (the short-write mutant).
 wrun() {
     local in="$1" out="$2" err="$3"; shift 3
-    local rc t=0 exe="${WRUN_EXE:-./arsh.exe}"
+    local rc t=0 exe="${WRUN_EXE:-./arsh.exe}" t0="${EPOCHREALTIME//[.,]/}" ms
+    WHY=
     while :; do
-        (cd "$W" && { [ -z "${WRUN_PFX:-}" ] || export WINEPREFIX="$WRUN_PFX"; } \
-            && WINEDEBUG=-all timeout 90 "$WINE" "$exe" "$@" < "$in" > "$out" 2> "$err")
+        (cd "$W" && WINEDEBUG=-all timeout 90 "$WINE" "$exe" "$@" < "$in" > "$out" 2> "$err")
         rc=$?
         if [ "$rc" = 53 ] && [ ! -s "$out" ] && [ "$t" = 0 ]; then t=1; continue; fi
         break
     done
     tr -d '\r' < "$out" > "$out.n" && mv "$out.n" "$out"
     tr -d '\r' < "$err" > "$err.n" && mv "$err.n" "$err"
+    # A file, not a variable: one call runs in the background. For srv_done.
+    ms=$(( (${EPOCHREALTIME//[.,]/} - t0) / 1000 ))
+    printf '%s %d.%03d\n' "$rc" $((ms / 1000)) $((ms % 1000)) > "$W/wrun.res"
     return "$rc"
 }
 : > "$W/null.in"
 
 # A Linux server on a free port, synchronised on its "listening" line.
 # srv <mode> <host-sk> [flags...]; sets PORT and SRVPID; the log is $W/srv.log.
+#
+# IT OUTLIVES THE CLIENT: 200 s against wrun's 90, which wrun may spend twice (status 53).
+# With 60 a client that Wine was slow to start met a closed port and reported it as a
+# connect failure.
+SRV_LIFE=200
 srv() {
     local mode="$1" sk="$2"; shift 2
     local try=0 cand i
@@ -325,7 +369,7 @@ srv() {
     while [ "$try" -lt 8 ]; do
         cand=$(( 20000 + ($$ + try * 1471 + RANDOM) % 40000 ))
         : > "$W/srv.log"
-        timeout 60 "$LIN" "$@" "$mode" "$cand" "$sk" "${SRVARG[@]}" >> "$W/srv.log" 2>&1 &
+        timeout "$SRV_LIFE" "$LIN" "$@" "$mode" "$cand" "$sk" "${SRVARG[@]}" >> "$W/srv.log" 2>&1 &
         SRVPID=$!
         i=0
         while [ "$i" -lt 100 ]; do
@@ -338,8 +382,20 @@ srv() {
     done
     return 1
 }
-# One connection per server run: it exits after it, and its log is then whole.
-srv_done() { [ -n "$SRVPID" ] && { wait "$SRVPID" 2>/dev/null; SRVPID=; }; }
+# One connection per server run: it exits after it, and its log is then whole. After
+# a client that could not connect it is still waiting for one, so it is stopped.
+#
+# WHY TELLS A REFUSED CONNECTION FROM A SERVER THAT HAD GONE: whether the server was
+# still alive when the client ended, and how long that client ran.
+srv_done() {
+    [ -n "$SRVPID" ] || return 0
+    local rc=0 secs="?" is="had ended"
+    kill -0 "$SRVPID" 2>/dev/null && is="was alive"
+    read -r rc secs < "$W/wrun.res"
+    WHY=" (the client ran $secs s; the server $is when it ended)"
+    [ "$rc" != 0 ] && grep -q 'arshcli: connect failed' "$W/e" && kill "$SRVPID" 2>/dev/null
+    wait "$SRVPID" 2>/dev/null; SRVPID=
+}
 SRVARG=()
 
 # --- version ---
@@ -533,8 +589,8 @@ else bad "${WINE_CLAIMS[24]}" "rc=$rc [$(tr '\n' '|' < "$W/o")] phone [$(tr '\n'
 #
 # A THROWAWAY WINE PREFIX IS THE THROWAWAY USERPROFILE. Wine sets USERPROFILE
 # itself (measured: an exported USERPROFILE is replaced by C:\users\<user>), so
-# these rows get their own prefix, and the store's Unix path is read back from
-# that prefix, not assumed. The default prefix is never touched.
+# these rows rely on this run's own prefix (made above), and the store's Unix
+# path is read back from that prefix, not assumed. No row above saves anything.
 #
 # THE DECOY XDG_CONFIG_HOME IS SET INSIDE THE WINDOWS ENVIRONMENT (claim 22),
 # not exported from here: Wine renames every host XDG_* variable to
@@ -543,18 +599,14 @@ else bad "${WINE_CLAIMS[24]}" "rc=$rc [$(tr '\n' '|' < "$W/o")] phone [$(tr '\n'
 # decoy could never be honoured and the claim could never fail. The decoy
 # directory EXISTS, so a store that honoured it would succeed there and be seen
 # as xdg-decoy/arsh -- not merely fail on a missing parent.
-PFX="$W/pfx"; mkdir -p "$PFX" "$W/xdg-decoy"
+mkdir -p "$W/xdg-decoy"
 WDECOY="Z:$(printf '%s' "$W/xdg-decoy" | tr '/' '\\')"
-# FIRST, and with the long timeout: this run creates the prefix (~20 s). wrun's
-# timeout 90 assumes it exists -- reorder this and the first wrun may hit 124.
-UP=$(cd "$W" && WINEPREFIX="$PFX" WINEDEBUG=-all timeout 180 "$WINE" cmd /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r' | tail -1)
 STORE="$PFX/drive_c/$(printf '%s' "${UP#?:\\}" | tr '\\' '/')/.arsh"
 WSTORE="$UP\\.arsh"
-WRUN_PFX="$PFX"
 # hold <share 0|1> <seconds>: w32_hold.exe holds the config in $PFX; sets HOLDPID.
 hold() {
     : > "$W/hold.out"
-    (cd "$W" && WINEPREFIX="$PFX" WINEDEBUG=-all timeout 60 "$WINE" ./hold.exe "$WSTORE\\config" "$1" "$2" > "$W/hold.out" 2>/dev/null) &
+    (cd "$W" && WINEDEBUG=-all timeout 60 "$WINE" ./hold.exe "$WSTORE\\config" "$1" "$2" > "$W/hold.out" 2>/dev/null) &
     HOLDPID=$!
     local i=0
     while [ "$i" -lt 300 ] && ! tr -d '\r' < "$W/hold.out" | grep -q '^held$'; do sleep 0.1; i=$((i+1)); done
@@ -692,7 +744,7 @@ else
         WCP=$!
         i=0; while [ "$i" -lt 500 ] && ! grep -q 'arshcli: connect failed' "$W/e" 2>/dev/null; do sleep 0.02; i=$((i+1)); done
         : > "$W/srv.log"
-        timeout 60 "$LIN" "--auth=$W/auth2.lst" shell-serve "$PORT" "$HSK" >> "$W/srv.log" 2>&1 &
+        timeout "$SRV_LIFE" "$LIN" "--auth=$W/auth2.lst" shell-serve "$PORT" "$HSK" >> "$W/srv.log" 2>&1 &
         SRVPID=$!
         i=0; while [ "$i" -lt 500 ] && ! grep -q '^listening$' "$W/srv.log"; do sleep 0.02; i=$((i+1)); done
         : > "$W/dr2.log"
@@ -712,7 +764,6 @@ else
     if [ "$rc" = 2 ] && grep -q 'arshcli: connect failed' "$W/e" && grep -q '(E396)$' "$W/e"; then ok "${WINE_CLAIMS[26]}"
     else bad "${WINE_CLAIMS[26]}" "rc=$rc err [$(grep -v -i 'wine\|freetype' "$W/e" | tr '\n' '|')]"; fi
 fi
-WRUN_PFX=
 
 # --- discovery destinations (they send nothing) ---
 #

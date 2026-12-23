@@ -218,7 +218,22 @@ fn bd_zero_block(uint64 n) -> uint64 {
 // sequence. A count would not: it passes whether the flush lands between the
 // data and metadata writes or after both, which is the only thing this
 // primitive exists to order.
+//
+// EVERY FAILURE IS COUNTED (phone-run Task 4 review M5). ArFS calls this between
+// its data and metadata writes and discards the result (core/arfs.kr, fs_write's
+// decision record), and on a real backend a flush can fail: virtio with no flush
+// feature or a failed request, begonia's UFS when SYNCHRONIZE CACHE fails -- both
+// E_BD_FLUSH (14). The count is how a caller that has to know (the phone's put,
+// rm, mkdir and rmdir) sees an ordering flush inside ArFS that failed: snapshot
+// bd_flush_fails_v() before the operation, compare after.
+static uint64 bd_flush_fails = 0
+fn bd_flush_fails_v() -> uint64 { return bd_flush_fails }
 fn bd_flush() -> uint64 {
+    uint64 ok = bd_flush_backend()
+    if ok == 0 { bd_flush_fails = bd_flush_fails + 1 }
+    return ok
+}
+fn bd_flush_backend() -> uint64 {
     if bd_backend_sel == BD_BACKEND_RAM { return bdram_flush() }
     if bd_backend_sel == BD_BACKEND_VIRTIO { return vblk_flush() }
     if bd_backend_sel == BD_BACKEND_UFS { return bdufs_flush() }

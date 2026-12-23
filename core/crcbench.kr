@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// crcbench.kr -- the pure half of `crcbench`: the median and the 25% verdict.
+//
+// No imports, no board code, so kernel.kr, boards/begonia/begonia.kr and the host harness
+// tools/crc32c_check.kr all import it. The timing loops stay in the boards (each has its own
+// clock and its own block device); only the arithmetic that decides the verdict lives here,
+// where a host row can feed it exact values.
+
+const u64 CRCBENCH_BUDGET_PCT = 25
+const u64 CRCBENCH_RUNS = 64
+
+static u64[64] crcbench_sort
+
+// MEDIAN of n samples (n <= 64), by insertion sort on a private copy. For an even n it is the
+// upper of the two middle values (index n/2); the shell always passes 64. The caller's array
+// is not reordered. n == 0 gives 0.
+fn crcbench_median(uint64 samples, uint64 n) -> uint64 {
+    if n == 0 { return 0 }
+    if n > 64 { n = 64 }
+    uint64 i = 0
+    while i < n {
+        uint64 v = load64(samples + i * 8)
+        uint64 j = i
+        while j > 0 {
+            if crcbench_sort[j - 1] <= v { break }
+            crcbench_sort[j] = crcbench_sort[j - 1]
+            j = j - 1
+        }
+        crcbench_sort[j] = v
+        i = i + 1
+    }
+    return crcbench_sort[n / 2]
+}
+
+// crc_ns * 100 / read_ns, rounded down. A read of 0 ns is a broken timer: 0 here, and
+// crcbench_verdict calls it OVER rather than dividing by it.
+fn crcbench_ratio_pct(uint64 crc_ns, uint64 read_ns) -> uint64 {
+    if read_ns == 0 { return 0 }
+    return crc_ns * 100 / read_ns
+}
+
+// 1 = OVER (the hardware path becomes mandatory), 0 = WITHIN. Exactly 25% is WITHIN.
+fn crcbench_verdict(uint64 crc_ns, uint64 read_ns) -> uint64 {
+    if read_ns == 0 { return 1 }
+    if crcbench_ratio_pct(crc_ns, read_ns) > CRCBENCH_BUDGET_PCT { return 1 }
+    return 0
+}

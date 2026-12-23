@@ -399,6 +399,12 @@ fn a64_el0_thunk() -> uint64 {
     return p
 }
 
+// The thunk lives in the arena; after arena_heap_reset its block is gone, and an
+// upload may have overwritten its 12 bytes. The next a64_el0_thunk() rebuilds it
+// in the fresh heap (phone-run spec 9a, review C2).
+fn a64_el0_thunk_forget() { a64_el0_thunk_addr = 0 }
+fn a64_el0_thunk_addr_v() -> uint64 { return a64_el0_thunk_addr }
+
 fn a64_el0_run(uint64 entry, uint64 stack_top, uint64 arg) -> uint64 {
     if a64_svc_install() == 0 { return 0 }
     uint64 thunk = a64_el0_thunk()

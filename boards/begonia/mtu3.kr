@@ -1227,6 +1227,68 @@ static uint64 mtu3_d_txstuckmax = 0  // the longest run this boot -- THE diagnos
 static uint64 mtu3_d_txrekick  = 0   // RESUMEs issued by the recovery below
 static uint64 mtu3_d_txrestart = 0   // full TX-queue restarts, the second stage
 static uint64 mtu3_d_txcsrlive = 0   // live TXQCSR2 at the last such pass
+// THE PACKET A RESTART RE-OFFERS (core/txreplay.kr; phone-observe USER STOP 5
+// step 2). mtu3_d_txlen is the length the outstanding packet was armed with --
+// its bytes stay in QMU_TX_BUF until the next arm -- and MTU3_TXR_ST holds the
+// length a restart noted for re-offer, plus the count of re-offers (`ub`).
+static uint64 mtu3_d_txlen = 0
+static u8[32] MTU3_TXR_ST
+fn mtu3_d_txreplay_v() -> uint64   { return txr_replays(MTU3_TXR_ST) }
+fn mtu3_d_txreplayrun_v() -> uint64 { return txr_replay_run(MTU3_TXR_ST) }
+fn mtu3_d_txreplaymax_v() -> uint64 { return txr_replay_max(MTU3_TXR_ST) }
+// STUCK PASSES SINCE THE LAST COMPLETION, AND A RESTART DOES NOT RESET THEM
+// (tx-replay review, the health-check finding). mtu3_d_txstuckrun goes back to
+// 0 at every restart (MTU3_TXSTUCK_KICK * 4), so mtu3_tx_wedged's "outlived both
+// stages" test (> KICK * 8) could never be true while a host was attached, and
+// the boot health check had no way to report a wedge restarts do not cure.
+// This one counts on through restarts; a completion, an idle queue or a new
+// configuration ends it.
+// THE RUNS LIVE IN core/txwedge.kr (swap BAD, 2026-12-07): +0 the attached-only
+// run that times RESUME and the restart, +8 nocomp. Both count only while a
+// host has the port open and are zeroed while it has not.
+static u8[16] MTU3_RUN_ST
+fn mtu3_d_txnocomp_v() -> uint64   { return txw_nocomp(MTU3_RUN_ST) }
+fn mtu3_d_txatrun_v() -> uint64    { return txw_run(MTU3_RUN_ST) }
+// SERVICE PASSES SINCE BOOT (re-review 3 M-2). The recovery and the verdict are
+// counted in passes, so what they mean in seconds is the pass rate: this beside
+// a clock (`ub` prints both; the kind-12 witness records both) measures it. A
+// host whose open windows are shorter than 4 x MTU3_TXSTUCK_KICK passes never
+// lets the restart fire.
+static uint64 mtu3_d_svcpasses = 0
+fn mtu3_d_svcpasses_v() -> uint64  { return mtu3_d_svcpasses }
+// THE EP2-IN ENDPOINT'S OWN CONTROL/STATUS, LIVE (re-review 3 M-3): a halted or
+// stalling endpoint is cleared by neither RESUME nor the queue restart, so a
+// BAD boot after a restart must be able to say whether it was one. The raw
+// TX2CSR0 is recorded and decoded later (Linux's mtu3_hw_regs.h names its
+// stall/FIFO bits; this tree has not verified their positions on begonia).
+fn mtu3_ep2_txcsr_live_v() -> uint64 {
+    if mtu3_d_ready == 0 { return 0 }
+    return mtu3_mac_rd(MAC_TX2CSR0)
+}
+// THE WEDGE'S OWN QUESTIONS (tx-wedge, 2026-12-08). Every recorded wedge since
+// 2026-12-07 reads txcsrlive 0 -- the TX queue INACTIVE while it holds a GPD the
+// engine owns -- and the first eight fields cannot say how a queue that was
+// STARTED by mtu3_bulk_init ends up stopped with nothing restarting it. Two
+// counters already in this file can: a bus reset after the configuration
+// (mtu3_c_busrst) puts usb_config_gen back to 0, so the next SET_CONFIGURATION
+// brings it back to the value mtu3_bulk_init last saw, and the endpoints are not
+// brought up again (mtu3_d_inits stays put). These read the generation pair and
+// the queue's live control register at the moment of the verdict.
+fn mtu3_d_gen_v() -> uint64 { return mtu3_d_gen }
+fn mtu3_txq_live_v() -> uint64 { return mtu3_mac_rd(MAC_TXQCSR2) }
+// BYTES DROPPED BY A NEW CONFIGURATION (review M-3): a packet in flight when the
+// host re-enumerates (a cable re-plug, a bus reset) is abandoned by
+// mtu3_bulk_init and counted here, so loss = txdrop + this + up to 512 B per TX
+// re-init (the toggle reset, see mtu3_tx_reinit; docs/PHONE.md "Loss accounting").
+static uint64 mtu3_d_txcfgdrop = 0
+fn mtu3_d_txcfgdrop_v() -> uint64  { return mtu3_d_txcfgdrop }
+// BYTES COMPLETED SINCE THE HOST LAST OPENED THE PORT (core/txwedge.kr; re-review
+// C-1). +0 the DTR rising-edge generation, +8 the bytes. Below MTU3_WEDGE_FLOOR a
+// host cannot have throttled, so a stall there is a wedge; above it, it cannot
+// be told from a host that holds the port and stopped reading.
+static u8[16] MTU3_ATT_ST
+static uint64 MTU3_WEDGE_FLOOR = 2048
+fn mtu3_d_attbytes_v() -> uint64   { return txw_att_bytes(MTU3_ATT_ST, usb_ctrl_dtr_rises()) }
 fn mtu3_d_txstuck_v() -> uint64    { return mtu3_d_txstuck }
 fn mtu3_d_txstuckmax_v() -> uint64 { return mtu3_d_txstuckmax }
 fn mtu3_d_txstuckrun_v() -> uint64  { return mtu3_d_txstuckrun }
@@ -1234,9 +1296,13 @@ fn mtu3_d_txrekick_v() -> uint64   { return mtu3_d_txrekick }
 fn mtu3_d_txrestart_v() -> uint64  { return mtu3_d_txrestart }
 fn mtu3_d_txcsrlive_v() -> uint64  { return mtu3_d_txcsrlive }
 
-// IS THE TX QUEUE WEDGED RIGHT NOW? One question, one answer, asked by the boot
-// health check so that a console which stops after it has already carried
-// traffic is a FAILURE rather than a silence nobody judges.
+// IS THE TX QUEUE WEDGED RIGHT NOW? Asked by the boot health check so that a
+// console which stops after it has already carried traffic is judged rather
+// than left as a silence nobody judges. THREE ANSWERS (re-review C-1): 0 not
+// stalled, 1 wedged (stalled while the host has taken under MTU3_WEDGE_FLOOR
+// bytes since it opened the port -- it cannot have throttled, so the engine is
+// at fault), 2 cannot tell (stalled after the host took more: a host holding
+// the port without reading looks exactly like this). Only 1 may become FAIL.
 //
 // THE RUN, NOT THE TOTAL, and not txbusy on its own. A busy queue is ordinary:
 // every transmitted packet is busy between the arm and the collection. What is
@@ -1266,8 +1332,21 @@ fn mtu3_tx_wedged() -> uint64 {
     // the handset.
     if usb_cdc_attached() == 0 { return 0 }
     if mtu3_d_txbusy == 0 { return 0 }
-    if mtu3_d_txstuckrun <= MTU3_TXSTUCK_KICK * 8 { return 0 }
-    return 1
+    // THE RUN SINCE THE LAST COMPLETION (nocomp, core/txwedge.kr), NOT stuckrun:
+    // a restart resets stuckrun at KICK * 4, so stuckrun could never pass
+    // KICK * 8 while attached. nocomp counts only while a host is attached, and
+    // the verdict is due past KICK * 9: two restart cycles plus a RESUME-length
+    // grace for the second restart's packet (txw_verdict_due).
+    // KICK * 8 passes with nothing collected is two full restart cycles that
+    // did not cure it.
+    if txw_verdict_due(MTU3_RUN_ST, MTU3_TXSTUCK_KICK) == 0 { return 0 }
+    // AND A STALL IS A WEDGE ONLY IF THE HOST CANNOT HAVE THROTTLED (re-review
+    // C-1, core/txwedge.kr). A host holding the port open without reading
+    // stalls the queue identically; it can only have done so after taking
+    // ~3,968 B since its open. Below MTU3_WEDGE_FLOOR this returns 1 (wedged);
+    // above it 2 (cannot tell), which the health check reports as UNKNOWN,
+    // never FAIL -- a host's comings and goings must never produce BAD.
+    return txw_judge(txw_att_bytes(MTU3_ATT_ST, usb_ctrl_dtr_rises()), MTU3_WEDGE_FLOOR)
 }
 fn mtu3_d_rxcpr_v() -> uint64   { return mtu3_d_rxcpr }
 
@@ -1362,8 +1441,26 @@ fn mtu3_bulk_init() -> uint64 {
     }
     mtu3_d_gen = usb_ctrl_config_gen()
     mtu3_d_inits = mtu3_d_inits + 1
+    // A PACKET OUT AT A RE-CONFIGURATION: if the engine had already completed
+    // it (HWO clear, not yet collected) it was delivered and is counted as
+    // such; otherwise it is dropped and counted in cfgdrop (re-review M-b).
+    if mtu3_d_txbusy != 0 {
+        if qmu_gpd_hwo(qmu_tx_gpd_cur()) == 0 {
+            mtu3_d_txpkts = mtu3_d_txpkts + 1
+            mtu3_d_txbytes = mtu3_d_txbytes + qmu_len_of(qmu_tx_gpd_cur())
+        } else {
+            mtu3_d_txcfgdrop = mtu3_d_txcfgdrop + mtu3_d_txlen
+        }
+    }
     mtu3_d_txbusy = 0
     mtu3_d_txcur = 0
+    // A new configuration starts clean: nothing noted before it is re-offered,
+    // the run of re-offers ends (re-review M-a), no stuck run carries over, and
+    // the host's bytes-since-attach start again.
+    txr_new_session(MTU3_TXR_ST)
+    txw_progress(MTU3_RUN_ST)
+    txw_att_reset(MTU3_ATT_ST)
+    txw_idle_clear(MTU3_IDLE_ST)
     mtu3_d_rxcur = 0
 
     mtu3_d_capinfo = mtu3_mac_rd(MAC_CAP_EPINFO)
@@ -1423,6 +1520,12 @@ fn mtu3_bulk_init() -> uint64 {
     mtu3_mac_wr(MAC_QCR1, v | QMU_TX_ZLP_EP2)
     v = mtu3_mac_rd(MAC_QCR3)
     mtu3_mac_wr(MAC_QCR3, (v & 0xFFFFFFFB) | QMU_RX_COZ_EP2)
+    // THE QMU STATE NOBODY USED TO WRITE (tx-wedge). mtu3_qmu_ep2_clean says why;
+    // the value found here is kept for the witness before it is cleared.
+    mtu3_d_qcr0_init = mtu3_mac_rd(MAC_QCR0)
+    mtu3_d_tqerr_init = mtu3_mac_rd(MAC_TQERRIR0)
+    mtu3_d_qisar1_init = mtu3_mac_rd(MAC_QISAR1)
+    mtu3_qmu_ep2_clean()
 
     // NO QUEUE ERROR INTERRUPTS ENABLED (TQERRIESR0, RQERRIESR0/1). Those gate
     // ISR delivery, not detection, and this board installs no vectors. The one
@@ -1512,6 +1615,9 @@ fn mtu3_bulk_init() -> uint64 {
 fn mtu3_tx_wedge() -> uint64 {
     if mtu3_d_ready == 0 { return 0 }
     uint64 cur = QMU_TX_GPD + mtu3_d_txcur * QMU_GPD_SZ
+    // A synthetic wedge carries no payload of its own: its restart must not
+    // re-offer the last real packet, which was already delivered.
+    mtu3_d_txlen = 0
     store32(cur + 0, GPD_IOC | GPD_HWO)
     mtu3_dsb()
     mtu3_d_txbusy = 1
@@ -1520,6 +1626,12 @@ fn mtu3_tx_wedge() -> uint64 {
 }
 
 fn mtu3_tx_restart() {
+    // THE PACKET IN FLIGHT IS RE-OFFERED, NOT ABANDONED (core/txreplay.kr).
+    // Noted before txbusy is cleared below; the arm in mtu3_bulk_service takes
+    // it before anything new comes off the ring.
+    txr_note_restart(MTU3_TXR_ST, mtu3_d_txbusy, mtu3_d_txlen)
+    // The recovery's run starts again; nocomp does not (core/txwedge.kr).
+    txw_restarted(MTU3_RUN_ST)
     store32(QMU_TX_GPD + 0, 0)
     store32(QMU_TX_GPD + QMU_GPD_SZ, 0)
     mtu3_dsb()
@@ -1533,6 +1645,176 @@ fn mtu3_tx_restart() {
     mtu3_d_txbusy = 0
     mtu3_d_txstuckrun = 0
     mtu3_d_txrestart = mtu3_d_txrestart + 1
+}
+
+// --- the idle queue: a stopped engine holding a packet (tx-wedge) ---------------
+//
+// core/txwedge.kr's txw_idle_sample has the measurement and the rule. These are
+// the registers it needs (Linux drivers/usb/mtu3/mtu3_hw_regs.h, relative to the
+// device MAC base like MAC_QCR1 above).
+static uint64 MAC_QCR0        = 0x400    // QMU_TX_CS_EN(n) BIT(n), QMU_RX_CS_EN(n) BIT(16+n)
+static uint64 MAC_QISAR0      = 0x700    // QMU done status, W1C
+static uint64 MAC_QISAR1      = 0x710    // QMU exception status (read-update)
+static uint64 MAC_TQERRIR0    = 0x780    // TX queue errors: CS BIT(n), LEN BIT(16+n), W1C
+static uint64 QMU_Q_STOP      = 0x4
+static uint64 QMU_CS_EN_EP2   = 0x00040004   // TX_CS_EN(2) | RX_CS_EN(2)
+static uint64 QMU_TXERR_EP2   = 0x00040004   // TX_CS_ERR(2) | TX_LEN_ERR(2)
+static uint64 TX_FLUSHFIFO    = 0x00100000   // TXnCSR0 bit 20
+static uint64 MTU3_STOP_SPINS = 100000       // a bounded wait for ACTIVE to drop after STOP
+// How often a stuck descriptor's queue is read: every 4,096 stuck passes, a
+// fraction of one USB frame at the measured pass rate, and 1/4096 of the MMIO
+// traffic the first txcsrlive instrument was cut back for.
+static uint64 MTU3_IDLE_SAMPLE = 0xFFF
+
+static u8[16] MTU3_IDLE_ST
+static uint64 mtu3_d_idlekick  = 0    // RESUMEs the idle ladder issued
+static uint64 mtu3_d_txreinit  = 0    // TX re-inits it issued
+static uint64 mtu3_d_qcr0_init = 0    // QCR0 as mtu3_bulk_init found it, before clearing
+static uint64 mtu3_d_tqerr_init = 0   // TQERRIR0 as it found it (review M-4)
+static uint64 mtu3_d_qisar1_init = 0  // QISAR1 as it found it (review M-4)
+static uint64 mtu3_d_txstopfail = 0   // re-inits abandoned: the queue would not stop (M-2)
+// THE FIRST IDLE SAMPLE OF THE BOOT, frozen: what the QMU said about itself the
+// first time it was found stopped on an owned descriptor -- before RESUME or a
+// re-init changed anything. One copy, never overwritten.
+static uint64 mtu3_idle_seen   = 0
+static uint64 mtu3_idle_qcr0   = 0
+static uint64 mtu3_idle_tqerr  = 0
+static uint64 mtu3_idle_qisar1 = 0
+static uint64 mtu3_idle_qisar0 = 0
+static uint64 mtu3_idle_dw0    = 0
+static uint64 mtu3_idle_dw3    = 0
+// WHAT THE BOOT HAD DONE BY THEN (review I-1, re-review N-I1): packets completed
+// before the first idle sample, and whether a host had the port open.
+//   idle-tp 0   the stall predates any delivery -- the post-swap wedge's shape:
+//               the boot log's packet, armed at bring-up before any open, so a
+//               genuine wedge is first seen with idle-tp 0 AND no host;
+//   idle-tp > 0 the queue stopped after traffic had flowed (a mid-stream stop);
+//   idle-att    only whether a host had the port open at that moment.
+// NEITHER FIELD TELLS A WEDGE FROM A FALSE-INACTIVE READ AFTER THE FACT: a healthy,
+// unopened queue that read INACTIVE would leave exactly the same values. What
+// makes a firing a wedge is the premise -- a healthy queue never reads INACTIVE
+// on an owned descriptor -- and that is established by the negative controls
+// (an unopened boot and a closed port with a packet parked: the ladder must not
+// fire), not by anything recorded here.
+static uint64 mtu3_idle_tp     = 0
+static uint64 mtu3_idle_att    = 0
+fn mtu3_d_idlekick_v() -> uint64  { return mtu3_d_idlekick }
+fn mtu3_d_txreinit_v() -> uint64  { return mtu3_d_txreinit }
+fn mtu3_d_qcr0_init_v() -> uint64 { return mtu3_d_qcr0_init }
+fn mtu3_idle_seen_v() -> uint64   { return mtu3_idle_seen }
+fn mtu3_idle_qcr0_v() -> uint64   { return mtu3_idle_qcr0 }
+fn mtu3_idle_tqerr_v() -> uint64  { return mtu3_idle_tqerr }
+fn mtu3_idle_qisar1_v() -> uint64 { return mtu3_idle_qisar1 }
+fn mtu3_idle_qisar0_v() -> uint64 { return mtu3_idle_qisar0 }
+fn mtu3_idle_dw0_v() -> uint64    { return mtu3_idle_dw0 }
+fn mtu3_idle_dw3_v() -> uint64    { return mtu3_idle_dw3 }
+fn mtu3_idle_tp_v() -> uint64     { return mtu3_idle_tp }
+fn mtu3_idle_att_v() -> uint64    { return mtu3_idle_att }
+fn mtu3_d_tqerr_init_v() -> uint64  { return mtu3_d_tqerr_init }
+fn mtu3_d_qisar1_init_v() -> uint64 { return mtu3_d_qisar1_init }
+fn mtu3_d_txstopfail_v() -> uint64  { return mtu3_d_txstopfail }
+
+fn mtu3_idle_snap(uint64 g) {
+    if mtu3_idle_seen != 0 { return }
+    mtu3_idle_seen = 1
+    mtu3_idle_qcr0   = mtu3_mac_rd(MAC_QCR0)
+    mtu3_idle_tqerr  = mtu3_mac_rd(MAC_TQERRIR0)
+    mtu3_idle_qisar1 = mtu3_mac_rd(MAC_QISAR1)
+    mtu3_idle_qisar0 = mtu3_mac_rd(MAC_QISAR0)
+    mtu3_idle_dw0    = load32(g + 0)
+    mtu3_idle_dw3    = load32(g + 12)
+    mtu3_idle_tp     = mtu3_d_txpkts
+    mtu3_idle_att    = usb_cdc_attached()
+}
+
+// EP2's QMU checksum enables off and its latched TX queue errors cleared. The
+// vendor driver never sets a QMU checksum enable and our GPDs carry no checksum,
+// so an enable left on (by whatever ran on this IP before us) makes the engine
+// reject every descriptor, stop the queue and wait -- exactly the idle wedge --
+// while every register this file used to read looks healthy. Nothing here wrote
+// QCR0 before; now both bring-up and the re-init state it rather than inherit it.
+fn mtu3_qmu_ep2_clean() {
+    uint64 q = mtu3_mac_rd(MAC_QCR0)
+    mtu3_mac_wr(MAC_QCR0, q & ~QMU_CS_EN_EP2)
+    mtu3_mac_wr(MAC_TQERRIR0, mtu3_mac_rd(MAC_TQERRIR0) & QMU_TXERR_EP2)
+}
+
+// THE TX RE-INIT: everything below START, for EP2-IN only (tx-wedge).
+//
+// The timed restart above re-owns the ring and STARTs it; on the handset that
+// was done 77 times to an idle-wedged engine without moving a packet. This goes
+// one level down, in the vendor driver's own order (mtu3_qmu_stop, then
+// mtu3_ep_enable's bring-up): STOP the queue and flush the FIFO, wait for ACTIVE
+// to drop, pulse EP_RST for EP2-IN only, rewrite its three CSRs, clean the QMU's
+// checksum enable and TX error status, re-own the ring, point TXQSAR at it and
+// START. RX is not touched.
+//
+// DIAGNOSTICS ONLY, NOT A FIX. It has never been seen to revive a wedged phone, and NC1
+// (2026-12-08) stayed mute with it in the image. The post-swap wedge is the old kernel's
+// page table left in the cache: docs/PHONE.md, "The page rule".
+//
+// THE PACKET IS RE-OFFERED (core/txreplay.kr), exactly as the restart does.
+//
+// AND ONE PACKET CAN STILL BE LOST, SILENTLY (review M-3). EP_RST also resets
+// EP2-IN's data toggle to DATA0. In the post-swap wedge no packet ever
+// went out, so the host expects DATA0 and nothing is lost. Mid-stream -- a
+// re-init after traffic has flowed -- a host expecting DATA1 ACKs the DATA0
+// packet and discards it as a retry: the device counts it delivered (txpkts,
+// tb) and 512 bytes never reach the reader. At most one per re-init, which
+// `reinit` counts, so the console's loss is bounded by
+// txdrop + cfgdrop + 512 x reinit (docs/PHONE.md).
+//
+// A QUEUE THAT DOES NOT STOP IS LEFT ALONE (review M-2). The vendor bails on a
+// stop timeout rather than reprogram TXQSAR under a running engine ("Tx %d
+// Active Now!"). Unreachable from the inactive trigger -- the queue is already
+// stopped -- but stated: still ACTIVE after the wait, it is counted in
+// `stopfail`. By then the STOP and the first FIFO flush have been written -- the
+// vendor's own mtu3_qmu_stop does the same, and a flush on a still-ACTIVE queue
+// can discard a packet the engine had loaded while its GPD stays owned -- but
+// past that nothing is reprogrammed: no re-offer, no EP_RST, no CSRs, no TXQSAR,
+// no START. The next sample tries again.
+fn mtu3_tx_reinit() {
+    mtu3_mac_wr(MAC_TXQCSR2, QMU_Q_STOP)
+    mtu3_mac_wr(MAC_TX2CSR0, mtu3_mac_rd(MAC_TX2CSR0) | TX_FLUSHFIFO)
+    uint64 i = 0
+    uint64 stopped = 0
+    while i < MTU3_STOP_SPINS {
+        if (mtu3_mac_rd(MAC_TXQCSR2) & QMU_Q_ACTIVE) == 0 {
+            stopped = 1
+            i = MTU3_STOP_SPINS
+        }
+        i = i + 1
+    }
+    if stopped == 0 {
+        mtu3_d_txstopfail = mtu3_d_txstopfail + 1
+        return
+    }
+    // FLUSH AGAIN NOW THAT IT HAS STOPPED (review M-1), as mtu3_qmu_stop does "to
+    // make sure the fifo is empty": a load in flight at the STOP must not survive
+    // into the re-armed queue.
+    mtu3_mac_wr(MAC_TX2CSR0, mtu3_mac_rd(MAC_TX2CSR0) | TX_FLUSHFIFO)
+    txr_note_restart(MTU3_TXR_ST, mtu3_d_txbusy, mtu3_d_txlen)   // re-offered, as by the restart
+    txw_restarted(MTU3_RUN_ST)   // the recovery run starts again; nocomp does not
+    uint64 v = mtu3_mac_rd(MAC_EP_RST)
+    mtu3_mac_wr(MAC_EP_RST, v | EP2_IN_RST)
+    mtu3_mac_wr(MAC_EP_RST, v & ~EP2_IN_RST)
+    mtu3_mac_wr(MAC_TX2CSR0, MTU3_BULK_MPS | EPN_DMAREQEN)
+    mtu3_mac_wr(MAC_TX2CSR1, 1 << 8)
+    mtu3_mac_wr(MAC_TX2CSR2, QMU_TX_FIFOADDR | (QMU_FIFOSEGSIZE << 16))
+    mtu3_qmu_ep2_clean()
+    v = mtu3_mac_rd(MAC_QCR1)
+    mtu3_mac_wr(MAC_QCR1, v | QMU_TX_ZLP_EP2)
+    store32(QMU_TX_GPD + 0, 0)
+    store32(QMU_TX_GPD + QMU_GPD_SZ, 0)
+    mtu3_dsb()
+    // The ring is software-owned in DRAM before the controller is pointed at it.
+    mtu3_mac_wr(MAC_TXQSAR2, QMU_TX_GPD)
+    mtu3_mac_wr(MAC_TXQCSR2, QMU_Q_START)
+    // Software back on GPD[0], where START put the engine.
+    mtu3_d_txbusy = 0
+    mtu3_d_txstuckrun = 0
+    mtu3_d_txcur = 0
+    mtu3_d_txreinit = mtu3_d_txreinit + 1
 }
 
 fn mtu3_qmu_kick(uint64 csr) {
@@ -1550,6 +1832,7 @@ fn mtu3_qmu_kick(uint64 csr) {
 // kernel output drains one 512-byte packet per pass rather than being dropped.
 fn mtu3_bulk_service() {
     if mtu3_d_ready == 0 { return }
+    mtu3_d_svcpasses = mtu3_d_svcpasses + 1
 
     // --- TX: has the engine finished the one we handed it? ---
     if mtu3_d_txbusy != 0 {
@@ -1563,7 +1846,11 @@ fn mtu3_bulk_service() {
             // failure this endpoint has already produced twice.
             mtu3_d_txbytes = mtu3_d_txbytes + qmu_len_of(g)
             mtu3_d_txcur = 1 - mtu3_d_txcur
+            txw_idle_clear(MTU3_IDLE_ST)
             mtu3_d_txstuckrun = 0
+            txw_progress(MTU3_RUN_ST)
+            txr_completed(MTU3_TXR_ST)
+            txw_att_add(MTU3_ATT_ST, usb_ctrl_dtr_rises(), qmu_len_of(g))
         } else {
             // STILL HARDWARE-OWNED. Either the engine is working on it, which
             // is ordinary and common, or the engine is not running at all and
@@ -1585,6 +1872,15 @@ fn mtu3_bulk_service() {
             // ever fired.
             mtu3_d_txstuck = mtu3_d_txstuck + 1
             mtu3_d_txstuckrun = mtu3_d_txstuckrun + 1
+            // THE RECOVERY'S RUN AND nocomp, BOTH ONLY WHILE A HOST HAS THE PORT
+            // OPEN (core/txwedge.kr). stuckrun above is the diagnostic and counts
+            // regardless; it no longer times anything. A packet that sits
+            // uncollected with nobody attached is no fault: counting it let a
+            // re-opening host meet a "wedge" before its first IN token (re-review
+            // I-1), and timing the recovery by it let a packet armed before any
+            // host outgrow both thresholds, so the recovery never ran for it
+            // (the swap BAD boot, 2026-12-07: rekick 0, restart 0).
+            uint64 act = txw_stuck_pass(MTU3_RUN_ST, usb_cdc_attached(), MTU3_TXSTUCK_KICK)
             if mtu3_d_txstuckrun > mtu3_d_txstuckmax { mtu3_d_txstuckmax = mtu3_d_txstuckrun }
             // ONE READ PER 65536 POLLS, NOT ONE PER POLL, and the difference is
             // not cosmetic. The first version read TXQCSR2 on every pass that
@@ -1635,25 +1931,53 @@ fn mtu3_bulk_service() {
             // re-owning both descriptors first and resetting txcur to match
             // puts software and hardware back on the same GPD.
             //
-            // IT COSTS AT MOST ONE PACKET. The bytes already taken from the
-            // CDC ring for the abandoned descriptor are lost; the next service
-            // pass re-arms from the ring and the console carries on. Half a
-            // line of output against a console that is dead until the next
-            // reset is not a close trade.
-            if MTU3_TXSTUCK_KICK != 0 && usb_cdc_attached() != 0 {
-                if mtu3_d_txstuckrun == MTU3_TXSTUCK_KICK {
-                    mtu3_d_txrekick = mtu3_d_txrekick + 1
+            // IT LOSES NOTHING; AT MOST ONE PACKET MAY BE DUPLICATED (phone-
+            // observe USER STOP 5 step 2; tx-replay review I-1). It used to
+            // cost one packet -- "half a line against a dead console" -- and
+            // that held only while restarts were rare. Against an attached
+            // host that has stopped reading (cdc_acm throttled, no IN tokens)
+            // this fires every MTU3_TXSTUCK_KICK * 4 passes for as long as it
+            // lasts, and the handset lost the whole 16 KiB ring that way, the
+            // run's exit line included. The restart now notes the packet and
+            // the arm below re-offers it from QMU_TX_BUF (core/txreplay.kr).
+            // Exactly-once is not established: the restart does not flush the
+            // EP2-IN FIFO, so a packet the engine had already loaded can go
+            // out twice, as can one the host completes in the restart's own
+            // window. If the handset shows a repeat, the restart gets a FIFO
+            // reset (see core/txreplay.kr).
+            if act == 1 {
+                mtu3_d_txrekick = mtu3_d_txrekick + 1
+                mtu3_qmu_kick(MAC_TXQCSR2)
+            }
+            if act == 2 {
+                mtu3_tx_restart()
+            }
+            // THE IDLE LADDER (core/txwedge.kr txw_idle_sample), host or no host.
+            // Only while the descriptor is still out after the timed recovery,
+            // and only on a pass the sample interval selects. INACTIVE counts
+            // only if the descriptor is STILL owned when re-read afterwards: a
+            // completion between the two reads is the engine finishing, not a
+            // stall.
+            if mtu3_d_txbusy != 0 && (mtu3_d_txstuckrun & MTU3_IDLE_SAMPLE) == 0 {
+                uint64 ia = 0
+                if (mtu3_mac_rd(MAC_TXQCSR2) & QMU_Q_ACTIVE) == 0 {
+                    if qmu_gpd_hwo(g) != 0 { ia = 1 }
+                }
+                if ia != 0 { mtu3_idle_snap(g) }
+                uint64 ip = txw_idle_sample(MTU3_IDLE_ST, ia)
+                if ip == 1 {
+                    mtu3_d_idlekick = mtu3_d_idlekick + 1
                     mtu3_qmu_kick(MAC_TXQCSR2)
                 }
-                if mtu3_d_txstuckrun == MTU3_TXSTUCK_KICK * 4 {
-                    mtu3_tx_restart()
-                }
+                if ip == 2 { mtu3_tx_reinit() }
             }
         }
     }
     if mtu3_d_txbusy == 0 {
-        uint64 n = usb_cdc_tx_take(QMU_TX_BUF, MTU3_BULK_MPS)
+        uint64 n = txr_replay_take(MTU3_TXR_ST)
+        if n == 0 { n = usb_cdc_tx_take(QMU_TX_BUF, MTU3_BULK_MPS) }
         if n != 0 {
+            mtu3_d_txlen = n
             qmu_tx_arm(n)
             mtu3_qmu_kick(MAC_TXQCSR2)
             mtu3_d_txq = mtu3_d_txq | mtu3_mac_rd(MAC_TXQCSR2)
@@ -1661,6 +1985,9 @@ fn mtu3_bulk_service() {
             mtu3_d_txbusy = 1
         }
     }
+    // Nothing outstanding and nothing armed: the queue is idle, so no stuck run
+    // carries into the next packet.
+    if mtu3_d_txbusy == 0 { txw_progress(MTU3_RUN_ST) }
 
     // --- RX: has a packet landed? ---
     uint64 r = qmu_rx_gpd_cur()

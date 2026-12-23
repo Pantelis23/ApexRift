@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// crc32c_check_a64.kr -- the arm64 entry of the CRC32C harness: crypto/crc32c.kr with the table
+// half the phone imports (crypto/crc32c_nohw.kr), built --arch=arm64 --target=linux and run under
+// qemu-aarch64 by `tools/check_crc32c.sh --arm64` (from test-arm64.sh). So the table, the seed,
+// the final xor and the mask are checked AS ARM64 CODE against the bitwise reference and the
+// RFC 3720 values, not against the same table (the phone's crcbench E521 check compares crc32c
+// with crc32c_sw_update, which on arm64 are one function and cannot disagree).
+//
+// Prints blocks A, B and C (tools/crc32c_check_body.kr), then crc32c_hw_available(), which must
+// be 0: the phone stays on the table (crypto/crc32c.kr records the 2026-12-23 reading).
+
+import "../crypto/crc32c.kr"
+import "../crypto/crc32c_nohw.kr"
+import "../core/crcbench.kr"
+import "crc32c_check_body.kr"
+
+fn main() {
+    blocks_abc()
+    hexline(crc32c_hw_available())
+    exit(0)
+}

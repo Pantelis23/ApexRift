@@ -426,6 +426,9 @@ previous count):
     KX NEW   KXSCT    KX IRQ   KX CDC   KX MMUP  MMUP OK  KX PAINT  KX PAOK
     KX VEC   KX VOK   KX MMU2  KX MMOK  KX REC   KX ROK   KX CUST   KX SHELL
 
+Since the stale-line fix there are eighteen: `KX INV` and `KX INOK` come between `KX VOK`
+and `KX MMU2`, around the dropping of stale cache lines.
+
 The last of them appears between 540,000,000 and 560,000,000 instructions.
 
 **THE HEADLINE HERE USED TO BE ~26 SECONDS, AND IT WAS A DIVISION PRESENTED AS
@@ -695,6 +698,32 @@ success. Not reaching it ends however the run ended, and the trailer says
 **Cost**: about 56 seconds for the full boot. The gate rows that use it are
 local-only, like every row against `build-phone/Image` -- CI has no
 phone-os-project checkout and so no image to run.
+
+## `--entry`, `--cachecheck`, `--stale`: what a kernel swap leaves in the cache
+
+There is no cache model here, and that hid the begonia wedge for three months: the new
+kernel's L1 table lay on the old kernel's L2 page, whose lines were still cached, and the
+new MMU walked the old table (docs/PHONE.md, "the page rule"). These options model one
+moment only, the one where SCTLR.M and C come on.
+
+| option | what it does |
+|---|---|
+| `--entry=jump` | entered by the kexec trampoline: EL1, SCTLR `0x30D00800`. The image and the trampoline's breadcrumb line count as written uncached |
+| `--entry=lk` | entered by LK: EL2, SCTLR_EL2 `0x30C50830`. The only EL2 support here is begonia's drop to EL1 |
+| `--entry=live` | entered from a kernel still running: SCTLR.C already set |
+| `--cachecheck` | prints every line range dropped with `dc ivac`, and every line written with the caches off and never dropped (`uncovered`), leaving out memory that is not mapped write-back |
+| `--stale=l1` or `--stale=<hex page>` | that page still holds an old L2 table, line by line, until `dc ivac` or `dc civac` drops the line. Prints the walks and reads that hit it and the MAIR attribute of the DMA window: `04` is right, `ff` is the wedge |
+| `--drop-ivac` | `dc ivac` does nothing: the control, which must go wrong |
+
+`tools/check_adopt.sh` runs the kernel through all of them in about ten seconds, from
+`test-arm64.sh`. The old table is a copy of the guest's own, which the same code built for
+the same board. **Not modelled:** refills after entry, eviction, other cores, lines the
+bootloader left dirty, another line size, a missing barrier, time. Passing here does not
+show that the phone swaps cleanly.
+
+On the unfixed kernel of the wedge (P1) it gives `ff` at `--stale=l1`, where the boot still
+reaches `KX SHELL`; and with the page where its vector statics are, it stops after `KX ROK`,
+which is where the phone's two hangs stopped.
 
 ## Left to do before it can replace QEMU
 

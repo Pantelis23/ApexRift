@@ -199,6 +199,94 @@ sites were merged into one.
 `send-key` holds each key 100 ms, so the driver paces at 150 ms. Keys sent 40 ms
 apart overlapped into chords and the tail of a line went missing.
 
+## App windows (SP1 Plan B)
+
+A UI app (`apps/hello.kr`, built by `tools/build-app.sh`) gets a window of its own: **type 2, slot 2** of the
+window arrays (the terminal and the system monitor are 0 and 1). It exists from the app's first `surface_info`
+to the end of the run; `core/compositor.kr` owns the state and `arch/x86_64/comp_pc.kr` is the PC layer that
+answers its hooks. The window is the client size plus a 24 px title, centred under the panel, and its client is
+the app's own pixels, blitted last (alpha forced).
+
+- **It stays on top while it lives.** `wm_render` draws it after every other window whatever has focus, and
+  `wm_window_at` tests it first. Without that, a click on the terminal (which the app window covers most of)
+  would raise the terminal over the app and the click that is meant to refocus the app would land on terminal
+  pixels. Focus still moves (title colour, accent line, task button); only the stacking is fixed.
+- **Pointer events reach the app in client coordinates** (i32, so above or left of the client is negative),
+  with the buttons held in `EV_POINTER_MOVE`'s `a` (bit0 L, bit1 R, bit2 M) and `EV_POINTER_BUTTON`'s `a` = 1/2/3,
+  `b` = 1/0. A press in the client starts an **implicit grab**: from it to the release every move and the
+  release go to the app wherever the pointer is. A wheel notch over the client of the focused app is
+  `EV_WHEEL` (+ = down); over any other window the wheel does nothing while an app runs.
+- **Focus and refocus.** A press anywhere in the unfocused app window refocuses it and is consumed together with
+  its release: the app sees neither (a press in the title bar still starts a drag). Focus changes from any
+  source (a window click, the task button, the kickoff) are told to the app as `EV_FOCUS`.
+- **The close button is real for app windows, and acts on RELEASE.** It is the last 20 px of the title. A press
+  there starts no drag and is never delivered; the release asks the app to quit (the same quit as serial 0x03)
+  only if it is also inside the button, focused or not. Pressed and released elsewhere it does nothing.
+- **Keys** go to the app only while it has focus; while the terminal has focus during an app they go nowhere
+  (nothing typed reaches the shell until the app has exited). Every key record carries the modifiers as one word
+  (bit0 shift, bit1 ctrl, **bit2 alt**, bit3 caps): Alt+Q reaches the app as `EV_TEXT q` with bit 2 set.
+  **Ctrl+Alt+Q** is the kernel's: it is consumed before delivery, focused or not, tested as `(mods & 6) == 6`, and
+  raises the quit; the app never sees it. Alt (left, and the right Alt / AltGr) and the right Ctrl are tracked by
+  `std/ps2.kr` itself (`ps2_alt_held()`), at the poll that pops the byte, so an Alt released after a chord closed
+  an app, or held while a window appears, is always known.
+  Ctrl+Alt+Q does nothing to an app spinning in its own code: the keys are read only by the tick inside a service,
+  so no quit is ever requested; the hang rule ends it (E406 after `uihang` ticks, default 1000), not the 3 s grace.
+- **The terminal says it is busy:** its title reads `ApexShell  -  terminal  -  busy: <program>` while an app
+  holds the desktop, and its own title is put back at the end.
+- **Serial.** While a UI app has a surface its console output, and the kernel's, is also written to serial when
+  a UART is present, with two serial-only lines, `[ui] window <x> <y> <w> <h>` (at creation and after each drag
+  of the app window ends) and `[ui] closed`.
+- **What happened is applied in the order it happened.** The mouse may have sent many packets between two polls (a
+  stalled frame, an app computing). `mouse_poll_edge()` (`std/mouse.kr`) stops right after each press, release
+  or wheel notch; the compositor's tick and the desktop loop both apply the motion first, with the buttons as they
+  were, then the change, and poll again (at most `COMP_STOPS_MAX` further stops a pass, the rest in the next). So a
+  short click is a click, and a drag ends where the button was let go. In an app's window **keys and
+  the pointer are taken in one order, the order they were made** (`std/ps2.kr` numbers the bytes of both rings): a key
+  typed right after a click acts on what the click chose, and a click carries the modifiers held at it. The bare desktop
+  (`wm_run`) takes the pointer, then the keys: there every key goes to the shell whatever was clicked, and a click
+  carries no modifiers, so the order can change two small things in one pass: whether a key or a wheel notch has the last
+  word on the terminal's scrolled view, and, when `run <app>` and Enter are followed by a click, that the click still
+  acts on the desktop (the focus, or the start of a drag, which the app's window ends) instead of being discarded with
+  what was pending when the window opened.
+- **Input belongs to the window it was made in.** When an app's window opens, and when it goes, what is pending is
+  consumed and given to nobody: keys typed and clicks made while the app was still starting do not reach it, and
+  what an app that hung never read reaches neither the shell nor the desktop's windows. A button held at that moment
+  does nothing until it has been let go and pressed again. That includes **Ctrl+Alt+Q**: pressed while the app is still
+  starting it is discarded with the other keys, and has to be pressed again once the window is there. Serial is not
+  window input: a 0x03 sent early is kept and still quits.
+- **Lost packets cancel.** The mouse ring holds 63 packets. Past that the packets that fitted are used, the mouse is
+  resynchronised, and whatever a held button had begun is cancelled, not completed: no close, no focusing press,
+  a window drag stops where it is, and an app holding the button gets its `EV_POINTER_BUTTON` release at x = y = -32768,
+  outside every widget. The mouse is then asked which buttons are down (command 0xEB, `mouse_ask`): one that is up
+  presses normally the next time, even if the mouse has not moved in between, and one that is still down must come up
+  first. So what is lost is what was done in the gap itself, between the first packet that found no room and the end of
+  the resync: clicks made there, and a press made there and still held. If the mouse does not answer, only the buttons
+  that were down before the loss must come up first; after two unanswered questions in a row it is not asked again.
+  **What a mouse that does not answer costs:** each command it ignores is one wait, with interrupts masked, so timer ticks
+  are lost and clocks stand still for it. The wait ends after 200 million TSC cycles: 43 ms measured under KVM on a 4.7 GHz
+  host, 40 to 100 ms at 5 to 2 GHz (on real hardware that is computed, not measured). One that answers is done in 0.2 ms
+  under KVM, and an estimated 10 to 60 ms at the speed of a real PS/2 line. "Reporting on" is sent up to four times. If it
+  fails, the pointer is silent, and the resync is tried again after about a second, then ever more rarely (at most 32 times
+  that gap), at one wait for each attempt, until the mouse takes it. So a mouse that is gone for good costs five waits once
+  and then one now and then, and `resyncs R` counts those attempts too. A controller that takes no byte costs two such
+  waits each time. A mouse that obeys but answers later than the wait stays switched on; until it moves, it is
+  resynchronised at those intervals as well.
+- **Lost keys let go of the modifiers.** The keyboard ring holds 255 bytes (about 127 keys). Past that the newest are
+  dropped, a release of Ctrl perhaps among them, so from that point on Shift, Ctrl and Alt count as up: one that is really
+  still held has to be pressed again, and a Ctrl+key that is held and repeating past that point goes on as the plain letter
+  (Ctrl+C held through an overflow types `c`). The other choice, keeping them, could leave every later key and click a Ctrl+key and
+  a Ctrl+click. `ui` prints how many packets arrived, how many times packets were lost, and how many keyboard bytes
+  were (`ui: pointer packets N resyncs R`, `ui: keyboard bytes lost N`).
+
+### How the pointer is tested
+
+Rows XB18 and XB20-XB34 (`test.sh`, section `ui-x86`, group `pointer`) need several packets to wait for one poll, on any
+host at any speed. A guest program (`tools/ui_hostile.kr`, modes `--gate`, `--late`, and the key `g` in `--events`)
+therefore stops at a *gate*: it marks a block of its memory and spins until the mark changes. The guest's RAM is a
+file, so `tools/qmp-drive.py` finds the block (`waitgate`), sends the input, and lets the program go on (`opengate`).
+Pausing the VM instead does not work: QEMU drops input while it is paused. QEMU's own PS/2 queue holds four packets, so
+`batch` refuses a fifth; `packets` writes down how many were sent and XB20 compares that with the guest's count.
+
 ## What is deliberately absent
 
 - **arm64.** The handset has a framebuffer and a touch keyboard, not a pointer

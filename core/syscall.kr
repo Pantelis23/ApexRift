@@ -62,10 +62,10 @@ fn sys_frame_on_ist(uint64 frame) -> uint64 {
 // sentinel rather than 0, because 0 is a legitimate result for several of these.
 static uint64 SYS_EBADCALL = 0xFFFFFFFFFFFFFFFF
 
-// A WRAPPER, BECAUSE THE BODY HAS THIRTEEN RETURNS. The timer must not preempt a
+// A WRAPPER, BECAUSE THE BODY HAS SEVENTEEN RETURNS. The timer must not preempt a
 // program while the kernel is working on its behalf -- a kill mid fs_write
 // abandons the volume bitmap half-updated -- so the whole dispatch is bracketed.
-// Doing that inline would mean a svc_service_leave() before each of thirteen
+// Doing that inline would mean a svc_service_leave() before each of seventeen
 // returns, and the one that got forgotten would be invisible.
 //
 // ONE OF THOSE RETURNS NEVER RETURNS. Service 9 is proc_exit, which unwinds to
@@ -103,6 +103,13 @@ fn sys_dispatch_body(uint64 frame) -> uint64 {
     if n == 10 { return svc_cmdline() }
     if n == 11 { return svc_time_ns() }
     if n == 12 { return svc_progname() }
+    // THE UI SERVICES (SP1 Plan B, D12; SPEC 4.1). Trap-only: the services TABLE stays 12 slots
+    // (SVC_COUNT), so these exist for a program that reaches the kernel through this dispatcher.
+    // sys_ui refuses a ring-0 caller before anything else; comp_svc is the one compositor entry.
+    if n == 13 { return sys_ui(frame, 13, a1, a2, a3) }
+    if n == 14 { return sys_ui(frame, 14, a1, a2, a3) }
+    if n == 15 { return sys_ui(frame, 15, a1, a2, a3) }
+    if n == 16 { return sys_ui(frame, 16, a1, a2, a3) }
     // NOT RECORDED IN THE CRASH RING, and the reason belongs here rather than
     // in a review file. Every other refusal the record instruments is the
     // kernel declining to do something a program asked for with a bad POINTER
@@ -114,6 +121,29 @@ fn sys_dispatch_body(uint64 frame) -> uint64 {
     // deciding one -- a refusal an unprivileged program can emit at will is a
     // denial-of-service against the record, not a diagnostic.
     return SYS_EBADCALL
+}
+
+// UI services 13-16: the RING-0 REFUSAL, then the compositor (SPEC 4.1, plan D12).
+//
+// A UI app must be unprivileged, because the compositor's guarantees (svc_ptr_ok on every buffer,
+// the kill paths of SPEC 8) are guarantees about ring 3. So a caller whose CS says ring 0 (`run0`)
+// is refused with 407 before any other check, and before comp_svc: nothing here sets IF, creates a
+// surface or touches compositor state for it. event_wait answers a count, so its refusal carries
+// bit 63 (SPEC 4.4). 407 is stamped for the shell and NOT recorded (SPEC 9: a refusal a program
+// can raise at will would flood the ring).
+//
+// THE TWO DOORS. CS here is written by the CPU on the `int 0x80` door, so the check is the caller's
+// real ring. The SYSCALL door SYNTHESISES the frame with SEL_UCODE (syscall_fast_stub) and its SYSRET
+// always lands in ring 3 (see the note above sys_call1), so a ring-0 caller through `syscall` is
+// served as the ring-3 program it becomes on return; 407 is the `int 0x80` door's refusal, the
+// only door the UI trap files use.
+fn sys_ui(uint64 frame, uint64 nr, uint64 a1, uint64 a2, uint64 a3) -> uint64 {
+    if (load64(frame + SF_CS) & 3) != 3 {
+        ar_set_err(E_UI_PRIVILEGED)
+        if nr == 15 { return COMP_HI | E_UI_PRIVILEGED }
+        return E_UI_PRIVILEGED
+    }
+    return comp_svc(nr, a1, a2, a3)
 }
 
 // The entry stub.
@@ -171,6 +201,9 @@ fn syscall_stub() {
 
 fn syscall_init() {
     idt_set_gate(SYS_VECTOR, fn_addr("syscall_stub"), SEL_KCODE, 1, IDT_TYPE_INT_DPL3)
+    // the compositor behind 13-16 starts from a zeroed queue and its defaults, before the gate
+    // can be used (SPEC 4.4: the queue is zeroed explicitly at compositor init)
+    comp_init()
 }
 
 // --- the SYSCALL fast path ----------------------------------------------------

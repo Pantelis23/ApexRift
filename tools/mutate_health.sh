@@ -366,6 +366,16 @@ mutate handset "$B" "[a BAD verdict leaves before either clear] both clears are 
         beg_hl_bad(v)
         return
     }
+    // A JUMPED KERNEL THAT RESOLVES UNKNOWN STAYS UP (NC1). Nobody opened the port,
+    // or a host held it open without reading: either way nothing asks the usb check
+    // again, so if its console is dead it stays mute until somebody resets it by
+    // hand, and the BAD path that writes the witness never runs. Write it here too,
+    // under its own tag. Jumped kernels only: an ordinary boot with no cable is not
+    // evidence of anything.
+    if v == HV_UNKNOWN && beg_jumped() != 0 {
+        beg_hl_usb_witness()
+        beg_hlog_store(0x4B5820554E4B5520)            // "KX UNKU "
+    }
     // THE BOOT WORKED, AND ONLY NOW IS THAT KNOWN. These two used to run at
     // shell start, where not one check had been evaluated yet: clearing there
     // erased the very evidence a failed jumped kernel has to leave behind for
@@ -1457,8 +1467,8 @@ mutate handset "$B" "[the keyboard layer keys are handled before the character p
 #      the queue every idle minute, and the console keeps working either way --
 #      so nothing but this row can see it.
 mutate handset "$MT" "[the TX recovery acts only while a host has the port open] the host gate is dropped" \
-'if MTU3_TXSTUCK_KICK != 0 && usb_cdc_attached() != 0 {' \
-'if MTU3_TXSTUCK_KICK != 0 {'
+'txw_stuck_pass(MTU3_RUN_ST, usb_cdc_attached(), MTU3_TXSTUCK_KICK)' \
+'txw_stuck_pass(MTU3_RUN_ST, 1, MTU3_TXSTUCK_KICK)'
 
 # (ac) THE RESTART LEAVES txcur WHERE IT WAS. START replays from TXQSAR, which
 #      is GPD[0], so the next arm then writes the descriptor the engine is not
@@ -1655,8 +1665,8 @@ mutate handset "$B" "[the usb check latches that bytes flowed and only judges th
 #      the difference between a phone that rescues itself and one that reports
 #      its own death to a console nobody can read.
 mutate handset "$B" "[the usb check latches that bytes flowed and only judges the queue after the settle] a wedged queue is UNKNOWN rather than FAIL" \
-'    if mtu3_tx_wedged() != 0 { return HL_FAIL }' \
-'    if mtu3_tx_wedged() != 0 { return HL_UNKNOWN }'
+'    if w == 1 { return HL_FAIL }' \
+'    if w == 1 { return HL_UNKNOWN }'
 
 # (at) THE SETTLE OUTLASTS THE DEADLINE. 15 -> 25 with the deadline at 20: the
 #      check can no longer resolve at all, so a wedge times out as UNDECIDED

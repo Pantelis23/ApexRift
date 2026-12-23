@@ -52,6 +52,60 @@ static u8[16] AES_IST
 
 // The equivalent-inverse-free straight inverse: AddRoundKey from the last round
 // backwards, InvShiftRows, InvSubBytes, InvMixColumns.
+
+// The decrypt rounds' four steps, each its own function FOR THE STACK (SP1 Plan B, B3 fix round 3):
+// KernRift gives every new value an 8-byte frame slot that is never reused, so the one function
+// that held all four reserved 2224 bytes above aes_gmul and the init chain -- on the UI tick's
+// IST1 stack once a volume is unlocked (core/blockdev_crypt.kr). The statements are unchanged and
+// the state is AES_IST, as before.
+fn aes_inv_shift_rows() {
+    u64 t13 = load8(AES_IST + 13)
+    store8(AES_IST + 13, load8(AES_IST + 9))
+    store8(AES_IST + 9,  load8(AES_IST + 5))
+    store8(AES_IST + 5,  load8(AES_IST + 1))
+    store8(AES_IST + 1,  t13)
+    u64 t2 = load8(AES_IST + 2)
+    u64 t6 = load8(AES_IST + 6)
+    store8(AES_IST + 2,  load8(AES_IST + 10))
+    store8(AES_IST + 6,  load8(AES_IST + 14))
+    store8(AES_IST + 10, t2)
+    store8(AES_IST + 14, t6)
+    u64 t3 = load8(AES_IST + 3)
+    store8(AES_IST + 3,  load8(AES_IST + 7))
+    store8(AES_IST + 7,  load8(AES_IST + 11))
+    store8(AES_IST + 11, load8(AES_IST + 15))
+    store8(AES_IST + 15, t3)
+}
+
+fn aes_inv_sub_bytes() {
+    u64 i = 0
+    while i < 16 { store8(AES_IST + i, load8(AES_ISBOX + load8(AES_IST + i)))  i = i + 1 }
+}
+
+fn aes_inv_add_round_key(u64 ek, u64 round) {
+    u64 i = 0
+    while i < 16 {
+        store8(AES_IST + i, load8(AES_IST + i) ^ load8(ek + round * 16 + i))
+        i = i + 1
+    }
+}
+
+fn aes_inv_mix_columns() {
+    u64 c = 0
+    while c < 4 {
+        u64 b = c * 4
+        u64 a0 = load8(AES_IST + b + 0)
+        u64 a1 = load8(AES_IST + b + 1)
+        u64 a2 = load8(AES_IST + b + 2)
+        u64 a3 = load8(AES_IST + b + 3)
+        store8(AES_IST + b + 0, aes_gmul(a0,14) ^ aes_gmul(a1,11) ^ aes_gmul(a2,13) ^ aes_gmul(a3,9))
+        store8(AES_IST + b + 1, aes_gmul(a0,9)  ^ aes_gmul(a1,14) ^ aes_gmul(a2,11) ^ aes_gmul(a3,13))
+        store8(AES_IST + b + 2, aes_gmul(a0,13) ^ aes_gmul(a1,9)  ^ aes_gmul(a2,14) ^ aes_gmul(a3,11))
+        store8(AES_IST + b + 3, aes_gmul(a0,11) ^ aes_gmul(a1,13) ^ aes_gmul(a2,9)  ^ aes_gmul(a3,14))
+        c = c + 1
+    }
+}
+
 fn aes128_decrypt_block(u64 ek, u64 src, u64 out) {
     if aes_inv_init() == 0 { return }
     u64 i = 0
@@ -65,51 +119,19 @@ fn aes128_decrypt_block(u64 ek, u64 src, u64 out) {
         // InvShiftRows: row r rotates RIGHT by r, the mirror of the forward
         // shift. Writing the forward permutation here decrypts to plausible
         // garbage that still round-trips against itself.
-        u64 t13 = load8(AES_IST + 13)
-        store8(AES_IST + 13, load8(AES_IST + 9))
-        store8(AES_IST + 9,  load8(AES_IST + 5))
-        store8(AES_IST + 5,  load8(AES_IST + 1))
-        store8(AES_IST + 1,  t13)
-        u64 t2 = load8(AES_IST + 2)
-        u64 t6 = load8(AES_IST + 6)
-        store8(AES_IST + 2,  load8(AES_IST + 10))
-        store8(AES_IST + 6,  load8(AES_IST + 14))
-        store8(AES_IST + 10, t2)
-        store8(AES_IST + 14, t6)
-        u64 t3 = load8(AES_IST + 3)
-        store8(AES_IST + 3,  load8(AES_IST + 7))
-        store8(AES_IST + 7,  load8(AES_IST + 11))
-        store8(AES_IST + 11, load8(AES_IST + 15))
-        store8(AES_IST + 15, t3)
+        aes_inv_shift_rows()
 
         // InvSubBytes
-        i = 0
-        while i < 16 { store8(AES_IST + i, load8(AES_ISBOX + load8(AES_IST + i)))  i = i + 1 }
+        aes_inv_sub_bytes()
 
         // AddRoundKey for the round below
         round = round - 1
-        i = 0
-        while i < 16 {
-            store8(AES_IST + i, load8(AES_IST + i) ^ load8(ek + round * 16 + i))
-            i = i + 1
-        }
+        aes_inv_add_round_key(ek, round)
 
         // InvMixColumns -- NOT after the final AddRoundKey, mirroring the
         // forward cipher skipping MixColumns in its last round.
         if round != 0 {
-            u64 c = 0
-            while c < 4 {
-                u64 b = c * 4
-                u64 a0 = load8(AES_IST + b + 0)
-                u64 a1 = load8(AES_IST + b + 1)
-                u64 a2 = load8(AES_IST + b + 2)
-                u64 a3 = load8(AES_IST + b + 3)
-                store8(AES_IST + b + 0, aes_gmul(a0,14) ^ aes_gmul(a1,11) ^ aes_gmul(a2,13) ^ aes_gmul(a3,9))
-                store8(AES_IST + b + 1, aes_gmul(a0,9)  ^ aes_gmul(a1,14) ^ aes_gmul(a2,11) ^ aes_gmul(a3,13))
-                store8(AES_IST + b + 2, aes_gmul(a0,13) ^ aes_gmul(a1,9)  ^ aes_gmul(a2,14) ^ aes_gmul(a3,11))
-                store8(AES_IST + b + 3, aes_gmul(a0,11) ^ aes_gmul(a1,13) ^ aes_gmul(a2,9)  ^ aes_gmul(a3,14))
-                c = c + 1
-            }
+            aes_inv_mix_columns()
         }
     }
 

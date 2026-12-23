@@ -44,7 +44,8 @@ and to hunt for a silent failure that now announces itself.
 | **Narrower than recorded** | G3 (the per-arch raw-hex *width* rule refuses cross-arch hex in both directions), G12 (the freestanding case now refuses at compile time) |
 | **Worse than recorded, fixed upstream** | G15 (the declared type was ignored entirely; now check C11) |
 | **Fixed upstream, not pinned** | G6's message, G13, G20–G23 |
-| **Still open and still true** | G5 (`clobbers` is advisory — re-verified from the emitted bytes, and the only entry a re-measure did not close), G8 (no address-of, though a one-element array is a clean workaround), G10 (a model citizen), G14 (retracted, not a gap), G25 (`/`, `%`, `>>` are type-directed and the docs do not say), G26 (raw UTF-8 in a string literal is undocumented) |
+| **Closed at 50d7eedb** | G25 (LANGUAGE.md §4 documents the `/`, `%` and `>>` rules; `>>` now follows the LEFT operand only, #406) |
+| **Still open and still true** | G5 (`clobbers` is advisory — re-verified from the emitted bytes, and the only entry a re-measure did not close), G8 (no address-of, though a one-element array is a clean workaround), G10 (a model citizen), G14 (retracted, not a gap), G26 (raw UTF-8 in a string literal is undocumented) |
 
 The lesson is in G24 and G7 together: a claim about the compiler carried forward
 instead of compiled is worth less than no claim at all, because it is acted on.
@@ -904,7 +905,9 @@ because it is the same failure the rest of this document catalogues: a claim abo
 the compiler carried forward instead of compiled. One `for` loop generating
 statics settled it in ten seconds.
 
-## G25 — `/`, `%` and `>>` are type-directed, re-derived from the AST, and undocumented
+## G25 — `/`, `%` and `>>` are type-directed, re-derived from the AST, and undocumented — **CLOSED at 50d7eedb**
+
+**Closed at 50d7eedb (#406 + LANGUAGE.md §4):** the rule is now documented, and `>>` is arithmetic iff its LEFT operand is signed (the mechanism sentence below, "either operand", describes the compiler as measured at d8f2a56). An unsigned-by-signed shift now warns. Kept as history.
 
 Found writing SP1's font generator (`tools/fontgen.kr`, Task F1a), 2026-11-09, pinned compiler d8f2a56.
 
@@ -963,6 +966,9 @@ silent wrong answer and is not:
     C: KernRift binds & | ^ tighter than + and << -- add parentheses to say
     which you mean
 
+(Wording before 50d7eedb; the warning now names the two operators and both
+groupings, #400, and the site is begonia.kr:17633.)
+
 Measured rather than assumed: `a & 0x80 == 0x80` with `a = 0x80` returns 1 here,
 so it groups as `(a & 0x80) == 0x80` — the reading the code intended, and the
 opposite of C's. The line the warning fired on was correct; the warning exists
@@ -988,3 +994,7 @@ The statics are laid out in declaration order in one segment, and only the trail
 | `static uint64 x` after the pool | 197 | 0xc5 / 0x30000d0 |
 
 So a non-zero static declared AFTER a large zero static drags that static into the file; the same static declared BEFORE it costs nothing. The old fake declared `fk_pool` before `fk_w = 640` and the rest, hence a 50 MB executable. The fake now takes its arena from one `mmap` (`syscall_raw(9, ...)`) because declaration order is a fragile thing to depend on. For the KernRift queue: document the rule next to the static-size one, or emit a real bss segment. LANGUAGE.md Appendix C mentions the missing `.bss` only for `--emit=obj`.
+
+## G28 — the arm64 assembler knows neither `AT S1E1R` nor `PAR_EL1`
+
+Found 2026-12-13 (tx-wedge). Asking the core how it translates an address needs `at s1e1r, x0` and `mrs x0, par_el1`; the pinned compiler rejects both ("unknown arm64 system register in 'mrs x0, par_el1'"). `beg_at_el1r` in boards/begonia/begonia.kr therefore carries two raw words, `0xD5087800` and `0xD5387400`, checked against `llvm-mc`, in a `@naked` body because `tools/check_asm_contract.py` refuses raw words anywhere a register can be allocated. **They are the only raw words in the kernel's own sources (tests/arm64_smp.kr has others, on purpose), so G18's "no raw hex remains" holds for everything except them.** For the KernRift queue: add the AT instructions and PAR_EL1 to `asm_a64_sysreg`.

@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// crc32c_check_body.kr -- what both CRC32C harness entries print the same way: blocks A (the
+// vectors through crc32c()), B (crcbench's pure half) and C (the vectors through the table
+// alone). No imports of its own, because the entry picks the hardware half: tools/crc32c_check.kr
+// (x86_64, crypto/crc32c_x86.kr) and tools/crc32c_check_a64.kr (arm64, crypto/crc32c_nohw.kr) each
+// import crypto/crc32c.kr, their half and core/crcbench.kr, then this file.
+// tools/check_crc32c.sh compares the lines with a bitwise reference written in Python.
+
+static u8[4096] cbuf
+static u8[24] hx
+
+fn hexline(uint64 v) {
+    uint64 i = 0
+    while i < 16 {
+        uint64 n = (v >> ((15 - i) * 4)) & 15
+        if n < 10 { store8(hx + i, 48 + n) } else { store8(hx + i, 87 + n) }
+        i = i + 1
+    }
+    store8(hx + 16, 10)
+    write(1, hx, 17)       // the builtin: hostsys.kr is Linux x86_64 only, and the arm64 entry has none
+}
+
+fn pattern(uint64 n) {
+    uint64 i = 0
+    while i < n { store8(cbuf + i, (i * 7 + 0x5A) & 0xFF)  i = i + 1 }
+}
+
+// path 0: crc32c_update (the dispatch), 1: the table alone, 2: the hardware alone.
+fn upd(uint64 path, uint64 crc, uint64 buf, uint64 len) -> uint64 {
+    if path == 1 { return crc32c_sw_update(crc, buf, len) }
+    if path == 2 { return crc32c_hw_update(crc, buf, len) }
+    return crc32c_update(crc, buf, len)
+}
+
+// path 0 is the public one-shot crc32c() itself, so its seed, final xor and mask are tested.
+fn one(uint64 path, uint64 buf, uint64 len) -> uint64 {
+    if path == 0 { return crc32c(buf, len) }
+    return (upd(path, 0xFFFFFFFF, buf, len) ^ 0xFFFFFFFF) & 0xFFFFFFFF
+}
+
+// The Task 1 vectors and the split-invariance runs through one path: 19 lines.
+fn vectors(uint64 path) {
+    // 1 "123456789"
+    uint64 s = "123456789"
+    hexline(one(path, s, 9))
+    // 2-5 RFC 3720 B.4
+    uint64 i = 0
+    while i < 32 { store8(cbuf + i, 0)  i = i + 1 }
+    hexline(one(path, cbuf, 32))
+    i = 0
+    while i < 32 { store8(cbuf + i, 0xFF)  i = i + 1 }
+    hexline(one(path, cbuf, 32))
+    i = 0
+    while i < 32 { store8(cbuf + i, i)  i = i + 1 }
+    hexline(one(path, cbuf, 32))
+    i = 0
+    while i < 32 { store8(cbuf + i, 31 - i)  i = i + 1 }
+    hexline(one(path, cbuf, 32))
+    // 6.. pattern lengths
+    pattern(4096)
+    uint64 lens = 0
+    uint64[10] ls
+    ls[0] = 0  ls[1] = 1  ls[2] = 3  ls[3] = 4  ls[4] = 7
+    ls[5] = 8  ls[6] = 63  ls[7] = 64  ls[8] = 4095  ls[9] = 4096
+    while lens < 10 { hexline(one(path, cbuf, ls[lens]))  lens = lens + 1 }
+    // split invariance: the three split runs and the one-shot print as four identical lines
+    uint64 whole = one(path, cbuf, 4096)
+    uint64 a = upd(path, 0xFFFFFFFF, cbuf, 1)
+    a = upd(path, a, cbuf + 1, 4095) ^ 0xFFFFFFFF
+    uint64 b = upd(path, 0xFFFFFFFF, cbuf, 2048)
+    b = upd(path, b, cbuf + 2048, 2048) ^ 0xFFFFFFFF
+    uint64 c = upd(path, 0xFFFFFFFF, cbuf, 4095)
+    c = upd(path, c, cbuf + 4095, 1) ^ 0xFFFFFFFF
+    hexline(a)
+    hexline(b)
+    hexline(c)
+    hexline(whole)
+}
+
+// Blocks A, B and C: 19 + 12 + 19 lines.
+fn blocks_abc() {
+    vectors(0)
+    // crcbench's pure half: the verdict at the budget edge, the ratio, the median.
+    hexline(crcbench_verdict(25, 100))     // exactly 25%  -> WITHIN (0)
+    hexline(crcbench_verdict(26, 100))     // 26%          -> OVER   (1)
+    hexline(crcbench_verdict(2599, 10000)) // 25.99% rounds down to 25 -> WITHIN
+    hexline(crcbench_verdict(2600, 10000)) // 26%          -> OVER
+    hexline(crcbench_verdict(5, 0))        // a 0 ns read is a broken timer -> OVER
+    hexline(crcbench_ratio_pct(7, 3))      // 233
+    hexline(crcbench_ratio_pct(7, 0))      // 0, no division
+    uint64[3] m3
+    m3[0] = 30  m3[1] = 10  m3[2] = 20
+    hexline(crcbench_median(m3, 3))        // 20, not the first sample (30)
+    hexline(m3[0])                         // the caller's array is not reordered
+    uint64[5] m5
+    m5[0] = 5  m5[1] = 9  m5[2] = 1  m5[3] = 7  m5[4] = 3
+    hexline(crcbench_median(m5, 5))        // 5
+    uint64[64] m64
+    uint64 q = 0
+    while q < 64 { m64[q] = (q * 37) % 64 + 100  q = q + 1 }   // a permutation of 100..163
+    hexline(crcbench_median(m64, 64))      // index 32 of the sorted run = 132
+    hexline(crcbench_median(m64, 0))       // 0
+    vectors(1)
+}

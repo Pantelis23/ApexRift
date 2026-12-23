@@ -93,6 +93,11 @@ static uint64 usb_dtr = 0
 // How many times the host has ASSERTED DTR since boot. See the comment at the
 // SET_CONTROL_LINE_STATE handler for why the latch alone is not enough.
 static uint64 usb_dtr_sets = 0
+// DTR's RISING EDGES since boot: a host opening the port (DTR 0 -> 1). Unlike
+// usb_dtr_sets, a repeated DTR=1 request on a port already open does not count,
+// so a change in this number means a new open, and with it a new host tty
+// buffer (begonia's health check needs exactly that: core/txwedge.kr).
+static uint64 usb_dtr_rises = 0
 static uint64 usb_rts = 0
 static uint64 usb_stall_why = 0
 static uint64 usb_ctrl_p = 0
@@ -151,6 +156,7 @@ fn usb_ctrl_config() -> uint64  { return usb_config_value }
 fn usb_ctrl_config_gen() -> uint64 { return usb_config_gen }
 fn usb_ctrl_dtr() -> uint64     { return usb_dtr }
 fn usb_ctrl_dtr_sets() -> uint64 { return usb_dtr_sets }
+fn usb_ctrl_dtr_rises() -> uint64 { return usb_dtr_rises }
 fn usb_ctrl_rts() -> uint64     { return usb_rts }
 fn usb_line_coding() -> uint64  { return USB_LINE_CODING }
 
@@ -364,6 +370,7 @@ fn usb_class(uint64 bmRequestType, uint64 bRequest,
         // arrived, which is a real fault; non-zero means the host has been
         // opening the port and the silence is somewhere else.
         if (wValue & 1) != 0 { usb_dtr_sets = usb_dtr_sets + 1 }
+        if (wValue & 1) != 0 { if usb_dtr == 0 { usb_dtr_rises = usb_dtr_rises + 1 } }
         usb_dtr = wValue & 1
         usb_rts = (wValue >> 1) & 1
         return usb_ack()

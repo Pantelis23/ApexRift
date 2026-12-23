@@ -21,6 +21,7 @@
 #            not a conviction. This is how it gets tested rather than argued.
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$DIR/tools/handset_guard.sh" talk || exit 5
 cd "$DIR" || exit 1
 N=10
 RADIO=0

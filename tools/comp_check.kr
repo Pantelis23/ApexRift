@@ -1,0 +1,1878 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/comp_check.kr -- the compositor checker of test.sh section ui-host (rows H3 and HB). It runs
+// core/compositor.kr on the host with every layer hook and every kernel function it calls stubbed
+// here: a fake clock, the time-in-ms hook, and a recorder behind `feed_key` that must stay empty.
+//
+// Imports are relative, so a copy built inside <dir>/tools/ checks <dir>/core/.
+//
+// Every assertion is one line, `<ID>: ok <detail>` or `<ID>: FAIL <detail>`, and the run ends with
+// `comp_check: <n>/<n> ok, <bad> bad` (exit 0 only when bad is 0). The gate makes one row per ID
+// and pins the exact count line.
+//
+//   H3.3   the queue and its drop policy (SPEC 4.4): coalescing, headroom, the reserve, EV_OVERFLOW
+//   H3.5   sb_fmt_clock and the tz setter and formatter
+//   H3.6   ui_hang_verdict and ui_quit_verdict
+//   H3.11  the console-byte rule: 0x03 quits, every other byte is discarded and counted
+//   HB1    the PS/2 key map (Review Focus 5)
+//   HB2    the foreground flag: background posts, EV_FOCUS by replacement
+//   HB3    the uihang and tz knobs: what they refuse and what they keep
+//   --- Task B2: the four services behind comp_svc, the blit and comp_end ---
+//   H3.1   present: the refusal order and codes, what reaches the crash ring, copy-then-tick
+//   H3.2   comp_blit: placement, clip, pitch, alpha forced
+//   H3.8   event_wait: ticks and timeouts
+//   H3.9   the hang rule against a present-only loop
+//   H3.12  comp_buf_live: no read of the buffer once the program is gone
+//   HB4    surface_info and clock: every byte, refusals, the first tick
+//   HB5    comp_init and comp_end
+//   HB6    event_wait: refusals, max, EV_OVERFLOW counts toward max
+//   HB7    comp_last_alive and the interrupt state at every exit of comp_svc
+//   HB10   comp_size_clamp
+//   --- Task B6: the kills ---
+//   H3.13  the in-service quit kill runs AFTER the tick, never inside it, and marks its reason first
+//   HB8    ui_timer_verdict: no program, a kill already marked, in a service, quit before hang
+//   HB9    comp_end's attribution (405 / 406 only for the compositor's own marked kill), the service and
+//          timer counts, the quit->end ticks and comp_say_reason's line
+
+import "../core/compositor.kr"
+
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+static uint64 cc_ok = 0
+static uint64 cc_bad = 0
+static u8[512] cc_line
+static uint64 cc_ll = 0
+static u8[64] cc_num
+
+// ---- the stubs ---------------------------------------------------------------------------------
+
+static uint64 ck_now = 0
+static uint64 ck_feeds = 0
+
+fn sys_ticks() -> uint64 { return ck_now }
+fn comp_layer_time_ms() -> uint64 { return ck_now * UI_TICK_MS }
+fn feed_key(uint64 c) { ck_feeds = ck_feeds + 1 }
+
+// ---- the stubs of Task B2: the kernel functions and layer hooks the services call --------------------
+
+// the fake arena is the first 2 MiB; the 256 KiB behind it is real memory a mutant that reads past the
+// arena can touch without crashing the harness
+static u8[2359296] ck_arena
+static uint64 svc_kernel_rsp = 4096
+static uint64 ck_display = 1
+static uint64 ck_maxw = 944
+static uint64 ck_maxh = 636
+static uint64 ck_unix = 1792499640
+static uint64 ck_tickn = 0
+static uint64 ck_tick_depth = 0
+static uint64 ck_irq = 0
+static uint64 ck_irq_ons = 0
+static uint64 ck_irq_offs = 0
+static uint64 ck_tick_noirq = 0
+static uint64 ck_idles = 0
+static uint64 ck_takes = 0
+static uint64 ck_rels = 0
+static uint64 ck_copies = 0
+static uint64 ck_cp_buf = 0
+static uint64 ck_cp_x = 0
+static uint64 ck_cp_y = 0
+static uint64 ck_cp_w = 0
+static uint64 ck_cp_h = 0
+static uint64 ck_ring_n = 0
+static u8[64] ck_ring
+static uint64 ck_nerr = 0
+static u8[256] ck_errs
+static uint64 ck_logn = 0
+static u8[512] ck_log
+static uint64 ck_capn = 0
+static u8[256] ck_cap
+static uint64 ck_ev_at = 0
+static uint64 ck_ev_a = 0
+static uint64 ck_jump_at = 0
+static uint64 ck_jump_by = 0
+static uint64 ck_runaway = 0
+
+// the call log: 1 copy, 2 tick, 3 take, 4 release, 5 a printed line
+fn ck_lg(uint64 c) {
+    if ck_logn < 64 { store64(ck_log + ck_logn * 8, c) }
+    ck_logn = ck_logn + 1
+}
+
+fn ck_a0() -> uint64 { return ck_arena }
+fn ck_a1() -> uint64 { return ck_arena + 2097152 }
+
+// the real one's contract: 1 for a range inside the arena; on a refusal it stamps 182 and records it
+fn svc_ptr_ok(uint64 p, uint64 len) -> uint64 {
+    if len == 0 { return 1 }
+    if p >= ck_a0() && p < ck_a1() && len <= ck_a1() - p { return 1 }
+    ar_set_err(182)
+    rec_event(4, 182, p)
+    return 0
+}
+
+fn ar_set_err(uint64 code) -> uint64 {
+    if ck_nerr < 32 { store64(ck_errs + ck_nerr * 8, code) }
+    ck_nerr = ck_nerr + 1
+    return 0
+}
+
+static u8[64] ck_ring_kind
+static u8[64] ck_ring_arg
+fn rec_event(uint64 kind, uint64 code, uint64 arg) {
+    if ck_ring_n < 8 {
+        store64(ck_ring + ck_ring_n * 8, code)
+        store64(ck_ring_kind + ck_ring_n * 8, kind)
+        store64(ck_ring_arg + ck_ring_n * 8, arg)
+    }
+    ck_ring_n = ck_ring_n + 1
+}
+
+// ---- the stubs of Task B6: core/arxsvc.kr's kill reason and exit ------------------------------------
+// The exit codes are core/arxsvc.kr's values, copied (the harness does not import the kernel); X7 and
+// X8 read them from the real kernel as exit=57345 / 57346.
+static uint64 APP_EXIT_KILLED = 0xE001
+static uint64 APP_EXIT_HUNG = 0xE002
+static uint64 PROG_EXIT_OVERRUN_CK = 0xE000
+static uint64 ck_in_svc = 0
+static uint64 ck_kill_code = 0
+static uint64 ck_marks = 0
+static uint64 ck_exits = 0
+static uint64 ck_exit_code = 0
+static uint64 ck_exit_depth = 0
+static uint64 ck_exit_kc = 0
+static uint64 ck_exit_irq = 0
+fn svc_in_service_v() -> uint64 { return ck_in_svc }
+fn prog_kill_mark(uint64 code) {
+    ck_kill_code = code
+    ck_marks = ck_marks + 1
+}
+fn prog_kill_code_v() -> uint64 { return ck_kill_code }
+// the real one unwinds to the launcher and never returns; this one records how it was called and
+// RETURNS, which is why comp_quit_check answers 1 and the services return at once (host only)
+fn svc_proc_exit(uint64 code) -> uint64 {
+    ck_exits = ck_exits + 1
+    ck_exit_code = code
+    ck_exit_depth = ck_tick_depth
+    ck_exit_kc = ck_kill_code
+    ck_exit_irq = ck_irq
+    return 0
+}
+// core/arfs.kr's two texts (docs/ERRORS.md 405 and 406); anything else answers `?`
+fn ar_strerror(uint64 code) -> uint64 {
+    if code == 405 { return "UI app killed after the quit grace" }
+    if code == 406 { return "UI app killed as hung" }
+    return "?"
+}
+
+fn ck_cap_put(uint64 c) {
+    if ck_capn < 250 {
+        store8(ck_cap + ck_capn, c)
+        ck_capn = ck_capn + 1
+        store8(ck_cap + ck_capn, 0)
+    }
+}
+
+fn puts(uint64 p) {
+    uint64 i = 0
+    while load8(p + i) != 0 {
+        ck_cap_put(load8(p + i))
+        i = i + 1
+    }
+}
+
+fn nl() {
+    ck_cap_put(10)
+    ck_lg(5)
+}
+
+fn comp_layer_take() {
+    ck_takes = ck_takes + 1
+    ck_lg(3)
+}
+
+fn comp_layer_release() {
+    ck_rels = ck_rels + 1
+    ck_lg(4)
+}
+
+fn comp_layer_copy(uint64 buf, uint64 x, uint64 y, uint64 w, uint64 h) {
+    ck_copies = ck_copies + 1
+    ck_cp_buf = buf
+    ck_cp_x = x
+    ck_cp_y = y
+    ck_cp_w = w
+    ck_cp_h = h
+    ck_lg(1)
+}
+
+// the stub tick: depth up, the clock one tick on, the events scheduled for this tick, depth down
+fn comp_layer_tick() {
+    ck_tick_depth = ck_tick_depth + 1
+    if ck_irq == 0 { ck_tick_noirq = ck_tick_noirq + 1 }
+    ck_now = ck_now + 1
+    ck_tickn = ck_tickn + 1
+    if ck_ev_at != 0 && ck_tickn == ck_ev_at {
+        comp_post(COMP_EV_KEY, 0, 0, 0, ck_ev_a, 0, 0)
+    }
+    if ck_jump_at != 0 && ck_tickn == ck_jump_at { ck_now = ck_now + ck_jump_by }
+    // a wait that would never end (the app has no foreground, say) is ended by a state event, which
+    // is queued in the background too, so a mutant shows as FAIL lines and not as a hung harness
+    if ck_tickn >= 20000 {
+        ck_runaway = ck_runaway + 1
+        comp_post(COMP_EV_RESIZE, 0, 0, 0, 1, 1, 0)
+    }
+    ck_lg(2)
+    ck_tick_depth = ck_tick_depth - 1
+}
+
+fn comp_irq_on() {
+    ck_irq = 1
+    ck_irq_ons = ck_irq_ons + 1
+}
+
+fn comp_irq_off() {
+    ck_irq = 0
+    ck_irq_offs = ck_irq_offs + 1
+}
+
+fn comp_idle() { ck_idles = ck_idles + 1 }
+fn comp_layer_display() -> uint64 { return ck_display }
+fn comp_layer_size(uint64 hint) -> uint64 { return comp_size_clamp(hint, ck_maxw, ck_maxh) }
+fn comp_layer_class() -> uint64 { return 1 }
+fn comp_layer_ppi() -> uint64 { return 96 }
+fn comp_layer_input() -> uint64 { return 6 }
+fn comp_layer_unix() -> uint64 { return ck_unix }
+
+// ---- output --------------------------------------------------------------------------------------
+
+fn cc_s(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 {
+        if cc_ll < 500 {
+            store8(cc_line + cc_ll, load8(s + i))
+            cc_ll = cc_ll + 1
+        }
+        i = i + 1
+    }
+}
+
+fn cc_d(uint64 v) {
+    uint64 n = 0
+    uint64 t = v
+    if t == 0 {
+        store8(cc_num, 48)
+        n = 1
+    }
+    while t != 0 {
+        store8(cc_num + n, 48 + (t % 10))
+        t = t / 10
+        n = n + 1
+    }
+    uint64 i = 0
+    while i < n {
+        if cc_ll < 500 {
+            store8(cc_line + cc_ll, load8(cc_num + (n - 1 - i)))
+            cc_ll = cc_ll + 1
+        }
+        i = i + 1
+    }
+}
+
+fn cc_flush() {
+    store8(cc_line + cc_ll, 10)
+    file_write(1, cc_line, cc_ll + 1)
+    cc_ll = 0
+}
+
+fn cc_begin(uint64 id, uint64 verdict) {
+    cc_ll = 0
+    cc_s(id)
+    if verdict != 0 {
+        cc_s(": ok ")
+        cc_ok = cc_ok + 1
+    } else {
+        cc_s(": FAIL ")
+        cc_bad = cc_bad + 1
+    }
+}
+
+// one assertion: `<id>: ok|FAIL <what>`
+fn ck(uint64 id, uint64 verdict, uint64 what) {
+    cc_begin(id, verdict)
+    cc_s(what)
+    cc_flush()
+}
+
+// one assertion that compares two numbers; the line shows both
+fn ck_eq(uint64 id, uint64 got, uint64 want, uint64 what) {
+    uint64 v = 0
+    if got == want { v = 1 }
+    cc_begin(id, v)
+    cc_s(what)
+    cc_s(" = ")
+    cc_d(got)
+    if v == 0 {
+        cc_s(" (want ")
+        cc_d(want)
+        cc_s(")")
+    }
+    cc_flush()
+}
+
+fn cc_summary() {
+    cc_ll = 0
+    cc_s("comp_check: ")
+    cc_d(cc_ok)
+    cc_s("/")
+    cc_d(cc_ok + cc_bad)
+    cc_s(" ok, ")
+    cc_d(cc_bad)
+    cc_s(" bad")
+    cc_flush()
+}
+
+// ---- helpers -------------------------------------------------------------------------------------
+
+static u8[8192] cc_out
+static u8[64] cc_str
+
+// a clean foreground queue (comp_init is Task B2's)
+fn cc_reset() {
+    comp_set_fg(1)
+    comp_queue_reset()
+}
+
+fn cc_rk(uint64 i) -> uint64 { return load16(comp_q + i * COMP_REC) }
+fn cc_rmods(uint64 i) -> uint64 { return load16(comp_q + i * COMP_REC + 2) }
+fn cc_rx(uint64 i) -> uint64 { return load32(comp_q + i * COMP_REC + 8) }
+fn cc_ry(uint64 i) -> uint64 { return load32(comp_q + i * COMP_REC + 12) }
+fn cc_rt(uint64 i) -> uint64 { return load32(comp_q + i * COMP_REC + 4) }
+fn cc_ra(uint64 i) -> uint64 { return load32(comp_q + i * COMP_REC + 16) }
+fn cc_rb(uint64 i) -> uint64 { return load32(comp_q + i * COMP_REC + 20) }
+fn cc_rtext(uint64 i) -> uint64 { return load64(comp_q + i * COMP_REC + 24) }
+
+fn cc_key(uint64 n) { comp_post(COMP_EV_KEY, 0, 0, 0, n, 0, 0) }
+fn cc_move(uint64 kind, uint64 x) { comp_post(kind, 0, x, 0, 0, 0, 0) }
+
+// the cumulative counters at a moment, for deltas (comp_queue_reset keeps them)
+static uint64 cc_s_co = 0
+static uint64 cc_s_dm = 0
+static uint64 cc_s_di = 0
+static uint64 cc_s_po = 0
+fn cc_snap() {
+    cc_s_po = comp_posts_v()
+    cc_s_co = comp_coalesced_v()
+    cc_s_dm = comp_drop_motion_v()
+    cc_s_di = comp_drop_input_v()
+}
+fn cc_dpo() -> uint64 { return comp_posts_v() - cc_s_po }
+fn cc_dco() -> uint64 { return comp_coalesced_v() - cc_s_co }
+fn cc_dm() -> uint64 { return comp_drop_motion_v() - cc_s_dm }
+fn cc_di() -> uint64 { return comp_drop_input_v() - cc_s_di }
+
+// count of queued records of a kind, and whether the a-fields of that kind run lo, lo+1, ... in order
+fn cc_count_kind(uint64 kind) -> uint64 {
+    uint64 n = 0
+    uint64 i = 0
+    while i < comp_queue_len() {
+        if cc_rk(i) == kind { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// 1 iff the queued records of `kind` carry field a (field 0) or x (field 1) = lo, lo + 1, ... in queue order
+fn cc_run_ok(uint64 kind, uint64 field, uint64 lo) -> uint64 {
+    uint64 want = lo
+    uint64 i = 0
+    while i < comp_queue_len() {
+        if cc_rk(i) == kind {
+            uint64 v = cc_ra(i)
+            if field == 1 { v = cc_rx(i) }
+            if v != want { return 0 }
+            want = want + 1
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// the record kinds queued, in order, as one number base 16 (a short fingerprint of a short queue)
+fn cc_kinds() -> uint64 {
+    uint64 v = 0
+    uint64 i = 0
+    while i < comp_queue_len() {
+        v = v * 16 + cc_rk(i)
+        i = i + 1
+    }
+    return v
+}
+
+// at most 8 takes, so a take that never runs dry is a FAIL line and not a hang
+fn cc_drain() {
+    uint64 t = 0
+    while t < 8 && comp_queue_take(cc_out, 64) != 0 { t = t + 1 }
+}
+
+fn cc_poison(uint64 p, uint64 n) {
+    uint64 i = 0
+    while i < n {
+        store8(p + i, 165)
+        i = i + 1
+    }
+}
+
+// ---- H3.3 ----------------------------------------------------------------------------------------
+
+fn cc_h33() {
+    uint64 i = 0
+    // (a) 200 pointer moves coalesce into one
+    cc_reset()
+    cc_snap()
+    i = 1
+    while i <= 200 {
+        ck_now = i
+        comp_post(COMP_EV_POINTER_MOVE, 0, i, 1000 - i, i & 7, 0, 0)
+        i = i + 1
+    }
+    ck_now = 0
+    ck_eq("H3.3", comp_queue_len(), 1, "(a) 200 moves: queue length")
+    ck_eq("H3.3", cc_rx(0), 200, "(a) the survivor is the newest, x")
+    ck_eq("H3.3", cc_ry(0), 800, "(a) the survivor's y is the newest")
+    ck_eq("H3.3", cc_ra(0), 0, "(a) the survivor's buttons are the newest (200 & 7)")
+    ck_eq("H3.3", cc_rt(0), 2000, "(a) the survivor's t_ms is the newest post's")
+    ck_eq("H3.3", cc_dco(), 199, "(a) coalesced")
+    ck_eq("H3.3", cc_dm() + cc_di(), 0, "(a) no drops")
+    ck_eq("H3.3", cc_dpo(), 200, "(a) posts counted")
+    // two touch moves of different contacts (mods bits 8..11) are not one motion; of the same contact they are
+    cc_reset()
+    comp_post(COMP_EV_TOUCH_MOVE, 0x100, 1, 1, 0, 0, 0)
+    comp_post(COMP_EV_TOUCH_MOVE, 0, 2, 2, 0, 0, 0)
+    ck_eq("H3.3", comp_queue_len(), 2, "(a) moves of two contacts do not coalesce")
+    comp_post(COMP_EV_TOUCH_MOVE, 0, 3, 3, 0, 0, 0)
+    ck_eq("H3.3", comp_queue_len(), 2, "(a) a move of the same contact does")
+    ck_eq("H3.3", cc_rx(1), 3, "(a) and replaces its position")
+    // EV_OVERFLOW is a reply, never a post: it takes no slot
+    ck_eq("H3.3", comp_post(COMP_EV_OVERFLOW, 0, 0, 0, 1, 1, 0), 0, "(a) a posted EV_OVERFLOW is refused")
+    ck_eq("H3.3", comp_queue_len(), 2, "(a) and takes no slot")
+
+    // (b) a move and a key per step, 70 steps: motion headroom evicts the OLDEST motion
+    cc_reset()
+    cc_snap()
+    i = 1
+    while i <= 70 {
+        cc_move(COMP_EV_POINTER_MOVE, i)
+        cc_key(i)
+        i = i + 1
+    }
+    ck_eq("H3.3", comp_queue_len(), 118, "(b) length")
+    ck_eq("H3.3", cc_count_kind(COMP_EV_KEY), 70, "(b) every key queued")
+    ck("H3.3", cc_run_ok(COMP_EV_KEY, 0, 1), "(b) keys 1..70 in order")
+    ck_eq("H3.3", cc_count_kind(COMP_EV_POINTER_MOVE), 48, "(b) moves left")
+    ck("H3.3", cc_run_ok(COMP_EV_POINTER_MOVE, 1, 23), "(b) the moves left are x = 23..70 in order")
+    ck_eq("H3.3", cc_dm(), 22, "(b) motion drops")
+    ck_eq("H3.3", cc_di(), 0, "(b) input drops")
+
+    // (c) five alternating motions, then 125 keys: input evicts motion before input
+    cc_reset()
+    cc_snap()
+    cc_move(COMP_EV_TOUCH_MOVE, 1)
+    cc_move(COMP_EV_POINTER_MOVE, 2)
+    cc_move(COMP_EV_TOUCH_MOVE, 3)
+    cc_move(COMP_EV_POINTER_MOVE, 4)
+    cc_move(COMP_EV_TOUCH_MOVE, 5)
+    ck_eq("H3.3", comp_queue_len(), 5, "(c) alternating kinds never coalesce")
+    i = 1
+    while i <= 125 {
+        cc_key(i)
+        i = i + 1
+    }
+    ck_eq("H3.3", comp_queue_len(), 125, "(c) length")
+    ck_eq("H3.3", cc_count_kind(COMP_EV_TOUCH_MOVE) + cc_count_kind(COMP_EV_POINTER_MOVE), 0, "(c) no motion left")
+    ck("H3.3", cc_run_ok(COMP_EV_KEY, 0, 1), "(c) keys 1..125 in order")
+    ck_eq("H3.3", cc_dm(), 5, "(c) motion drops")
+    ck_eq("H3.3", cc_di(), 0, "(c) input drops")
+
+    // (c2) five alternating motions, then 122 keys: only the two OLDEST motions are evicted
+    cc_reset()
+    cc_snap()
+    cc_move(COMP_EV_TOUCH_MOVE, 1)
+    cc_move(COMP_EV_POINTER_MOVE, 2)
+    cc_move(COMP_EV_TOUCH_MOVE, 3)
+    cc_move(COMP_EV_POINTER_MOVE, 4)
+    cc_move(COMP_EV_TOUCH_MOVE, 5)
+    i = 1
+    while i <= 122 {
+        cc_key(i)
+        i = i + 1
+    }
+    ck_eq("H3.3", comp_queue_len(), 125, "(c2) length")
+    ck_eq("H3.3", cc_count_kind(COMP_EV_TOUCH_MOVE) + cc_count_kind(COMP_EV_POINTER_MOVE), 3, "(c2) three motions left")
+    ck_eq("H3.3", cc_rx(0), 3, "(c2) the oldest survivor is x = 3")
+    ck_eq("H3.3", cc_rx(1), 4, "(c2) then x = 4")
+    ck_eq("H3.3", cc_rx(2), 5, "(c2) then x = 5 (the two oldest went)")
+    ck("H3.3", cc_run_ok(COMP_EV_KEY, 0, 1), "(c2) keys 1..122 in order")
+    ck_eq("H3.3", cc_dm(), 2, "(c2) motion drops")
+    ck_eq("H3.3", cc_di(), 0, "(c2) input drops")
+
+    // (d) 130 keys, then take in batches of 64: EV_OVERFLOW leads once, with the counts
+    cc_reset()
+    cc_snap()
+    i = 1
+    while i <= 130 {
+        cc_key(i)
+        i = i + 1
+    }
+    ck_eq("H3.3", comp_queue_len(), 125, "(d) the queue holds the newest 125")
+    uint64 n = comp_queue_take(cc_out, 64)
+    ck_eq("H3.3", n, 64, "(d) first take returns 64")
+    ck_eq("H3.3", load16(cc_out), COMP_EV_OVERFLOW, "(d) first record is EV_OVERFLOW")
+    ck_eq("H3.3", load32(cc_out + 16), 0, "(d) overflow a (motion drops)")
+    ck_eq("H3.3", load32(cc_out + 20), 5, "(d) overflow b (input drops)")
+    ck_eq("H3.3", load16(cc_out + 32), COMP_EV_KEY, "(d) then a key")
+    ck_eq("H3.3", load32(cc_out + 32 + 16), 6, "(d) the oldest five keys were dropped: first key 6")
+    ck_eq("H3.3", load32(cc_out + 63 * 32 + 16), 68, "(d) last key of the first batch 68")
+    n = comp_queue_take(cc_out, 64)
+    ck_eq("H3.3", n, 62, "(d) second take returns 62")
+    ck_eq("H3.3", load32(cc_out + 16), 69, "(d) second batch starts at key 69")
+    ck_eq("H3.3", load32(cc_out + 61 * 32 + 16), 130, "(d) second batch ends at key 130")
+    ck_eq("H3.3", comp_queue_take(cc_out, 64), 0, "(d) third take returns 0")
+    ck_eq("H3.3", comp_queue_take(cc_out, 64), 0, "(d) and a fourth, so no overflow record is left over")
+    ck_eq("H3.3", comp_queue_len(), 0, "(d) queue empty")
+
+    // (e) state events find their reserved slots in a full queue
+    cc_reset()
+    i = 1
+    while i <= 130 {
+        cc_key(i)
+        i = i + 1
+    }
+    comp_post(COMP_EV_QUIT, 0, 0, 0, 0, 0, 0)
+    comp_post(COMP_EV_FOCUS, 0, 0, 0, 0, 0, 0)
+    comp_post(COMP_EV_RESIZE, 0, 0, 0, 1080, 2276, 0)
+    ck_eq("H3.3", comp_queue_len(), 128, "(e) keys + three state events fill the queue")
+    ck_eq("H3.3", cc_rk(125), COMP_EV_QUIT, "(e) QUIT at slot 125")
+    ck_eq("H3.3", cc_rk(126), COMP_EV_FOCUS, "(e) FOCUS at slot 126")
+    ck_eq("H3.3", cc_rk(127), COMP_EV_RESIZE, "(e) RESIZE at slot 127")
+    ck_eq("H3.3", cc_ra(127), 1080, "(e) RESIZE a")
+    ck_eq("H3.3", cc_rb(127), 2276, "(e) RESIZE b")
+    ck_eq("H3.3", cc_ra(126), 0, "(e) FOCUS a")
+    ck_eq("H3.3", cc_ra(0), 6, "(e) the keys left are 6..130: first 6")
+
+    // (f) RESIZE and FOCUS replace to the tail, a second QUIT is a no-op
+    cc_reset()
+    comp_post(COMP_EV_RESIZE, 0, 0, 0, 0, 1, 0)
+    cc_key(5)
+    comp_post(COMP_EV_RESIZE, 0, 0, 0, 0, 2, 0)
+    comp_post(COMP_EV_QUIT, 0, 0, 0, 0, 0, 0)
+    comp_post(COMP_EV_QUIT, 0, 0, 0, 0, 0, 0)
+    ck_eq("H3.3", comp_queue_len(), 3, "(f) length")
+    ck_eq("H3.3", cc_kinds(), 7 * 256 + 9 * 16 + 11, "(f) KEY, RESIZE, QUIT in that order")
+    ck_eq("H3.3", cc_ra(0), 5, "(f) the key is 5")
+    ck_eq("H3.3", cc_rb(1), 2, "(f) the surviving RESIZE is the second")
+
+    // (g) one EV_OVERFLOW per drop period
+    cc_reset()
+    i = 1
+    while i <= 127 {
+        cc_key(i)
+        i = i + 1
+    }
+    ck_eq("H3.3", comp_queue_take(cc_out, 0), 0, "(g) take with max 0 returns 0")
+    n = comp_queue_take(cc_out, 1)
+    ck_eq("H3.3", n, 1, "(g) take with max 1 returns only the overflow record")
+    ck_eq("H3.3", load16(cc_out), COMP_EV_OVERFLOW, "(g) period 1 leads with EV_OVERFLOW (the max-0 take did not consume it)")
+    ck_eq("H3.3", load32(cc_out + 20), 2, "(g) period 1 b")
+    ck_eq("H3.3", comp_queue_len(), 125, "(g) and no key was taken with it")
+    ck_eq("H3.3", comp_queue_take(cc_out, 3), 3, "(g) take with max 3 returns 3 records")
+    ck_eq("H3.3", comp_queue_len(), 122, "(g) and leaves 122")
+    ck_eq("H3.3", load32(cc_out + 16), 3, "(g) starting at the oldest key, 3 (keys 1 and 2 were dropped)")
+    cc_drain()
+    ck_eq("H3.3", comp_queue_len(), 0, "(g) drained after period 1")
+    cc_key(1)
+    n = comp_queue_take(cc_out, 64)
+    ck_eq("H3.3", n, 1, "(g) a period with no drops: one record")
+    ck_eq("H3.3", load16(cc_out), COMP_EV_KEY, "(g) and it is the key, no overflow")
+    i = 1
+    while i <= 126 {
+        cc_key(i)
+        i = i + 1
+    }
+    n = comp_queue_take(cc_out, 64)
+    ck_eq("H3.3", load16(cc_out), COMP_EV_OVERFLOW, "(g) period 2 leads with EV_OVERFLOW")
+    ck_eq("H3.3", load32(cc_out + 16), 0, "(g) period 2 a")
+    ck_eq("H3.3", load32(cc_out + 20), 1, "(g) period 2 b carries only the new count")
+    cc_drain()
+    ck_eq("H3.3", comp_queue_len(), 0, "(g) drained after period 2")
+    // a motion drop period: 5 moves + 125 keys leaves 5 motion drops in `a`
+    cc_move(COMP_EV_TOUCH_MOVE, 1)
+    cc_move(COMP_EV_POINTER_MOVE, 2)
+    cc_move(COMP_EV_TOUCH_MOVE, 3)
+    i = 1
+    while i <= 125 {
+        cc_key(i)
+        i = i + 1
+    }
+    n = comp_queue_take(cc_out, 64)
+    ck_eq("H3.3", load16(cc_out), COMP_EV_OVERFLOW, "(g) period 3 leads with EV_OVERFLOW")
+    ck_eq("H3.3", load32(cc_out + 16), 3, "(g) period 3 a (motion drops)")
+    ck_eq("H3.3", load32(cc_out + 20), 0, "(g) period 3 b")
+
+    // (h) records land whole: nothing of a poisoned buffer survives in a taken record
+    cc_reset()
+    uint64 j = 0
+    while j < 64 {
+        cc_key(7)
+        j = j + 1
+    }
+    comp_post(COMP_EV_TEXT, 1, 0, 0, 2, 0, 0x6261)
+    comp_post(COMP_EV_POINTER_MOVE, 0, 100, 200, 1, 0, 0)
+    cc_poison(cc_out, 8192)
+    n = comp_queue_take(cc_out, 64)
+    uint64 bad = 0
+    j = 0
+    while j < n * COMP_REC {
+        if load8(cc_out + j) == 165 { bad = bad + 1 }
+        j = j + 1
+    }
+    ck_eq("H3.3", bad, 0, "(h) no 0xA5 left in 64 taken records")
+    ck_eq("H3.3", load32(cc_out + 63 * 32 + 24), 0, "(h) a keyless-text record has NUL text")
+    cc_reset()
+    comp_post(COMP_EV_TEXT, 1, 0, 0, 2, 0, 0x6261)
+    ck_now = 7
+    comp_post(COMP_EV_TEXT, 1, 0, 0, 2, 0, 0x6261)
+    ck_now = 0
+    cc_poison(cc_out, 8192)
+    n = comp_queue_take(cc_out, 64)
+    ck_eq("H3.3", n, 2, "(h) two text records taken")
+    ck_eq("H3.3", load64(cc_out + 24), 0x6261, "(h) text 'ab' then six NULs")
+    ck_eq("H3.3", load32(cc_out + 20), 0, "(h) b is written (0)")
+    ck_eq("H3.3", load32(cc_out + 4), 0, "(h) t_ms of a record posted at tick 0 is 0")
+    ck_eq("H3.3", load32(cc_out + 32 + 4), 70, "(h) t_ms of a record posted at tick 7 is 70 (the layer's time)")
+    // the overflow record is whole too
+    cc_reset()
+    j = 1
+    while j <= 128 {
+        cc_key(j)
+        j = j + 1
+    }
+    cc_poison(cc_out, 8192)
+    n = comp_queue_take(cc_out, 64)
+    bad = 0
+    j = 0
+    while j < n * COMP_REC {
+        if load8(cc_out + j) == 165 { bad = bad + 1 }
+        j = j + 1
+    }
+    ck_eq("H3.3", bad, 0, "(h) no 0xA5 left in a take that leads with EV_OVERFLOW")
+}
+
+// ---- H3.5 ----------------------------------------------------------------------------------------
+
+fn cc_clock_is(uint64 unix, uint64 tz, uint64 want, uint64 what) {
+    cc_poison(cc_str, 64)
+    uint64 n = sb_fmt_clock(unix, tz, cc_str)
+    uint64 v = 0
+    if n == 5 && load8(cc_str + 5) == 0 {
+        uint64 i = 0
+        v = 1
+        while i < 5 {
+            if load8(cc_str + i) != load8(want + i) { v = 0 }
+            i = i + 1
+        }
+    }
+    cc_begin("H3.5", v)
+    cc_s(what)
+    cc_s(" = ")
+    cc_s(cc_str)
+    cc_flush()
+}
+
+fn cc_h35() {
+    cc_clock_is(86340, 0, "23:59", "sb_fmt_clock(86340, 0)")
+    cc_clock_is(86400, 0, "00:00", "sb_fmt_clock(86400, 0) wraps at midnight")
+    cc_clock_is(1800, 0 - 3600, "23:30", "sb_fmt_clock(1800, -3600) wraps back across midnight")
+    cc_clock_is(0, 10800, "03:00", "sb_fmt_clock(0, +10800)")
+    ck_eq("H3.5", ui_tz_set("+03:00"), 0, "ui_tz_set(+03:00) accepted")
+    ck_eq("H3.5", ui_tz_v(), 10800, "+03:00 stores +10800")
+    ck_eq("H3.5", ui_tz_set("-01:00"), 0, "ui_tz_set(-01:00) accepted")
+    ck_eq("H3.5", ui_tz_v(), 0xFFFFFFFFFFFFF1F0, "-01:00 stores -3600 as two's complement")
+    cc_poison(cc_str, 64)
+    uint64 n = ui_tz_fmt(0 - 3600, cc_str)
+    ck_eq("H3.5", n, 6, "ui_tz_fmt(-3600) returns 6")
+    ck("H3.5", load8(cc_str) == 45 && load8(cc_str + 1) == 48 && load8(cc_str + 2) == 49 && load8(cc_str + 3) == 58 && load8(cc_str + 4) == 48 && load8(cc_str + 5) == 48 && load8(cc_str + 6) == 0, "ui_tz_fmt(-3600) writes -01:00")
+    cc_poison(cc_str, 64)
+    n = ui_tz_fmt(19800, cc_str)
+    ck("H3.5", n == 6 && load8(cc_str) == 43 && load8(cc_str + 1) == 48 && load8(cc_str + 2) == 53 && load8(cc_str + 4) == 51 && load8(cc_str + 5) == 48, "ui_tz_fmt(+19800) writes +05:30")
+    cc_poison(cc_str, 64)
+    n = ui_tz_fmt(50400, cc_str)
+    ck("H3.5", n == 6 && load8(cc_str) == 43 && load8(cc_str + 1) == 49 && load8(cc_str + 2) == 52 && load8(cc_str + 3) == 58 && load8(cc_str + 4) == 48 && load8(cc_str + 5) == 48 && load8(cc_str + 6) == 0, "ui_tz_fmt(+50400) writes +14:00")
+    cc_poison(cc_str, 64)
+    n = ui_tz_fmt(0 - 43200, cc_str)
+    ck("H3.5", n == 6 && load8(cc_str) == 45 && load8(cc_str + 1) == 49 && load8(cc_str + 2) == 50 && load8(cc_str + 3) == 58 && load8(cc_str + 4) == 48 && load8(cc_str + 5) == 48 && load8(cc_str + 6) == 0, "ui_tz_fmt(-43200) writes -12:00")
+}
+
+// ---- H3.6 ----------------------------------------------------------------------------------------
+
+fn cc_h36() {
+    ck_eq("H3.6", ui_hang_verdict(0, 0, 0, 9999, 1000), 0, "no surface: no hang")
+    ck_eq("H3.6", ui_hang_verdict(1, 1, 0, 9999, 1000), 0, "inside a service: no hang")
+    ck_eq("H3.6", ui_hang_verdict(1, 0, 100, 1099, 1000), 0, "999 ticks since alive: not yet")
+    ck_eq("H3.6", ui_hang_verdict(1, 0, 100, 1100, 1000), 1, "1000 ticks since alive: hung")
+    ck_eq("H3.6", ui_hang_verdict(1, 0, 100, 1101, 1000), 1, "1001 ticks since alive: hung")
+    ck_eq("H3.6", ui_hang_verdict(1, 0, 200, 100, 1000), 0, "a last_alive in the future never kills (no u64 wrap)")
+    ck_eq("H3.6", ui_quit_verdict(0, 0, 500, 9999), 0, "no surface: no quit kill")
+    ck_eq("H3.6", ui_quit_verdict(1, 1, 500, 9999), 0, "inside a service: no quit kill")
+    ck_eq("H3.6", ui_quit_verdict(1, 0, 0, 9999), 0, "no quit requested: no quit kill")
+    ck_eq("H3.6", ui_quit_verdict(1, 0, 500, 499), 0, "before the deadline: no quit kill")
+    ck_eq("H3.6", ui_quit_verdict(1, 0, 500, 500), 1, "at the deadline: quit kill")
+}
+
+// ---- H3.11 ---------------------------------------------------------------------------------------
+
+fn cc_h311() {
+    cc_reset()
+    ck_now = 1000
+    comp_quit_req = 0
+    comp_quit_t = 0
+    comp_quit_at = 0
+    comp_con_discarded = 0
+    ck_feeds = 0
+    ck_eq("H3.11", comp_con_byte(97), 0, "'a' is discarded")
+    ck_eq("H3.11", comp_con_byte(98), 0, "'b' is discarded")
+    ck_eq("H3.11", comp_con_byte(3), 1, "0x03 asks to quit")
+    ck_eq("H3.11", comp_con_byte(99), 0, "'c' after it is discarded")
+    ck_eq("H3.11", comp_quit_req, 1, "comp_quit_req set")
+    ck_eq("H3.11", comp_con_discarded, 3, "three bytes discarded, 0x03 not among them")
+    ck_eq("H3.11", ck_feeds, 0, "no byte reached feed_key")
+    ck_eq("H3.11", comp_queue_len(), 1, "one EV_QUIT queued")
+    ck_eq("H3.11", cc_rk(0), COMP_EV_QUIT, "and it is EV_QUIT")
+    ck_eq("H3.11", comp_quit_t, 1300, "the grace ends 300 ticks after the request")
+    ck_eq("H3.11", comp_quit_at, 1000, "the request tick is kept")
+    uint64 tn = comp_queue_take(cc_out, 64)
+    ck_eq("H3.11", tn, 1, "the app takes the one EV_QUIT")
+    ck_eq("H3.11", load16(cc_out), COMP_EV_QUIT, "and it is EV_QUIT")
+    ck_now = 1010
+    ck_eq("H3.11", comp_con_byte(3), 1, "a second 0x03 still reads as a quit request")
+    ck_eq("H3.11", comp_quit_t, 1300, "a second 0x03 does not extend the grace")
+    ck_eq("H3.11", comp_queue_len(), 0, "a second 0x03, after the app took the first EV_QUIT, queues nothing")
+    ck_eq("H3.11", comp_con_discarded, 3, "and counts nothing")
+    ck_now = 0
+}
+
+// ---- HB1 -----------------------------------------------------------------------------------------
+
+// post one key through the map into a clean queue; the verdict is: it returned `posted`, the queue
+// holds `posted` records (never more than one), and record 0 is `kind` with a, mods, text as given
+fn cc_keyrow(uint64 k, uint64 shift, uint64 ctrl, uint64 caps, uint64 kind, uint64 a, uint64 mods, uint64 text, uint64 what) {
+    cc_reset()
+    uint64 r = comp_key_ps2(k, shift | (ctrl << 1) | (caps << 3))
+    uint64 v = 0
+    if kind == 0 {
+        if r == 0 && comp_queue_len() == 0 { v = 1 }
+    } else {
+        if r == 1 && comp_queue_len() == 1 && cc_rk(0) == kind && cc_ra(0) == a && cc_rmods(0) == mods && cc_rtext(0) == text { v = 1 }
+    }
+    cc_begin("HB1", v)
+    cc_s(what)
+    if v == 0 {
+        cc_s(" (returned ")
+        cc_d(r)
+        cc_s(", queued ")
+        cc_d(comp_queue_len())
+        if comp_queue_len() != 0 {
+            cc_s(", kind ")
+            cc_d(cc_rk(0))
+            cc_s(" a ")
+            cc_d(cc_ra(0))
+            cc_s(" mods ")
+            cc_d(cc_rmods(0))
+            cc_s(" text ")
+            cc_d(cc_rtext(0))
+        }
+        cc_s(")")
+    }
+    cc_flush()
+}
+
+// the same, for a key that comes with ALT (or any mods word): one mods word in (fix round 1, review I2)
+fn cc_keyrow_m(uint64 k, uint64 mods_in, uint64 kind, uint64 a, uint64 mods, uint64 text, uint64 what) {
+    cc_reset()
+    uint64 r = comp_key_ps2(k, mods_in)
+    uint64 v = 0
+    if r == 1 && comp_queue_len() == 1 && cc_rk(0) == kind && cc_ra(0) == a && cc_rmods(0) == mods && cc_rtext(0) == text { v = 1 }
+    cc_begin("HB1", v)
+    cc_s(what)
+    if v == 0 {
+        cc_s(" (returned ")
+        cc_d(r)
+        cc_s(", queued ")
+        cc_d(comp_queue_len())
+        if comp_queue_len() != 0 {
+            cc_s(", mods ")
+            cc_d(cc_rmods(0))
+        }
+        cc_s(")")
+    }
+    cc_flush()
+}
+
+fn cc_hb1() {
+    cc_keyrow_m(113, 4, COMP_EV_TEXT, 1, 4, 113, "Alt+q is EV_TEXT 'q' with mods 4 (alt)")
+    cc_keyrow_m(0x102, 4, COMP_EV_KEY, 0x102, 4, 0, "Alt+Left is EV_KEY 0x102 with mods 4")
+    cc_keyrow_m(17, 6, COMP_EV_KEY, 113, 6, 0, "Ctrl+Alt+Q reaches the map as EV_KEY 'q', mods 6 (the KERNEL consumes the chord before it, not the map)")
+    cc_keyrow_m(113, 0x1F4, COMP_EV_TEXT, 1, 4, 113, "bits above caps are not copied (mods 0x1F4 records 4)")
+    cc_keyrow(97, 0, 0, 0, COMP_EV_TEXT, 1, 0, 97, "'a' is EV_TEXT 'a' and nothing else")
+    cc_keyrow(65, 1, 0, 0, COMP_EV_TEXT, 1, 1, 65, "'A' with shift is EV_TEXT 'A', mods 1")
+    cc_keyrow(32, 0, 0, 0, COMP_EV_TEXT, 1, 0, 32, "space is EV_TEXT ' '")
+    cc_keyrow(10, 0, 0, 0, COMP_EV_KEY, 13, 0, 0, "Enter (10) is EV_KEY 13")
+    cc_keyrow(8, 0, 0, 0, COMP_EV_KEY, 8, 0, 0, "Backspace is EV_KEY 8")
+    cc_keyrow(9, 1, 0, 0, COMP_EV_KEY, 9, 1, 0, "Shift+Tab is EV_KEY 9, mods 1")
+    cc_keyrow(27, 0, 0, 0, COMP_EV_KEY, 27, 0, 0, "Escape is EV_KEY 27")
+    cc_keyrow(0x102, 0, 0, 0, COMP_EV_KEY, 0x102, 0, 0, "Left is EV_KEY 0x102")
+    cc_keyrow(3, 0, 1, 0, COMP_EV_KEY, 99, 2, 0, "Ctrl+C is EV_KEY 'c', mods 2 (never a quit)")
+    cc_keyrow(97, 0, 0, 1, COMP_EV_TEXT, 1, 8, 97, "'a' with caps carries mods 8")
+    cc_keyrow(0, 0, 0, 0, 0, 0, 0, 0, "no key (0) posts nothing")
+    cc_keyrow(0x109, 0, 0, 0, 0, 0, 0, 0, "0x109 posts nothing")
+    cc_keyrow(0x100, 0, 0, 0, COMP_EV_KEY, 0x100, 0, 0, "Up is EV_KEY 0x100")
+    cc_keyrow(0x108, 0, 0, 0, COMP_EV_KEY, 0x108, 0, 0, "PgDn is EV_KEY 0x108")
+    cc_keyrow(126, 0, 0, 0, COMP_EV_TEXT, 1, 0, 126, "'~' (126) is EV_TEXT")
+    cc_keyrow(127, 0, 0, 0, 0, 0, 0, 0, "127 posts nothing")
+    cc_keyrow(5, 0, 0, 0, 0, 0, 0, 0, "a control code (5) without ctrl posts nothing")
+    cc_keyrow(26, 0, 1, 0, COMP_EV_KEY, 122, 2, 0, "Ctrl+Z (26) is EV_KEY 'z', mods 2")
+    cc_keyrow(27, 0, 1, 0, COMP_EV_KEY, 27, 2, 0, "Ctrl+Escape (27) is EV_KEY 27, not a letter")
+    cc_keyrow(8, 0, 1, 0, COMP_EV_KEY, 104, 2, 0, "Ctrl+Backspace arrives as Ctrl+H: EV_KEY 'h'")
+    cc_keyrow(31, 0, 0, 0, 0, 0, 0, 0, "31 posts nothing")
+    cc_keyrow(0xFF, 0, 0, 0, 0, 0, 0, 0, "0xFF posts nothing")
+    comp_quit_req = 0
+    cc_keyrow(3, 0, 1, 0, COMP_EV_KEY, 99, 2, 0, "Ctrl+C again: still a key")
+    ck_eq("HB1", comp_quit_req, 0, "a PS/2 Ctrl+C never asks to quit")
+}
+
+// ---- HB2 -----------------------------------------------------------------------------------------
+
+fn cc_hb2() {
+    cc_reset()
+    comp_set_fg(0)
+    ck_eq("HB2", comp_queue_len(), 1, "fg 1 -> 0 queues one record")
+    ck_eq("HB2", cc_rk(0), COMP_EV_FOCUS, "it is EV_FOCUS")
+    ck_eq("HB2", cc_ra(0), 0, "with a = 0")
+    comp_queue_reset()
+    cc_snap()
+    uint64 posted = 0
+    posted = posted + comp_post(COMP_EV_TOUCH_DOWN, 0, 1, 1, 0, 0, 0)
+    posted = posted + comp_post(COMP_EV_TOUCH_UP, 0, 1, 1, 0, 0, 0)
+    posted = posted + comp_post(COMP_EV_POINTER_MOVE, 0, 1, 1, 0, 0, 0)
+    posted = posted + comp_post(COMP_EV_POINTER_BUTTON, 0, 1, 1, 1, 1, 0)
+    posted = posted + comp_post(COMP_EV_WHEEL, 0, 1, 1, 1, 0, 0)
+    posted = posted + comp_post(COMP_EV_KEY, 0, 0, 0, 65, 0, 0)
+    posted = posted + comp_post(COMP_EV_TEXT, 0, 0, 0, 1, 0, 0x41)
+    ck_eq("HB2", posted, 0, "in the background none of kinds 1 3 4 5 6 7 8 reports queued")
+    ck_eq("HB2", cc_dpo(), 0, "and none counts as a post")
+    ck_eq("HB2", comp_queue_len(), 0, "and the queue stays empty")
+    ck_eq("HB2", cc_dm() + cc_di(), 0, "and no drop counter moves")
+    ck_eq("HB2", comp_queue_take(cc_out, 64), 0, "so no EV_OVERFLOW leads the next take")
+    posted = comp_post(COMP_EV_TOUCH_MOVE, 0, 1, 1, 0, 0, 0)
+    ck_eq("HB2", posted + comp_queue_len() + cc_dm() + cc_di(), 0, "a touch move in the background is discarded uncounted")
+    ck_eq("HB2", comp_post(COMP_EV_RESIZE, 0, 0, 0, 640, 480, 0), 1, "RESIZE is queued in the background")
+    ck_eq("HB2", comp_post(COMP_EV_FOCUS, 0, 0, 0, 1, 0, 0), 1, "FOCUS is queued in the background")
+    ck_eq("HB2", comp_post(COMP_EV_QUIT, 0, 0, 0, 0, 0, 0), 1, "QUIT is queued in the background")
+    ck_eq("HB2", comp_queue_len(), 3, "three state records queued")
+    // the focus pair: FOCUS 0 then, by replacement, one FOCUS 1
+    cc_reset()
+    comp_set_fg(0)
+    comp_set_fg(1)
+    ck_eq("HB2", comp_queue_len(), 1, "fg 1 -> 0 -> 1 leaves one record (replacement)")
+    ck_eq("HB2", cc_rk(0), COMP_EV_FOCUS, "it is EV_FOCUS")
+    ck_eq("HB2", cc_ra(0), 1, "the latest value, a = 1")
+    ck_eq("HB2", comp_queue_take(cc_out, 64), 1, "the app takes the one FOCUS")
+    ck_eq("HB2", load32(cc_out + 16), 1, "it says a = 1")
+    comp_set_fg(1)
+    ck_eq("HB2", comp_queue_len(), 0, "fg 1 -> 1 queues nothing")
+    comp_set_fg(5)
+    ck_eq("HB2", comp_queue_len(), 0, "any non-zero fg is 1: still nothing queued")
+    comp_set_fg(0)
+    comp_set_fg(5)
+    ck_eq("HB2", comp_queue_len(), 1, "fg 0 -> 5 queues one FOCUS")
+    ck_eq("HB2", cc_ra(0), 1, "whose a is 1, not 5")
+}
+
+// ---- HB3 -----------------------------------------------------------------------------------------
+
+fn cc_hang_bad(uint64 text, uint64 what) {
+    uint64 before = ui_hang_v()
+    uint64 rc = ui_hang_set(text)
+    uint64 v = 0
+    if rc == 408 && ui_hang_v() == before { v = 1 }
+    cc_begin("HB3", v)
+    cc_s("uihang ")
+    cc_s(what)
+    cc_s(" -> ")
+    cc_d(rc)
+    cc_s(", budget ")
+    cc_d(ui_hang_v())
+    cc_flush()
+}
+
+fn cc_tz_bad(uint64 text) {
+    uint64 before = ui_tz_v()
+    uint64 usr = ui_tz_user()
+    uint64 rc = ui_tz_set(text)
+    uint64 v = 0
+    if rc == 409 && ui_tz_v() == before && ui_tz_user() == usr { v = 1 }
+    cc_begin("HB3", v)
+    cc_s("tz '")
+    cc_s(text)
+    cc_s("' -> ")
+    cc_d(rc)
+    cc_s(", offset ")
+    cc_d(ui_tz_v())
+    cc_flush()
+}
+
+fn cc_tz_good(uint64 text, uint64 want) {
+    uint64 rc = ui_tz_set(text)
+    uint64 v = 0
+    if rc == 0 && ui_tz_v() == want && ui_tz_user() == 1 { v = 1 }
+    cc_begin("HB3", v)
+    cc_s("tz '")
+    cc_s(text)
+    cc_s("' -> ")
+    cc_d(rc)
+    cc_s(", offset ")
+    cc_d(ui_tz_v())
+    cc_flush()
+}
+
+fn cc_hb3() {
+    ck_eq("HB3", ui_hang_v(), 1000, "the default hang budget is 1000 ticks")
+    cc_hang_bad("0", "0")
+    cc_hang_bad("2501", "2501")
+    cc_hang_bad("x", "x")
+    cc_hang_bad("", "(empty)")
+    cc_hang_bad("12a", "12a")
+    cc_hang_bad("-1", "-1")
+    cc_hang_bad("99999999999999999999999", "a 23-digit number")
+    ck_eq("HB3", ui_hang_set("1"), 0, "uihang 1 accepted")
+    ck_eq("HB3", ui_hang_v(), 1, "and stored")
+    ck_eq("HB3", ui_hang_set("2500"), 0, "uihang 2500 accepted")
+    ck_eq("HB3", ui_hang_v(), 2500, "and stored")
+    ck_eq("HB3", ui_hang_set("0042"), 0, "uihang 0042 accepted (leading zeros)")
+    ck_eq("HB3", ui_hang_v(), 42, "as 42")
+    // tz: begin from a known offset and a clear user flag
+    ui_tz = 3600
+    ui_tz_usr = 0
+    cc_tz_bad("+15:00")
+    cc_tz_bad("3")
+    cc_tz_bad("+03:60")
+    cc_tz_bad("-12:01")
+    cc_tz_bad("+14:01")
+    cc_tz_bad("03:00")
+    cc_tz_bad("+3:00")
+    cc_tz_bad("+03:0")
+    cc_tz_bad("")
+    cc_tz_bad("+03:000")
+    cc_tz_bad("+03-00")
+    ck_eq("HB3", ui_tz_user(), 0, "no refusal set the user flag")
+    cc_tz_good("+14:00", 50400)
+    cc_tz_good("-12:00", 0 - 43200)
+    cc_tz_good("+05:30", 19800)
+    ck_eq("HB3", ui_tz_user(), 1, "ui_tz_user() is 1 after a good set")
+}
+
+// ======================================================================================================
+// Task B2
+// ======================================================================================================
+
+// the memory the cases use, all inside the fake arena: the app's buffer, an out buffer, a destination
+fn cc2_buf() -> uint64 { return ck_a0() }
+fn cc2_out() -> uint64 { return ck_a0() + 1572864 }
+fn cc2_dst() -> uint64 { return ck_a0() + 1703936 }
+
+// a clean compositor and clean stubs: comp_init, a display, the clock at 100, nothing logged
+fn cc2_fresh() {
+    comp_init()
+    ck_display = 1
+    ck_maxw = 944
+    ck_maxh = 636
+    ck_unix = 1792499640
+    svc_kernel_rsp = 4096
+    ck_now = 100
+    ck_tickn = 0
+    ck_tick_depth = 0
+    ck_irq = 0
+    ck_irq_ons = 0
+    ck_irq_offs = 0
+    ck_idles = 0
+    ck_takes = 0
+    ck_rels = 0
+    ck_copies = 0
+    ck_ring_n = 0
+    ck_nerr = 0
+    ck_logn = 0
+    ck_capn = 0
+    store8(ck_cap, 0)
+    ck_ev_at = 0
+    ck_jump_at = 0
+    ck_feeds = 0
+    ck_in_svc = 0
+    ck_kill_code = 0
+    ck_marks = 0
+    ck_exits = 0
+    ck_exit_code = 0
+    ck_exit_depth = 0
+    ck_exit_kc = 0
+    ck_exit_irq = 0
+}
+
+fn cc2_create() -> uint64 { return comp_svc(13, cc2_out(), 48, 0) }
+
+fn cc_err_is(uint64 id, uint64 i, uint64 want, uint64 what) {
+    ck_eq(id, load64(ck_errs + i * 8), want, what)
+}
+
+// x | y << 16 | w << 32 | h << 48
+fn cc_rect(uint64 x, uint64 y, uint64 w, uint64 h) -> uint64 { return x | (y << 16) | (w << 32) | (h << 48) }
+
+// ---- H3.1 ----------------------------------------------------------------------------------------
+
+fn cc_h31() {
+    cc2_fresh()
+    uint64 valid = cc2_buf()
+    uint64 r = cc_rect(0, 0, 1, 1)
+    ck_eq("H3.1", comp_svc(14, valid, 0, 2), 401, "present before any surface (bad flags too) = 401 first")
+    ck_eq("H3.1", comp_svc(14, ck_a0() + 2, 0, 0), 401, "present of an unaligned buffer before any surface = 401")
+    ck_eq("H3.1", ck_ring_n + ck_logn, 0, "neither refusal records anything or touches the layer")
+    ck_eq("H3.1", cc2_create(), 1, "surface_info creates the surface")
+    ck_eq("H3.1", comp_svc(14, ck_a0() + 2, r, 2), 399, "bad flag bits on an unaligned buffer = 399, before 400")
+    ck_eq("H3.1", ck_ring_n, 0, "399 is not recorded")
+    ck_eq("H3.1", comp_svc(14, ck_a1() + 2, r, 0), 400, "unaligned and outside the arena = 400, before 182")
+    ck_eq("H3.1", ck_ring_n, 0, "400 leaves the crash ring empty")
+    ck_eq("H3.1", comp_svc(14, ck_a1(), cc_rect(0, 0, 0, 0), 0), 182, "flags-only outside the arena = 182 (the whole buffer is checked)")
+    ck_eq("H3.1", comp_svc(14, ck_a1(), cc_rect(0xFFFF, 0, 0xFFFF, 1), 0), 182, "an overflowing rect outside the arena = 182 before 398")
+    ck_eq("H3.1", comp_presents_v(), 0, "nothing accepted so far")
+    ck_log_reset()
+    ck_eq("H3.1", comp_svc(14, valid, cc_rect(600, 0, 40, 1), 0), 1, "x 600 + w 40 = the width: accepted")
+    ck_eq("H3.1", ck_logn, 2, "the accepted present logged two calls")
+    ck_eq("H3.1", load64(ck_log), 1, "the first is the copy")
+    ck_eq("H3.1", load64(ck_log + 8), 2, "the second is the tick: the frame is on the screen when present returns")
+    ck_eq("H3.1", ck_cp_w * 1000 + ck_cp_h, 40001, "the layer copied w 40 h 1")
+    ck_eq("H3.1", ck_cp_x, 600, "from x 600")
+    ck_eq("H3.1", ck_cp_y, 0, "and y 0")
+    ck_eq("H3.1", ck_cp_buf, valid, "of the app's buffer")
+    ck_eq("H3.1", comp_svc(14, valid, cc_rect(601, 0, 40, 1), 0), 398, "x 601 + w 40 > 640 = 398")
+    ck_eq("H3.1", comp_svc(14, valid, cc_rect(0, 479, 1, 1), 0), 1, "y 479 + h 1 = the height: accepted")
+    ck_eq("H3.1", ck_cp_y, 479, "the layer copied from y 479")
+    ck_eq("H3.1", ck_cp_x, 0, "and x 0")
+    uint64 tk = ck_tickn
+    ck_eq("H3.1", comp_svc(14, valid, cc_rect(0, 480, 1, 1), 0), 398, "y 480 + h 1 > 480 = 398")
+    ck_eq("H3.1", ck_tickn - tk, 1, "a refused present with a surface still runs one tick")
+    uint64 c0 = ck_copies
+    ck_eq("H3.1", comp_svc(14, valid, cc_rect(0xFFFF, 0, 0, 1), 0), 1, "flags-only with x 0xFFFF and w 0: accepted")
+    ck_eq("H3.1", comp_svc(14, valid, cc_rect(0, 0, 5, 0), 0), 1, "flags-only with h 0: accepted")
+    ck_eq("H3.1", ck_copies - c0, 0, "a flags-only present copies nothing")
+    ck_eq("H3.1", comp_presents_v(), 4, "four presents accepted (the two flags-only count)")
+    ck_eq("H3.1", ck_ring_n, 2, "the crash ring holds exactly two events (398 is never recorded)")
+    ck_eq("H3.1", load64(ck_ring), 182, "the first is 182")
+    ck_eq("H3.1", load64(ck_ring + 8), 182, "the second is 182")
+    ck_eq("H3.1", ck_nerr, 8, "ar_set_err was called eight times")
+    cc_err_is("H3.1", 0, 401, "first 401")
+    cc_err_is("H3.1", 1, 401, "then 401")
+    cc_err_is("H3.1", 2, 399, "then 399")
+    cc_err_is("H3.1", 3, 400, "then 400")
+    cc_err_is("H3.1", 4, 182, "then 182 (stamped by svc_ptr_ok alone)")
+    cc_err_is("H3.1", 5, 182, "then 182")
+    cc_err_is("H3.1", 6, 398, "then 398")
+    cc_err_is("H3.1", 7, 398, "then 398")
+    ck_eq("H3.1", comp_refused_v(401), 2, "refusal count 401")
+    ck_eq("H3.1", comp_refused_v(399), 1, "refusal count 399")
+    ck_eq("H3.1", comp_refused_v(400), 1, "refusal count 400")
+    ck_eq("H3.1", comp_refused_v(182), 2, "refusal count 182")
+    ck_eq("H3.1", comp_refused_v(398), 2, "refusal count 398")
+    ck_eq("H3.1", comp_refused_v(404), 0, "a code present never returns counts 0")
+    // the keyboard flag follows the last accepted present
+    ck_eq("H3.1", comp_svc(14, valid, cc_rect(0, 0, 1, 1), UI_PF_TEXT), 1, "a present with UI_PF_TEXT is accepted")
+    ck_eq("H3.1", comp_kbd_want, 1, "and comp_kbd_want is 1")
+    ck_eq("H3.1", comp_svc(14, valid, cc_rect(0, 0, 1, 1), 0), 1, "a later present without it")
+    ck_eq("H3.1", comp_kbd_want, 0, "clears comp_kbd_want")
+    // a refused present stores nothing
+    comp_buf = 0
+    ck_eq("H3.1", comp_svc(14, valid + 4, cc_rect(601, 0, 40, 1), 0), 398, "a refused present")
+    ck_eq("H3.1", comp_buf, 0, "does not store its buffer")
+    // the whole buffer is checked, not the rect: a buffer that starts inside and ends outside
+    ck_eq("H3.1", comp_svc(14, ck_a1() - 4096, cc_rect(0, 0, 1, 1), 0), 182, "a buffer whose last rows leave the arena = 182 though the rect is inside")
+}
+
+fn ck_log_reset() {
+    ck_logn = 0
+}
+
+// ---- H3.2 ----------------------------------------------------------------------------------------
+
+fn cc_fill_dst(uint64 rows) {
+    uint64 i = 0
+    while i < rows * 80 {
+        store32(cc2_dst() + i * 4, 0xDEADBEEF)
+        i = i + 1
+    }
+}
+
+fn cc_dpx(uint64 x, uint64 y) -> uint64 { return load32(cc2_dst() + y * 320 + x * 4) }
+
+fn cc_h32() {
+    cc2_fresh()
+    // a 64 x 64 surface whose pixel i is 0x00100000 + i (alpha 0), except pixel 0 = 0x00123456
+    comp_have = 1
+    comp_w = 64
+    comp_h = 64
+    comp_buf = cc2_buf()
+    uint64 i = 0
+    while i < 4096 {
+        store32(cc2_buf() + i * 4, 0x00100000 + i)
+        i = i + 1
+    }
+    store32(cc2_buf(), 0x00123456)
+    // destination: 80 px pitch (320 B), 72 rows (the last 8 are a guard), all a sentinel
+    cc_fill_dst(72)
+    ck_eq("H3.2", comp_blit(cc2_dst(), 320, 0, 8, 0, 8, 64, 64), 3584, "origin (0, 8), clip y >= 8 and < 64: 64 x 56 pixels")
+    ck_eq("H3.2", cc_dpx(0, 8), 0xFF123456, "destination (0, 8) = the surface's (0, 0) with alpha forced")
+    ck_eq("H3.2", cc_dpx(63, 63), 0xFF100000 + 55 * 64 + 63, "destination (63, 63) = the surface's (63, 55)")
+    ck_eq("H3.2", cc_dpx(1, 9), 0xFF100000 + 64 + 1, "destination (1, 9) = the surface's (1, 1): rows land by pitch")
+    uint64 bad = 0
+    uint64 y = 0
+    uint64 x = 0
+    while y < 8 {
+        x = 0
+        while x < 80 {
+            if cc_dpx(x, y) != 0xDEADBEEF { bad = bad + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    ck_eq("H3.2", bad, 0, "rows 0..7 are still their sentinel")
+    bad = 0
+    y = 64
+    while y < 72 {
+        x = 0
+        while x < 80 {
+            if cc_dpx(x, y) != 0xDEADBEEF { bad = bad + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    ck_eq("H3.2", bad, 0, "the guard rows below the clip are untouched (the surface's rows 56..63 are clipped)")
+    bad = 0
+    y = 8
+    while y < 64 {
+        x = 64
+        while x < 80 {
+            if cc_dpx(x, y) != 0xDEADBEEF { bad = bad + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    ck_eq("H3.2", bad, 0, "columns 64..79 are untouched")
+    // a clip in the middle: origin (4, 4), clip [10, 50) x [12, 40)
+    cc_fill_dst(72)
+    ck_eq("H3.2", comp_blit(cc2_dst(), 320, 4, 4, 10, 12, 50, 40), 1120, "origin (4, 4), clip x 10..49, y 12..39: 40 x 28 pixels")
+    ck_eq("H3.2", cc_dpx(10, 12), 0xFF100000 + 8 * 64 + 6, "its first pixel is the surface's (6, 8)")
+    ck_eq("H3.2", cc_dpx(49, 39), 0xFF100000 + 35 * 64 + 45, "its last pixel is the surface's (45, 35)")
+    ck_eq("H3.2", cc_dpx(9, 20), 0xDEADBEEF, "the column left of cx0 is untouched")
+    ck_eq("H3.2", cc_dpx(50, 20), 0xDEADBEEF, "the column at cx1 is untouched")
+    ck_eq("H3.2", cc_dpx(20, 11), 0xDEADBEEF, "the row above cy0 is untouched (the origin row 4 is clipped away)")
+    ck_eq("H3.2", cc_dpx(20, 40), 0xDEADBEEF, "the row at cy1 is untouched")
+    // a buffer that is no longer wholly the arena is not read
+    comp_buf = ck_a1() - 4
+    cc_fill_dst(72)
+    ck_eq("H3.2", comp_blit(cc2_dst(), 320, 0, 0, 0, 0, 64, 64), 0, "a buffer that leaves the arena: 0 pixels")
+    ck_eq("H3.2", cc_dpx(0, 0), 0xDEADBEEF, "and nothing written")
+}
+
+// ---- H3.8 ----------------------------------------------------------------------------------------
+
+fn cc_h38() {
+    cc2_fresh()
+    cc2_create()
+    uint64 out = cc2_out()
+    uint64 base = ck_tickn
+    uint64 idle0 = ck_idles
+    ck_eq("H3.8", comp_svc(15, out, 1, 500), 0, "event_wait(500 ms) with nothing returns 0")
+    ck_eq("H3.8", ck_tickn - base, 50, "after exactly 50 ticks")
+    ck_eq("H3.8", comp_wait_exit_v() - comp_wait_entry_v(), 50, "the recorded entry and exit span 50 ticks")
+    ck_eq("H3.8", ck_idles - idle0, 49, "with an idle between each pair of ticks")
+    base = ck_tickn
+    ck_eq("H3.8", comp_svc(15, out, 1, 0), 0, "timeout 0 returns 0")
+    ck_eq("H3.8", ck_tickn - base, 1, "after exactly one tick")
+    base = ck_tickn
+    ck_eq("H3.8", comp_svc(15, out, 1, 11), 0, "timeout 11 ms returns 0")
+    ck_eq("H3.8", ck_tickn - base, 2, "after ceil(11 / 10) = 2 ticks")
+    base = ck_tickn
+    ck_eq("H3.8", comp_svc(15, out, 1, 1), 0, "timeout 1 ms returns 0")
+    ck_eq("H3.8", ck_tickn - base, 1, "after one tick")
+    base = ck_tickn
+    ck_ev_at = ck_tickn + 7
+    ck_ev_a = 42
+    ck_eq("H3.8", comp_svc(15, out, 1, 500), 1, "an event scheduled at tick 7 returns one record")
+    ck_eq("H3.8", ck_tickn - base, 7, "after 7 ticks")
+    ck_eq("H3.8", load16(out), COMP_EV_KEY, "it is the key")
+    ck_eq("H3.8", load32(out + 16), 42, "with its a")
+    base = ck_tickn
+    ck_ev_at = ck_tickn + 300
+    ck_ev_a = 43
+    ck_eq("H3.8", comp_svc(15, out, 1, 0xFFFFFFFF), 1, "0xFFFFFFFF with an event at tick 300 returns one record")
+    ck_eq("H3.8", ck_tickn - base, 300, "after 300 ticks")
+    // the deadline is a time, so a clock that jumps past it ends a finite wait and not an endless one
+    base = ck_tickn
+    ck_ev_at = ck_tickn + 300
+    ck_jump_at = ck_tickn + 100
+    ck_jump_by = 500000000
+    ck_eq("H3.8", comp_svc(15, out, 1, 0xFFFFFFFF), 1, "0xFFFFFFFF waits through a clock jump")
+    ck_eq("H3.8", ck_tickn - base, 300, "for 300 ticks")
+    base = ck_tickn
+    ck_ev_at = ck_tickn + 300
+    ck_jump_at = ck_tickn + 100
+    ck_eq("H3.8", comp_svc(15, out, 1, 0xFFFFFFFE), 0, "0xFFFFFFFE is a finite timeout: the jump ends it")
+    ck_eq("H3.8", ck_tickn - base, 100, "after 100 ticks")
+    ck_jump_at = 0
+    base = ck_tickn
+    ck_ev_at = ck_tickn + 400
+    ck_eq("H3.8", comp_svc(15, out, 1, 0x100000000), 0, "only the low 32 bits of the timeout count: 2^32 is 0 ms")
+    ck_eq("H3.8", ck_tickn - base, 1, "one tick")
+    ck_ev_at = 0
+    ck_eq("H3.8", comp_ticks_v(), ck_tickn, "comp_ticks_v counts every layer tick")
+    ck_eq("H3.8", ck_runaway, 0, "no wait ran away (the harness had to end none)")
+}
+
+// ---- H3.9 ----------------------------------------------------------------------------------------
+
+fn cc_h39() {
+    cc2_fresh()
+    cc2_create()
+    ck_eq("H3.9", ui_hang_v(), 1000, "the budget is 1000 ticks after comp_init")
+    uint64 bad = 0
+    uint64 i = 0
+    while i < 1500 {
+        comp_svc(14, cc2_buf(), cc_rect(0, 0, 1, 1), 0)
+        bad = bad + ui_hang_verdict(comp_have_v(), 0, comp_last_alive, ck_now, 1000)
+        i = i + 1
+    }
+    ck_eq("H3.9", bad, 0, "1500 presents (one tick each): the hang verdict is never 1")
+    bad = 0
+    i = 1
+    while i < 1000 {
+        ck_now = ck_now + 1
+        bad = bad + ui_hang_verdict(comp_have_v(), 0, comp_last_alive, ck_now, 1000)
+        i = i + 1
+    }
+    ck_eq("H3.9", bad, 0, "then 999 ticks with no service: still 0")
+    ck_now = ck_now + 1
+    ck_eq("H3.9", ui_hang_verdict(comp_have_v(), 0, comp_last_alive, ck_now, 1000), 1, "the 1000th: 1")
+}
+
+// ---- H3.12 ---------------------------------------------------------------------------------------
+
+fn cc_h312() {
+    cc2_fresh()
+    cc2_create()
+    ck_eq("H3.12", comp_recopy(), 0, "before any present there is no buffer: comp_recopy = 0")
+    ck_eq("H3.12", ck_copies, 0, "and the layer was not asked")
+    ck_eq("H3.12", comp_svc(14, cc2_buf() + 4096, cc_rect(0, 0, 1, 1), 0), 1, "the app presents")
+    uint64 c0 = ck_copies
+    svc_kernel_rsp = 0
+    ck_eq("H3.12", comp_buf_live(), 0, "with svc_kernel_rsp = 0 comp_buf_live = 0")
+    ck_eq("H3.12", comp_recopy(), 0, "comp_recopy = 0")
+    ck_eq("H3.12", comp_blit(cc2_dst(), 320, 0, 0, 0, 0, 640, 480), 0, "comp_blit = 0")
+    ck_eq("H3.12", ck_copies - c0, 0, "and the layer was not asked to copy")
+    svc_kernel_rsp = 4096
+    ck_eq("H3.12", comp_buf_live(), 1, "with it non-zero comp_buf_live = 1")
+    ck_eq("H3.12", comp_recopy(), 307200, "comp_recopy asks for 640 x 480 pixels")
+    ck_eq("H3.12", ck_copies - c0, 1, "one copy")
+    ck_eq("H3.12", ck_cp_w * 1000 + ck_cp_h, 640480, "of the whole surface")
+    ck_eq("H3.12", ck_cp_x + ck_cp_y, 0, "from the origin")
+    ck_eq("H3.12", ck_cp_buf, cc2_buf() + 4096, "reading the buffer the app presented last")
+    comp_have = 0
+    ck_eq("H3.12", comp_buf_live(), 0, "with no surface comp_buf_live = 0 even with a buffer")
+    comp_have = 1
+}
+
+// ---- HB4 -----------------------------------------------------------------------------------------
+
+fn cc_info_is(uint64 out, uint64 tag) {
+    ck_eq("HB4", load32(out), 1, tag)
+    ck_eq("HB4", load32(out + 4), 48, "info: size")
+    ck_eq("HB4", load32(out + 8), 640, "info: width")
+    ck_eq("HB4", load32(out + 12), 480, "info: height")
+    ck_eq("HB4", load32(out + 16), 2560, "info: stride = width * 4")
+    ck_eq("HB4", load32(out + 20), 1, "info: format")
+    ck_eq("HB4", load32(out + 24), 480, "info: visible_h")
+    ck_eq("HB4", load32(out + 28), 1, "info: ui_class")
+    ck_eq("HB4", load32(out + 32), 96, "info: ppi")
+    ck_eq("HB4", load32(out + 36), 6, "info: input")
+    ck_eq("HB4", load32(out + 40), 64, "info: max_events")
+    ck_eq("HB4", load32(out + 44), 0, "info: reserved")
+}
+
+fn cc_hb4() {
+    cc2_fresh()
+    uint64 out = cc2_out()
+    cc_poison(out, 64)
+    ck_eq("HB4", comp_svc(13, out, 47, 0), 403, "out_len 47 before the surface = 403")
+    ck_eq("HB4", comp_svc(13, ck_a1(), 48, 0), 182, "out outside the arena = 182")
+    ck_eq("HB4", ck_ring_n, 1, "recorded once")
+    ck_eq("HB4", ck_nerr, 2, "ar_set_err: the 403 and the one 182 svc_ptr_ok stamps")
+    cc_err_is("HB4", 0, 403, "the 403 is stamped")
+    cc_err_is("HB4", 1, 182, "then the 182")
+    ck_eq("HB4", comp_svc(13, ck_a1() - 40, 48, 0), 182, "48 bytes with room for 40 = 182")
+    ck_eq("HB4", ck_tickn + ck_irq_ons, 0, "the two refusals before the surface ran no tick")
+    ck_eq("HB4", comp_have_v(), 0, "and made no surface")
+    ck_eq("HB4", load8(out), 0xA5, "and wrote nothing")
+    ck_eq("HB4", comp_svc(13, out, 48, 0), 1, "surface_info creates the surface")
+    cc_info_is(out, "info: abi")
+    ck_eq("HB4", load8(out + 48), 0xA5, "the 49th byte is untouched")
+    ck_eq("HB4", ck_tickn, 1, "the creating call ran exactly one tick")
+    ck_eq("HB4", ck_takes, 1, "and took the layer once")
+    ck_eq("HB4", comp_fg_v(), 1, "the app has the foreground")
+    ck_eq("HB4", comp_size_v(), 640 | (480 << 16), "comp_size_v is 640 x 480")
+    cc_poison(out, 64)
+    ck_eq("HB4", comp_svc(13, out, 48, 800 | (600 << 16)), 1, "a second call with another hint")
+    cc_info_is(out, "second call: abi")
+    ck_eq("HB4", ck_takes, 1, "does not take the layer again")
+    ck_eq("HB4", ck_tickn, 2, "and runs one tick")
+    // a later call does not ask the layer again: the surface exists, whatever the layer now says
+    ck_display = 0
+    cc_poison(out, 64)
+    ck_eq("HB4", comp_svc(13, out, 48, 0), 1, "a later call with the display reading 0 still returns 1")
+    cc_info_is(out, "display 0: abi")
+    ck_display = 1
+    ck_maxw = 300
+    cc_poison(out, 64)
+    ck_eq("HB4", comp_svc(13, out, 48, 0), 1, "a later call with a screen too small still returns 1")
+    cc_info_is(out, "small screen: abi")
+    ck_maxw = 944
+    comp_vis_h = 200
+    ck_eq("HB4", comp_svc(13, out, 48, 0), 1, "a later call reports the keyboard's state")
+    ck_eq("HB4", load32(out + 24), 200, "visible_h follows comp_vis_h")
+    ck_eq("HB4", comp_svc(13, out, 47, 0), 403, "out_len 47 with a surface = 403")
+    ck_eq("HB4", comp_svc(13, ck_a1(), 48, 0), 182, "out = the arena's end with a surface = 182")
+    ck_eq("HB4", ck_ring_n, 3, "recorded again")
+    // no display: 397, nothing taken
+    cc2_fresh()
+    ck_display = 0
+    ck_eq("HB4", comp_svc(13, out, 48, 0), 397, "no display = 397")
+    ck_eq("HB4", ck_takes + comp_have_v() + ck_tickn, 0, "no layer taken, no surface, no tick")
+    ck_eq("HB4", comp_svc(13, out, 47, 0), 397, "397 comes before 403")
+    ck_display = 1
+    ck_maxw = 300
+    ck_eq("HB4", comp_svc(13, out, 48, 0), 397, "a display with no room for 320 x 240 = 397")
+    ck_eq("HB4", ck_takes + comp_have_v(), 0, "nothing taken")
+    cc_err_is("HB4", 0, 397, "397 is stamped")
+    // the clock
+    cc2_fresh()
+    cc_poison(out, 64)
+    ck_eq("HB4", comp_svc(16, out, 24, 0), 1, "clock before the surface returns 1")
+    ck_eq("HB4", ck_tickn + ck_irq_ons, 0, "without a tick")
+    ck_nerr = 0
+    ck_eq("HB4", comp_svc(16, out, 23, 0), 403, "clock out_len 23 = 403")
+    ck_eq("HB4", comp_svc(16, ck_a1(), 24, 0), 182, "clock out outside = 182")
+    ck_eq("HB4", ck_nerr, 2, "ar_set_err: the 403 and the one 182")
+    cc_err_is("HB4", 0, 403, "the clock's 403 is stamped")
+    ck_eq("HB4", comp_svc(16, ck_a1() - 16, 24, 0), 182, "24 bytes with room for 16 = 182")
+    ck_eq("HB4", ck_tickn, 0, "and no tick without a surface")
+    cc2_create()
+    ck_eq("HB4", ui_tz_set("-01:00"), 0, "tz -01:00")
+    cc_poison(out, 64)
+    uint64 t0 = ck_tickn
+    ck_eq("HB4", comp_svc(16, out, 24, 0), 1, "clock with a surface")
+    ck_eq("HB4", ck_tickn - t0, 1, "runs one tick")
+    ck_eq("HB4", load64(out), 1792499640, "unix")
+    ck_eq("HB4", load64(out + 8), 0xFFFFFFFFFFFFF1F0, "tz two's complement")
+    ck_eq("HB4", load32(out + 16), 3, "flags: wall time valid and tz set")
+    ck_eq("HB4", load32(out + 20), 0, "reserved")
+    ck_eq("HB4", load8(out + 24), 0xA5, "the 25th byte is untouched")
+    ck_unix = 0
+    ck_eq("HB4", comp_svc(16, out, 24, 0), 1, "clock with unknown time")
+    ck_eq("HB4", load32(out + 16), 2, "flags: only the tz bit")
+    ck_eq("HB4", load64(out), 0, "unix 0")
+    ck_eq("HB4", comp_svc(16, out, 23, 0), 403, "out_len 23 with a surface = 403")
+    ck_unix = 1792499640
+    cc2_fresh()
+    cc2_create()
+    ck_eq("HB4", comp_svc(16, out, 24, 0), 1, "clock with the default zone")
+    ck_eq("HB4", load32(out + 16), 1, "flags: wall time only")
+    ck_eq("HB4", load64(out + 8), 0, "tz 0")
+}
+
+// ---- HB5 -----------------------------------------------------------------------------------------
+
+fn cc_hb5() {
+    cc2_fresh()
+    ck_eq("HB5", comp_end(0, "run"), 0, "comp_end with no surface returns 0")
+    ck_eq("HB5", ck_rels + ck_capn + ck_logn, 0, "releases nothing and prints nothing")
+    // a longer count: three digits, a zero in the middle
+    cc2_create()
+    uint64 nb = 0
+    while nb < 105 {
+        comp_con_byte(97)
+        nb = nb + 1
+    }
+    cc_cap_clear()
+    comp_end(0, "app")
+    ck_eq("HB5", cc_cap_is("app: 105 console bytes discarded\n"), 1, "105 bytes: `app: 105 console bytes discarded`")
+    // with a surface, two discarded bytes
+    cc2_create()
+    comp_svc(14, cc2_buf(), cc_rect(0, 0, 1, 1), UI_PF_TEXT)
+    comp_con_byte(97)
+    comp_con_byte(98)
+    comp_post(COMP_EV_KEY, 0, 0, 0, 65, 0, 0)
+    comp_quit_request()
+    ck_eq("HB5", comp_discarded_v(), 2, "two console bytes were discarded")
+    cc_cap_clear()
+    uint64 r0 = ck_rels
+    ck_eq("HB5", comp_queue_len() > 0, 1, "events are queued")
+    ck_log_reset()
+    ck_eq("HB5", comp_end(7, "run"), 0, "comp_end returns 0")
+    ck_eq("HB5", ck_rels - r0, 1, "releases the layer once")
+    ck_eq("HB5", comp_have_v(), 0, "the surface is gone")
+    ck_eq("HB5", comp_queue_len(), 0, "the queue is empty")
+    ck_eq("HB5", comp_buf, 0, "comp_buf is forgotten")
+    ck_eq("HB5", comp_quit_req, 0, "the quit request is cleared")
+    ck_eq("HB5", comp_quit_t, 0, "and its deadline")
+    ck_eq("HB5", comp_discarded_v(), 0, "the discard count restarts")
+    ck_eq("HB5", comp_fg_v(), 0, "the foreground flag is cleared")
+    ck_eq("HB5", comp_size_v(), 0, "the geometry is cleared")
+    ck_eq("HB5", comp_vis_h, 0, "visible_h is cleared")
+    ck_eq("HB5", comp_kbd_want, 0, "the keyboard want is cleared")
+    ck_eq("HB5", comp_last_alive, 0, "the alive tick is cleared")
+    ck_eq("HB5", ck_logn, 2, "two logged calls")
+    ck_eq("HB5", load64(ck_log), 5, "the line is printed first")
+    ck_eq("HB5", load64(ck_log + 8), 4, "then the layer is released")
+    ck_eq("HB5", cc_cap_is("run: 2 console bytes discarded\n"), 1, "the line is `run: 2 console bytes discarded`")
+    ck_eq("HB5", comp_end(0, "run"), 0, "a second comp_end is a no-op")
+    ck_eq("HB5", ck_rels - r0, 1, "releasing nothing")
+    // a following surface starts clean
+    ck_eq("HB5", cc2_create(), 1, "a following surface_info creates a surface")
+    ck_eq("HB5", comp_queue_len(), 0, "with an empty queue")
+    ck_eq("HB5", comp_fg_v(), 1, "in the foreground")
+    ck_eq("HB5", comp_discarded_v(), 0, "and no discarded bytes")
+    ck_eq("HB5", ck_takes, 3, "the layer was taken again (the third surface of this case)")
+    // no discarded bytes: no line
+    ck_capn = 0
+    store8(ck_cap, 0)
+    ck_eq("HB5", comp_end(0, "run"), 0, "comp_end with nothing discarded")
+    ck_eq("HB5", ck_capn, 0, "prints nothing")
+    ck_eq("HB5", ck_rels - r0, 2, "but still releases")
+    // comp_init
+    cc2_create()
+    comp_post(COMP_EV_POINTER_MOVE, 0, 1, 1, 0, 0, 0)
+    comp_post(COMP_EV_POINTER_MOVE, 0, 2, 2, 0, 0, 0)
+    uint64 kk = 1
+    while kk <= 130 {
+        cc_key(kk)
+        kk = kk + 1
+    }
+    comp_post(COMP_EV_POINTER_MOVE, 0, 3, 3, 0, 0, 0)
+    comp_svc(14, cc2_buf(), cc_rect(601, 0, 40, 1), 0)
+    comp_svc(14, cc2_buf(), cc_rect(0, 0, 1, 1), 0)
+    comp_svc(15, cc2_out(), 1, 0)
+    comp_quit_request()
+    ui_hang_set("5")
+    ui_tz_set("+01:00")
+    ck_eq("HB5", comp_posts_v() > 0 && comp_coalesced_v() > 0 && comp_drop_motion_v() > 0 && comp_drop_input_v() > 0, 1, "before comp_init every queue counter has moved")
+    comp_init()
+    ck_eq("HB5", ui_hang_v(), 1000, "comp_init: the hang budget is 1000")
+    ck_eq("HB5", ui_tz_v(), 0, "the zone is UTC")
+    ck_eq("HB5", ui_tz_user(), 0, "not set by the user")
+    ck_eq("HB5", comp_have_v() + comp_queue_len() + comp_buf + comp_quit_t + comp_quit_req + comp_quit_at, 0, "no surface, queue, buffer or quit state")
+    ck_eq("HB5", comp_posts_v() + comp_coalesced_v() + comp_drop_motion_v() + comp_drop_input_v(), 0, "the queue counters are 0")
+    ck_eq("HB5", comp_presents_v(), 0, "no presents")
+    ck_eq("HB5", comp_ticks_v(), 0, "no ticks")
+    ck_eq("HB5", comp_refused_v(398), 0, "no refusals")
+    ck_eq("HB5", comp_wait_entry_v() + comp_wait_exit_v(), 0, "no wait ticks")
+}
+
+// 1 iff the captured output is exactly `want`
+fn cc_cap_is(uint64 want) -> uint64 {
+    uint64 i = 0
+    while load8(want + i) != 0 {
+        if load8(ck_cap + i) != load8(want + i) { return 0 }
+        i = i + 1
+    }
+    if i != ck_capn { return 0 }
+    return 1
+}
+
+// ---- HB6 -----------------------------------------------------------------------------------------
+
+fn cc_hb6() {
+    cc2_fresh()
+    uint64 out = cc2_out()
+    ck_eq("HB6", comp_svc(15, out, 1, 0), COMP_HI | 401, "event_wait before the surface = (1<<63) | 401")
+    cc_err_is("HB6", 0, 401, "the 401 is stamped")
+    ck_eq("HB6", ck_tickn, 0, "and runs no tick")
+    cc2_create()
+    ck_nerr = 0
+    ck_ring_n = 0
+    uint64 tk = ck_tickn
+    ck_eq("HB6", comp_svc(15, out, 0, 0), COMP_HI | 404, "max 0 = (1<<63) | 404")
+    ck_eq("HB6", ck_tickn - tk, 1, "a refused event_wait with a surface runs one tick")
+    ck_eq("HB6", comp_wait_exit_v() - comp_wait_entry_v(), 1, "and records its entry and exit")
+    ck_eq("HB6", comp_svc(15, out, 65, 0), COMP_HI | 404, "max 65 = (1<<63) | 404")
+    ck_eq("HB6", comp_svc(15, ck_a1(), 1, 0), COMP_HI | 182, "out outside the arena = (1<<63) | 182")
+    ck_eq("HB6", ck_ring_n, 1, "recorded once")
+    ck_eq("HB6", ck_nerr, 3, "ar_set_err: 404, 404 and the one 182 svc_ptr_ok stamps")
+    cc_err_is("HB6", 0, 404, "first 404")
+    cc_err_is("HB6", 2, 182, "last 182")
+    ck_eq("HB6", comp_svc(15, ck_a1() - 64, 3, 0), COMP_HI | 182, "max 3 with only two records of room at the end of the arena = 182")
+    ck_eq("HB6", comp_svc(15, ck_a1() - 64, 2, 0), 0, "max 2 with exactly two records of room fits (nothing queued: 0)")
+    ck_eq("HB6", comp_svc(15, out, 64, 0), 0, "max 64 is accepted (nothing queued: 0)")
+    // five queued, max 3
+    comp_queue_reset()
+    uint64 i = 1
+    while i <= 5 {
+        cc_key(i)
+        i = i + 1
+    }
+    uint64 t0 = ck_tickn
+    cc_poison(out, 256)
+    ck_eq("HB6", comp_svc(15, out, 3, 0), 3, "5 queued, max 3: 3 returned")
+    ck_eq("HB6", comp_queue_len(), 2, "2 left")
+    ck_eq("HB6", ck_tickn - t0, 1, "after one tick")
+    ck_eq("HB6", load32(out + 16), 1, "record 1 is key 1")
+    ck_eq("HB6", load32(out + 64 + 16), 3, "record 3 is key 3")
+    ck_eq("HB6", load8(out + 96), 0xA5, "no fourth record was written")
+    // pending drops: EV_OVERFLOW leads and counts toward max
+    comp_queue_reset()
+    i = 1
+    while i <= 130 {
+        cc_key(i)
+        i = i + 1
+    }
+    ck_eq("HB6", comp_svc(15, out, 3, 0), 3, "with drops pending, max 3 returns 3")
+    ck_eq("HB6", load16(out), COMP_EV_OVERFLOW, "the first is EV_OVERFLOW")
+    ck_eq("HB6", load32(out + 20), 5, "with b = 5")
+    ck_eq("HB6", load32(out + 32 + 16), 6, "then key 6")
+    ck_eq("HB6", load32(out + 64 + 16), 7, "then key 7")
+    ck_eq("HB6", comp_queue_len(), 123, "123 left")
+}
+
+// ---- HB7 -----------------------------------------------------------------------------------------
+
+fn cc_alive(uint64 nr, uint64 a1, uint64 a2, uint64 a3, uint64 want, uint64 what) {
+    ck_now = ck_now + 50
+    comp_last_alive = 0
+    ck_eq("HB7", comp_svc(nr, a1, a2, a3), want, what)
+    ck_eq("HB7", comp_last_alive, ck_now, what)
+    ck_eq("HB7", ck_irq, 0, "and the interrupts are off at the exit")
+}
+
+fn cc_hb7() {
+    cc2_fresh()
+    ck_eq("HB7", comp_svc(14, cc2_buf(), 0, 2), 401, "a 401 before the surface")
+    ck_eq("HB7", comp_last_alive, 0, "leaves comp_last_alive 0")
+    ck_eq("HB7", comp_svc(13, cc2_out(), 47, 0), 403, "a 403 before the surface")
+    ck_eq("HB7", comp_last_alive, 0, "leaves it 0")
+    ck_eq("HB7", ck_irq, 0, "with the interrupts off")
+    ck_eq("HB7", comp_svc(12, 0, 0, 0), 0, "an unknown service number returns 0")
+    ck_eq("HB7", ck_tickn, 0, "and runs no tick")
+    uint64 out = cc2_out()
+    cc2_create()
+    ck_eq("HB7", comp_last_alive, ck_now, "the creating surface_info sets it")
+    ck_eq("HB7", ck_irq, 0, "and leaves the interrupts off")
+    cc_alive(13, out, 48, 0, 1, "a later surface_info (returns 1) sets comp_last_alive")
+    cc_alive(13, out, 47, 0, 403, "a refused surface_info (403) sets it")
+    cc_alive(14, cc2_buf(), cc_rect(0, 0, 1, 1), 0, 1, "a present (1) sets it")
+    cc_alive(14, cc2_buf(), cc_rect(601, 0, 40, 1), 0, 398, "a refused present (398) sets it")
+    cc_alive(14, cc2_buf() + 1, cc_rect(0, 0, 1, 1), 0, 400, "a refused present (400) sets it")
+    cc_key(7)
+    cc_alive(15, out, 1, 0, 1, "an event_wait that returns an event (1) sets it")
+    cc_alive(15, out, 1, 0, 0, "an event_wait that times out (0) sets it")
+    cc_alive(15, out, 0, 0, COMP_HI | 404, "a refused event_wait (404) sets it")
+    cc_alive(16, out, 24, 0, 1, "a clock (1) sets it")
+    cc_alive(16, out, 23, 0, 403, "a refused clock (403) sets it")
+    ck_eq("HB7", ck_tick_noirq, 0, "every tick of every call ran with the interrupts on")
+}
+
+fn cc_cap_clear() {
+    ck_capn = 0
+    store8(ck_cap, 0)
+}
+
+// ---- HB11: the pointer's stops (B8, the lost click) ---------------------------------------------
+
+// one simulated mouse_poll_edge(): an edge in the ring is consumed and answers 2 (more may be pending), an empty ring 0
+static uint64 cc_stop_pending = 0
+static uint64 cc_stop_handled = 0
+fn cc_stop_poll() -> uint64 {
+    if cc_stop_pending == 0 { return 0 }
+    cc_stop_pending = cc_stop_pending - 1
+    cc_stop_handled = cc_stop_handled + 1
+    return 2
+}
+
+fn cc_hb11() {
+    ck_eq("HB11", comp_stop_more(2, 0), 1, "an answer 2 with no stop taken yet continues")
+    ck_eq("HB11", comp_stop_more(2, 7), 1, "an answer 2 after seven stops continues")
+    ck_eq("HB11", comp_stop_more(2, COMP_STOPS_MAX), 0, "an answer 2 after COMP_STOPS_MAX stops does not")
+    ck_eq("HB11", comp_stop_more(2, 100), 0, "an answer 2 far past the bound does not")
+    ck_eq("HB11", comp_stop_more(1, 0), 0, "an answer 1 (packets consumed, no button change) does not")
+    ck_eq("HB11", comp_stop_more(0, 0), 0, "an answer 0 does not")
+    ck_eq("HB11", comp_stop_more(3, 0), 0, "an answer 3 (packets were lost) does not")
+    // the arithmetic of the bound: one poll, then up to COMP_STOPS_MAX more, so twelve edges take two passes (the
+    // kernel's own two loops are driven past the bound by XB18, under QEMU)
+    cc_stop_pending = 12
+    cc_stop_handled = 0
+    uint64 ticks = 0
+    while cc_stop_pending > 0 && ticks < 10 {
+        uint64 st = cc_stop_poll()
+        uint64 n = 0
+        while comp_stop_more(st, n) != 0 {
+            st = cc_stop_poll()
+            n = n + 1
+        }
+        ticks = ticks + 1
+    }
+    ck_eq("HB11", cc_stop_handled, 12, "twelve edges are all handled")
+    ck_eq("HB11", ticks, 2, "in two ticks (1 + COMP_STOPS_MAX, then the rest)")
+}
+
+// ---- HB10 ----------------------------------------------------------------------------------------
+
+fn cc_hb10() {
+    ck_eq("HB10", comp_size_clamp(0, 944, 636), 640 | (480 << 16), "default: 640 x 480")
+    ck_eq("HB10", comp_size_clamp(0, 560, 348), 560 | (348 << 16), "the default is clamped to a small screen: 560 x 348")
+    ck_eq("HB10", comp_size_clamp(100 | (100 << 16), 944, 636), 320 | (240 << 16), "a small hint is raised to 320 x 240")
+    ck_eq("HB10", comp_size_clamp(5000 | (5000 << 16), 944, 636), 944 | (636 << 16), "a big hint is cut to the bounds")
+    ck_eq("HB10", comp_size_clamp(0, 319, 636), 0, "no room in width = 0")
+    ck_eq("HB10", comp_size_clamp(0, 944, 239), 0, "no room in height = 0")
+    ck_eq("HB10", comp_size_clamp(800 | (0 << 16), 944, 636), 800 | (480 << 16), "one axis defaulted: 800 x 480")
+    ck_eq("HB10", comp_size_clamp(0 | (700 << 16), 944, 636), 640 | (636 << 16), "the other axis: 640 x 636 (700 cut)")
+    ck_eq("HB10", comp_size_clamp(320 | (240 << 16), 320, 240), 320 | (240 << 16), "bounds equal to the minimum: 320 x 240")
+    ck_eq("HB10", comp_size_clamp(400 | (300 << 16), 944, 636), 400 | (300 << 16), "a hint inside the bounds is kept: 400 x 300")
+    ck_eq("HB10", comp_size_clamp(400 | (300 << 16) | (1 << 32), 944, 636), 400 | (300 << 16), "bits above the hint's 32 are ignored")
+    ck_eq("HB10", comp_size_clamp(0, 320, 636), 320 | (480 << 16), "a bound equal to the minimum width: 320 x 480")
+    ck_eq("HB10", comp_size_clamp(0, 944, 240), 640 | (240 << 16), "a bound equal to the minimum height: 640 x 240")
+}
+
+// ---- H3.13 (Task B6): the in-service quit kill ------------------------------------------------------
+
+fn cc_h313() {
+    cc2_fresh()
+    cc2_create()
+    uint64 out = cc2_out()
+    uint64 t0 = ck_now
+    comp_quit_request()
+    ck_eq("H3.13", comp_quit_t, t0 + UI_QUIT_GRACE, "the quit is due 300 ticks after the request")
+    ck_eq("H3.13", comp_svc(15, out, 64, 0), 1, "the app takes its EV_QUIT")
+    ck_eq("H3.13", load16(out), COMP_EV_QUIT, "it is the EV_QUIT")
+    ck_eq("H3.13", ck_exits, 0, "nothing has exited yet")
+    // and ignores it: a wait forever. The stub tick on which the clock reaches comp_quit_t also posts
+    // one event, AT DEPTH 1 (inside the tick), so a check run from inside the tick -- from comp_post,
+    // say -- would exit there and be seen by the depth it recorded.
+    ck_ev_at = ck_tickn + (comp_quit_t - ck_now)
+    ck_ev_a = 77
+    ck_log_reset()
+    uint64 r = comp_svc(15, out, 64, 0xFFFFFFFF)
+    ck_eq("H3.13", ck_exits, 1, "the wait that outlives the grace exits the program exactly once")
+    ck_eq("H3.13", ck_exit_code, APP_EXIT_KILLED, "with APP_EXIT_KILLED (0xE001)")
+    ck_eq("H3.13", ck_exit_depth, 0, "after comp_layer_tick returned, not inside it (depth 0)")
+    ck_eq("H3.13", ck_exit_kc, APP_EXIT_KILLED, "with prog_kill_code already 0xE001 when it was called")
+    ck_eq("H3.13", ck_exit_irq, 0, "and the interrupts already off")
+    ck_eq("H3.13", ck_now, comp_quit_t, "at the tick the clock reached the deadline")
+    ck_eq("H3.13", comp_kill_in_svc, 1, "the kill is marked as the service's")
+    ck_eq("H3.13", r, 0, "the service returned at once (the host's stub exit returns)")
+    ck_eq("H3.13", ck_runaway, 0, "no wait ran away")
+    // not before the deadline: a clock one tick short, a tick, no exit
+    cc2_fresh()
+    cc2_create()
+    comp_quit_request()
+    ck_now = comp_quit_t - 2
+    ck_eq("H3.13", comp_svc(16, out, 24, 0), 1, "a clock call one tick before the deadline")
+    ck_eq("H3.13", ck_exits + ck_marks, 0, "neither marks nor exits")
+    ck_eq("H3.13", comp_svc(16, out, 24, 0), 1, "the next call ticks onto the deadline")
+    ck_eq("H3.13", ck_exits, 1, "and any service's tick is where the kill happens")
+    ck_eq("H3.13", ck_exit_code + ck_exit_depth, APP_EXIT_KILLED, "0xE001, after the tick")
+    // a wait whose FIRST tick reaches the deadline returns at once: the EV_QUIT still queued is not delivered
+    cc2_fresh()
+    cc2_create()
+    comp_quit_request()
+    ck_now = comp_quit_t - 1
+    ck_eq("H3.13", comp_svc(15, out, 64, 0), 0, "an event_wait whose first tick reaches the deadline returns 0 at once")
+    ck_eq("H3.13", ck_exits, 1, "after exiting once")
+    ck_eq("H3.13", comp_queue_len(), 1, "the EV_QUIT is still queued, never delivered")
+    // no program (svc_kernel_rsp 0): a due quit exits nothing (there is no launcher frame to unwind to)
+    cc2_fresh()
+    cc2_create()
+    comp_quit_request()
+    ck_now = comp_quit_t + 5
+    svc_kernel_rsp = 0
+    comp_svc(16, out, 24, 0)
+    ck_eq("H3.13", ck_exits + ck_marks, 0, "with svc_kernel_rsp 0 a due quit neither marks nor exits")
+    svc_kernel_rsp = 4096
+    // no quit requested: a wait across a long time exits nothing
+    cc2_fresh()
+    cc2_create()
+    ck_eq("H3.13", comp_svc(15, out, 1, 5000), 0, "500 ticks of waiting with no quit requested")
+    ck_eq("H3.13", ck_exits + ck_marks, 0, "exit nothing")
+}
+
+// ---- HB8 (Task B6, Review Focus 2): the timer's verdict ---------------------------------------------
+
+// a surface whose quit and hang are both long past, the clock at 5000
+fn cc_hb8_due() {
+    cc2_fresh()
+    cc2_create()
+    comp_quit_request()
+    ck_now = 5000
+}
+
+// the verdict, and that it wrote nothing it reads
+fn cc_hb8_is(uint64 want, uint64 what) {
+    uint64 q = comp_quit_t
+    uint64 a = comp_last_alive
+    uint64 k = ck_kill_code
+    uint64 n = comp_queue_len()
+    ck_eq("HB8", ui_timer_verdict(ck_now), want, what)
+    ck_eq("HB8", (comp_quit_t == q) + (comp_last_alive == a) + (ck_kill_code == k) + (comp_queue_len() == n) + (ck_exits == 0) + (ck_marks == 0), 6, "and wrote nothing (quit_t, last_alive, kill code, queue; no mark, no exit)")
+}
+
+fn cc_hb8() {
+    cc_hb8_due()
+    svc_kernel_rsp = 0
+    cc_hb8_is(0, "no program (svc_kernel_rsp 0), quit and hang both past: 0")
+    svc_kernel_rsp = 4096
+    cc_hb8_due()
+    ck_kill_code = APP_EXIT_HUNG
+    cc_hb8_is(0, "a kill already marked for this launch (0xE002), both past: 0")
+    ck_kill_code = PROG_EXIT_OVERRUN_CK
+    cc_hb8_is(0, "the overrun's mark disarms it too: 0")
+    ck_kill_code = 0
+    cc_hb8_due()
+    ck_in_svc = 1
+    cc_hb8_is(0, "inside a service, both past: 0")
+    ck_in_svc = 0
+    cc_hb8_due()
+    cc_hb8_is(APP_EXIT_KILLED, "quit and hang both due: 0xE001 (the quit outranks the hang)")
+    cc2_fresh()
+    cc2_create()
+    ck_now = ck_now + 1000
+    cc_hb8_is(APP_EXIT_HUNG, "only the hang due (1000 ticks after the last return): 0xE002")
+    ck_now = ck_now - 1
+    cc_hb8_is(0, "999 ticks: 0")
+    ck_eq("HB8", ui_hang_set("5"), 0, "uihang 5")
+    cc_hb8_is(APP_EXIT_HUNG, "the hang budget is the knob's (5 ticks): 0xE002")
+    cc2_fresh()
+    cc2_create()
+    comp_quit_request()
+    ck_now = comp_quit_t
+    cc_hb8_is(APP_EXIT_KILLED, "only the quit due, exactly at the deadline: 0xE001")
+    ck_now = comp_quit_t - 1
+    cc_hb8_is(0, "one tick before it: 0")
+    cc_hb8_due()
+    comp_have = 0
+    cc_hb8_is(0, "no surface, a stale quit and hang past: 0")
+    comp_have = 1
+}
+
+// ---- HB9 (Task B6): comp_end's attribution, the counts, comp_say_reason ----------------------------
+
+// comp_end(rc, "run") with a live surface and prog_kill_code = kc; checks the return, the record and the error
+fn cc_hb9_end(uint64 rc, uint64 kc, uint64 want, uint64 what) {
+    cc2_create()
+    ck_kill_code = kc
+    ck_ring_n = 0
+    ck_nerr = 0
+    ck_eq("HB9", comp_end(rc, "run"), want, what)
+    if want == 0 {
+        ck_eq("HB9", ck_ring_n + ck_nerr, 0, "nothing recorded, no error stamped")
+        return
+    }
+    ck_eq("HB9", ck_ring_n, 1, "one crash-ring entry")
+    ck_eq("HB9", load64(ck_ring_kind), 13, "of kind 13")
+    ck_eq("HB9", load64(ck_ring), want, "with the code")
+    ck_eq("HB9", load64(ck_ring_arg), rc, "and the exit code as its argument")
+    ck_eq("HB9", ck_nerr, 1, "one error stamped")
+    cc_err_is("HB9", 0, want, "ar_set_err(code)")
+}
+
+fn cc_hb9() {
+    cc2_fresh()
+    cc_hb9_end(APP_EXIT_HUNG, APP_EXIT_HUNG, 406, "rc 0xE002 marked 0xE002: 406")
+    ck_eq("HB9", comp_kills_timer_v(), 1, "counted as a timer kill (comp_kill_in_svc clear)")
+    ck_eq("HB9", comp_kills_svc_v(), 0, "not as a service kill")
+    comp_kill_in_svc = 1
+    cc_hb9_end(APP_EXIT_KILLED, APP_EXIT_KILLED, 405, "rc 0xE001 marked 0xE001: 405")
+    ck_eq("HB9", comp_kill_in_svc, 0, "comp_end clears comp_kill_in_svc")
+    ck_eq("HB9", comp_kills_svc_v(), 1, "a service kill when comp_quit_check issued it")
+    ck_eq("HB9", comp_kills_timer_v(), 1, "the timer count unchanged")
+    ck_eq("HB9", comp_kills_v(), 2, "kills = service + timer")
+    cc_hb9_end(APP_EXIT_KILLED, 0, 0, "rc 0xE001 with nothing marked (the program's own proc_exit): 0")
+    cc_hb9_end(APP_EXIT_HUNG, APP_EXIT_KILLED, 0, "rc 0xE002 marked 0xE001: 0 (the mark is the kill that happened)")
+    cc_hb9_end(PROG_EXIT_OVERRUN_CK, PROG_EXIT_OVERRUN_CK, 0, "rc 0xE000 marked 0xE000 (the overrun): 0")
+    cc_hb9_end(0xF00E, 0xF00E, 0, "rc 0xF00E marked 0xF00E (a fault): 0")
+    ck_eq("HB9", comp_kills_v(), 2, "none of those counted")
+    // no surface: a stale code attributes nothing
+    cc2_create()
+    comp_end(0, "run")
+    ck_kill_code = APP_EXIT_HUNG
+    ck_ring_n = 0
+    ck_nerr = 0
+    ck_eq("HB9", comp_end(APP_EXIT_HUNG, "run"), 0, "no surface, rc 0xE002 marked 0xE002: 0")
+    ck_eq("HB9", ck_ring_n + ck_nerr, 0, "nothing recorded")
+    // comp_init zeroes the counts
+    comp_init()
+    ck_eq("HB9", comp_kills_v() + comp_kills_svc_v() + comp_kills_timer_v(), 0, "comp_init zeroes the kill counts")
+    ck_eq("HB9", comp_quit_end_v(), COMP_NONE, "and the quit->end reading (none before any quit)")
+    // quit->end: from the first request to comp_end
+    cc2_fresh()
+    cc2_create()
+    comp_end(0, "run")
+    ck_eq("HB9", comp_quit_end_v(), COMP_NONE, "an app with no quit leaves quit->end unset")
+    cc2_create()
+    uint64 t0 = ck_now
+    comp_quit_request()
+    ck_now = ck_now + 10
+    comp_quit_request()
+    ck_now = t0 + 305
+    comp_end(APP_EXIT_KILLED, "run")
+    ck_eq("HB9", comp_quit_end_v(), 305, "quit->end counts from the FIRST request to comp_end: 305")
+    cc2_create()
+    comp_end(0, "run")
+    ck_eq("HB9", comp_quit_end_v(), 305, "a later app with no quit keeps the last reading")
+    // the reason lines
+    cc_cap_clear()
+    comp_say_reason("run", 406)
+    ck_eq("HB9", cc_cap_is("run: APP_EXIT_HUNG: UI app killed as hung (E406)\n"), 1, "`run: APP_EXIT_HUNG: UI app killed as hung (E406)`")
+    cc_cap_clear()
+    comp_say_reason("runup", 405)
+    ck_eq("HB9", cc_cap_is("runup: APP_EXIT_KILLED: UI app killed after the quit grace (E405)\n"), 1, "`runup: APP_EXIT_KILLED: UI app killed after the quit grace (E405)`")
+    cc_cap_clear()
+    comp_say_reason("run", 0)
+    comp_say_reason("run", 182)
+    ck_eq("HB9", ck_capn, 0, "no line for 0 or any other code")
+}
+
+fn main() -> uint64 {
+    cc_h33()
+    cc_h35()
+    cc_h36()
+    cc_h311()
+    cc_hb1()
+    cc_hb2()
+    cc_hb3()
+    cc_h31()
+    cc_h32()
+    cc_h38()
+    cc_h39()
+    cc_h312()
+    cc_hb4()
+    cc_hb5()
+    cc_hb6()
+    cc_hb7()
+    cc_hb10()
+    cc_hb11()
+    cc_h313()
+    cc_hb8()
+    cc_hb9()
+    cc_summary()
+    if cc_bad != 0 { return 1 }
+    return 0
+}

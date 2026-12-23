@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// crc32c.kr -- CRC32C (Castagnoli): the CPU's instruction where there is one, a table otherwise.
+//
+// Pure: no imports, no allocation. The 256-entry table is filled on first use.
+//
+//   crc32c_update(crc, buf, len)  RAW register in, RAW register out. No pre- or
+//                                 post-inversion, so a stream can be fed in pieces:
+//                                 start from 0xFFFFFFFF, finish with ^ 0xFFFFFFFF.
+//                                 The hardware path when crc32c_hw_available(), else the table.
+//   crc32c(buf, len)              the one-shot value, masked to 32 bits.
+//   crc32c_sw_update(...)         the table path alone, same contract (the harness and crcbench
+//                                 check the hardware against it).
+//   crc32c_hw_available()         1 when the hardware path runs, 0 when the table does.
+//
+// Check value: crc32c("123456789") == 0xE3069283.
+//
+// THE HARDWARE HALF IS A SEPARATE FILE PER ARCHITECTURE, because `--asm-strict` checks every
+// asm block an entry imports against that entry's architecture, reachable or not (a
+// get_arch_id() branch does not exempt it). So the entry imports exactly one of:
+//   crypto/crc32c_x86.kr   x86_64: CPUID.1:ECX bit 20 (SSE4.2) and the `crc32` instruction
+//                          (kernel.kr, tools/crc32c_check.kr);
+//   crypto/crc32c_nohw.kr  no hardware path: arm64 runs the table (boards/begonia/begonia.kr,
+//                          tools/crc32c_check_a64.kr). DECIDED 2026-12-23 by the phone's own
+//                          reading: `crcbench` on begonia measured crc_ns=35076 against
+//                          read_ns ~829000 for one 4 KiB block, ratio_pct=4 against the
+//                          budget of 25, WITHIN, on the table (docs/BENCHMARKS.md). So the
+//                          crc32cb/crc32cx encoders KernRift has (e360a6bf) stay unused.
+// Each defines crc32c_hw_probe() -> 1/0 and crc32c_hw_update(crc, buf, len). An entry that
+// imports neither does not compile (undefined function), never silently falls back.
+
+const u64 CRC32C_POLY = 0x82F63B78      // reflected Castagnoli
+
+static u32[256] crc32c_tab
+static u64[1] crc32c_ready
+static u64[1] crc32c_hw          // 0 = not decided yet, 1 = table, 2 = hardware
+
+// THE TABLE IS PUBLISHED WITH A RELEASE STORE and read behind an acquire load: on a
+// multi-core arm64 a plain flag could be seen set before the table's stores are, and the
+// reader would CRC with half a table. atomic_store/atomic_load are KernRift builtins:
+// STLR/LDAR on arm64, xchg / mov+mfence on x86_64 (ci/.krc/kernrift/docs/LANGUAGE.md and
+// UNDEFINED_BEHAVIOR.md: sequentially consistent, acquire/release forms). Two cores racing
+// the first call both build the same values, which is harmless.
+// The hardware decision is published the same way: racing cores both ask the CPU and store
+// the same answer.
+
+fn crc32c_table_init() {
+    uint64 i = 0
+    while i < 256 {
+        uint64 c = i
+        uint64 k = 0
+        while k < 8 {
+            if (c & 1) != 0 { c = (c >> 1) ^ CRC32C_POLY } else { c = c >> 1 }
+            k = k + 1
+        }
+        crc32c_tab[i] = c
+        i = i + 1
+    }
+    atomic_store(crc32c_ready, 1)
+}
+
+fn crc32c_hw_available() -> uint64 {
+    uint64 h = atomic_load(crc32c_hw)
+    if h == 0 {
+        h = 1
+        if crc32c_hw_probe() != 0 { h = 2 }
+        atomic_store(crc32c_hw, h)
+    }
+    if h == 2 { return 1 }
+    return 0
+}
+
+fn crc32c_sw_update(uint64 crc, uint64 buf, uint64 len) -> uint64 {
+    if atomic_load(crc32c_ready) == 0 { crc32c_table_init() }
+    uint64 c = crc & 0xFFFFFFFF
+    uint64 i = 0
+    while i < len {
+        uint64 idx = (c ^ load8(buf + i)) & 0xFF
+        c = (c >> 8) ^ crc32c_tab[idx]
+        i = i + 1
+    }
+    return c
+}
+
+fn crc32c_update(uint64 crc, uint64 buf, uint64 len) -> uint64 {
+    if crc32c_hw_available() != 0 { return crc32c_hw_update(crc, buf, len) }
+    return crc32c_sw_update(crc, buf, len)
+}
+
+fn crc32c(uint64 buf, uint64 len) -> uint64 {
+    return (crc32c_update(0xFFFFFFFF, buf, len) ^ 0xFFFFFFFF) & 0xFFFFFFFF
+}

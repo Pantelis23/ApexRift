@@ -1,0 +1,540 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arch/x86_64/comp_pc.kr -- the PC layer of the UI compositor (SP1 Plan B, D2, D3; SPEC 5.2).
+//
+// core/compositor.kr is architecture-neutral and reaches the screen and the input devices only
+// through the `comp_layer_*` hooks; this file is where kernel.kr's desktop answers them. Imported
+// only by kernel.kr, and it uses kernel.kr's desktop directly: the window arrays (wx, wy, ww, wh,
+// wtype, wtitle, NWIN, wfocus, dragging), FBW / FBH / PANEL_H / BB_MEM, wm_render, serial_echo.
+//
+// THE APP IS WINDOW TYPE 2, in slot COMP_PC_SLOT (the arrays are u64[4]; the terminal and the system
+// monitor hold 0 and 1). kernel.kr's wm_draw_window draws its frame and title and then calls
+// comp_pc_draw_client, which blits the app's buffer through comp_blit: alpha forced, clipped to the
+// screen below the panel, and only while comp_buf_live() (SPEC 4.3). Nothing here reads comp_buf.
+//
+// INTERRUPTS (SPEC 4.4, the invariant that makes the unmask safe). A UI service is entered through
+// the `int 0x80` interrupt gate (or SYSCALL, whose SFMASK clears IF), so it starts with IF = 0.
+// comp_irq_on() is the ONE place the compositor sets IF, and core/compositor.kr calls it before
+// every tick; comp_irq_off() before the service returns, so the trap's return path runs masked as
+// it always has. The tick itself never invents an interrupt state: each ring pop is bracketed by
+// save_flags_cli() / restore_flags(), so the PS/2 rings the IRQ1 / IRQ12 handlers append to are
+// popped atomically and IF comes back exactly as the service left it. comp_idle() is `hlt`, and it
+// is only reached after comp_irq_on() (comp_svc_wait ticks first), so it always halts with IF = 1
+// until the next PIT tick. No IRQ handler calls anything in this file.
+//
+// While a surface exists the timer DOES land inside the service. That is safe because
+// sys_dispatch's svc_service_enter() raised svc_in_service before any of 13-16 ran, and
+// prog_kill_verdict refuses every kill while it is raised; the service clears IF (comp_irq_off)
+// before it returns to sys_dispatch, so svc_service_leave() and the `iretq` never run with IF = 1.
+
+static uint64 COMP_PC_SLOT = 2
+// the probe for D5's serial tee: only a UART that answers its scratch register is written to
+static uint64 COMP_PC_UART = 0x3F8
+
+static uint64 comp_pc_took = 0          // 1 between comp_layer_take and comp_layer_release
+static uint64 comp_pc_uart = 0          // the UART answered at take: the [ui] lines and the tee
+static uint64 comp_pc_echo_saved = 0    // serial_echo as take found it, restored at release
+static uint64 comp_pc_focus_saved = 0   // wfocus as take found it
+static uint64 comp_pc_dirty = 0         // a present (or the take) changed the app's pixels
+static uint64 comp_pc_sec = 0xFFFFFFFFFFFFFFFF  // sys_ticks() / UI_TICK_HZ at the last render
+static uint64 comp_pc_frames = 0        // wm_render() calls made by the tick, since boot
+static uint64 comp_pc_have_last = 0     // a window has existed since boot
+static u64[4] comp_pc_last              // its last rect: x, y, w, h (title included)
+static uint64 comp_pc_last_discarded = 0  // console bytes the last app's run discarded
+static u8[64] comp_pc_title             // the title, copied: ring3_run reclaims the arena first
+static u8[24] comp_pc_nb
+
+// ---- B4: the routing's state (plan D9) ---------------------------------------------------------
+static uint64 comp_pc_wup = 0           // wheel notches the drain took since the last routing pass
+static uint64 comp_pc_wdn = 0
+static uint64 comp_pc_pb = 0            // buttons as the last routing pass saw them (bit0 L, bit1 R, bit2 M)
+static uint64 comp_pc_px = 0            // the pointer as the last pass saw it
+static uint64 comp_pc_py = 0
+static uint64 comp_pc_grab = 0          // the buttons whose press began in the client (the implicit grab)
+static uint64 comp_pc_close = 0         // a left press began in the close box
+static uint64 comp_pc_swallow = 0       // a left press only refocused the app: it and its release are consumed
+static uint64 comp_pc_term_title = 0    // the terminal's own title, put back at release
+static u8[112] comp_pc_busy             // "ApexShell  -  terminal  -  busy: <program>"
+
+fn comp_pc_frames_v() -> uint64 { return comp_pc_frames }
+fn comp_pc_last_discarded_v() -> uint64 { return comp_pc_last_discarded }
+
+// The app window's rect (x, y, w, h; 4 u64 at out). 1 while it exists, else 0 with zeros.
+fn comp_pc_window(uint64 out) -> uint64 {
+    if comp_pc_took == 0 {
+        store64(out, 0)
+        store64(out + 8, 0)
+        store64(out + 16, 0)
+        store64(out + 24, 0)
+        return 0
+    }
+    store64(out, wx[COMP_PC_SLOT])
+    store64(out + 8, wy[COMP_PC_SLOT])
+    store64(out + 16, ww[COMP_PC_SLOT])
+    store64(out + 24, wh[COMP_PC_SLOT])
+    return 1
+}
+
+// The last app window's rect, as it was when it was created or last moved. 1 if there was one.
+fn comp_pc_last_window(uint64 out) -> uint64 {
+    store64(out, comp_pc_last[0])
+    store64(out + 8, comp_pc_last[1])
+    store64(out + 16, comp_pc_last[2])
+    store64(out + 24, comp_pc_last[3])
+    return comp_pc_have_last
+}
+
+// `[ui] <what> x y w h` on the serial line only (D5); nothing when no UART answered at take
+fn comp_pc_say_rect(uint64 what) {
+    if comp_pc_uart == 0 { return }
+    serial_puts("[ui] ")
+    serial_puts(what)
+    uint64 i = 0
+    while i < 4 {
+        serial_puts(" ")
+        cstr_u64_dec(comp_pc_nb, 24, comp_pc_last[i])
+        serial_puts(comp_pc_nb)
+        i = i + 1
+    }
+    serial_puts("\n")
+}
+
+// 1 iff the app window is not where the last noted rect says
+fn comp_pc_window_moved() -> uint64 {
+    if comp_pc_last[0] != wx[COMP_PC_SLOT] || comp_pc_last[1] != wy[COMP_PC_SLOT] { return 1 }
+    if comp_pc_last[2] != ww[COMP_PC_SLOT] || comp_pc_last[3] != wh[COMP_PC_SLOT] { return 1 }
+    return 0
+}
+
+// the window's rect, remembered for `ui: last window` (and, from B4, after each drag)
+fn comp_pc_note_window() {
+    comp_pc_last[0] = wx[COMP_PC_SLOT]
+    comp_pc_last[1] = wy[COMP_PC_SLOT]
+    comp_pc_last[2] = ww[COMP_PC_SLOT]
+    comp_pc_last[3] = wh[COMP_PC_SLOT]
+    comp_pc_have_last = 1
+}
+
+// ---- the facts the services report (D3) -------------------------------------------------------
+
+fn comp_layer_display() -> uint64 { return gfx_on }
+fn comp_layer_class() -> uint64 { return 1 }          // a window
+fn comp_layer_ppi() -> uint64 { return 96 }           // QEMU's nominal
+fn comp_layer_input() -> uint64 { return 6 }          // bit1 pointer, bit2 hardware keyboard
+fn comp_layer_unix() -> uint64 { return ar_unix_now() }
+fn comp_layer_time_ms() -> uint64 { return svc_time_ns() / 1000000 }
+
+// The client size for a hint (D11): the screen minus the panel, the 24 px title and 40 px margins
+// each side. A screen with no room for the 320 x 240 minimum answers 0, which surface_info turns
+// into 397 (no display); the guard also keeps the subtractions from wrapping.
+fn comp_layer_size(uint64 hint) -> uint64 {
+    if FBW < 400 || FBH < 372 { return 0 }
+    return comp_size_clamp(hint, FBW - 80, FBH - PANEL_H - 24 - 80)
+}
+
+// ---- take and release (SPEC 5.2, 8; D5, D9, D11) ----------------------------------------------
+
+// The first surface_info: the app becomes window 2, centred under the panel, focused. Runs inside
+// the service before its first tick, so the window is drawn by that tick. The input made before this is
+// forgotten first, and before the `[ui] window` line: whoever waits for that line may type and click at once.
+fn comp_layer_take() {
+    comp_pc_input_forget()
+    uint64 sz = comp_size_v()
+    uint64 w = sz & 0xFFFF
+    uint64 h = (sz >> 16) & 0xFFFF
+    uint64 t = svc_progname()
+    if t == 0 { t = "app" }
+    cstr_copy(comp_pc_title, t, 64)
+    wx[COMP_PC_SLOT] = (FBW - w) / 2
+    wy[COMP_PC_SLOT] = PANEL_H + (FBH - PANEL_H - (h + 24)) / 2
+    ww[COMP_PC_SLOT] = w
+    wh[COMP_PC_SLOT] = h + 24
+    wtype[COMP_PC_SLOT] = 2
+    wtitle[COMP_PC_SLOT] = comp_pc_title
+    comp_pc_focus_saved = wfocus
+    wfocus = COMP_PC_SLOT
+    NWIN = COMP_PC_SLOT + 1
+    // D5: while the surface exists the desktop console also goes to serial, when a UART answers
+    comp_pc_uart = serial_present(COMP_PC_UART)
+    comp_pc_echo_saved = serial_echo
+    serial_echo = comp_pc_uart
+    comp_pc_took = 1
+    comp_pc_dirty = 1
+    comp_pc_note_window()
+    comp_pc_say_rect("window")
+    comp_pc_busy_on()
+    comp_pc_route_reset()
+}
+
+// comp_end's release: the window goes, focus comes back to what it was if the app held it, the
+// serial echo is what take found, and the scene is drawn without it. Only if take ran. What was typed and
+// clicked at the app and never read goes with it (an app that hung leaves a full ring): the desktop's shell
+// and windows must not be given it.
+fn comp_layer_release() {
+    if comp_pc_took == 0 { return }
+    comp_pc_input_forget()
+    comp_pc_last_discarded = comp_discarded_v()
+    wtitle[0] = comp_pc_term_title
+    NWIN = COMP_PC_SLOT
+    if wfocus >= COMP_PC_SLOT { wfocus = comp_pc_focus_saved }
+    if wfocus >= COMP_PC_SLOT { wfocus = 0 }
+    if comp_pc_uart != 0 { serial_puts("[ui] closed\n") }
+    serial_echo = comp_pc_echo_saved
+    comp_pc_took = 0
+    comp_pc_dirty = 0
+    wm_render()
+}
+
+// A present's rect: the scene is recomposed by the next tick (which present runs at once), and the
+// client is blitted from the app's buffer as it is then (comp_pc_draw_client).
+fn comp_layer_copy(uint64 buf, uint64 x, uint64 y, uint64 w, uint64 h) {
+    comp_pc_dirty = 1
+}
+
+// wm_draw_window's type-2 client: the app's buffer at the client origin (24 px below the window's
+// top), clipped to the screen below the panel. comp_blit reads comp_buf only while comp_buf_live().
+fn comp_pc_draw_client(uint64 i) {
+    comp_blit(BB_MEM, FBW * 4, wx[i], wy[i] + 24, 0, PANEL_H, FBW, FBH)
+}
+
+// ---- B4: input routing (SPEC 5.2, plan D9) ------------------------------------------------------
+//
+// Alt is std/ps2.kr's: ps2_alt_held() (left Alt and the right Alt / AltGr, E0 38) is tracked by the very poll that
+// pops the byte, wherever it is called from, so a release popped by the shell after a chord closed the app is seen
+// too (B4 fix round 1: the std change at the source replaced B4's own ring-slot tracker, which could not see it).
+
+// one key as ps2_poll decoded it (never 0). Ctrl+Alt+Q is the kernel's: consumed here, focused or not,
+// and it raises the same quit as serial 0x03 (G21: Ctrl+C stays an ordinary key). ps2_poll answers 17
+// for Ctrl+Q. Every other key reaches the app only while the app has focus; nothing reaches the shell.
+//
+// ONE MODS WORD (fix round 1, review I1): the chord is tested as (mods & 6) == 6, so the same line serves a USB
+// keyboard after the D1 merge (key_mods(): bit 2 is Alt there too). ps2_poll answers 17 for Ctrl+Q.
+fn comp_pc_key(uint64 k, uint64 mods) {
+    if k == 17 && (mods & 6) == 6 {
+        comp_quit_request()
+        return
+    }
+    // keep this guard: it is the sentence SPEC 5.2 writes. comp_post's discard of input while comp_fg == 0 backs it
+    // (at drain time comp_fg == (wfocus == COMP_PC_SLOT)), so removing it alone changes nothing visible (PB24 removes both)
+    if wfocus != COMP_PC_SLOT { return }
+    comp_key_ps2(k, mods)
+}
+
+// the busy title (D11): the terminal says what holds it; release puts its own title back
+fn comp_pc_busy_on() {
+    comp_pc_term_title = wtitle[0]
+    cstr_copy(comp_pc_busy, "ApexShell  -  terminal  -  busy: ", 112)
+    cstr_append(comp_pc_busy, comp_pc_title, 112)
+    wtitle[0] = comp_pc_busy
+}
+
+// The keyboard and the pointer change hands (an app's window opens or goes): nothing done for the one side
+// reaches the other. Pending keys, clicks and wheel notches are consumed (the pointer's position and the
+// modifiers follow them), and a button that is down now must be let go before it can press anything. The
+// serial port is not input to a window and is left alone: an early 0x03 still asks the app to quit.
+fn comp_pc_input_forget() {
+    uint64 f = save_flags_cli()
+    mouse_forget()
+    ps2_discard()
+    restore_flags(f)
+    desk_was_down = 0
+    dragging = 0
+}
+
+// a fresh window starts with no button down (comp_pc_input_forget) and the pointer where it is
+fn comp_pc_route_reset() {
+    comp_pc_pb = mouse_buttons() & 7
+    comp_pc_px = mouse_x()
+    comp_pc_py = mouse_y()
+    comp_pc_grab = 0
+    comp_pc_close = 0
+    comp_pc_swallow = 0
+    comp_pc_wup = 0
+    comp_pc_wdn = 0
+}
+
+fn comp_pc_mods() -> uint64 {
+    uint64 m = 0
+    if ps2_shift_held() != 0 { m = m | 1 }
+    if ps2_ctrl_held() != 0 { m = m | 2 }
+    if ps2_alt_held() != 0 { m = m | 4 }
+    if ps2_caps_lock() != 0 { m = m | 8 }
+    return m
+}
+
+// the app window's client: below the 24 px title
+fn comp_pc_in_client(uint64 mx, uint64 my) -> uint64 {
+    if NWIN <= COMP_PC_SLOT { return 0 }
+    if mx < wx[COMP_PC_SLOT] || mx >= wx[COMP_PC_SLOT] + ww[COMP_PC_SLOT] { return 0 }
+    if my < wy[COMP_PC_SLOT] + 24 || my >= wy[COMP_PC_SLOT] + wh[COMP_PC_SLOT] { return 0 }
+    return 1
+}
+
+// the close button: the last 20 px of the title (D9)
+fn comp_pc_in_close(uint64 mx, uint64 my) -> uint64 {
+    if NWIN <= COMP_PC_SLOT { return 0 }
+    if mx < wx[COMP_PC_SLOT] + ww[COMP_PC_SLOT] - 20 || mx >= wx[COMP_PC_SLOT] + ww[COMP_PC_SLOT] { return 0 }
+    if my < wy[COMP_PC_SLOT] || my >= wy[COMP_PC_SLOT] + 24 { return 0 }
+    return 1
+}
+
+// an event at screen (mx, my), in CLIENT coordinates (i32: above or left of the client is negative)
+fn comp_pc_post_at(uint64 kind, uint64 mx, uint64 my, uint64 a, uint64 b) {
+    comp_post(kind, comp_pc_mods(), mx - wx[COMP_PC_SLOT], my - (wy[COMP_PC_SLOT] + 24), a, b, 0)
+}
+
+// the left button went down at (mx, my)
+fn comp_pc_left_down(uint64 mx, uint64 my) {
+    uint64 w = CSTR_NOTFOUND
+    if my >= PANEL_H { w = wm_window_at(mx, my) }
+    if w == COMP_PC_SLOT {
+        // a press in the close box starts no drag and is never delivered: it closes on its RELEASE
+        if comp_pc_in_close(mx, my) != 0 {
+            comp_pc_close = 1
+            return
+        }
+        if comp_pc_in_client(mx, my) != 0 {
+            if wfocus == COMP_PC_SLOT {
+                comp_pc_grab = comp_pc_grab | 1
+                comp_pc_post_at(COMP_EV_POINTER_BUTTON, mx, my, 1, 1)
+                return
+            }
+            // the first press only refocuses: it and its release are consumed
+            wm_mouse_down(mx, my)
+            comp_pc_swallow = 1
+            return
+        }
+    }
+    wm_mouse_down(mx, my)
+}
+
+// the left button went up at (mx, my)
+fn comp_pc_left_up(uint64 mx, uint64 my) {
+    if comp_pc_close != 0 {
+        comp_pc_close = 0
+        if comp_pc_in_close(mx, my) != 0 { comp_quit_request() }
+        return
+    }
+    if comp_pc_swallow != 0 {
+        comp_pc_swallow = 0
+        return
+    }
+    if (comp_pc_grab & 1) != 0 {
+        comp_pc_grab = comp_pc_grab & 6
+        comp_pc_post_at(COMP_EV_POINTER_BUTTON, mx, my, 1, 0)
+    }
+    comp_pc_drag_end()
+}
+
+// the window stays where the drag has it
+fn comp_pc_drag_end() {
+    if dragging == 0 { return }
+    dragging = 0
+    // only a drag that MOVED the window says so (D5: "after each drag"); a title click is not one
+    if wfocus == COMP_PC_SLOT && NWIN > COMP_PC_SLOT && comp_pc_window_moved() != 0 {
+        comp_pc_note_window()
+        comp_pc_say_rect("window")
+    }
+}
+
+// Pointer packets were lost (mouse_poll_edge's 3): whether a button is still down is unknown, so what its press
+// began is CANCELLED. The close box and the swallowed press are forgotten, a window drag stops where it is, and
+// an app that was given a press is given its release at COMP_PTR_NOWHERE, outside every widget: nothing is
+// clicked or dropped, and the app does not go on believing the button is down.
+fn comp_pc_lost() {
+    comp_pc_close = 0
+    comp_pc_swallow = 0
+    uint64 g = comp_pc_grab
+    comp_pc_grab = 0
+    uint64 code = 1
+    while code <= 3 {
+        if ((g >> (code - 1)) & 1) != 0 {
+            comp_post(COMP_EV_POINTER_BUTTON, comp_pc_mods(), COMP_PTR_NOWHERE, COMP_PTR_NOWHERE, code, 0, 0)
+        }
+        code = code + 1
+    }
+    comp_pc_drag_end()
+}
+
+// the right (bit 1) or middle (bit 2) button changed: delivered only inside a focused client
+fn comp_pc_other_btn(uint64 bit, uint64 code, uint64 down, uint64 mx, uint64 my) {
+    if down != 0 {
+        if wfocus != COMP_PC_SLOT || comp_pc_in_client(mx, my) == 0 { return }
+        if comp_pc_close != 0 || comp_pc_swallow != 0 || dragging != 0 { return }
+        comp_pc_grab = comp_pc_grab | bit
+        comp_pc_post_at(COMP_EV_POINTER_BUTTON, mx, my, code, 1)
+        return
+    }
+    if (comp_pc_grab & bit) != 0 {
+        comp_pc_grab = comp_pc_grab & (7 - bit)
+        comp_pc_post_at(COMP_EV_POINTER_BUTTON, mx, my, code, 0)
+    }
+}
+
+// the pointer moved (buttons b held)
+fn comp_pc_moved(uint64 mx, uint64 my, uint64 b) {
+    if dragging != 0 {
+        wm_drag(mx, my)
+        return
+    }
+    if comp_pc_close != 0 || comp_pc_swallow != 0 { return }
+    // an implicit grab: from a press in the client to the release, moves are the app's wherever they land
+    if comp_pc_grab != 0 {
+        comp_pc_post_at(COMP_EV_POINTER_MOVE, mx, my, b & comp_pc_grab, 0)
+        return
+    }
+    if wfocus == COMP_PC_SLOT && comp_pc_in_client(mx, my) != 0 {
+        comp_pc_post_at(COMP_EV_POINTER_MOVE, mx, my, b & comp_pc_grab, 0)
+    }
+}
+
+// the wheel notches the drain took: over the client of the focused app, + = down
+fn comp_pc_wheel(uint64 mx, uint64 my) {
+    uint64 u = comp_pc_wup
+    uint64 d = comp_pc_wdn
+    comp_pc_wup = 0
+    comp_pc_wdn = 0
+    if u == d { return }
+    if wfocus != COMP_PC_SLOT || comp_pc_in_client(mx, my) == 0 { return }
+    comp_pc_post_at(COMP_EV_WHEEL, mx, my, d - u, 0)
+}
+
+// the buttons' transitions, at the pointer
+fn comp_pc_buttons(uint64 mx, uint64 my, uint64 b) {
+    uint64 d = b ^ comp_pc_pb
+    if (d & 1) != 0 {
+        if (b & 1) != 0 { comp_pc_left_down(mx, my) } else { comp_pc_left_up(mx, my) }
+    }
+    if (d & 2) != 0 { comp_pc_other_btn(2, 2, b & 2, mx, my) }
+    if (d & 4) != 0 { comp_pc_other_btn(4, 3, b & 4, mx, my) }
+}
+
+// One routing pass for one answer of the pointer's poll (st), IN THE ORDER IT HAPPENED. The poll stops right after
+// a packet that changes a button or turns the wheel, so whatever moved did so before that, with the buttons as they
+// WERE: the motion first (a drag ends where the button was let go), then the wheel, then the buttons, or their
+// cancelling when packets were lost. Then the app is told when the focus left it or came back,
+// whatever moved it (a window click, the task button, the kickoff).
+fn comp_pc_route(uint64 st) {
+    uint64 mx = mouse_x()
+    uint64 my = mouse_y()
+    uint64 b = mouse_buttons() & 7
+    if mx != comp_pc_px || my != comp_pc_py { comp_pc_moved(mx, my, comp_pc_pb) }
+    comp_pc_wheel(mx, my)
+    if st == 3 { comp_pc_lost() } else { comp_pc_buttons(mx, my, b) }
+    comp_pc_pb = b
+    comp_pc_px = mx
+    comp_pc_py = my
+    uint64 fg = 0
+    if wfocus == COMP_PC_SLOT { fg = 1 }
+    comp_set_fg(fg)
+}
+
+// ---- interrupts and idle (SPEC 4.4) ------------------------------------------------------------
+
+fn comp_irq_on() { sti() }
+fn comp_irq_off() { cli() }
+fn comp_idle() { hlt() }
+
+// ---- the tick (SPEC 5.2) -----------------------------------------------------------------------
+
+// One poll of the pointer for what it did up to byte number `limit` of std/ps2.kr's count. std/mouse.kr
+// mouse_poll_edge_until answers 0 nothing, 1 packets consumed, 2 stopped after a press, a release or a wheel notch and
+// more may follow, 3 packets were lost. The pop is atomic against the IRQ handlers and the wheel is taken with it.
+// B8: mouse_poll() kept only the buttons' final state, so a press and its release that arrived in one batch left no edge
+// and the click was lost.
+fn comp_pc_mouse_step(uint64 limit) -> uint64 {
+    uint64 f = save_flags_cli()
+    uint64 st = mouse_poll_edge_until(limit)
+    comp_pc_wup = comp_pc_wup + mouse_take_wheel_up()
+    comp_pc_wdn = comp_pc_wdn + mouse_take_wheel_down()
+    restore_flags(f)
+    return st
+}
+
+// How far the pointer may be read now: to the oldest key byte waiting (then comp_pc_key_waits is 1), else to the
+// last byte that has arrived -- a key may come any moment, and what the mouse does after it is not read before it.
+static uint64 comp_pc_key_waits = 0
+fn comp_pc_limit() -> uint64 {
+    uint64 f = save_flags_cli()
+    uint64 no = ps2_key_no()
+    comp_pc_key_waits = 1
+    if no == PS2_EMPTY {
+        comp_pc_key_waits = 0
+        no = ps2_last_no()
+    }
+    restore_flags(f)
+    return no
+}
+
+// THE TICK'S KEYS AND POINTER, IN THE ORDER THEY WERE MADE (SPEC 5.2): what the mouse did before the oldest key
+// waiting, then that key, and so on. So a key typed right after a click acts on what the click chose, one typed
+// before it on what came before, and a click carries the modifiers held at it, however late the tick is. Each stop of
+// the pointer is routed before the next poll. A tick takes at most 1 + COMP_STOPS_MAX stops and 256 key bytes; what is
+// left is taken by the next one, in order, with no new byte needed.
+fn comp_pc_input() {
+    uint64 stops = 0
+    uint64 keys = 0
+    while keys < 256 {
+        uint64 st = comp_pc_mouse_step(comp_pc_limit())
+        if st != 0 { comp_pc_dirty = 1 }
+        comp_pc_route(st)
+        if st == 2 {
+            if comp_stop_more(st, stops) == 0 { return }
+            stops = stops + 1
+            continue
+        }
+        if comp_pc_key_waits == 0 { return }
+        uint64 f = save_flags_cli()
+        uint64 k = ps2_poll()
+        restore_flags(f)
+        if k != 0 { comp_pc_key(k, comp_pc_mods()) }
+        keys = keys + 1
+    }
+}
+
+// The tick's serial bytes: its own function FOR THE STACK, so its frame
+// is not reserved above the journal flush's filesystem path (B3 fix round 2).
+fn comp_pc_drain() {
+    // ONLY A UART THAT ANSWERED AT TAKE IS READ. An absent port reads 0xFF, which serial_poll takes
+    // for "data ready" and a byte: without the gate every tick would discard 256 phantom bytes into
+    // comp_con_byte (D0 measured it on `-serial none`, the laptop's case).
+    if comp_pc_uart != 0 {
+        uint64 n = 0
+        while n < 256 {
+            uint64 f = save_flags_cli()
+            uint64 s = serial_poll()
+            restore_flags(f)
+            if s == 0 { break }
+            comp_con_byte(s)
+            n = n + 1
+        }
+    }
+}
+
+// One pass: every serial byte through comp_con_byte (0x03 is a quit request, every other byte is discarded and
+// counted: nothing typed while an app is up reaches the shell; with no UART the port is not read), then the PS/2 keys and
+// the pointer in the order they were made (comp_pc_input; keys through comp_pc_key: the Ctrl+Alt+Q quit, else the app if
+// it has focus), each pop atomic against the IRQ1 / IRQ12 handlers (SPEC 5.2, D9). Then the housekeeping wm_run's
+// idle pass does, so the health log and the journal keep their cadence; then a render if anything on the
+// screen changed (D18). It never calls feed_key, never exits the program, and never executes hlt.
+// NEW TICK DUTIES (the D0/D1 merges: D0's netcon_poll(), D1's usb_service()) GO IN comp_pc_drain, NOT HERE. This
+// frame sits on the UI services' IST1 worst path (row S-UISTACK prints what its caps leave); comp_pc_drain is its
+// own small frame that returns before the journal flush runs, so a call there costs the worst path nothing. Measure
+// S-UISTACK (multiboot and --emit=uefi) at the merge: netcon_poll's own depth is unbudgeted.
+fn comp_layer_tick() {
+    comp_pc_drain()
+    comp_pc_input()
+    hl_poll(sys_ticks())
+    jr_flush(sys_ticks())
+    comp_pc_show()
+}
+
+// the tick's render, after the housekeeping and out of its frame (the stack again)
+fn comp_pc_show() {
+    uint64 sec = sys_ticks() / UI_TICK_HZ
+    if comp_pc_dirty != 0 || sec != comp_pc_sec {
+        comp_pc_dirty = 0
+        comp_pc_sec = sec
+        wm_render()
+        comp_pc_frames = comp_pc_frames + 1
+    }
+}

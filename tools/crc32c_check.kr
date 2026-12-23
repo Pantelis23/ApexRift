@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// crc32c_check.kr -- prints crypto/crc32c.kr's answers, one hex line per vector, on x86_64.
+// tools/check_crc32c.sh compares them with a bitwise reference written in Python. Blocks A, B and
+// C are tools/crc32c_check_body.kr, shared with the arm64 entry tools/crc32c_check_a64.kr.
+//
+// Blocks, in order: A the vectors through crc32c() (whichever path crc32c_update picks), B
+// crcbench's pure half, C the same vectors through the TABLE path alone, D the hardware rows
+// (the CPUID bit test on exact values, four bits of this CPU's raw leaf-1 ECX, crc32c_hw_available(), and -- only when it is 1 -- the
+// count of hardware-vs-table comparisons and how many disagreed), E (only when available) the
+// vectors through the HARDWARE path alone.
+
+import "hostsys.kr"
+import "../crypto/crc32c.kr"
+import "../crypto/crc32c_x86.kr"
+import "../core/crcbench.kr"
+import "crc32c_check_body.kr"
+
+static u8[4112] rbuf
+static uint64 xs_state = 0
+
+fn xorshift64() -> uint64 {
+    uint64 x = xs_state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    xs_state = x
+    return x
+}
+
+static uint64 agree_n = 0
+static uint64 agree_bad = 0
+
+fn agree(uint64 hw, uint64 sw) {
+    agree_n = agree_n + 1
+    if (hw & 0xFFFFFFFF) != (sw & 0xFFFFFFFF) || (hw >> 32) != 0 { agree_bad = agree_bad + 1 }
+}
+
+// Hardware against table: the Task 1 vectors, the split runs (the hardware split anywhere,
+// and the two paths handing one stream to each other), and 1000 xorshift64 buffers of
+// length 0..4100 at start offsets 0..7 from a random raw register. Prints the count and the
+// disagreements.
+fn hw_vs_table() {
+    uint64 s = "123456789"
+    agree(one(2, s, 9), one(1, s, 9))
+    uint64 v = 0
+    while v < 4 {
+        uint64 i = 0
+        while i < 32 {
+            uint64 x = 0
+            if v == 1 { x = 0xFF }
+            if v == 2 { x = i }
+            if v == 3 { x = 31 - i }
+            store8(cbuf + i, x)
+            i = i + 1
+        }
+        agree(one(2, cbuf, 32), one(1, cbuf, 32))
+        v = v + 1
+    }
+    pattern(4096)
+    uint64[10] ls
+    ls[0] = 0  ls[1] = 1  ls[2] = 3  ls[3] = 4  ls[4] = 7
+    ls[5] = 8  ls[6] = 63  ls[7] = 64  ls[8] = 4095  ls[9] = 4096
+    uint64 k = 0
+    while k < 10 { agree(one(2, cbuf, ls[k]), one(1, cbuf, ls[k]))  k = k + 1 }
+    uint64 whole = crc32c_sw_update(0xFFFFFFFF, cbuf, 4096)
+    uint64[6] sp
+    sp[0] = 1  sp[1] = 7  sp[2] = 13  sp[3] = 2048  sp[4] = 4089  sp[5] = 4095
+    k = 0
+    while k < 6 {
+        uint64 h = crc32c_hw_update(0xFFFFFFFF, cbuf, sp[k])
+        agree(crc32c_hw_update(h, cbuf + sp[k], 4096 - sp[k]), whole)            // hardware, split
+        uint64 t = crc32c_sw_update(0xFFFFFFFF, cbuf, sp[k])
+        agree(crc32c_hw_update(t, cbuf + sp[k], 4096 - sp[k]), whole)            // table then hardware
+        h = crc32c_hw_update(0xFFFFFFFF, cbuf, sp[k])
+        agree(crc32c_sw_update(h, cbuf + sp[k], 4096 - sp[k]), whole)            // hardware then table
+        k = k + 1
+    }
+    xs_state = 0x9E3779B97F4A7C15
+    uint64 n = 0
+    while n < 1000 {
+        uint64 len = xorshift64() % 4101
+        uint64 off = xorshift64() % 8
+        uint64 seed = xorshift64() & 0xFFFFFFFF
+        uint64 j = 0
+        while j < len { store8(rbuf + off + j, xorshift64() & 0xFF)  j = j + 1 }
+        agree(crc32c_hw_update(seed, rbuf + off, len), crc32c_sw_update(seed, rbuf + off, len))
+        n = n + 1
+    }
+    hexline(agree_n)
+    hexline(agree_bad)
+}
+
+fn main() {
+    blocks_abc()
+    // D: the SSE4.2 bit on exact values (bit 19, SSE4.1, is its neighbour), then the decision
+    hexline(crc32c_cpuid_sse42(0x100000))              // bit 20 alone      -> 1
+    hexline(crc32c_cpuid_sse42(0x80000))               // bit 19 alone      -> 0
+    hexline(crc32c_cpuid_sse42(0xFFFFFFFF ^ 0x100000)) // all but bit 20    -> 0
+    hexline(crc32c_cpuid_sse42(0xFFFFFFFF))            // all               -> 1
+    // the raw leaf-1 ECX of THIS CPU: bits 20, 19, 0, 23 (sse4_2, sse4_1, pni, popcnt in cpuinfo)
+    uint64 ecx = crc32c_cpuid1_ecx()
+    hexline((ecx >> 20) & 1)
+    hexline((ecx >> 19) & 1)
+    hexline(ecx & 1)
+    hexline((ecx >> 23) & 1)
+    uint64 hw = crc32c_hw_available()
+    hexline(hw)
+    if hw != 0 {
+        hw_vs_table()
+        vectors(2)
+    }
+    h_exit(0)
+}

@@ -36,6 +36,7 @@
 # `poweroff`, the handset does not come back into /dev.
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$DIR/tools/handset_guard.sh" talk || exit 5
 cd "$DIR" || exit 1
 KRCON="$(tools/build-krconsole.sh)" || exit 1
 [ -e /dev/apexrift ] || { echo "  no console before the test"; exit 1; }

@@ -14,11 +14,17 @@
 //
 // docs/ARSH.md deferred the server behind process isolation: "a remote shell
 // into one flat address space with no process model is not a boundary". That is
-// correct about what it was about -- running ARBITRARY PROGRAMS. This server
-// runs none. It feeds the BUILT-IN command dispatcher, which is the same
-// surface the USB cable already offers, unauthenticated, to anyone who plugs
-// in. Nothing here can load an image, and `arsh_srv_exec` is the only path from
-// the wire to the shell.
+// correct about what it was about -- running ARBITRARY PROGRAMS, and this
+// server does NOT avoid that. It feeds the built-in command dispatcher, which is
+// the same surface the USB cable already offers, unauthenticated, to anyone who
+// plugs in -- and that dispatcher includes the program launchers: `runup` (after
+// an ARSH PUT), `krc`, `kr`, `run <path>` and a bare `/bin/<word>`. So a client
+// on the allow-list can run any program the volume or the upload holds, as the
+// cable can; the boundary is the authentication below, not the command set.
+// (An earlier version of this paragraph said the server "runs none" and that
+// nothing here could load an image; that stopped being true when `runup` and
+// `krc` became reachable over ARSH, before phone-run added `run`.)
+// `arsh_srv_exec` is the only path from the wire to the shell.
 //
 // WHAT GENUINELY CHANGES IS REACH, and that is what the authentication is for.
 // A cable needs hands on the device; a network does not. So: the host key

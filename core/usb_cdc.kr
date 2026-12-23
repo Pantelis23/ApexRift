@@ -9,12 +9,20 @@
 // the normal case rather than the exception.
 //
 // SINGLE PRODUCER, SINGLE CONSUMER, AND THE TRANSPORT POLLS. Nothing here takes
-// a lock or masks interrupts, because the transport on begonia is polled -- we
-// install no exception vectors there, so the controller's interrupt is never
-// taken. If that ever changes, every ring index here becomes a shared variable
-// between a handler and the shell and this file needs the same treatment
-// rec_write got. Recorded now, while it is still true, rather than discovered
-// later as a corruption that only happens under load.
+// a lock or masks interrupts. The USB controller's interrupt is never taken on
+// begonia: mtu3 is polled. begonia DOES install exception vectors now (SVC for
+// programs at EL0, and the timer IRQ for preemption), so "no handler touches
+// the ring" is no longer true by construction, and the invariant is this:
+//
+// THE RING HAS ONE INTERRUPT-SIDE WRITER: the liveness hook (core/arxsvc.kr
+// prog_tick -> begonia's beg_run_live, phone-observe F2) puts and pushes from
+// the timer interrupt. It is safe only because it runs on ticks that
+// interrupted EL0 program code (or one of two launcher windows that never touch
+// the console), and every service -- the only other writer during a run --
+// runs with IRQs masked, so the two never interleave. See core/arxsvc.kr
+// prog_live_eligible. Any other handler that writes here, or any service path
+// that unmasks IRQs, makes every ring index a variable shared between a handler
+// and the shell, and this file then needs the treatment rec_write got.
 
 import "usb_ch9.kr"
 

@@ -86,15 +86,22 @@ run P3_no_budget_disable  "$A" '    if budget == 0 { return 0 }         // preem
 run P4_never_due          "$A" '    if now < deadline { return 0 }' '    return 0'
 run P5_always_due         "$A" '    if now < deadline { return 0 }'
 # The timer must actually act on the verdict.
-run P6_timer_ignores      "$K" '    if prog_tick(tick_count) != 0 {
+run P6_timer_ignores      "$K" '    if prog_tick(sys_ticks()) != 0 {
+        prog_kill_mark(PROG_EXIT_OVERRUN)
         svc_proc_exit(PROG_EXIT_OVERRUN)
     }'
 # EOI BEFORE the unwind, or the PIC stays masked and nothing is preempted again.
 run P7_eoi_after_kill     "$K" '    outb(0x20, 0x20)                 // EOI to the master PIC' '    // MUTANT: EOI moved below the kill'
 # The per-launch reset. Without it, proc_exit leaves the count raised and the
 # NEXT program is unpreemptible -- a hang that only appears after a normal exit.
+# Only the count's reset is dropped. prog_deadline's reset below it needs no mutant of its
+# own, because one would be equivalent: every way out of a program already zeroes the
+# deadline (service 9 at svc_service_enter, the overrun kill in prog_tick, every other kill
+# in prog_kill_mark, and any tick with no program running). A stale value therefore lives
+# less than one tick, and it can only shorten the next budget by that tick, never kill.
 run P8_no_launch_reset    "$A" '    svc_in_service = 0
-    prog_deadline = 0'
+' '    // MUTANT
+'
 # And the bracket itself: without it nothing is ever marked in-service.
 run P9_no_service_bracket "$S" '    svc_service_enter()
     uint64 r = sys_dispatch_body(frame)

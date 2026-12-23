@@ -677,7 +677,7 @@ from here.
 
 ## Queued: the syscall surface
 
-The twelve calls in `sys_dispatch` are the whole kernel interface, and they are
+The twelve calls in `sys_dispatch` (and, since SP1, the four trap-only UI services below) are the whole kernel interface, and they are
 now reachable two ways: `tools/krc_shim.kr` concatenated after a program (which
 also supplies argv), or `import "std/apexrift.kr"` for a program that does not
 need argv. The numbers live in both files because the shim is concatenated and
@@ -706,6 +706,20 @@ document's header carries a warning about:
   `int 0x80` was chosen because the assembler had `int imm8` and no `sysret`.
   The register mapping above was picked so this stays an entry-stub change, and
   it did.
+- **The UI services 13–16.** DONE on x86_64 (SP1 Plan B, Task B3). Trap-only:
+  four rungs in `sys_dispatch_body`, `n == 13..16 → sys_ui(frame, n, a1, a2, a3)`,
+  and nothing in the services table (`SVC_COUNT` stays 12). They run inside the
+  same `svc_service_enter`/`leave` bracket as the twelve, so the timer never kills
+  a program inside one; unlike the twelve they turn interrupts ON for their
+  compositor ticks (`comp_irq_on` = `sti`) and OFF again before returning
+  (`comp_irq_off` = `cli`), so `sys_ticks()` keeps time while an app waits and the
+  return path runs masked as before (`docs/UI.md`). **Ring 0 is refused with
+  407** (`E_UI_PRIVILEGED`): `sys_ui` reads the frame's CS before `comp_svc`, so
+  a `run0` caller creates no surface, sets no IF and touches no compositor state.
+  **407 is the `int 0x80` door's refusal.** The SYSCALL door synthesises its frame
+  with `SEL_UCODE` and its `sysretq` always lands in ring 3, so a ring-0 caller
+  through `syscall` comes back unprivileged instead (served as the ring-3 program
+  it then is); the UI trap files use `int 0x80` only.
 
 ## The SYSCALL fast path (x86_64, 2026-09-25)
 

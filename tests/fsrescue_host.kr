@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tests/fsrescue_host.kr -- core/fsrescue.kr on whole volumes, on the host.
+//
+// The filesystem is the real one: fs_mkfs formats, fs_write fills, fs_mount and fs_verify
+// judge. Only the device is ours, in place of boards/begonia/blockdev_ufs.kr and with its
+// rules: a write needs the latch, a read past the end zeroes the buffer and fails. It counts
+// writes, so "nothing was written" is measured and not assumed.
+//
+// Run by tools/check_fsrescue.sh. Prints one PASS or FAIL per row; exit 0 only when all pass.
+
+import "../std/cstr.kr"
+import "../core/blockdev.kr"
+import "../core/blockdev_ram.kr"
+import "../core/blockdev_novirtio.kr"
+import "../core/errno.kr"
+import "../core/arfs.kr"
+import "../core/fsjournal.kr"
+import "../core/fsrescue.kr"
+
+static uint64 fs_ready = 0
+static uint64 tick_count = 7
+static uint64 ar_heap_base = 0
+static uint64 ar_heap_len  = 16777216
+
+fn puts(uint64 p) { write(1, p, cstr_len(p)) }
+fn nl() { puts("\n") }
+fn putsn(uint64 p) { puts(p)  nl() }
+
+// --- the device ------------------------------------------------------------------
+static uint64 dv_mem    = 0
+static uint64 dv_n      = 0
+static uint64 dv_rw     = 0
+static uint64 dv_writes = 0
+static uint64 dv_tries  = 0                     // writes asked for, refused ones too
+static uint64 dv_last   = 0
+static uint64 dv_bad    = 0xFFFFFFFFFFFFFFFF    // this block fails every read
+static uint64 dv_eats   = 0                     // 1 = writes report success and do nothing
+static uint64 dv_run    = 0                     // reads since the last tick, and the longest such run
+static uint64 dv_gap    = 0
+static uint64 dv_ticks  = 0
+fn t_tick() { dv_run = 0  dv_ticks = dv_ticks + 1 }
+fn bdufs_init() -> uint64      { return dv_n }
+fn bdufs_blocks() -> uint64    { return dv_n }
+fn bdufs_present() -> uint64   { return 1 }
+fn bdufs_writable() -> uint64  { return dv_rw }
+fn bdufs_first_lba() -> uint64 { return 1910784 }
+fn bdufs_read(uint64 n, uint64 buf) -> uint64 {
+    memset(buf, 0, BLOCK_SIZE)
+    dv_run = dv_run + 1
+    if dv_run > dv_gap { dv_gap = dv_run }
+    if n >= dv_n { return ar_set_err(E_BD_RANGE) }
+    if n == dv_bad { return ar_set_err(E_BD_IO_READ) }
+    memcpy(buf, dv_mem + n * BLOCK_SIZE, BLOCK_SIZE)
+    return 1
+}
+fn bdufs_write(uint64 n, uint64 buf) -> uint64 {
+    dv_tries = dv_tries + 1
+    if dv_rw == 0 { return ar_set_err(254) }
+    if n >= dv_n { return ar_set_err(E_BD_RANGE) }
+    dv_writes = dv_writes + 1
+    dv_last = n
+    if dv_eats == 0 { memcpy(dv_mem + n * BLOCK_SIZE, buf, BLOCK_SIZE) }
+    return 1
+}
+fn bdufs_zero(uint64 n) -> uint64 {
+    dv_tries = dv_tries + 1
+    if dv_rw == 0 { return ar_set_err(254) }
+    if n >= dv_n { return ar_set_err(E_BD_RANGE) }
+    dv_writes = dv_writes + 1
+    dv_last = n
+    memset(dv_mem + n * BLOCK_SIZE, 0, BLOCK_SIZE)
+    return 1
+}
+fn bdufs_flush() -> uint64 { return 1 }
+
+// --- rows ------------------------------------------------------------------------
+static uint64 t_bad  = 0
+static uint64 t_good = 0
+static uint64 t_vol  = 0      // the volume's name, printed in front of each row
+fn row(uint64 cond, uint64 what) {
+    if cond != 0 { puts("  PASS: ")  t_good = t_good + 1 } else { puts("  FAIL: ")  t_bad = t_bad + 1 }
+    puts(t_vol)  puts(": ")  putsn(what)
+    // without its volume every later row is noise, or a wild pointer
+    if cond == 0 && cstr_eq(t_vol, "setup") != 0 { putsn("=== fsrescue: setup failed ===")  exit(1) }
+}
+
+const uint64 MAXB = 40000
+static uint64 snap = 0
+static uint64 wbuf = 0
+
+// Deterministic contents: the byte at `off` of file `k`.
+fn fill(uint64 buf, uint64 k, uint64 off, uint64 n) {
+    uint64 i = 0
+    while i < n { store8(buf + i, (((off + i) * 2654435761 + k * 977) >> 7) & 0xFF)  i = i + 1 }
+}
+fn put(uint64 path, uint64 k, uint64 size) -> uint64 {
+    uint64 ino = fs_create(1, path)
+    if ino == 0 { return 0 }
+    uint64 off = 0
+    while off < size {
+        uint64 n = 65536
+        if size - off < n { n = size - off }
+        fill(wbuf, k, off, n)
+        if fs_write(ino, off, wbuf, n) != n { return 0 }
+        off = off + n
+    }
+    return 1
+}
+fn same(uint64 path, uint64 k, uint64 size) -> uint64 {
+    uint64 ino = fs_resolve(1, path)
+    if ino == 0 { return 0 }
+    uint64 off = 0
+    while off < size {
+        uint64 n = 65536
+        if size - off < n { n = size - off }
+        fill(wbuf, k, off, n)
+        if fs_read(ino, off, wbuf + 65536, n) != n { return 0 }
+        uint64 j = 0
+        while j < n { if load8(wbuf + j) != load8(wbuf + 65536 + j) { return 0 }  j = j + 1 }
+        off = off + n
+    }
+    if fs_read(ino, size, wbuf, 1) != 0 { return 0 }
+    return 1
+}
+
+static uint64 big_size = 0
+// A volume with history: nested directories, files of every tier, some deleted again.
+fn build(uint64 blocks, uint64 ver, uint64 journal, uint64 big) -> uint64 {
+    dv_n = blocks
+    dv_rw = 1
+    dv_bad = 0xFFFFFFFFFFFFFFFF
+    dv_eats = 0
+    memset(dv_mem, 0xA5, blocks * BLOCK_SIZE)         // old bytes everywhere: blank is not a given
+    jfs_want_journal = journal
+    fs_mkfs_confirm = 1
+    uint64 ok = fs_mkfs()
+    jfs_want_journal = 0
+    if ok == 0 { return 0 }
+    if ver == 1 { store32(dv_mem + 4, 1) }            // what every mkfs before 2026-09-15 wrote
+    if fs_mount() == 0 { return 0 }
+    big_size = big
+    if fs_mkdir(1, "/log") == 0 { return 0 }
+    if fs_mkdir(1, "/log/old") == 0 { return 0 }
+    if put("/net.cfg", 1, 37) == 0 { return 0 }
+    if put("/gone", 9, 300000) == 0 { return 0 }
+    if put("/log/boot-000001.txt", 2, 5000) == 0 { return 0 }
+    if put("/log/old/a", 3, 49152) == 0 { return 0 }
+    if put("/staged.img", 4, big) == 0 { return 0 }
+    if put("/empty", 5, 0) == 0 { return 0 }
+    if fs_unlink(1, "/gone") == 0 { return 0 }
+    if put("/after", 6, 200001) == 0 { return 0 }
+    return fs_verify()
+}
+fn files_ok() -> uint64 {
+    if same("/net.cfg", 1, 37) == 0 { return 0 }
+    if same("/log/boot-000001.txt", 2, 5000) == 0 { return 0 }
+    if same("/log/old/a", 3, 49152) == 0 { return 0 }
+    if same("/staged.img", 4, big_size) == 0 { return 0 }
+    if same("/empty", 5, 0) == 0 { return 0 }
+    if same("/after", 6, 200001) == 0 { return 0 }
+    if fs_resolve(1, "/gone") != 0 { return 0 }
+    return 1
+}
+fn keep()    { memcpy(snap, dv_mem, dv_n * BLOCK_SIZE) }
+fn restore() { memcpy(dv_mem, snap, dv_n * BLOCK_SIZE)  dv_bad = 0xFFFFFFFFFFFFFFFF  dv_eats = 0 }
+fn lose()    { memset(dv_mem, 0, BLOCK_SIZE)  dv_rw = 0  dv_writes = 0  dv_tries = 0 }
+
+// differing bytes in [lo, hi) between the device and the snapshot
+fn diff(uint64 lo, uint64 hi) -> uint64 {
+    uint64 d = 0
+    uint64 i = lo
+    while i < hi { if load8(dv_mem + i) != load8(snap + i) { d = d + 1 }  i = i + 1 }
+    return d
+}
+
+// `ufs rescue save`, as the phone prints it. tools/check_fsrescue.sh cuts these out of the output
+// and gives each to tools/rescue_meta.py, which must say `want` (0 agrees, 1 does not).
+fn save(uint64 want) -> uint64 {
+    uint64 l = alloc(8192)
+    dv_run = 0
+    dv_gap = 0
+    dv_ticks = 0
+    uint64 n = fs_rescue_meta(l, 2048)
+    row(dv_gap < 1100 && dv_ticks == sb_inode_count - 1, "listing the metadata ticks once per inode, and before 1100 reads")
+    puts("CAPTURE ")  print(dv_n)  puts(" ")  print(want)  puts(" ")  putsn(t_vol)
+    puts("METADATA BLOCKS ")  print(n)  nl()
+    uint64 i = 0
+    while i < n && i < 2048 { fs_rescue_print(load32(l + i * 4))  i = i + 1 }
+    puts("METADATA END ")  print(n)  nl()
+    dealloc(l)
+    return n
+}
+
+// The whole repair, on a volume whose block 0 is gone. `vnow` = the version it must come back as.
+fn good(uint64 name, uint64 vnow, uint64 journal, uint64 leaks) {
+    t_vol = name
+    lose()
+    fs_mount()
+    row(ar_errno() == E_FS_NOT_ARFS, "with block 0 blank it does not mount (245)")
+    uint64 nm = save(0)
+    row(nm > 10 && nm < 64, "its metadata is a few dozen blocks")
+    row(fs_rescue_open() == 0 && fs_ready == 0, "it does not mount from memory before the check")
+    uint64 gen = fs_mount_gen_v()
+    dv_run = 0
+    dv_gap = 0
+    dv_ticks = 0
+    row(fs_rescue_check() == 1, "the check agrees")
+    row(dv_gap < 1100 && dv_ticks == 2 * (sb_inode_count - 1), "and ticks twice per inode, and before 1100 reads")
+    row(dv_tries == 0 && diff(4096, dv_n * BLOCK_SIZE) == 0, "the check did not even try to write")
+    row(fsck_leaked_v() == leaks, "the leaks are counted")
+    row(fs_ready == 0, "the check alone mounts nothing")
+    row(fs_rescue_open() == 1 && files_ok() == 1, "mounted from memory, every file reads back byte for byte")
+    row(fs_mount_gen_v() != gen, "and an inode number remembered from the volume before it is stale (core/cwd.kr)")
+    row(fs_create(1, "/no") == 0 && dv_writes == 0 && diff(0, BLOCK_SIZE) != 0, "and takes no write, with block 0 still blank")
+    row(fs_rescue_check() == 1, "the check agrees again")
+    dv_rw = 1
+    row(fs_rescue_write() == 1, "the write succeeds")
+    row(dv_writes == 1 && dv_last == 0, "it was one write, to block 0")
+    dv_rw = 0
+    row(load32(dv_mem + 4) == vnow, "the version is the one the files need")
+    row(diff(0, 4) + diff(8, 48) + diff(56, dv_n * BLOCK_SIZE) == 0, "all but version and nonce is byte-identical to before the loss")
+    if journal == 0 { row(diff(48, 56) == 0, "the nonce is 0, as before") }
+    else { row(load64(dv_mem + 48) != 0, "a journalled volume has a nonce") }
+    row(fs_mount() == 1, "it mounts with the latch shut")
+    row(files_ok() == 1, "every file reads back byte for byte")
+    dv_rw = 1
+    row(fs_rescue_write() == 0 && dv_writes == 1, "a second write without a second check is refused, latch open")
+    row(fs_create(1, "/new") != 0 && fs_mount() == 1 && fs_resolve(1, "/new") != 0, "it takes a new file and mounts again")
+    restore()
+}
+
+// A volume that must be refused: code `want`, for the reason that starts with `why`, nothing written, and no write afterwards either.
+fn refuse(uint64 name, uint64 want, uint64 why) {
+    t_vol = name
+    dv_rw = 1
+    dv_writes = 0
+    save(1)
+    dv_run = 0
+    dv_gap = 0
+    uint64 r = fs_rescue_check()
+    uint64 c = ar_errno()
+    row(dv_gap < 1100, "the check ticks before 1100 reads")
+    uint64 w = fs_rescue_write() + fs_rescue_open()
+    uint64 told = 0
+    if rsc_why_v() != 0 { told = cstr_starts_with(rsc_why_v(), why) }
+    row(r == 0 && c == want && told != 0, "refused with its own code and reason")
+    if r != 0 || c != want { puts("    got ")  print(r)  puts(" code ")  print(c)  nl() }
+    row(w == 0 && dv_writes == 0, "and nothing can be written or mounted after it")
+    dv_rw = 0
+    restore()
+}
+
+// --- damage, by address ----------------------------------------------------------
+fn blk(uint64 n) -> uint64 { return dv_mem + n * BLOCK_SIZE }
+fn inode(uint64 n) -> uint64 { return blk(sb_inode_tbl) + n * 128 }
+fn setbit(uint64 n, uint64 v) {
+    uint64 a = blk(1) + n / 8
+    uint64 m = 1 << (n & 7)
+    if v != 0 { store8(a, load8(a) | m) } else { store8(a, load8(a) & (0xFF ^ m)) }
+}
+
+fn main() -> uint64 {
+    dv_mem = alloc(MAXB * BLOCK_SIZE)
+    snap   = alloc(MAXB * BLOCK_SIZE)
+    wbuf   = alloc(131072)
+    fsck_tick_fn = fn_addr("t_tick")
+    ar_heap_base = 1
+    ar_heap_len  = 0
+    dv_n = MAXB
+    bd_use_ufs()
+    uint64 BIG = 13510212                             // a staged kernel: needs the double-indirect tier
+
+    t_vol = "setup"
+    row(build(32768, 2, 0, BIG) == 1, "a 32768-block version-2 volume with a 13.5 MB file")
+    keep()
+    good("v2", 2, 0, 0)
+    // the phone's likeliest blemish: blocks a power cut left marked and unowned
+    setbit(20000, 1)
+    setbit(20001, 1)
+    setbit(32767, 1)
+    keep()
+    good("v2 with three leaked blocks", 2, 0, 3)
+    setbit(20000, 0)
+    setbit(20001, 0)
+    setbit(32767, 0)
+    keep()
+    // A directory as big as one can be: 12 blocks, the last 11 empty.
+    uint64 full = inode(fs_resolve(1, "/log"))
+    uint64 fk = 1
+    store64(full + 8, 12 * BLOCK_SIZE)
+    while fk < 12 { setbit(30000 + fk, 1)  memset(blk(30000 + fk), 0, BLOCK_SIZE)  store32(full + 32 + fk * 4, 30000 + fk)  fk = fk + 1 }
+    keep()
+    good("v2 with a directory of 12 blocks", 2, 0, 0)
+    store64(full + 8, BLOCK_SIZE)
+    fk = 1
+    while fk < 12 { setbit(30000 + fk, 0)  store32(full + 32 + fk * 4, 0)  fk = fk + 1 }
+    keep()
+
+    uint64 net = fs_resolve(1, "/net.cfg")
+    uint64 aft = fs_resolve(1, "/after")
+    uint64 ldir = fs_resolve(1, "/log")
+    uint64 fs_big = fs_resolve(1, "/staged.img")
+    uint64 nb = load32(inode(net) + 32)
+
+    refuse("an intact block 0", E_RESCUE_BLOCK0, "block 0 is not")
+    lose()  store8(blk(0) + 4095, 1)                  refuse("one byte in the last word of block 0", E_RESCUE_BLOCK0, "block 0 is not")
+    lose()  memset(blk(0), 0, dv_n * BLOCK_SIZE)      refuse("a blank device", E_RESCUE_EVIDENCE, "inode 0")
+    lose()  store32(inode(0), 0)                      refuse("inode 0 not reserved", E_RESCUE_EVIDENCE, "inode 0")
+    lose()  store32(inode(1), 1)                      refuse("the root is a file", E_RESCUE_EVIDENCE, "inode 1 is not")
+    lose()  store32(inode(1), 0)                      refuse("no root inode", E_RESCUE_EVIDENCE, "there is no root")
+    lose()  store32(inode(1) + 32, 11)                refuse("the root starts elsewhere", E_RESCUE_EVIDENCE, "the root directory does not")
+    lose()  setbit(nb, 0)                            refuse("a used block marked free", E_RESCUE_EVIDENCE, "a block in use")
+    lose()  setbit(5, 0)                             refuse("an inode-table block marked free", E_RESCUE_EVIDENCE, "a block in use")
+    lose()  store32(inode(net) + 32, load32(inode(aft) + 32))  refuse("two files on one block", E_RESCUE_EVIDENCE, "a block belongs")
+    lose()  store32(inode(net) + 32, 9)               refuse("a file inside the inode table", E_RESCUE_EVIDENCE, "a block pointer")
+    lose()  store32(inode(net) + 32, 32768)           refuse("a file past the end", E_RESCUE_EVIDENCE, "a block pointer")
+    lose()  store32(inode(net), 7)                    refuse("an inode of no known type", E_RESCUE_EVIDENCE, "the directory tree")
+    lose()  store32(blk(10) + 3 * 64, 200)            refuse("a name for a free inode", E_RESCUE_EVIDENCE, "the directory tree")
+    lose()  store32(blk(10) + 3 * 64, 256)            refuse("a name for an inode past the table", E_RESCUE_EVIDENCE, "the directory tree")
+    lose()  store8(blk(10) + 3 * 64 + 4, 0)           refuse("an entry with no name", E_RESCUE_EVIDENCE, "the directory tree")
+    lose()  store32(blk(load32(inode(ldir) + 32)), 1) refuse("a directory that is not itself", E_RESCUE_EVIDENCE, "the directory tree")
+    // 30000 blocks claimed through the big file's own tree: the walk that outlasted the watchdog.
+    lose()
+    store64(inode(ldir) + 8, 30000 * BLOCK_SIZE)
+    store32(inode(ldir) + 84, load32(inode(fs_big) + 84))
+    refuse("a directory of 30000 blocks on a file's tree", E_RESCUE_EVIDENCE, "a block belongs")
+    lose()  store64(inode(ldir) + 8, 13 * BLOCK_SIZE) refuse("a directory bigger than one can be", E_RESCUE_EVIDENCE, "the directory tree")
+    // The same size with every block its own, in the bitmap and empty: only the bound refuses it.
+    lose()
+    store64(inode(ldir) + 8, 13 * BLOCK_SIZE)
+    uint64 x = 0
+    while x < 13 { setbit(30000 + x, 1)  memset(blk(30000 + x), 0, BLOCK_SIZE)  x = x + 1 }
+    x = 1
+    while x < 12 { store32(inode(ldir) + 32 + x * 4, 29999 + x)  x = x + 1 }
+    store32(inode(ldir) + 80, 30011)
+    store32(blk(30011), 30012)
+    refuse("a directory of 13 sound blocks", E_RESCUE_EVIDENCE, "the directory tree")
+    lose()  dv_bad = 1                                refuse("the bitmap cannot be read", E_RESCUE_EVIDENCE, "the bitmap cannot")
+    lose()  dv_bad = 4                                refuse("an inode-table block cannot be read", E_RESCUE_EVIDENCE, "some metadata")
+    lose()  dv_bad = 32704                            refuse("the tail cannot be read", E_RESCUE_EVIDENCE, "the tail of the volume cannot")
+    lose()  store32(blk(32704), JFS_MAGIC)            refuse("a journal header with free blocks under it", E_RESCUE_EVIDENCE, "a journal header")
+    lose()
+    uint64 i = 32704
+    while i < 32768 { setbit(i, 1)  i = i + 1 }
+    refuse("a journal's blocks with no header", E_RESCUE_EVIDENCE, "the tail is marked used")
+
+    // An unnamed inode costs a file, not the volume: allowed, and counted.
+    lose()
+    i = 0
+    while i < 4096 { if load32(blk(10) + i) == net { store32(blk(10) + i, 0) }  i = i + 64 }
+    t_vol = "a file nobody names"
+    row(fs_rescue_check() == 1 && rsc_orphans_v() == 1, "is counted, not refused")
+    dv_rw = 1
+    dv_eats = 1
+    t_vol = "a device that drops the write"
+    row(fs_rescue_write() == 0 && ar_errno() == E_BD_IO_WRITE, "is caught by the read-back")
+    restore()
+
+    t_vol = "setup"
+    row(build(32768, 2, 0, 1000000) == 1, "version 2, nothing in the double-indirect tier")
+    keep()
+    good("v2 that never needed 2", 1, 0, 0)
+
+    t_vol = "setup"
+    row(build(32768, 1, 0, 1000000) == 1 && load32(dv_mem + 4) == 1, "version 1")
+    keep()
+    good("v1", 1, 0, 0)
+    t_vol = "setup"
+    row(build(32768, 1, 0, BIG) == 1 && load32(dv_mem + 4) == 2, "version 1 that a big file stamped 2")
+    keep()
+    good("v1 stamped 2", 2, 0, 0)
+
+    t_vol = "setup"
+    row(build(32768, 2, 1, BIG) == 1 && load32(dv_mem + 44) == 64, "version 2, journalled")
+    keep()
+    good("v2 journalled", 2, 1, 0)
+    lose()  setbit(32740, 0)                         refuse("a journal block marked free", E_RESCUE_EVIDENCE, "a journal header")
+    // a create that reached its commit record and went no further
+    dv_rw = 1
+    jfs_crash_after = 2
+    fs_mount()
+    fs_create(1, "/pending")
+    jfs_crash_after = 0
+    lose()                                            refuse("a transaction waiting for replay", E_RESCUE_PENDING, "the journal holds")
+    t_vol = "setup"
+    row(build(32768, 1, 1, 1000000) == 1 && load32(dv_mem + 4) == 1, "version 1, journalled")
+    keep()
+    good("v1 journalled", 1, 1, 0)
+
+    t_vol = "setup"
+    row(build(40000, 2, 0, BIG) == 1 && load32(dv_mem + 36) == 2, "40000 blocks, two bitmap blocks")
+    keep()
+    good("two bitmap blocks", 2, 0, 0)
+    // the same bytes on a device of another size: the layout fs_layout proposes is wrong
+    lose()  dv_n = 32768                              refuse("a volume laid out for another size", E_RESCUE_EVIDENCE, "inode 0")
+
+    puts("=== fsrescue: ")  print(t_good)  puts(" passed, ")  print(t_bad)  putsn(" failed ===")
+    if t_bad != 0 { return 1 }
+    return 0
+}

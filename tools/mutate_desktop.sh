@@ -168,9 +168,10 @@ run_case M3 3 "panel reaching both edges"
 
 echo "=== M4: the caret stops using ForegroundPositive ==="
 restore
-sed -i 's|fb_rect(fbp, cx + tcx \* 8, cy + tcy \* 16 + 14, 8, 2, NORD_OK)   // caret|fb_rect(fbp, cx + tcx * 8, cy + tcy * 16 + 14, 8, 2, NORD_DIM)   // caret|' "$F"
+sed -i 's|^    if term_view == 0 { fb_rect(fbp, cx + tcx \* 8, cy + tcy \* 16 + 14, 8, 2, NORD_OK) }$|    if term_view == 0 { fb_rect(fbp, cx + tcx * 8, cy + tcy * 16 + 14, 8, 2, NORD_DIM) }|' "$F"
 sed -i 's|    if n == 2 { return rgb(163, 190, 140) }   // #A3BE8C, ForegroundPositive|    if n == 2 { return rgb(102, 106, 115) }|' "$F"
-grep -q 'if n == 2 { return rgb(102, 106, 115) }' "$F" || { echo "  M4 did not apply"; exit 2; }
+grep -q 'if term_view == 0 { fb_rect(fbp, cx + tcx \* 8, cy + tcy \* 16 + 14, 8, 2, NORD_DIM) }' "$F" \
+    && grep -q 'if n == 2 { return rgb(102, 106, 115) }' "$F" || { echo "  M4 did not apply"; exit 2; }
 run_case M4 4 "prompt green"
 
 echo "=== M5: the window border stops separating the title bar from the edge ==="

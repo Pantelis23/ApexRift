@@ -150,6 +150,19 @@ fn build_spinner() -> uint64 {
     return p
 }
 
+// --- the observability hooks (phone-observe Task 3; plan D1 and D2) -----------
+//
+// The same two stand-ins as tests/arm64_preempt.kr, here to prove the other
+// half: for a program on another core NEITHER hook runs. The flush must not run
+// on the program's core (the console belongs to the boot core, which pumps it
+// from the launcher's loop), and the liveness hook must not run from the boot
+// core's tick (that tick interrupts the launcher's loop, which may be inside the
+// console driver).
+static uint64 t_live_n = 0
+static uint64 t_flush_n = 0
+fn t_live(uint64 _now) -> uint64 { t_live_n = t_live_n + 1  return 0 }
+fn t_flush() -> uint64 { t_flush_n = t_flush_n + 1  return 0 }
+
 static u8[64] JOB
 
 // Run `entry` on the core in `slot` and serve it until it returns. Returns the
@@ -195,6 +208,8 @@ fn main() -> uint64 {
     arena_heap_init()
     svc_init()
     svc_stack_init()
+    prog_live_set(fn_addr("t_live"))
+    svc_flush_set(fn_addr("t_flush"))
     row("gic-init", a64_gic_init(VIRT_GICD, VIRT_GICR) != 0)
     row("irq-vectors-installed", a64_irq_install() != 0)
     row("timer-start", a64_timer_start(100) != 0)
@@ -209,6 +224,8 @@ fn main() -> uint64 {
     row("core 2 arrived", wait_arrival(2) != 0)
 
     // --- A ---------------------------------------------------------------------
+    uint64 live0 = t_live_n
+    uint64 flush0 = t_flush_n
     uint64 t = build_talker()
     uint64 rc = run_on(1, t)
     nl()
@@ -216,6 +233,10 @@ fn main() -> uint64 {
     puts("  forwarded ")  a64_dec(a64_smp_mb_calls_v())  nl()
     row("a program on core 1 exits with the console call's result", rc == 17)
     row("its console write and its allocation were forwarded", a64_smp_mb_calls_v() == 2)
+    // Four services: con_write, mem_alloc, time_ns and exit. Counted once each,
+    // on the program's core -- the boot core serves the forwarded two through
+    // a64_svc_service, which is not the bracketed dispatcher.
+    row("live: a remote program's service calls are counted", prog_svcs_v() == 4)
 
     // --- C ---------------------------------------------------------------------
     uint64 f = build_faulter()
@@ -281,6 +302,9 @@ fn main() -> uint64 {
     row("the timer kept running here", a64_ticks_v() - k0 >= 40)
     row("this core's tick did not kill a program on core 2", prog_overruns_v() == o0)
     row("and the program is still running there", a64_smp_busy(2) != 0)
+    // Across every remote run above, B's forty ticks included.
+    row("live: the hook never runs for a program on another core", t_live_n == live0)
+    row("flush: never on the program's core", t_flush_n == flush0)
 
     puts("fails: ")  a64_dec(fails)  nl()
     if fails == 0 { putsn("REMOTE OK") }

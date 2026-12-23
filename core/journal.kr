@@ -1462,6 +1462,26 @@ fn jr_flush(uint64 now) -> uint64 {
     // "the guard covers most of the function" argument to make.
     jr_busy = 1
 
+    // THREE PARTS FOR THE STACK (SP1 Plan B, B3 fix round 2). This runs inside a UI service's tick, on
+    // the 16 KiB IST1 stack with interrupts on, and KernRift gives each expression its own frame slot,
+    // so the one function that formatted, appended and committed reserved 2048 bytes ABOVE the append's
+    // whole filesystem path. The append is now called from this small frame; the batch and the commit
+    // are what they were, statement for statement, in jr_flush_batch and jr_flush_done.
+    uint64 pos = jr_flush_batch(now)
+    if pos == 0 { return 0 }
+    uint64 w = jr_append(JR_BATCH, pos)
+    return jr_flush_done(now, w, pos)
+}
+
+// jr_flush's snapshot, for jr_flush_done: the counts the batch was formatted from
+static uint64 jr_fl_n = 0
+static uint64 jr_fl_supp = 0
+static uint64 jr_fl_lines = 0
+
+// The live pull, the storm bound, the urgency decision and the formatting of one batch into
+// JR_BATCH. Returns its length, or 0 with jr_busy cleared when there is nothing to write now.
+fn jr_flush_batch(uint64 now) -> uint64 {
+
     // LIVE PULL, BEFORE THE STORM BOUND OR THE AGE DECISION -- a controller
     // ruling, and it runs on every call that reaches this line, whether or
     // not anything below ends up urgent. core/record.kr must not call this
@@ -1586,8 +1606,18 @@ fn jr_flush(uint64 now) -> uint64 {
         rec_event(9, 0, 0xFACE)
         jr_test_pre_append_rec = 0
     }
+    jr_fl_n = n
+    jr_fl_supp = supp
+    jr_fl_lines = lines
+    return pos
+}
 
-    uint64 w = jr_append(JR_BATCH, pos)
+// The append's outcome: the failure accounting, or the device flush, the recseq update and the
+// commit of the snapshot jr_flush_batch formatted. Returns the line count jr_flush returns.
+fn jr_flush_done(uint64 now, uint64 w, uint64 pos) -> uint64 {
+    uint64 n = jr_fl_n
+    uint64 supp = jr_fl_supp
+    uint64 lines = jr_fl_lines
     if w != pos {
         // THE JOURNAL DOES NOT JOURNAL THIS. See the header comment: a failed
         // append goes to the DRAM crash record and a counter, never back

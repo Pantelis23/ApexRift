@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Error codes 484-485 and 504-505. See docs/ERRORS.md.
+//
+// boards/begonia/kimg.kr -- is this arm64 kernel image as long as its own header
+// says it is? PURE: no device, no kernel state, no console. The embedder must
+// have imported std/cstr.kr (kimg_refusal_text uses nothing else, but every pure
+// unit in this tree leaves the import to the embedder, as pwrap.kr does).
+//
+// WHERE THE NUMBER COMES FROM. Offset 16 of an arm64 Image header is image_size.
+// krc's --image-header patches it with the raw image's length, and
+// tools/begoniapack.kr's bp_stamp_header re-stamps it on build-phone/Image with
+// the final packed length. LK needs the field to copy the blobs, so no image that
+// has ever booted this phone carries 0.
+//
+// THAT IS ApexRift's MEANING OF THE FIELD, NOT THE arm64 BOOT PROTOCOL'S. There,
+// image_size is the effective size including BSS, so a stock Linux Image declares
+// more than its file holds and is refused here (484) by design: this kexec enters
+// only ApexRift kernels (Task 8 review M-4).
+//
+// A truncated image can still reach KX SHELL under Stage 0 when everything it
+// executes is in its first ~2 MB, so length is checked against the header rather
+// than trusted. The check does not call ar_set_err: the six call sites (beg_kexec,
+// kstage_write, kstage_load, kstage_arm, kstage_autoboot, fb_try_good) each print
+// kimg_refusal_text and journal the code themselves.
+
+static uint64 E_IMAGE_SHORT = 484
+static uint64 E_IMAGE_NO_SIZE = 485
+// The two refusals kstage_write makes BEFORE the size check (Task 8 review M-2),
+// because it is the one image path no magic check guards: anything uploaded can
+// be `kstage`d. kimg_size_check reads the header without testing it is one.
+static uint64 E_IMAGE_NOT_ARM64 = 504
+static uint64 E_IMAGE_TINY = 505
+
+// The image_size the header at src declares (offset 16, little-endian).
+fn kimg_declared_size(uint64 src) -> uint64 {
+    return load64(src + 16)
+}
+
+// 0 when the len bytes at src are a whole image; else 484 or 485.
+//   len < 64 (no complete header)  -> 484
+//   image_size == 0                -> 485
+//   len < image_size               -> 484
+// Longer than declared is allowed: a file longer than its size is not truncated.
+fn kimg_size_check(uint64 src, uint64 len) -> uint64 {
+    if len < 64 { return 484 }
+    uint64 isz = kimg_declared_size(src)
+    if isz == 0 { return 485 }
+    if len < isz { return 484 }
+    return 0
+}
+
+// The operator's words for a refusal code from kimg_size_check.
+fn kimg_refusal_text(uint64 kc) -> uint64 {
+    if kc == 485 { return "the image header declares no image_size" }
+    return "the image is shorter than its header's image_size"
+}

@@ -440,6 +440,22 @@ fn mmu_dc_civac(uint64 _addr) {
     }
 }
 
+// DROP cached lines without writing them back, from `from` up to `to`. Only right where
+// memory is known to be newer than any cached copy: a dirty line in the range is LOST.
+// That is the state after a kernel wrote memory with its caches off -- a disabled D-cache
+// is bypassed, not emptied, so an older line would be served again once SCTLR.C is set.
+// The first barrier lets those uncached stores land before their lines are dropped. The
+// step is the 64-byte line of this tree's cores, as for every other clean here.
+fn mmu_ivac_range(uint64 from, uint64 to) {
+    asm { "dsb sy" }
+    uint64 a = from & 0xFFFFFFFFFFFFFFC0
+    while a < to {
+        asm { "dc ivac, x0" } in(a -> x0)
+        a = a + 64
+    }
+    asm { "dsb sy" }
+}
+
 // Mask every asynchronous exception: Debug, SError, IRQ, FIQ.
 //
 // phone-os-project's assembly `_start` does this before anything else, and krc's

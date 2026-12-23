@@ -58,6 +58,14 @@ static uint64 fk_input = 6
 static uint64 fk_have_surface = 0
 static uint64 fk_screen = 0
 
+// the whole app buffer as it stood at the last successful present (SP1 Plan B D15: the kernel shows the
+// WHOLE buffer, not the presented rects, and ui_close poisons the buffer, so a scene's reference image
+// is taken at present time). Off until fake_frame_on(1): the other rows never pay for the copy. Its own
+// mmap, made on first use (10 MiB holds class 2's 1080 x 2276 x 4).
+static uint64 fk_frame_on = 0
+static uint64 fk_frame = 0
+static uint64 fk_frame_have = 0
+
 // recorders
 static uint64 fk_presents = 0
 static uint64 fk_last_rect = 0
@@ -148,6 +156,7 @@ fn fake_setup(uint64 cls) {
         fk_input = 6
     }
     fk_have_surface = 0
+    fk_frame_have = 0
     fk_presents = 0
     fk_last_rect = 0
     fk_last_flags = 0
@@ -204,6 +213,14 @@ fn fake_set_clock(uint64 unix, uint64 tz, uint64 flags) {
 }
 
 fn fake_screen() -> uint64 { return fk_screen }
+// start (1) or stop (0) keeping a copy of the whole app buffer at every successful present; fake_setup clears
+// the "have one" flag but not the switch
+fn fake_frame_on(uint64 on) { fk_frame_on = on }
+// the whole app buffer as the last successful present left it, or 0 before any (D15)
+fn fake_last_frame() -> uint64 {
+    if fk_frame_have == 0 { return 0 }
+    return fk_frame
+}
 // one past the last byte of the arena (a test points a buffer at its end)
 fn fake_arena_end() -> uint64 { return fk_pool + fk_poolsz }
 fn fake_presents() -> uint64 { return fk_presents }
@@ -289,6 +306,11 @@ fn ui_svc_present(uint64 buf, uint64 rect, uint64 flags) -> uint64 {
         }
     }
     fk_presents = fk_presents + 1
+    if fk_frame_on != 0 {
+        if fk_frame == 0 { fk_frame = syscall_raw(9, 0, 10485760, 3, 34, 0xFFFFFFFFFFFFFFFF, 0) }
+        memcpy(fk_frame, buf, fk_w * fk_h * 4)
+        fk_frame_have = 1
+    }
     fk_last_rect = rect
     fk_last_flags = flags
     return 1

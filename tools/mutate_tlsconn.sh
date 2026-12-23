@@ -29,12 +29,38 @@ BAK="$(mktemp)"; cp "$F" "$BAK"
 trap 'cp "$BAK" "$F"; rm -f "$BAK" "$IMG"; pkill -f "tls_live_server.py --start $DIR/build-net/mut" 2>/dev/null' EXIT
 mkdir -p "$DIR/build-net"
 
+# A HOST PORT NOBODY ELSE HOLDS, free for TCP and UDP alike (the same helper as
+# test.sh's preamble; this campaign used 14471-14484, test.sh's own range). Fixed numbers
+# (18099, 5354, 5356) made two gates on one machine fight over them: with the
+# gate lock gone (user, 2026-12-06), two parallel runs both failed "the peer did
+# not answer" and the DNS rows. The kernel hands out an unused port for port 0;
+# the loop keeps one that UDP can take too. The port is released before QEMU or
+# the DNS server binds it, so another process could take it in between -- a far
+# smaller window than a constant everyone shares.
+free_port() {
+    python3 -c '
+import socket
+for _ in range(50):
+    t = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    t.bind(("127.0.0.1", 0)); p = t.getsockname()[1]
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        u.bind(("0.0.0.0", p))
+    except OSError:
+        t.close(); continue
+    u.close(); t.close(); print(p); break
+else:
+    raise SystemExit("free_port: no port free for both TCP and UDP")
+'
+}
+
 # One server, one boot, one answer. Returns the guest's output in LIVE_OUT.
-live () {   # $1 port, $2 server flags, $3 pin line (PINHEX substituted; empty for none),
+live () {   # $1 label (names the directory; the port is free_port's), $2 server flags, $3 pin line (PINHEX substituted; empty for none),
             # $4 extra shell lines before the fetch
     local d="$DIR/build-net/mut$1"
     rm -rf "$d"; mkdir -p "$d"
-    python3 "$DIR/tools/tls_live_server.py" --start "$d" --port "$1" $2 > "$d.log" 2>&1 &
+    local port; port="$(free_port)"
+    python3 "$DIR/tools/tls_live_server.py" --start "$d" --port "$port" $2 > "$d.log" 2>&1 &
     local i
     for i in $(seq 1 100); do
         grep -q '^ready' "$d.log" 2>/dev/null && break
@@ -51,7 +77,7 @@ live () {   # $1 port, $2 server flags, $3 pin line (PINHEX substituted; empty f
     if [ -n "$3" ]; then
         w="write pins $(printf '%s' "$3" | sed "s/PINHEX/$LIVE_PIN/; s/PINFLIP/$flip/")\n"
     fi
-    LIVE_OUT="$(printf "\n${w}${4}gets 10.0.2.2 kernrift.test /index.html $1\npoweroff\n" \
+    LIVE_OUT="$(printf "\n${w}${4}gets 10.0.2.2 kernrift.test /index.html ${port}\npoweroff\n" \
         | timeout 90 qemu-system-x86_64 -m 1024 -display none -serial stdio \
           -netdev user,id=n0 -device e1000,netdev=n0 -kernel "$IMG" 2>/dev/null \
         | tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g')"
@@ -64,10 +90,11 @@ live () {   # $1 port, $2 server flags, $3 pin line (PINHEX substituted; empty f
 # A server presenting a REAL hierarchy, with its root installed as the trust store. The
 # pinned cases above cannot reach the CA path at all -- a pin short-circuits it -- so without
 # this every stage-3 mutant would survive for want of a vector rather than for being right.
-live_chain () {   # $1 port, $2 server flags, $3 extra shell lines
+live_chain () {   # $1 label, $2 server flags, $3 extra shell lines
     local d="$DIR/build-net/mut$1"
     rm -rf "$d"; mkdir -p "$d"
-    python3 "$DIR/tools/tls_live_server.py" --start "$d" --port "$1" $2 > "$d.log" 2>&1 &
+    local port; port="$(free_port)"
+    python3 "$DIR/tools/tls_live_server.py" --start "$d" --port "$port" $2 > "$d.log" 2>&1 &
     local i
     for i in $(seq 1 100); do
         grep -q '^ready' "$d.log" 2>/dev/null && break
@@ -85,7 +112,7 @@ lines = ["writehex ca " + h[:400]] + ["appendhex ca " + h[i:i + 400]
 sys.stdout.write("\n".join(lines) + "\n")
 PYEOF
     LIVE_OUT="$( { printf '\n'; cat "$d/script.txt"; printf "$3";
-                   printf 'gets 10.0.2.2 kernrift.test /index.html %s\npoweroff\n' "$1"; } \
+                   printf 'gets 10.0.2.2 kernrift.test /index.html %s\npoweroff\n' "$port"; } \
         | timeout 90 qemu-system-x86_64 -m 1024 -display none -serial stdio \
           -netdev user,id=n0 -device e1000,netdev=n0 -kernel "$IMG" 2>/dev/null \
         | tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g')"
@@ -249,11 +276,63 @@ if run; then echo "  baseline: PASS"; else echo "  baseline: FAIL"; exit 1; fi
 #       else has already been refused. The check is what stops a wrong-length key reaching a
 #       verifier that assumes 32.
 #
+#   "a missing trust store is not an error"  (nroots == 0 is never true)
+#       True while crypto/ca_roots.kr compiles roots in (two: ISRG Root X1 and X2),
+#       tls_ca_load counts them before it opens the `ca` file, which can only add to them
+#       (ca_bundle_parse returns 0 or a count no larger than the free space), and the test
+#       follows the load directly. NOT IN THE LIST BELOW: roots_built_in() compares those
+#       lines with the source, whole and without comments or spacing, and the mutant counts
+#       as a survivor again the day one of them reads differently. Then reason again.
+#
 #   "a post-handshake message is read as body bytes"
 #       PROVED redundant by the line after it: `if ict != TLS_CT_APPDATA { continue }` skips
 #       handshake records anyway. The explicit test names what is expected there -- session
 #       tickets and KeyUpdates -- rather than lumping them in with the unknown.
 EQUIV="the key extraction failure is ignored|the algorithm OID is not compared at all|the OID length is not checked|the key length is not checked|the low-order point check is dropped|the record length bound is dropped|the initial record version is 0x0303|the write counter never advances|a HelloRetryRequest is accepted as a ServerHello|a post-handshake message is read as body bytes"
+
+# Does every call of tls_ca_load return at least one root, whatever is on the volume?
+roots_built_in () { python3 -I - "$BAK" "$(dirname "$F")/ca_roots.kr" "$(dirname "$F")/chain.kr" <<'PYEOF'
+import re, sys
+conn, roots, chain = (open(p).read() for p in sys.argv[1:])
+n = re.findall(r'^fn ca_roots_count\(\) -> uint64 \{ return (\d+) \}$', roots, re.M)
+ders = re.findall(r'^    if i == (\d+) \{ return "\\x30\\x82', roots, re.M)
+bare = lambda s: ''.join(re.sub(r'//[^\n]*', '', s).split())      # no comments, no white space
+def body(src, head):
+    m = re.findall(r'^fn ' + re.escape(head) + r' -> uint64 \{\n(.*?)^\}', src, re.M | re.S)
+    return re.sub(r'//[^\n]*', '', m[0]) if len(m) == 1 else ''
+load = bare('''
+    uint64 nb = 0
+    while nb < ca_roots_count() {
+        if nb >= cap { break }
+        store64(out_tbl + nb * 16, ca_root_der(nb))
+        store64(out_tbl + nb * 16 + 8, ca_root_len(nb))
+        nb = nb + 1
+    }
+    uint64 ino = fs_lookup(1, "ca")
+    if ino == 0 { return nb }
+    uint64 n = fs_read(ino, 0, tls_cabuf, 65536)
+    if n == 0 { return nb }
+    if n == FS_ERR { return nb }
+    uint64 nf = ca_bundle_parse(tls_cabuf, n, out_tbl + nb * 16, cap - nb)
+    return nb + nf''')
+use = bare('''
+    uint64 nroots = 0
+    if have_pin == 0 {
+        nroots = tls_ca_load(tls_catbl, 32)
+        if nroots == 0 { return ar_set_err(E_TLS_NO_PIN) }
+    }''')
+parse = body(chain, 'ca_bundle_parse(uint64 buf, uint64 blen, uint64 tbl, uint64 cap)')
+ok = (len(n) == 1 and int(n[0]) > 0 and ders == [str(i) for i in range(int(n[0]))]
+      and bare(body(conn, 'tls_ca_load(uint64 out_tbl, uint64 cap)')) == load
+      and bare(conn).count(use) == 1 and bare(conn).count('tls_ca_load(') == 2
+      # the parser: 0, or the count once it has been held to the free space
+      and set(re.findall(r'\breturn\b\s*([^\n}]*?)\s*[\n}]', parse)) == {'0', 'count'}
+      and len(re.findall(r'\bcount\s*=(?!=)', parse)) == 1 and 'ifcount>cap{return0}' in bare(parse))
+sys.exit(0 if ok else 1)
+PYEOF
+}
+if roots_built_in; then EQUIV="$EQUIV|a missing trust store is not an error"
+else echo "NOTE: the built-in roots are no longer certain, so 'a missing trust store' must be killed by a row"; fi
 
 killed=0; survived=0; noop=0; equiv=0
 mutate () {

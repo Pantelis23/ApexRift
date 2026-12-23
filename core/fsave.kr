@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// fsave.kr -- write a buffer to a NEW file, and remove it again if the write fails.
+//
+// PURE OVER ARFS, so tests/arm64_phrun.kr can prove it under QEMU. It is the part
+// of the phone's `save <path>` that is a decision rather than a device access: the
+// board checks that something is uploaded, that the volume is writable and that the
+// session's directory is current, then hands the upload buffer here.
+//
+// NEVER OVERWRITES. fs_create refuses an existing name with 64 (a directory too),
+// and that refusal is passed through untouched. ArFS has no rename, so a replace
+// would be unlink-then-write, and a failure partway (a full disk, an I/O error, a
+// pulled cable) would leave NEITHER the old file nor the new one. To replace a file
+// the operator removes it first.
+//
+// A FAILED WRITE LEAVES NOTHING BEHIND, WITH ONE EXCEPTION. On a short write the
+// partial file is unlinked, and the WRITE's code is what is reported: it is latched
+// before the unlink, because a successful unlink clears the error and would turn
+// "disk full" into "no error". The exception: on a device that is failing, the
+// cleanup unlink can fail too (a UFS error that broke the write breaks the unlink),
+// and then the partial file REMAINS. The write's code is still what is returned (it
+// is the cause), but fsv_left_partial_v() reads 1 afterwards so the board can say
+// "a partial file remains: rm <path>" instead of implying nothing was created.
+// (No QEMU row reaches the double failure: the fault injector is one-shot and
+// there is no seam between the write and the unlink; the row proves the flag is 0
+// on success and after a clean cleanup.)
+//
+// `len` must be non-zero (the board refuses an empty upload first): a return of 0
+// is a failure, so an empty save would read as one.
+//
+// Imports nothing; relies on core/arfs.kr (and core/errno.kr) having been imported.
+
+static uint64 FSV_CHUNK = 65536
+static uint64 FSV_TICK_MASK = 1048575          // a tick every 1 MiB written
+static uint64 fsv_partial = 0                  // 1: the last failed save left its file
+fn fsv_left_partial_v() -> uint64 { return fsv_partial }
+
+// 1: len bytes of buf are in a new file `path` (resolved against `base`); returns
+// len. 0: nothing is left behind, and ar_errno() says why (64 exists, E_NOENT /
+// E_NOT_DIR for a bad parent, 83/85 for an over-long name, 40 full, a device code).
+// `tick` is a call_ptr target returning uint64 (0 = none), called after every MiB.
+fn fsv_save(uint64 base, uint64 path, uint64 buf, uint64 len, uint64 tick) -> uint64 {
+    fsv_partial = 0
+    uint64 ino = fs_create(base, path)
+    if ino == 0 { return 0 }
+    uint64 off = 0
+    while off < len {
+        uint64 chunk = len - off
+        if chunk > FSV_CHUNK { chunk = FSV_CHUNK }
+        uint64 n = fs_write(ino, off, buf + off, chunk)
+        if n != chunk {
+            // fs_write always leaves a code on a short count (E_NO_SPACE, E_FILE_MAX)
+            // and on a device failure, so `code` is never 0 here.
+            uint64 code = ar_errno()
+            if fs_unlink(base, path) == 0 { fsv_partial = 1 }
+            return ar_set_err(code)
+        }
+        off = off + chunk
+        if tick != 0 {
+            if (off & FSV_TICK_MASK) == 0 { call_ptr(tick) }
+        }
+    }
+    return len
+}

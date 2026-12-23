@@ -54,9 +54,10 @@ fn aes_gmul(u64 a, u64 b) -> u64 {
 }
 
 // Returns 1 if the tables built and self-checked, 0 if they did not.
-fn aes_init() -> uint64 {
-    if aes_tables_ready != 0 { return 1 }
-
+// aes_init's two table builds, their own functions FOR THE STACK (B3 fix round 3): aes_init is reached
+// (and returns at once) on every block from the XTS path on the UI tick's IST1 stack, and its frame was
+// reserved above aes_gmul each time. Unchanged statements.
+fn aes_init_exp_log() {
     // exp/log over generator 3, which is a primitive element of this field.
     u64 x = 1
     u64 i = 0
@@ -66,12 +67,14 @@ fn aes_init() -> uint64 {
         x = aes_gmul(x, 3)
         i = i + 1
     }
+}
 
+fn aes_init_sbox() {
     // S-box: the multiplicative inverse, then the affine transform. 0 has no
     // inverse and maps to 0 before the transform, which is why S[0] is 0x63 --
     // the affine constant alone.
     store8(AES_SBOX + 0, 0x63)
-    i = 1
+    u64 i = 1
     while i < 256 {
         u64 inv = load8(AES_EXP + (255 - load8(AES_LOG + i)))
         u64 s = inv
@@ -84,6 +87,14 @@ fn aes_init() -> uint64 {
         store8(AES_SBOX + i, (s ^ 0x63) & 0xFF)
         i = i + 1
     }
+}
+
+fn aes_init() -> uint64 {
+    if aes_tables_ready != 0 { return 1 }
+
+    aes_init_exp_log()
+
+    aes_init_sbox()
 
     // ANCHORED AGAINST THE PUBLISHED TABLE before anything uses it. If the
     // derivation above is wrong these three catch it here, rather than as a
@@ -135,6 +146,58 @@ static u8[16] AES_ST
 // The parameter is `src` rather than `in` because `in` is a KernRift keyword --
 // it names the input operands of an asm block, as in `in(v -> x0)`. Using it
 // here produced four parse errors several lines away from the actual cause.
+// The rounds' four steps, each its own function FOR THE STACK (SP1 Plan B, B3 fix round 3): KernRift
+// gives every new value an 8-byte frame slot that is never reused, so one function holding all four
+// reserved 2032 bytes above aes_gmul -- on the UI tick's IST1 stack once a volume is unlocked (the XTS
+// tweak encrypts on every block). The statements are unchanged; the state is AES_ST, as before.
+fn aes_sub_bytes() {
+    u64 i = 0
+    while i < 16 { store8(AES_ST + i, load8(AES_SBOX + load8(AES_ST + i)))  i = i + 1 }
+}
+
+fn aes_shift_rows() {
+    u64 t1 = load8(AES_ST + 1)
+    store8(AES_ST + 1,  load8(AES_ST + 5))
+    store8(AES_ST + 5,  load8(AES_ST + 9))
+    store8(AES_ST + 9,  load8(AES_ST + 13))
+    store8(AES_ST + 13, t1)
+    u64 t2 = load8(AES_ST + 2)
+    u64 t6 = load8(AES_ST + 6)
+    store8(AES_ST + 2,  load8(AES_ST + 10))
+    store8(AES_ST + 6,  load8(AES_ST + 14))
+    store8(AES_ST + 10, t2)
+    store8(AES_ST + 14, t6)
+    u64 t15 = load8(AES_ST + 15)
+    store8(AES_ST + 15, load8(AES_ST + 11))
+    store8(AES_ST + 11, load8(AES_ST + 7))
+    store8(AES_ST + 7,  load8(AES_ST + 3))
+    store8(AES_ST + 3,  t15)
+}
+
+fn aes_mix_columns() {
+    u64 c = 0
+    while c < 4 {
+        u64 b = c * 4
+        u64 a0 = load8(AES_ST + b + 0)
+        u64 a1 = load8(AES_ST + b + 1)
+        u64 a2 = load8(AES_ST + b + 2)
+        u64 a3 = load8(AES_ST + b + 3)
+        store8(AES_ST + b + 0, aes_gmul(a0, 2) ^ aes_gmul(a1, 3) ^ a2 ^ a3)
+        store8(AES_ST + b + 1, a0 ^ aes_gmul(a1, 2) ^ aes_gmul(a2, 3) ^ a3)
+        store8(AES_ST + b + 2, a0 ^ a1 ^ aes_gmul(a2, 2) ^ aes_gmul(a3, 3))
+        store8(AES_ST + b + 3, aes_gmul(a0, 3) ^ a1 ^ a2 ^ aes_gmul(a3, 2))
+        c = c + 1
+    }
+}
+
+fn aes_add_round_key(u64 ek, u64 round) {
+    u64 i = 0
+    while i < 16 {
+        store8(AES_ST + i, load8(AES_ST + i) ^ load8(ek + round * 16 + i))
+        i = i + 1
+    }
+}
+
 fn aes128_encrypt_block(u64 ek, u64 src, u64 out) {
     u64 i = 0
     while i < 16 { store8(AES_ST + i, load8(src + i) ^ load8(ek + i))  i = i + 1 }
@@ -142,53 +205,21 @@ fn aes128_encrypt_block(u64 ek, u64 src, u64 out) {
     u64 round = 1
     while round <= AES128_ROUNDS {
         // SubBytes
-        i = 0
-        while i < 16 { store8(AES_ST + i, load8(AES_SBOX + load8(AES_ST + i)))  i = i + 1 }
+        aes_sub_bytes()
 
         // ShiftRows. The state is column-major: byte i is row i%4, column i/4,
         // so row r shifts left by r means byte (r + 4*c) takes (r + 4*((c+r)%4)).
-        u64 t1 = load8(AES_ST + 1)
-        store8(AES_ST + 1,  load8(AES_ST + 5))
-        store8(AES_ST + 5,  load8(AES_ST + 9))
-        store8(AES_ST + 9,  load8(AES_ST + 13))
-        store8(AES_ST + 13, t1)
-        u64 t2 = load8(AES_ST + 2)
-        u64 t6 = load8(AES_ST + 6)
-        store8(AES_ST + 2,  load8(AES_ST + 10))
-        store8(AES_ST + 6,  load8(AES_ST + 14))
-        store8(AES_ST + 10, t2)
-        store8(AES_ST + 14, t6)
-        u64 t15 = load8(AES_ST + 15)
-        store8(AES_ST + 15, load8(AES_ST + 11))
-        store8(AES_ST + 11, load8(AES_ST + 7))
-        store8(AES_ST + 7,  load8(AES_ST + 3))
-        store8(AES_ST + 3,  t15)
+        aes_shift_rows()
 
         // MixColumns -- skipped in the LAST round, which is the single most
         // commonly botched line in an AES implementation. With it left in, the
         // cipher is self-consistent and wrong.
         if round != AES128_ROUNDS {
-            u64 c = 0
-            while c < 4 {
-                u64 b = c * 4
-                u64 a0 = load8(AES_ST + b + 0)
-                u64 a1 = load8(AES_ST + b + 1)
-                u64 a2 = load8(AES_ST + b + 2)
-                u64 a3 = load8(AES_ST + b + 3)
-                store8(AES_ST + b + 0, aes_gmul(a0, 2) ^ aes_gmul(a1, 3) ^ a2 ^ a3)
-                store8(AES_ST + b + 1, a0 ^ aes_gmul(a1, 2) ^ aes_gmul(a2, 3) ^ a3)
-                store8(AES_ST + b + 2, a0 ^ a1 ^ aes_gmul(a2, 2) ^ aes_gmul(a3, 3))
-                store8(AES_ST + b + 3, aes_gmul(a0, 3) ^ a1 ^ a2 ^ aes_gmul(a3, 2))
-                c = c + 1
-            }
+            aes_mix_columns()
         }
 
         // AddRoundKey
-        i = 0
-        while i < 16 {
-            store8(AES_ST + i, load8(AES_ST + i) ^ load8(ek + round * 16 + i))
-            i = i + 1
-        }
+        aes_add_round_key(ek, round)
         round = round + 1
     }
 

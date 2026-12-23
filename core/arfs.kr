@@ -109,6 +109,47 @@ static uint64 E_WRITE_NOT_FILE      = 123
 static uint64 E_HOLE_READ           = 124
 static uint64 E_TRUNC_NOT_FILE      = 125
 
+// 520 — crcbench refuses to time a RAM disk (a memcpy "read" makes the 25% verdict meaningless).
+static uint64 E_CRCBENCH_RAMDISK    = 520
+// 521 — a CRC crcbench timed is not the table's CRC of the same block (the timed region did not compute it).
+static uint64 E_CRCBENCH_MISMATCH   = 521
+// 522-547 and 551-553 are core/fsck.kr's (E_FSCK_*). 548 is the mkfs one, declared here with the mkfs it belongs to.
+static uint64 E_MKFS_LOSTFOUND      = 548
+// A format that failed AFTER its first write and BEFORE its superblock landed:
+// block 0 is zero, so the device is not mountable now and the volume that was
+// there is gone (fs_mkfs's commit point). Never returned by fs_mkfs -- its errno
+// stays the device's or the step's own code -- but printed by the commands that
+// format a persistent device (`fs format`, the phone's format command) when
+// fs_mkfs_fail_code() names it, so the person at the prompt is told the rescue
+// command.
+static uint64 E_MKFS_UNFINISHED     = 549
+// A format whose superblock write succeeded but whose last flush failed: the
+// new volume is written and MOUNTS, but the device never confirmed it durable,
+// so a power loss now may lose the format. Printed the same way, instead of 549.
+static uint64 E_MKFS_UNFLUSHED      = 550
+// 1 once the format's first write (block 0's zeroing) has succeeded: from then
+// on a failure leaves the device unmountable until the superblock lands. 0 on
+// entry and on every refusal that wrote nothing (342, 21, a failed zeroing).
+static uint64 fs_mkfs_wrote         = 0
+// 1 once the superblock write itself returned success: from then on the new
+// volume mounts, whatever the last flush says. 0 on entry.
+static uint64 fs_mkfs_committed     = 0
+// The device's code when the /lost+found step failed and 548 was stamped over it (fs_mkfs_cause()),
+// so a prompt can print the real cause (an I/O error, nearly always) after 548; 0 otherwise.
+static uint64 fs_mkfs_lf_cause      = 0
+fn fs_mkfs_cause() -> uint64 { return fs_mkfs_lf_cause }
+
+// What a failed fs_mkfs left, for the prompt that ran it: 0 when nothing was
+// written (the disk is as it was), E_MKFS_UNFLUSHED when the superblock landed
+// and only the final flush failed (the new volume mounts), E_MKFS_UNFINISHED
+// otherwise (not mountable now; rescue or format again). One function so the
+// x86 and phone prompts cannot disagree, and so the host harness judges it.
+fn fs_mkfs_fail_code() -> uint64 {
+    if fs_mkfs_committed != 0 { return E_MKFS_UNFLUSHED }
+    if fs_mkfs_wrote != 0 { return E_MKFS_UNFINISHED }
+    return 0
+}
+
 // 140-159 — shell (only genuinely shell-level conditions).
 static uint64 E_SH_USAGE            = 140
 static uint64 E_SH_NOT_MOUNTED      = 141
@@ -128,368 +169,452 @@ static uint64 E_SH_SELFTEST_REFUSED = 144
 // thing that was not wrong.
 static uint64 E_SH_SELFTEST_NOT_SCRATCH = 251
 
+// THE ERROR LADDER, as data (SP1 Plan B, B3 fix round 2; Fable review C1). It was 337
+// `if code == N { return "..." }` rungs, and KernRift gives every expression its own stack slot
+// and never reuses one, so the function reserved an 8104-byte frame on every call (unwritten,
+// so no paint could see it). jr_flush reaches it from inside a UI service's tick, on the 16 KiB
+// IST1 stack with interrupts on. Now: one record per line, `<code>:<text>\0`, scanned by a loop
+// whose frame does not grow with the ladder. ADDING A CODE IS ADDING ONE LINE HERE; the text is
+// everything after the first `:`. The ladder rows in test.sh read these lines (S-STRERR checks the
+// scan against them for every code), and the conversion was compared code by code with the rungs.
+//
+// Notes the rungs carried, by code:
+// 66: Deliberately no longer "dirent left pointing at freed inode": since the drain-unhook-free reorder a
+//    66 means the unhook failed with NOTHING freed, so the old wording would report a corruption that
+//    cannot happen.
+// 81: Deliberately names the PATH COMPONENT: 145 is the sibling condition ("the target you asked me to
+//    operate on is not a directory") and the two strings must not be one word apart for two conditions the
+//    registry keeps distinct.
+// 145: 145/146 are directory-op codes, not shell ones; they sit here only because this function stays in
+//    ascending numeric order so a gap is easy to spot. 145 is deliberately NOT the same string as 81 — they
+//    are different conditions.
+// 147: 147-168 — ARX container loader (arx.kr). Kept in this one function so there is a single place a code
+//    can be missing from.
+// 174: 169-178 had no strings and every one of them printed "unknown error", which defeats the point of the
+//    registry: the number is only useful if it resolves to a sentence without opening a doc. Added as a
+//    block rather than one at a time, because the gap was the pattern.
+// 380: The arsh client's own config, raised only in tools/arshcfg.kr. They are here because the ladder is
+//    checked against ERRORS.md and every documented code must decode -- a host-tool code with no string
+//    would print "unknown error" on the one occasion anybody looked it up.
+// 393: The Windows arsh client's own two, raised only in tools/arshcli.kr's Windows build -- here for the
+//    same reason as 380..385 above.
+// 397: App UI services (SP1; registered ahead, Plan B raises them).
+fn ar_strerror_tab() -> uint64 {
+    return "
+1:block index out of range\0
+2:device not initialized\0
+3:heap too small for ramdisk\0
+4:ramdisk size clamped to fit heap\0
+5:device read failed\0
+6:device write failed\0
+7:device not ready\0
+8:device timeout\0
+9:media changed\0
+10:device read-only\0
+11:unsupported block size\0
+12:device smaller than recorded capacity\0
+13:queue full\0
+14:flush failed\0
+15:DMA buffer not usable\0
+20:mkfs could not allocate root block\0
+21:device too small for layout\0
+22:not an ArFS volume\0
+23:unsupported version\0
+24:block size mismatch\0
+25:total blocks exceeds device\0
+26:inconsistent layout\0
+27:inode count exceeds table\0
+28:root inode invalid\0
+29:bitmap cannot cover volume\0
+30:volume not cleanly unmounted\0
+31:no filesystem mounted\0
+40:no free data block\0
+41:no free inodes\0
+42:attempt to free metadata block\0
+43:attempt to free block out of range\0
+44:double free of block\0
+390:attempt to free a block inside the journal region\0
+45:bitmap index out of range\0
+46:inode number out of range\0
+47:double free of inode\0
+48:read of unallocated inode\0
+60:no such file\0
+61:lookup on non-directory\0
+62:null child inode\0
+63:name too long\0
+64:exists\0
+65:directory full\0
+66:could not unhook directory entry\0
+67:directory block leak\0
+80:path has too many components\0
+81:path component is not a directory\0
+82:broken .. component\0
+83:path component too long\0
+84:path prefix too long\0
+85:final component too long\0
+86:empty path\0
+87:refusing .\0
+88:refusing ..\0
+89:directory tree too deep\0
+90:ancestor relationship unprovable\0
+91:target is an ancestor\0
+92:not empty\0
+93:not a regular file\0
+94:is a directory\0
+95:recursive removal too deep\0
+96:invalid inode for stat\0
+120:offset past end of file\0
+121:file at maximum size\0
+122:write ended short\0
+123:write target is not a file\0
+124:hole in file read as zeros\0
+125:truncate target is not a file\0
+140:missing required argument\0
+141:no filesystem mounted\0
+142:cwd path truncated\0
+143:cwd path drift\0
+144:self-test refused outside root\0
+145:target is not a directory\0
+146:directory .. loops back on itself\0
+169:file block leaked during truncate\0
+170:container uses flags this loader does not know\0
+171:service handle out of range\0
+172:service handle is not open\0
+173:no free service handles\0
+147:container file too small for a header\0
+148:not an ARX container (bad magic)\0
+149:unsupported container version\0
+150:container header size out of range\0
+151:container built for a different architecture\0
+152:container is not position-independent\0
+153:container reserved field is not zero\0
+154:container load alignment invalid\0
+155:container checksum mismatch\0
+156:container table count invalid\0
+157:container table directory outside file\0
+158:container needs a table this loader cannot read\0
+159:container segment table invalid\0
+160:container segment count invalid\0
+161:container segment outside file\0
+162:container segment outside image\0
+163:container segment filesz exceeds memsz\0
+164:container segments overlap in memory\0
+165:container per-segment align must be zero\0
+166:container image size invalid\0
+167:not enough heap for the container image\0
+168:container entry point invalid\0
+174:kernel heap exhausted\0
+175:container arch is not one this format defines\0
+176:arm64 container alignment is below a page\0
+177:machine override names an unknown mode\0
+178:declared form factor contradicts probed inputs\0
+179:image heap exhausted\0
+180:compiler image produced no output\0
+181:compiler image reported a compile error\0
+182:syscall buffer pointer outside the caller's arena\0
+183:syscall path is not NUL-terminated in-arena\0
+184:no transmit ring\0
+185:no receive ring\0
+186:the card never completed the descriptor\0
+187:not a dotted-quad address\0
+188:no reply\0
+189:no hardware address for the next hop\0
+190:datagram exceeds the link MTU\0
+191:no route to host\0
+192:no echo reply\0
+193:a connection is already open\0
+194:connection refused\0
+195:no answer to the handshake\0
+196:connection reset by peer\0
+197:no connection is open\0
+198:sent data was never acknowledged\0
+199:no parseable status line\0
+200:headers never ended\0
+201:malformed chunked body\0
+202:no local port is bound\0
+203:no datagram came back\0
+204:the resolver did not answer\0
+205:malformed dns reply\0
+206:no such name\0
+207:the name has no address record\0
+208:the dns reply was truncated\0
+209:no hardware entropy source\0
+210:authentication failed\0
+211:no usable clock\0
+212:TLS: could not connect\0
+213:TLS: no record arrived\0
+214:TLS: the peer sent an alert\0
+215:TLS: the ServerHello was refused\0
+216:TLS: a record failed to authenticate\0
+217:TLS: unexpected handshake message\0
+218:TLS: no pinned key for this host\0
+219:TLS: the certificate key is not the pinned one\0
+220:TLS: the CertificateVerify signature is wrong\0
+221:TLS: the server's Finished did not match\0
+222:TLS: could not send\0
+223:TLS: the peer's key share is a low-order point\0
+224:the certificate is not valid DER\0
+225:TLS: the certificate is malformed\0
+226:TLS: unsupported public key algorithm\0
+227:no certificate chain to a trusted root\0
+228:a certificate signature did not verify\0
+229:a certificate has expired\0
+230:certificate name does not cover this host\0
+231:a certificate is not permitted to issue certificates\0
+232:certificate has an unsupported critical extension\0
+233:certificate chain too long\0
+234:no clock to check certificate dates\0
+235:certificate not authorized for server authentication\0
+236:leaf key usage forbids signing\0
+237:a ring-3 program was killed by a CPU exception\0
+238:no room in arena for the ring-3 exit thunk\0
+239:record region clobbered by another subsystem\0
+240:the kernel took a CPU exception at ring 0\0
+241:a program tried to free a pointer outside its arena\0
+242:the program arena has no block large enough\0
+243:a bundled payload ends past the bundle window\0
+244:a shell buffer cap outgrew its static array\0
+245:block 0 is not an ArFS superblock\0
+246:ArFS volume version this build cannot read\0
+247:ArFS superblock geometry this build cannot mount\0
+389:device read failed while replaying the journal at mount\0
+391:journal transaction exceeded the maximum staged blocks\0
+392:journal slot holds an unreplayed committed transaction\0
+248:redirect output exceeded the capture buffer\0
+249:no response body to save\0
+250:wrong URL scheme for this command\0
+251:persistent volume, not the scratch ramdisk\0
+252:UFS: no usable GPT on the device\0
+253:UFS: no partition named userdata\0
+254:UFS: writes are latched off (read-only)\0
+255:UFS: device block size is not 4096\0
+256:UFS: write outside the permitted LBA window\0
+257:the EL0 gate could not be installed\0
+258:battery: the PMIC accepted no conversion\0
+259:battery: this image's AUXADC arithmetic is wrong\0
+260:no EL0 window: programs would run unisolated\0
+261:PMIC LDO enabled but its monitor stayed zero\0
+262:not ext4: no 0xEF53 at the superblock\0
+263:ext4 feature this reader will not read\0
+264:device read failed under the ext4 reader\0
+265:ext4 filesystem contradicts itself\0
+266:PMIC rejected the voltage selector\0
+267:connectivity A-die did not identify itself\0
+268:CONSYS did not come out of reset\0
+269:SPM domain offset outside the PWR_CON array\0
+270:BTIF transmitter never reported itself empty\0
+271:STP payload longer than the 12-bit length field\0
+272:no client connected before the accept timeout\0
+273:no STP frame arrived at all\0
+274:STP frame started and did not complete\0
+275:no STP frame header found -- stream out of sync\0
+276:STP frame trailer does not match its payload CRC\0
+277:command length past the buffer holding it\0
+278:no DHCP offer came back\0
+279:a DHCP offer was accepted and never acknowledged\0
+280:the DHCP server refused the address (NAK)\0
+281:no memory for a DHCP message\0
+282:not a module: this container has no MODULE flag\0
+283:that is a module, not a program\0
+284:a module with no MODINFO table\0
+285:a MODINFO table that does not describe itself\0
+286:a module name that is empty or never terminates\0
+287:no kernel memory for the module image\0
+288:the module was built against a different kernel ABI\0
+289:a module of that name is already loaded\0
+290:no free module slot\0
+291:the module's init refused to load\0
+292:the module returned a descriptor outside its own image\0
+293:the module's exit function is outside its image\0
+294:no module of that name is loaded\0
+295:that module declared no exit and cannot be unloaded\0
+296:the module refused to be unloaded\0
+297:no free module command slot\0
+298:a module command of that name is already registered\0
+299:the PMIC did not switch the handset off\0
+300:an XTS length that is not a multiple of 16\0
+301:XTS has no key installed\0
+302:this volume is not encrypted\0
+303:a crypto header this build does not understand\0
+304:the volume is locked -- no key\0
+305:wrong passphrase\0
+306:the device is too small to encrypt\0
+307:malformed nameConstraints\0
+308:nameConstraints this build cannot evaluate\0
+309:a name inside an excluded subtree\0
+310:a name outside every permitted subtree\0
+311:malformed container signature table\0
+312:signed by a key this build does not trust\0
+313:the container signature does not verify\0
+314:an unsigned module\0
+315:no ARSH peer answered\0
+316:no entropy for an ephemeral key\0
+317:an ARSH record could not be sent\0
+318:the ARSH handshake reply never arrived\0
+319:the host key is not the pinned one\0
+320:the ARSH handshake does not verify\0
+321:no ARSH session\0
+322:an ARSH record larger than the buffer\0
+323:the ARSH session was cut, not closed\0
+324:an ARSH record failed authentication\0
+325:an ARSH record could not be sealed\0
+326:an unknown ARSH channel opcode\0
+327:the channel closed without an exit status\0
+328:the volume is the ramdisk; nothing staged survives a reset\0
+329:not a multiboot kernel this loader can enter\0
+330:the image is larger than kstage takes\0
+331:no /staged.img on this volume\0
+332:/staged.arm is not a readable arm record\0
+333:/staged.img is not the image that was armed\0
+334:the kstage jump latch could not be written\0
+335:a quoted string that never closes\0
+336:a chunked body cannot be streamed\0
+337:the journal could not open, update or append to its log files on the volume\0
+338:writes to the whole partition need a hand `ufs mount rw` first\0
+339:the timer is not ticking, so the journal was not started\0
+340:a cross-boot region lies inside the claimed pstore extent\0
+341:a cross-boot canary was overwritten between boots\0
+342:refusing to format a persistent volume nobody asked to format\0
+343:a boot health check was still undecided at its deadline\0
+344:the boot health check table is full\0
+345:this kernel was entered with the MMU or the D-cache already on\0
+346:bring-up made no progress for 30 s, so the watchdog was not fed\0
+347:the stamp sentinel is not in the buffer\0
+348:the stamp sentinel appears more than once in the buffer\0
+349:the arm record's length is neither the old form nor the new one\0
+350:nothing on the volume vouches for the buffer kexec was asked to enter\0
+351:the buffer no longer matches what was read back off the volume\0
+352:an unstaged swap was asked for on a boot whose volume mounted\0
+353:that image carries the running kernel's build stamp\0
+354:bad.lst could not be written\0
+355:the known-good record is present but unusable\0
+356:the known-good slot does not match its record\0
+357:promotion read back different bytes than it wrote\0
+358:net.cfg is there and does not parse as an SSID and a passphrase\0
+359:the saved network was not heard on either band\0
+360:the saved passphrase was refused by the supplicant\0
+361:the automatic join associated but no address was leased\0
+362:report.cfg is there and does not parse as an address, a port and a key\0
+363:the diagnostic report could not reach its collector\0
+364:the diagnostic report was cut off mid-transfer\0
+365:the collector never acknowledged the diagnostic report\0
+366:the staged-image arm bit would not clear, so it boots again\0
+367:the inbound shell could not take the port it was asked to listen on\0
+368:an inbound peer's key exchange was refused\0
+369:an inbound peer did not prove it holds an authorised key\0
+370:an inbound session broke the protocol or was cut\0
+371:that file is not a PE image\0
+372:that PE is for a different processor\0
+373:that PE has a shape this loader will not run\0
+374:that PE is too large for the window kexec loads into\0
+375:the time server's reply was too short to be a message\0
+376:the time server's reply is not a well-formed message\0
+377:the time server's reply was not signed by the key we pinned\0
+378:the time server signed a tree our request is not in\0
+379:the time server's delegation does not cover the time it asserts\0
+380:a line in the arsh config does not parse\0
+381:the arsh config holds as many machines as it can\0
+382:the arsh identity key can be read by other accounts\0
+383:no saved arsh profile by that name\0
+384:no arsh identity key saved\0
+385:the arsh config directory cannot be reached or written\0
+386:a CPU rail was set but the buck never reached the requested voltage\0
+387:a CPU rail raise was refused because VSRAM cache-rail tracking is off\0
+388:a CPU rail raise exceeds the VSRAM cache-rail tracking ceiling\0
+393:this arsh mode is not supported on Windows yet\0
+394:the Windows network stack (Winsock) would not start\0
+395:the arsh config was not read whole\0
+396:no phone answered arsh discovery for that host key\0
+397:no display for a UI surface\0
+398:present rect exceeds the surface\0
+399:present flags carry an undefined bit\0
+400:present buffer not 4-byte aligned\0
+401:UI service called before surface_info\0
+402:UI service called from a secondary core\0
+403:UI output struct too short\0
+404:event_wait max_events out of range\0
+405:UI app killed after the quit grace\0
+406:UI app killed as hung\0
+407:UI service called from ring 0\0
+408:uihang value out of range\0
+409:tz offset malformed or out of range\0
+418:kexecup or runup with nothing uploaded\0
+484:the kernel image is shorter than the image_size its header declares\0
+485:the kernel image header declares no image_size\0
+504:not an arm64 kernel image (no ARM64 magic at offset 0x38)\0
+505:the image is under 4096 bytes, too small to be a kernel\0
+506:arx_load could not get a kernel buffer as long as the file (allocation refused)\0
+507:your directory was on a volume that has since changed; it is / now\0
+508:that directory is another session's working directory (or holds it): rmdir refused\0
+509:a session slot number outside the working-directory table (a caller bug)\0
+511:another core is running, so kexec refuses (reboot clears it)\0
+512:entered by neither the kexec trampoline nor the bootloader\0
+513:block 0 is not blank, so there is no lost superblock to rebuild\0
+514:the volume does not match the superblock a rebuild would write\0
+515:the journal holds a transaction that needs the lost nonce\0
+516:the device holds an encrypted volume (`crypt unlock` opens it)\0
+517:the blocks a format would overwrite are not blank and hold neither ArFS nor an encrypted volume\0
+518:no volume on this blank device (`fs format` makes one)\0
+519:block 0 is blank but an ArFS volume is behind it (`fs rescue` checks it; do not format)\0
+520:crcbench times a real block device; the mounted volume is the RAM disk\0
+521:a CRC crcbench timed is not the table's CRC of the same block; the timing is not reported\0
+522:a directory's . entry does not name the directory itself\0
+523:a directory's .. entry does not name its parent\0
+524:a directory entry names an inode that is out of range, unallocated or garbage\0
+525:a directory entry has an inode and no name\0
+526:a directory entry's name does not parse (no end, a slash, or a bare . or ..)\0
+527:two entries of one directory have the same name\0
+528:a directory is named by more than one entry\0
+529:a file is named by more than one entry\0
+530:a directory has a zero or out-of-range block pointer inside its size\0
+531:an inode is garbage: a bad type, a size past the largest file, or a shape that cannot be\0
+532:a block pointer lies outside the data region\0
+533:a block is claimed by two inodes\0
+534:a block in use is free in the bitmap\0
+535:a metadata block would not read, so no repair is made\0
+536:the root directory is damaged; fsck does not clear or rebuild it\0
+537:a link count is not what the names imply\0
+538:a block lies past what the inode's size needs\0
+539:a block is marked in use and no inode owns it\0
+540:an inode is reachable by no name from the root\0
+541:fsck cleared an inode\0
+542:fsck dropped a directory entry\0
+543:fsck zeroed a block pointer or truncated a directory's size\0
+544:fsck reconnected an inode into /lost+found\0
+545:fsck used /lost+found.N because /lost+found was not usable\0
+546:fsck could not reconnect an inode and left it as it was\0
+547:more bad blocks than the list holds; the rest are counted, not named\0
+548:mkfs could not make /lost+found; the next line names the device's reason\0
+549:the format stopped after its first write: this device is not mountable now; `fs rescue` (`ufs rescue` on the phone) checks what is left, or format it again\0
+550:the format wrote a volume that mounts, but the device did not confirm it is durable, and it is not mounted: a power loss now may lose the format; format again, or mount it as the next line says\0
+551:fsck ran out of memory; the lines before this one say what, if anything, it had done\0
+552:the check found problems: `fsck fix` repairs what is marked would (on the phone after `ufs mount rw`); 537-540 alone are what a power cut leaves\0
+553:a directory's size runs past the 12 blocks a directory has\0
+"
+}
+
+// The text for `code`, or "unknown error". A record is `\n<digits>:<text>\0`; the literal ends in
+// `\n` and its own NUL, which is where the scan stops.
 fn ar_strerror(uint64 code) -> uint64 {
-    if code == 1   { return "block index out of range" }
-    if code == 2   { return "device not initialized" }
-    if code == 3   { return "heap too small for ramdisk" }
-    if code == 4   { return "ramdisk size clamped to fit heap" }
-    if code == 5   { return "device read failed" }
-    if code == 6   { return "device write failed" }
-    if code == 7   { return "device not ready" }
-    if code == 8   { return "device timeout" }
-    if code == 9   { return "media changed" }
-    if code == 10  { return "device read-only" }
-    if code == 11  { return "unsupported block size" }
-    if code == 12  { return "device smaller than recorded capacity" }
-    if code == 13  { return "queue full" }
-    if code == 14  { return "flush failed" }
-    if code == 15  { return "DMA buffer not usable" }
-    if code == 20  { return "mkfs could not allocate root block" }
-    if code == 21  { return "device too small for layout" }
-    if code == 22  { return "not an ArFS volume" }
-    if code == 23  { return "unsupported version" }
-    if code == 24  { return "block size mismatch" }
-    if code == 25  { return "total blocks exceeds device" }
-    if code == 26  { return "inconsistent layout" }
-    if code == 27  { return "inode count exceeds table" }
-    if code == 28  { return "root inode invalid" }
-    if code == 29  { return "bitmap cannot cover volume" }
-    if code == 30  { return "volume not cleanly unmounted" }
-    if code == 31  { return "no filesystem mounted" }
-    if code == 40  { return "no free data block" }
-    if code == 41  { return "no free inodes" }
-    if code == 42  { return "attempt to free metadata block" }
-    if code == 43  { return "attempt to free block out of range" }
-    if code == 44  { return "double free of block" }
-    if code == 390 { return "attempt to free a block inside the journal region" }
-    if code == 45  { return "bitmap index out of range" }
-    if code == 46  { return "inode number out of range" }
-    if code == 47  { return "double free of inode" }
-    if code == 48  { return "read of unallocated inode" }
-    if code == 60  { return "no such file" }
-    if code == 61  { return "lookup on non-directory" }
-    if code == 62  { return "null child inode" }
-    if code == 63  { return "name too long" }
-    if code == 64  { return "exists" }
-    if code == 65  { return "directory full" }
-    // Deliberately no longer "dirent left pointing at freed inode": since the
-    // drain-unhook-free reorder a 66 means the unhook failed with NOTHING
-    // freed, so the old wording would report a corruption that cannot happen.
-    if code == 66  { return "could not unhook directory entry" }
-    if code == 67  { return "directory block leak" }
-    if code == 80  { return "path has too many components" }
-    // Deliberately names the PATH COMPONENT: 145 is the sibling condition
-    // ("the target you asked me to operate on is not a directory") and the two
-    // strings must not be one word apart for two conditions the registry keeps
-    // distinct.
-    if code == 81  { return "path component is not a directory" }
-    if code == 82  { return "broken .. component" }
-    if code == 83  { return "path component too long" }
-    if code == 84  { return "path prefix too long" }
-    if code == 85  { return "final component too long" }
-    if code == 86  { return "empty path" }
-    if code == 87  { return "refusing ." }
-    if code == 88  { return "refusing .." }
-    if code == 89  { return "directory tree too deep" }
-    if code == 90  { return "ancestor relationship unprovable" }
-    if code == 91  { return "target is an ancestor" }
-    if code == 92  { return "not empty" }
-    if code == 93  { return "not a regular file" }
-    if code == 94  { return "is a directory" }
-    if code == 95  { return "recursive removal too deep" }
-    if code == 96  { return "invalid inode for stat" }
-    if code == 120 { return "offset past end of file" }
-    if code == 121 { return "file at maximum size" }
-    if code == 122 { return "write ended short" }
-    if code == 123 { return "write target is not a file" }
-    if code == 124 { return "hole in file read as zeros" }
-    if code == 125 { return "truncate target is not a file" }
-    if code == 140 { return "missing required argument" }
-    if code == 141 { return "no filesystem mounted" }
-    if code == 142 { return "cwd path truncated" }
-    if code == 143 { return "cwd path drift" }
-    if code == 144 { return "self-test refused outside root" }
-    // 145/146 are directory-op codes, not shell ones; they sit here only
-    // because this function stays in ascending numeric order so a gap is easy
-    // to spot. 145 is deliberately NOT the same string as 81 — they are
-    // different conditions.
-    if code == 145 { return "target is not a directory" }
-    if code == 146 { return "directory .. loops back on itself" }
-    if code == 169 { return "file block leaked during truncate" }
-    if code == 170 { return "container uses flags this loader does not know" }
-    if code == 171 { return "service handle out of range" }
-    if code == 172 { return "service handle is not open" }
-    if code == 173 { return "no free service handles" }
-    // 147-168 — ARX container loader (arx.kr). Kept in this one function so
-    // there is a single place a code can be missing from.
-    if code == 147 { return "container file too small for a header" }
-    if code == 148 { return "not an ARX container (bad magic)" }
-    if code == 149 { return "unsupported container version" }
-    if code == 150 { return "container header size out of range" }
-    if code == 151 { return "container built for a different architecture" }
-    if code == 152 { return "container is not position-independent" }
-    if code == 153 { return "container reserved field is not zero" }
-    if code == 154 { return "container load alignment invalid" }
-    if code == 155 { return "container checksum mismatch" }
-    if code == 156 { return "container table count invalid" }
-    if code == 157 { return "container table directory outside file" }
-    if code == 158 { return "container needs a table this loader cannot read" }
-    if code == 159 { return "container segment table invalid" }
-    if code == 160 { return "container segment count invalid" }
-    if code == 161 { return "container segment outside file" }
-    if code == 162 { return "container segment outside image" }
-    if code == 163 { return "container segment filesz exceeds memsz" }
-    if code == 164 { return "container segments overlap in memory" }
-    if code == 165 { return "container per-segment align must be zero" }
-    if code == 166 { return "container image size invalid" }
-    if code == 167 { return "not enough heap for the container image" }
-    if code == 168 { return "container entry point invalid" }
-    // 169-178 had no strings and every one of them printed "unknown error",
-    // which defeats the point of the registry: the number is only useful if it
-    // resolves to a sentence without opening a doc. Added as a block rather
-    // than one at a time, because the gap was the pattern.
-    if code == 174 { return "kernel heap exhausted" }
-    if code == 175 { return "container arch is not one this format defines" }
-    if code == 176 { return "arm64 container alignment is below a page" }
-    if code == 177 { return "machine override names an unknown mode" }
-    if code == 178 { return "declared form factor contradicts probed inputs" }
-    if code == 179 { return "image heap exhausted" }
-    if code == 180 { return "compiler image produced no output" }
-    if code == 181 { return "compiler image reported a compile error" }
-    if code == 182 { return "syscall buffer pointer outside the caller's arena" }
-    if code == 183 { return "syscall path is not NUL-terminated in-arena" }
-    if code == 184 { return "no transmit ring" }
-    if code == 185 { return "no receive ring" }
-    if code == 186 { return "the card never completed the descriptor" }
-    if code == 187 { return "not a dotted-quad address" }
-    if code == 188 { return "no reply" }
-    if code == 189 { return "no hardware address for the next hop" }
-    if code == 190 { return "datagram exceeds the link MTU" }
-    if code == 191 { return "no route to host" }
-    if code == 192 { return "no echo reply" }
-    if code == 193 { return "a connection is already open" }
-    if code == 194 { return "connection refused" }
-    if code == 195 { return "no answer to the handshake" }
-    if code == 196 { return "connection reset by peer" }
-    if code == 197 { return "no connection is open" }
-    if code == 198 { return "sent data was never acknowledged" }
-    if code == 199 { return "no parseable status line" }
-    if code == 200 { return "headers never ended" }
-    if code == 201 { return "malformed chunked body" }
-    if code == 202 { return "no local port is bound" }
-    if code == 203 { return "no datagram came back" }
-    if code == 204 { return "the resolver did not answer" }
-    if code == 205 { return "malformed dns reply" }
-    if code == 206 { return "no such name" }
-    if code == 207 { return "the name has no address record" }
-    if code == 208 { return "the dns reply was truncated" }
-    if code == 209 { return "no hardware entropy source" }
-    if code == 210 { return "authentication failed" }
-    if code == 211 { return "no usable clock" }
-    if code == 212 { return "TLS: could not connect" }
-    if code == 213 { return "TLS: no record arrived" }
-    if code == 214 { return "TLS: the peer sent an alert" }
-    if code == 215 { return "TLS: the ServerHello was refused" }
-    if code == 216 { return "TLS: a record failed to authenticate" }
-    if code == 217 { return "TLS: unexpected handshake message" }
-    if code == 218 { return "TLS: no pinned key for this host" }
-    if code == 219 { return "TLS: the certificate key is not the pinned one" }
-    if code == 220 { return "TLS: the CertificateVerify signature is wrong" }
-    if code == 221 { return "TLS: the server's Finished did not match" }
-    if code == 222 { return "TLS: could not send" }
-    if code == 223 { return "TLS: the peer's key share is a low-order point" }
-    if code == 224 { return "the certificate is not valid DER" }
-    if code == 225 { return "TLS: the certificate is malformed" }
-    if code == 226 { return "TLS: unsupported public key algorithm" }
-    if code == 227 { return "no certificate chain to a trusted root" }
-    if code == 228 { return "a certificate signature did not verify" }
-    if code == 229 { return "a certificate has expired" }
-    if code == 230 { return "certificate name does not cover this host" }
-    if code == 231 { return "a certificate is not permitted to issue certificates" }
-    if code == 232 { return "certificate has an unsupported critical extension" }
-    if code == 233 { return "certificate chain too long" }
-    if code == 234 { return "no clock to check certificate dates" }
-    if code == 235 { return "certificate not authorized for server authentication" }
-    if code == 236 { return "leaf key usage forbids signing" }
-    if code == 237 { return "a ring-3 program was killed by a CPU exception" }
-    if code == 238 { return "no room in arena for the ring-3 exit thunk" }
-    if code == 239 { return "record region clobbered by another subsystem" }
-    if code == 240 { return "the kernel took a CPU exception at ring 0" }
-    if code == 241 { return "a program tried to free a pointer outside its arena" }
-    if code == 242 { return "the program arena has no block large enough" }
-    if code == 243 { return "a bundled payload ends past the bundle window" }
-    if code == 244 { return "a shell buffer cap outgrew its static array" }
-    if code == 245 { return "block 0 is not an ArFS superblock" }
-    if code == 246 { return "ArFS volume version this build cannot read" }
-    if code == 247 { return "ArFS superblock geometry this build cannot mount" }
-    if code == 389 { return "device read failed while replaying the journal at mount" }
-    if code == 391 { return "journal transaction exceeded the maximum staged blocks" }
-    if code == 392 { return "journal slot holds an unreplayed committed transaction" }
-    if code == 248 { return "redirect output exceeded the capture buffer" }
-    if code == 249 { return "no response body to save" }
-    if code == 250 { return "wrong URL scheme for this command" }
-    if code == 251 { return "persistent volume, not the scratch ramdisk" }
-    if code == 252 { return "UFS: no usable GPT on the device" }
-    if code == 253 { return "UFS: no partition named userdata" }
-    if code == 254 { return "UFS: writes are latched off (read-only)" }
-    if code == 255 { return "UFS: device block size is not 4096" }
-    if code == 256 { return "UFS: write outside the permitted LBA window" }
-    if code == 257 { return "the EL0 gate could not be installed" }
-    if code == 258 { return "battery: the PMIC accepted no conversion" }
-    if code == 259 { return "battery: this image's AUXADC arithmetic is wrong" }
-    if code == 260 { return "no EL0 window: programs would run unisolated" }
-    if code == 261 { return "PMIC LDO enabled but its monitor stayed zero" }
-    if code == 262 { return "not ext4: no 0xEF53 at the superblock" }
-    if code == 263 { return "ext4 feature this reader will not read" }
-    if code == 264 { return "device read failed under the ext4 reader" }
-    if code == 265 { return "ext4 filesystem contradicts itself" }
-    if code == 266 { return "PMIC rejected the voltage selector" }
-    if code == 267 { return "connectivity A-die did not identify itself" }
-    if code == 268 { return "CONSYS did not come out of reset" }
-    if code == 269 { return "SPM domain offset outside the PWR_CON array" }
-    if code == 270 { return "BTIF transmitter never reported itself empty" }
-    if code == 271 { return "STP payload longer than the 12-bit length field" }
-    if code == 272 { return "no client connected before the accept timeout" }
-    if code == 273 { return "no STP frame arrived at all" }
-    if code == 274 { return "STP frame started and did not complete" }
-    if code == 275 { return "no STP frame header found -- stream out of sync" }
-    if code == 276 { return "STP frame trailer does not match its payload CRC" }
-    if code == 277 { return "command length past the buffer holding it" }
-    if code == 278 { return "no DHCP offer came back" }
-    if code == 279 { return "a DHCP offer was accepted and never acknowledged" }
-    if code == 280 { return "the DHCP server refused the address (NAK)" }
-    if code == 281 { return "no memory for a DHCP message" }
-    if code == 282 { return "not a module: this container has no MODULE flag" }
-    if code == 283 { return "that is a module, not a program" }
-    if code == 284 { return "a module with no MODINFO table" }
-    if code == 285 { return "a MODINFO table that does not describe itself" }
-    if code == 286 { return "a module name that is empty or never terminates" }
-    if code == 287 { return "no kernel memory for the module image" }
-    if code == 288 { return "the module was built against a different kernel ABI" }
-    if code == 289 { return "a module of that name is already loaded" }
-    if code == 290 { return "no free module slot" }
-    if code == 291 { return "the module's init refused to load" }
-    if code == 292 { return "the module returned a descriptor outside its own image" }
-    if code == 293 { return "the module's exit function is outside its image" }
-    if code == 294 { return "no module of that name is loaded" }
-    if code == 295 { return "that module declared no exit and cannot be unloaded" }
-    if code == 296 { return "the module refused to be unloaded" }
-    if code == 297 { return "no free module command slot" }
-    if code == 298 { return "a module command of that name is already registered" }
-    if code == 299 { return "the PMIC did not switch the handset off" }
-    if code == 300 { return "an XTS length that is not a multiple of 16" }
-    if code == 301 { return "XTS has no key installed" }
-    if code == 302 { return "this volume is not encrypted" }
-    if code == 303 { return "a crypto header this build does not understand" }
-    if code == 304 { return "the volume is locked -- no key" }
-    if code == 305 { return "wrong passphrase" }
-    if code == 306 { return "the device is too small to encrypt" }
-    if code == 307 { return "malformed nameConstraints" }
-    if code == 308 { return "nameConstraints this build cannot evaluate" }
-    if code == 309 { return "a name inside an excluded subtree" }
-    if code == 310 { return "a name outside every permitted subtree" }
-    if code == 311 { return "malformed container signature table" }
-    if code == 312 { return "signed by a key this build does not trust" }
-    if code == 313 { return "the container signature does not verify" }
-    if code == 314 { return "an unsigned module" }
-    if code == 315 { return "no ARSH peer answered" }
-    if code == 316 { return "no entropy for an ephemeral key" }
-    if code == 317 { return "an ARSH record could not be sent" }
-    if code == 318 { return "the ARSH handshake reply never arrived" }
-    if code == 319 { return "the host key is not the pinned one" }
-    if code == 320 { return "the ARSH handshake does not verify" }
-    if code == 321 { return "no ARSH session" }
-    if code == 322 { return "an ARSH record larger than the buffer" }
-    if code == 323 { return "the ARSH session was cut, not closed" }
-    if code == 324 { return "an ARSH record failed authentication" }
-    if code == 325 { return "an ARSH record could not be sealed" }
-    if code == 326 { return "an unknown ARSH channel opcode" }
-    if code == 327 { return "the channel closed without an exit status" }
-    if code == 328 { return "the volume is the ramdisk; nothing staged survives a reset" }
-    if code == 329 { return "not a multiboot kernel this loader can enter" }
-    if code == 330 { return "the image is larger than kstage takes" }
-    if code == 331 { return "no /staged.img on this volume" }
-    if code == 332 { return "/staged.arm is not a readable arm record" }
-    if code == 333 { return "/staged.img is not the image that was armed" }
-    if code == 334 { return "the kstage jump latch could not be written" }
-    if code == 335 { return "a quoted string that never closes" }
-    if code == 336 { return "a chunked body cannot be streamed" }
-    if code == 337 { return "the journal could not open, update or append to its log files on the volume" }
-    if code == 338 { return "writes to the whole partition need a hand `ufs mount rw` first" }
-    if code == 339 { return "the timer is not ticking, so the journal was not started" }
-    if code == 340 { return "a cross-boot region lies inside the claimed pstore extent" }
-    if code == 341 { return "a cross-boot canary was overwritten between boots" }
-    if code == 342 { return "refusing to format a persistent volume nobody asked to format" }
-    if code == 343 { return "a boot health check was still undecided at its deadline" }
-    if code == 344 { return "the boot health check table is full" }
-    if code == 345 { return "this kernel was entered with the MMU or the D-cache already on" }
-    if code == 346 { return "bring-up made no progress for 30 s, so the watchdog was not fed" }
-    if code == 347 { return "the stamp sentinel is not in the buffer" }
-    if code == 348 { return "the stamp sentinel appears more than once in the buffer" }
-    if code == 349 { return "the arm record's length is neither the old form nor the new one" }
-    if code == 350 { return "nothing on the volume vouches for the buffer kexec was asked to enter" }
-    if code == 351 { return "the buffer no longer matches what was read back off the volume" }
-    if code == 352 { return "an unstaged swap was asked for on a boot whose volume mounted" }
-    if code == 353 { return "that image carries the running kernel's build stamp" }
-    if code == 354 { return "bad.lst could not be written" }
-    if code == 355 { return "the known-good record is present but unusable" }
-    if code == 356 { return "the known-good slot does not match its record" }
-    if code == 357 { return "promotion read back different bytes than it wrote" }
-    if code == 358 { return "net.cfg is there and does not parse as an SSID and a passphrase" }
-    if code == 359 { return "the saved network was not heard on either band" }
-    if code == 360 { return "the saved passphrase was refused by the supplicant" }
-    if code == 361 { return "the automatic join associated but no address was leased" }
-    if code == 362 { return "report.cfg is there and does not parse as an address, a port and a key" }
-    if code == 363 { return "the diagnostic report could not reach its collector" }
-    if code == 364 { return "the diagnostic report was cut off mid-transfer" }
-    if code == 365 { return "the collector never acknowledged the diagnostic report" }
-    if code == 366 { return "the staged-image arm bit would not clear, so it boots again" }
-    if code == 367 { return "the inbound shell could not take the port it was asked to listen on" }
-    if code == 368 { return "an inbound peer's key exchange was refused" }
-    if code == 369 { return "an inbound peer did not prove it holds an authorised key" }
-    if code == 370 { return "an inbound session broke the protocol or was cut" }
-    if code == 371 { return "that file is not a PE image" }
-    if code == 372 { return "that PE is for a different processor" }
-    if code == 373 { return "that PE has a shape this loader will not run" }
-    if code == 374 { return "that PE is too large for the window kexec loads into" }
-    if code == 375 { return "the time server's reply was too short to be a message" }
-    if code == 376 { return "the time server's reply is not a well-formed message" }
-    if code == 377 { return "the time server's reply was not signed by the key we pinned" }
-    if code == 378 { return "the time server signed a tree our request is not in" }
-    if code == 379 { return "the time server's delegation does not cover the time it asserts" }
-    // The arsh client's own config, raised only in tools/arshcfg.kr. They are
-    // here because the ladder is checked against ERRORS.md and every documented
-    // code must decode -- a host-tool code with no string would print "unknown
-    // error" on the one occasion anybody looked it up.
-    if code == 380 { return "a line in the arsh config does not parse" }
-    if code == 381 { return "the arsh config holds as many machines as it can" }
-    if code == 382 { return "the arsh identity key can be read by other accounts" }
-    if code == 383 { return "no saved arsh profile by that name" }
-    if code == 384 { return "no arsh identity key saved" }
-    if code == 385 { return "the arsh config directory cannot be reached or written" }
-    if code == 386 { return "a CPU rail was set but the buck never reached the requested voltage" }
-    if code == 387 { return "a CPU rail raise was refused because VSRAM cache-rail tracking is off" }
-    if code == 388 { return "a CPU rail raise exceeds the VSRAM cache-rail tracking ceiling" }
-    // The Windows arsh client's own two, raised only in tools/arshcli.kr's
-    // Windows build -- here for the same reason as 380..385 above.
-    if code == 393 { return "this arsh mode is not supported on Windows yet" }
-    if code == 394 { return "the Windows network stack (Winsock) would not start" }
-    if code == 395 { return "the arsh config was not read whole" }
-    if code == 396 { return "no phone answered arsh discovery for that host key" }
-    // App UI services (SP1; registered ahead, Plan B raises them).
-    if code == 397 { return "no display for a UI surface" }
-    if code == 398 { return "present rect exceeds the surface" }
-    if code == 399 { return "present flags carry an undefined bit" }
-    if code == 400 { return "present buffer not 4-byte aligned" }
-    if code == 401 { return "UI service called before surface_info" }
-    if code == 402 { return "UI service called from a secondary core" }
-    if code == 403 { return "UI output struct too short" }
-    if code == 404 { return "event_wait max_events out of range" }
-    if code == 405 { return "UI app killed after the quit grace" }
-    if code == 406 { return "UI app killed as hung" }
-    if code == 407 { return "UI service called from ring 0" }
-    if code == 408 { return "uihang value out of range" }
-    if code == 409 { return "tz offset malformed or out of range" }
+    uint64 p = ar_strerror_tab()
+    loop {
+        uint64 c = load8(p)
+        while c == 10 {
+            p = p + 1
+            c = load8(p)
+        }
+        if c == 0 { return "unknown error" }
+        uint64 n = 0
+        while c != 58 {
+            n = n * 10 + (c - 48)
+            p = p + 1
+            c = load8(p)
+        }
+        p = p + 1
+        if n == code { return p }
+        while load8(p) != 0 { p = p + 1 }
+        p = p + 1
+    }
     return "unknown error"
 }
 
@@ -798,6 +923,21 @@ fn bmp_clear(uint64 n) -> uint64 {
 // or a second caller reached from the first. See fs_mkfs's own guard.
 static uint64 fs_mkfs_confirm = 0
 
+// THE MOUNT GENERATION. Counts every time the mounted volume stopped being
+// authoritative: it is bumped on the line that clears fs_ready, in fs_mkfs, in
+// fs_mount and in core/fsrescue.kr's rsc_layout (`ufs rescue` mounts from memory
+// without fs_mount), whether or not the new mount then succeeds. An inode number means
+// something only on the volume it was taken on, so anything that remembers one
+// across commands (core/cwd.kr, a session's working directory) stores the
+// generation beside it and treats a different generation as "that inode may now
+// name a different file". An fs_mkfs refused as unconfirmed never touched the
+// volume and so does not bump it.
+//
+// A remount of the SAME volume bumps it too. That is a deliberate false positive:
+// telling the two apart would need a volume identity ArFS does not carry.
+static uint64 fs_mount_gen = 0
+fn fs_mount_gen_v() -> uint64 { return fs_mount_gen }
+
 // Format the volume. Fallible: it owns 8 device sites plus bmp_set/blk_alloc/
 // inode_write, and any one of them failing means there is no usable
 // filesystem. It also OWNS the shell's fs_ready mount gate — cleared on entry
@@ -816,8 +956,9 @@ static uint64 fs_mkfs_confirm = 0
 // THREE CALLERS LEGITIMATELY FORMAT SOMETHING THAT IS NOT THE RAMDISK, and
 // each sets the flag on the line above its call: `crypt format` (kernel.kr --
 // it has just rewritten the volume from block 0 and there is nothing to keep),
-// x86_64's boot when a device carries no ArFS at all (kernel.kr -- it refuses
-// any volume that does mount, and says so), and the handset's `ufs mkfs`
+// x86_64's `fs format` (kernel.kr's fs_format_cmd -- a typed YES after it
+// has said what the device holds; the boot itself formats only the RAM disk
+// and refuses every persistent device with 516-519), and the handset's `ufs mkfs`
 // (begonia.kr -- behind the typed `ufs mount rw` gate and code 338). Every
 // other caller formats the RAM disk, where bd_is_scratch() is 1 and the flag
 // is never needed: the boot format on begonia, krcimg, the two arm64 test
@@ -840,12 +981,16 @@ static uint64 fs_mkfs_confirm = 0
 fn fs_mkfs() -> uint64 {
     uint64 confirmed = fs_mkfs_confirm
     fs_mkfs_confirm = 0
+    fs_mkfs_wrote = 0
+    fs_mkfs_committed = 0
+    fs_mkfs_lf_cause = 0
     jfs_reset_txn()                 // a format never runs inside a transaction
     ar_clear_err()
     if bd_is_scratch() == 0 {
         if confirmed == 0 { return ar_set_err(E_FS_MKFS_UNCONFIRMED) }
     }
     fs_ready = 0
+    fs_mount_gen = fs_mount_gen + 1
     fs_bufs_init()
     // Block counts and every layout field are u32 on disk (store32), so this
     // format addresses up to 2^32 blocks = 16 TiB. No device ApexRift targets --
@@ -871,12 +1016,14 @@ fn fs_mkfs() -> uint64 {
     uint64 jblks  = load64(pl + 40)
 
     // A device that cannot hold the superblock, the whole bitmap, the whole
-    // inode table and one data block for the root directory has no valid
-    // format. Refuse up front, before a single block is touched -- otherwise
-    // each write below lands out of range one at a time (E_BD_RANGE, which
-    // hides the real cause). The 128 MiB cap is GONE: the bitmap now spans as
-    // many blocks as the volume needs.
-    if total < dstart + 1 + jblks { return ar_set_err(E_FMT_DEV_TOO_SMALL) }
+    // inode table and TWO data blocks -- the root directory's and
+    // /lost+found's, the last step below -- has no valid format. Refuse up
+    // front, before a single block is touched -- otherwise each write below
+    // lands out of range one at a time (E_BD_RANGE, which hides the real
+    // cause), or a device one block short gets everything but /lost+found and
+    // reports 548 for what is really a device too small. The 128 MiB cap is
+    // GONE: the bitmap now spans as many blocks as the volume needs.
+    if total < dstart + 2 + jblks { return ar_set_err(E_FMT_DEV_TOO_SMALL) }
 
     // Publish the layout to the caches BEFORE the bitmap ops below read them
     // (bmp_set / blk_alloc use sb_bitmap_blk/blks and sb_data_start/total).
@@ -912,6 +1059,34 @@ fn fs_mkfs() -> uint64 {
     }
     bmp_resident   = BMP_NONE
 
+    // THE SUPERBLOCK IS THE COMMIT POINT. Block 0 is zeroed here, before the
+    // first write that destroys anything, and the real superblock is the LAST
+    // write of the format (below, after /lost+found). So a format that fails
+    // or loses power at ANY write leaves block 0 blank: fs_mount refuses the
+    // device with E_FS_NOT_ARFS (245) and nothing ever mounts a half-made
+    // volume -- not a root with no directory, not a /lost+found linked with
+    // the root's nlink one short.
+    //
+    // WHAT THE x86_64 BOOT THEN SAYS (boot_dev_kind, kernel.kr) depends on how
+    // far the format got, because it looks at the inode table's first block
+    // (itbl) and then at blocks 1..data_start. The phone's boot has no such
+    // classifier: it stays RAM-only (`journal: no ArFS on userdata`, the 245
+    // refusal), and `ufs rescue` is what checks the volume.
+    //   - before itbl was zeroed: itbl still carries the OLD volume's 0xFF
+    //     marker, so 519 (lost superblock). The old inode table is intact and
+    //     `fs rescue` / `ufs rescue` can rebuild the old volume.
+    //   - after itbl was zeroed and before the new 0xFF stamp: 517 (foreign),
+    //     because some block in 1..data_start (the old bitmap or root block, or
+    //     the new bitmap) is not zero. 518 (blank) only if the disk held
+    //     nothing there before this format.
+    //   - after the new stamp: 519 again, now for the half-made NEW volume;
+    //     rescue either refuses it or yields that empty volume, and formatting
+    //     again is the normal remedy.
+    // If this zeroing itself fails, nothing has been written and the old
+    // volume, if any, is intact (fs_mkfs_wrote stays 0).
+    if bd_zero_block(0) == 0 { return 0 }
+    fs_mkfs_wrote = 1
+
     // Zero the ENTIRE journal region BEFORE the superblock write [R7]: after this
     // the tail is all zeroes (magic absent), which replay ignores, so a prior
     // filesystem's committed record at this same offset cannot be replayed over
@@ -932,25 +1107,6 @@ fn fs_mkfs() -> uint64 {
         if bd_zero_block(b) == 0 { return 0 }
         b = b + 1
     }
-
-    // Superblock (block 0).
-    memset(SB_BUF, 0, 4096)
-    store32(SB_BUF + SB_MAGIC,       FS_MAGIC)
-    store32(SB_BUF + SB_VERSION,     FS_VERSION)
-    store32(SB_BUF + SB_BLOCK_SIZE,  BLOCK_SIZE)
-    store32(SB_BUF + SB_TOTAL,       total)
-    store32(SB_BUF + SB_BITMAP_BLK,  sb_bitmap_blk)
-    store32(SB_BUF + SB_INODE_TBL,   itbl)
-    store32(SB_BUF + SB_INODE_COUNT, icount)
-    store32(SB_BUF + SB_DATA_START,  dstart)
-    store32(SB_BUF + SB_ROOT_INODE,  FS_ROOT_INODE)
-    store32(SB_BUF + SB_BITMAP_BLKS, bblks)
-    // Zero on an unjournalled volume (byte-identical to before); the tail extent
-    // and nonce on a journalled one.
-    store32(SB_BUF + SB_JOURNAL_START, sb_journal_start)
-    store32(SB_BUF + SB_JOURNAL_BLKS,  sb_journal_blks)
-    store64(SB_BUF + SB_FORMAT_NONCE,  sb_format_nonce)
-    if bd_write_block(0, SB_BUF) == 0 { return 0 }
 
     // Block bitmap (blocks 1..bblks): zero EVERY bitmap block on the device so
     // no bit past the metadata reads as spuriously allocated, then mark the
@@ -1025,6 +1181,63 @@ fn fs_mkfs() -> uint64 {
     in_set_direct(rino, 0, rb)
     if inode_write(FS_ROOT_INODE, rino) == 0 { return 0 }
     fs_ready = 1
+
+    // /lost+found, the last step of every format before the superblock (spec R4-2). fsck fix
+    // reconnects an intact unattached inode there, and making it now means a
+    // repair on a full volume does not first need a free inode and a free
+    // block for the directory itself. It goes through the ordinary mkdir path,
+    // so on a fresh volume it is inode 2 with the second data block, nlink 2,
+    // and the root's nlink becomes 3. It is an ordinary directory: no version
+    // or format field changes, every kernel (old ones included) reads it as
+    // one, and nothing depends on its inode number -- fsck looks it up by name
+    // and makes it when a volume from before this step has none.
+    //
+    // A FAILURE STAMPS 548 OVER THE DEVICE'S CODE, so the user is told which
+    // step of the FORMAT failed; the device's code is kept in fs_mkfs_lf_cause,
+    // and every prompt prints it after 548 (fs_mkfs_cause()). Whatever
+    // fs_mkdir_raw left behind -- rolled back, or linked with the root's nlink not yet bumped -- is unreachable:
+    // the superblock below was never written, block 0 is still the blank the
+    // top of this function wrote, and the device mounts as nothing (245).
+    // fs_ready drops back to 0, as for every other failure: a format that did
+    // not finish is not a mounted volume.
+    if fs_mkdir_raw(FS_ROOT_INODE, "lost+found") == 0 {
+        fs_ready = 0
+        fs_mkfs_lf_cause = ar_errno()                                    // MLC: the cause, kept
+        return ar_set_err(E_MKFS_LOSTFOUND)
+    }
+
+    // Superblock (block 0), LAST: the commit point (see the zeroing of block 0
+    // above). Everything it describes is on the device before it is -- and
+    // that is only true if this flush SUCCEEDED: a device that reorders writes
+    // could otherwise land block 0 ahead of the inode table and root it still
+    // holds in its cache. So a failed flush aborts the format with block 0
+    // still blank, keeping the flush's own code (E_BD_FLUSH 14, or what the
+    // backend set). Every disk the gates format offers flush: QEMU and x86emu
+    // virtio-blk advertise VIRTIO_BLK_F_FLUSH, RAM and UFS implement it.
+    if bd_flush() == 0 { fs_ready = 0  return 0 }
+    memset(SB_BUF, 0, 4096)
+    store32(SB_BUF + SB_MAGIC,       FS_MAGIC)
+    store32(SB_BUF + SB_VERSION,     FS_VERSION)
+    store32(SB_BUF + SB_BLOCK_SIZE,  BLOCK_SIZE)
+    store32(SB_BUF + SB_TOTAL,       total)
+    store32(SB_BUF + SB_BITMAP_BLK,  sb_bitmap_blk)
+    store32(SB_BUF + SB_INODE_TBL,   itbl)
+    store32(SB_BUF + SB_INODE_COUNT, icount)
+    store32(SB_BUF + SB_DATA_START,  dstart)
+    store32(SB_BUF + SB_ROOT_INODE,  FS_ROOT_INODE)
+    store32(SB_BUF + SB_BITMAP_BLKS, bblks)
+    // Zero on an unjournalled volume (byte-identical to before); the tail extent
+    // and nonce on a journalled one.
+    store32(SB_BUF + SB_JOURNAL_START, sb_journal_start)
+    store32(SB_BUF + SB_JOURNAL_BLKS,  sb_journal_blks)
+    store64(SB_BUF + SB_FORMAT_NONCE,  sb_format_nonce)
+    if bd_write_block(0, SB_BUF) == 0 { fs_ready = 0  return 0 }
+    fs_mkfs_committed = 1
+    // And the superblock's own durability: a format whose last flush failed
+    // has not finished. Block 0 now holds the new superblock and the volume
+    // mounts, so the prompts report 550 (not durable), not 549 (not mountable).
+    // Fail with the flush's code.
+    if bd_flush() == 0 { fs_ready = 0  return 0 }
     ar_clear_ok()
     return 1
 }
@@ -1042,7 +1255,11 @@ fn fs_mkfs() -> uint64 {
 // So the three refusals below are three DIFFERENT answers to "what should the
 // caller do now":
 //   E_FS_NOT_ARFS  (245) -- block 0 is not an ArFS superblock. A blank disk
-//                           reads this way, and formatting is the right move.
+//                           reads this way, and so do an ENCRYPTED volume
+//                           (its crypto header is block 0), an ArFS volume
+//                           that lost block 0 alone, and a foreign disk. So
+//                           245 is never answered with mkfs on a persistent
+//                           device: only a person typing `fs format` does.
 //   E_FS_VERSION   (246) -- it IS ArFS, of a version this build does not
 //                           implement. NEVER format: the data is real and this
 //                           build simply cannot read it.
@@ -1050,8 +1267,9 @@ fn fs_mkfs() -> uint64 {
 //                           cannot honour, or which does not fit the device.
 //                           Also never format.
 //
-// Only 245 is safe to answer with mkfs, and boot_fs_bring_up is the one place
-// that decision is written down.
+// Only 245 can ever be answered with mkfs, and at boot only on the RAM disk;
+// kernel.kr's boot_fs_refuse_device names what a persistent device holds
+// instead (516-519) and formats nothing.
 //
 // EVERY FIELD IS TAKEN FROM THE DEVICE, which is the other half of the point.
 // fs_mkfs sets sb_total/sb_data_start/sb_inode_count from its own locals, so a
@@ -1061,6 +1279,7 @@ fn fs_mkfs() -> uint64 {
 // from the device safe.
 fn fs_mount() -> uint64 {
     fs_ready = 0
+    fs_mount_gen = fs_mount_gen + 1
     jfs_reset_txn()                 // no transaction is open across a mount/replay
     fs_bufs_init()
     if bd_read_block(0, SB_BUF) == 0 { return 0 }
@@ -1199,10 +1418,10 @@ fn fs_stamp_v2() -> uint64 {
     if bd_write_block(0, SB_BUF) == 0 { return 0 }
     // Return discarded, same call and same reasoning as fs_write's own
     // bd_flush() -- see fs_write's "DECISION RECORD (review round 1, M1)"
-    // comment, above its own bd_flush() call: flush's only failure mode
-    // today is E_BD_NODEV, unreachable here since the write two lines up
-    // already proved a live device. Keep both sites in step if that stops
-    // being true.
+    // comment, above its own bd_flush() call: E_BD_NODEV is unreachable here
+    // since the write two lines up already proved a live device, and an
+    // E_BD_FLUSH (14) is counted by bd_flush (bd_flush_fails_v()) for a caller
+    // that snapshots it. Keep both sites in step.
     bd_flush()
     sb_version = 2
     return 1
@@ -2100,23 +2319,38 @@ fn fs_write(uint64 inode, uint64 off, uint64 buf, uint64 len) -> uint64 {
     // the inode's new size/mtime, written next, from becoming durable ahead
     // of the bytes it describes.
     //
-    // DECISION RECORD (review round 1, M1): this return value is discarded,
-    // deliberately, today. bd_flush()'s ONLY failure mode today is
-    // E_BD_NODEV -- raised via ar_set_err by bd_flush's own no-backend arm
-    // (core/blockdev.kr) and by bdram_flush's bd_blocks == 0 guard
-    // (core/blockdev_ram.kr) -- and nothing above this line could have
-    // survived a missing/zero-capacity device to reach here, so that arm is
-    // unreachable in practice; that is why the return is discarded. E_BD_FLUSH
-    // (14) is `future`, raised by no backend, so it adds nothing to check
-    // yet either. When a real backend can fail a flush for a reason that
-    // ISN'T already fatal above, a handler here needs to be written
-    // carefully: `ar_set_err` inside a naive handler would CLOBBER the
-    // E_FILE_MAX/E_NO_SPACE short-count diagnosis the loop above just set
-    // on a break (arfs.kr :1252, "the ONLY thing carrying it out") with an
-    // unrelated flush code, silently mislabelling a full volume as a
-    // write-barrier fault. Do not add a handler here without also fixing
-    // that: save/restore the errno across it the way ar_rollback_bi and the
-    // truncate cleanups do.
+    // DECISION RECORD (review round 1, M1; corrected by phone-run Task 4 review
+    // M5): this return value is discarded, as at every bd_flush() in this file
+    // except fs_mkfs's two around the superblock, which a format checks (its
+    // commit point; codes 14 and 550). bd_flush() fails in two ways:
+    //   - E_BD_NODEV, no backend or a zero-capacity RAM disk (core/blockdev.kr,
+    //     core/blockdev_ram.kr). Unreachable here: nothing above survives a
+    //     missing device.
+    //   - E_BD_FLUSH (14), REACHABLE: virtio when the device has no flush feature
+    //     or the request fails (core/virtio_blk.kr:319-320), and begonia's UFS
+    //     backend when SYNCHRONIZE CACHE fails (boards/begonia/blockdev_ufs.kr:226).
+    // What a 14 here means: the ordering this flush exists for (the data durable
+    // before the inode that describes it) was not established. The write still
+    // completes and still returns its count.
+    // THE FAILURE IS NOT LOST: bd_flush counts every failure (bd_flush_fails_v(),
+    // core/blockdev.kr), and a caller that must know snapshots the count around
+    // its operation (begonia's put, rm, mkdir and rmdir report 14 when it moved).
+    // Nothing in ArFS reads it.
+    //
+    // THE SHORT COUNT'S CODE IS SAVED HERE AND PUT BACK AFTER THE LAST FLUSH
+    // (phone-run Task 4 re-review R-I2). Everything below touches errno even when
+    // it succeeds: virtio's successful block write AND successful flush call
+    // ar_clear_ok() (core/virtio_blk.kr:295, :321), which zeroed the loop's
+    // E_FILE_MAX/E_NO_SPACE -- x86_64's `write` on a full virtio volume printed
+    // "unknown error (E0)" -- and a FAILED flush sets 14 over it, which is what
+    // begonia's UFS does. `keep` is the code that stopped the loop (121, 122, or a
+    // device fault's), restored before either return, so "the ONLY thing carrying
+    // it out" really does carry it out. A complete write (nwritten == len) saves
+    // nothing and still ends in ar_clear_ok(), so no caller of a full write sees a
+    // change. inode_write failing still returns FS_ERR with its own code, as
+    // before: that is the newer and more serious failure.
+    uint64 keep = 0
+    if nwritten != len { keep = ar_errno() }
     bd_flush()
     uint64 newsize = off + nwritten
     if newsize > in_size(fbuf) { in_set_size(fbuf, newsize) }
@@ -2126,6 +2360,7 @@ fn fs_write(uint64 inode, uint64 off, uint64 buf, uint64 len) -> uint64 {
     // so a caller that returns from fs_write can rely on BOTH halves — data
     // and the inode that describes it — surviving a crash, not just the data.
     bd_flush()
+    if keep != 0 { ar_set_err(keep) }
     if failed != 0 { return FS_ERR }
     // SUCCESS IS r == len, NOT r != FS_ERR. A short count is a FAILURE here:
     // hitting the block cap and running out of blocks both break
@@ -3075,6 +3310,11 @@ fn fsck_walk_inode(uint64 pino) {
 // Returns 1 if the volume is consistent, 0 otherwise (or on no volume / a bad
 // bitmap read). Prints a one-line report either way; the counts are also left
 // in the fsck_*_v accessors for a caller (fstest) to assert on.
+// Called once per inode when set: a board whose watchdog runs during a long check puts its pet
+// here. One inode costs at most about 1030 reads, its two-level tree.
+static uint64 fsck_tick_fn = 0
+fn fsck_tick() { if fsck_tick_fn != 0 { call_ptr(fsck_tick_fn) } }
+
 fn fs_verify_ex(uint64 fix) -> uint64 {
     if fs_ready == 0 { putsn("FSVERIFY: no volume mounted"); return 0 }
     ar_clear_err()
@@ -3120,6 +3360,7 @@ fn fs_verify_ex(uint64 fix) -> uint64 {
         } else {
             if ar_errno() != E_INODE_UNALLOCATED { fsck_unreadable = fsck_unreadable + 1 }
         }
+        fsck_tick()
         i = i + 1
     }
     // Compare the referenced set against the on-disk bitmap over the WHOLE volume
@@ -5001,36 +5242,38 @@ fn errtest() -> uint64 {
     if e_assert(free_inode_count() == fi0, "inj-mkdir-blkalloc-inodes-restored") == 0 { ok = 0 }
 
     // -- fs_mkdir_raw's bd_zero_block(b) fails. Op ZERO, and that op being
-    // distinct from WRITE is load-bearing (see bd_zero_block).
+    // distinct from WRITE is load-bearing (see bd_zero_block). b is block 12:
+    // mkfs's own /lost+found took 11 (10 is the root's).
     if e_assert(fs_mkfs(), "inj-mkdir-zero-mkfs") == 0 { ok = 0 }
     if e_assert(bd_fail_arm(BD_OP_ZERO, BD_ANY_BLOCK, 0, E_BD_IO_WRITE), "inj-mkdir-zero-arm") == 0 { ok = 0 }
     ar_set_err(CANARY)
     if e_assert(fs_mkdir(1, "/a") == 0, "inj-mkdir-zero-refused") == 0 { ok = 0 }
     if e_assert(ar_errno() == E_BD_IO_WRITE, "inj-mkdir-zero-6") == 0 { ok = 0 }
-    if inj_fired_at(11, 0, "inj-mkdir-zero-fired") == 0 { ok = 0 }
+    if inj_fired_at(12, 0, "inj-mkdir-zero-fired") == 0 { ok = 0 }
     if e_assert(free_block_count() == fb0, "inj-mkdir-zero-blocks-restored") == 0 { ok = 0 }
     if e_assert(free_inode_count() == fi0, "inj-mkdir-zero-inodes-restored") == 0 { ok = 0 }
 
-    // -- 596a88d LEAK FIX #1: fs_mkdir_raw's bd_read_block(b, DIR_BUF). Block 11
-    // is the first block blk_alloc hands out on a fresh volume (root data is
-    // 10). Before the fix this returned 0 bare, leaking BOTH inode and block.
+    // -- 596a88d LEAK FIX #1: fs_mkdir_raw's bd_read_block(b, DIR_BUF). Block 12
+    // is the first block blk_alloc hands out on a fresh volume (the root's data
+    // is 10, and every mkfs puts /lost+found in 11). Before the fix this
+    // returned 0 bare, leaking BOTH inode and block.
     if e_assert(fs_mkfs(), "inj-mkdir-dread-mkfs") == 0 { ok = 0 }
-    if e_assert(bd_fail_arm(BD_OP_READ, 11, 0, E_BD_IO_READ), "inj-mkdir-dread-arm") == 0 { ok = 0 }
+    if e_assert(bd_fail_arm(BD_OP_READ, 12, 0, E_BD_IO_READ), "inj-mkdir-dread-arm") == 0 { ok = 0 }
     ar_set_err(CANARY)
     if e_assert(fs_mkdir(1, "/a") == 0, "inj-mkdir-dread-refused") == 0 { ok = 0 }
     if e_assert(ar_errno() == E_BD_IO_READ, "inj-mkdir-dread-5") == 0 { ok = 0 }
-    if inj_fired_at(11, 0, "inj-mkdir-dread-fired") == 0 { ok = 0 }
+    if inj_fired_at(12, 0, "inj-mkdir-dread-fired") == 0 { ok = 0 }
     if e_assert(free_block_count() == fb0, "inj-mkdir-dread-blocks-restored") == 0 { ok = 0 }
     if e_assert(free_inode_count() == fi0, "inj-mkdir-dread-inodes-restored") == 0 { ok = 0 }
 
     // -- 596a88d LEAK FIX #2: fs_mkdir_raw's bd_write_block(b, DIR_BUF). The
-    // zero of block 11 just before it is op ZERO, so this is the first WRITE.
+    // zero of block 12 just before it is op ZERO, so this is the first WRITE.
     if e_assert(fs_mkfs(), "inj-mkdir-dwrite-mkfs") == 0 { ok = 0 }
-    if e_assert(bd_fail_arm(BD_OP_WRITE, 11, 0, E_BD_IO_WRITE), "inj-mkdir-dwrite-arm") == 0 { ok = 0 }
+    if e_assert(bd_fail_arm(BD_OP_WRITE, 12, 0, E_BD_IO_WRITE), "inj-mkdir-dwrite-arm") == 0 { ok = 0 }
     ar_set_err(CANARY)
     if e_assert(fs_mkdir(1, "/a") == 0, "inj-mkdir-dwrite-refused") == 0 { ok = 0 }
     if e_assert(ar_errno() == E_BD_IO_WRITE, "inj-mkdir-dwrite-6") == 0 { ok = 0 }
-    if inj_fired_at(11, 0, "inj-mkdir-dwrite-fired") == 0 { ok = 0 }
+    if inj_fired_at(12, 0, "inj-mkdir-dwrite-fired") == 0 { ok = 0 }
     if e_assert(free_block_count() == fb0, "inj-mkdir-dwrite-blocks-restored") == 0 { ok = 0 }
     if e_assert(free_inode_count() == fi0, "inj-mkdir-dwrite-inodes-restored") == 0 { ok = 0 }
 

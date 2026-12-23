@@ -268,6 +268,9 @@ fn ufs_build_utrd(uint64 dw0) {
 fn ufs_doorbell_wait(uint64 ms) -> uint64 {
     ufs_ah8_disable()
     store32(UFS_BASE + UFS_IS, load32(UFS_BASE + UFS_IS))
+    // THE DESCRIPTORS FIRST. The controller reads memory as soon as this is written, and
+    // a store to the Device window is not ordered against a store to another device.
+    asm { "dsb sy" }
     store32(UFS_BASE + UFS_UTRLDBR, 1)
     uint64 hz = a64_cntfrq()
     uint64 limit = (ms * hz) / 1000

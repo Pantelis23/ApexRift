@@ -1171,7 +1171,7 @@ whether `KX CUST ` is in it. Then run the plan's Step 4 and Step 5 in order.
 
 ### What it does not cover
 
-**A hung kernel during a program run.** `beg_run_blob` disables the watchdog
+**A hung kernel during a program run.** `beg_launch` disables the watchdog
 while a launched program runs, because the main loop is not there to pet it and
 31 s is the hardware ceiling — there is no longer timeout to ask for, and a
 self-compile exceeds it.
@@ -1193,7 +1193,10 @@ signal, not the status register.
 and three failed boots land in fastboot on their own.
 
 By hand, when the watchdog is off or the mark did not take: hold **Power** ~10 s
-until it powers off, then **Volume-Down + Power** for fastboot. ROM backups are
+until it powers off, then **Volume-Down + Power** for fastboot. Keep holding
+until the screen goes dark: a three-second hold does nothing while ApexRift runs
+(see `keytest` below), and the exact time needed was never measured. A long hold
+on a running kernel is witnessed under "Plan 5 Task 6 Step 4". ROM backups are
 in `phone-os-project`, so a bad `boot` partition is recoverable with
 `fastboot flash boot <stock>`.
 
@@ -1305,7 +1308,9 @@ at whatever brightness LK left.
 
 * `poweroff` -- PSCI SYSTEM_OFF (0x84000008), verified against llvm-mc rather
   than derived by hand from the SYSTEM_RESET word next to it.
-* A dead-man timer, ten minutes by default, reset by any console keystroke.
+* A dead-man timer, reset by any console keystroke. **Since `poweroff` became real it only
+  switches the backlight off**, after twenty minutes; nothing powers the phone off by itself.
+  As first shipped, ten minutes and a power-off:
   This is the part that matters: `poweroff` only helps somebody who is present
   and remembers, while the timer covers the case that actually drains the
   cell -- walking away from a booted phone. `idle <minutes>` changes it,
@@ -1732,7 +1737,8 @@ not the other, and the queue's own totals stay self-consistent through all three
 
 ## Programs on the big cores: `runon` (2026-09-14)
 
-`runon <mpidr>` chooses the core `krc` and `runup` run on: `600` or `700` for
+`runon <mpidr>` chooses the core `krc`, `kr`, `runup` and `run` (with a bare
+`/bin` word) run on: `600` or `700` for
 the Cortex-A76 pair, `0` for the boot A55 as before. The core is started if it
 is not up. The boot core serves the program's console, file and memory calls
 while it runs, and keeps USB and the watchdog alive. The self-compile takes
@@ -2217,6 +2223,67 @@ a newer stamp than a `--no-build` Image. `kexec go` needs about ten seconds of
 held capture, because a three-second one closed the port before the phone acted
 on the line.
 
+**Before the upload the script checks the page rule** ("The page rule" near the end of this
+file): it asks the running kernel for its table with `mmu`, reads the new Image with
+`tools/tablepages.kr` and warns when the pair is one that fails. It never refuses, and it
+says `NOT CHECKED` when it could not tell.
+
+**Do not type `smp`, `sched`, `runon`, `smpsha` or `locktest` before a swap.** They start other cores,
+and no kernel here can switch one off again before a jump. A kernel with the page-rule fix refuses
+`kexec` in that state (error 511; `reboot` clears it). An older one, including any flashed
+before the fix, jumps anyway with the other cores still running, and the kernel it
+jumps to does not know: 511 sees only cores this boot started or tried to start.
+
+### An image shorter than its own header is never staged, vouched for or entered (phone-observe, 2026-12-06)
+
+Offset 16 of an arm64 Image header is `image_size`. krc writes it for the raw image, and
+`tools/begoniapack.kr` (`bp_stamp_header`) re-stamps `build-phone/Image` with the final
+packed length, so every image the build produces carries its own length. A truncated upload
+can still reach `KX SHELL` under Stage 0 when everything it runs is in its first ~2 MB, so
+the length is checked against the header rather than trusted. `boards/begonia/kimg.kr`
+does the check. Six paths call it, and each refuses before the step that would make a
+refusal too late:
+
+- `kexec`, before the dry run, so a plain `kexec` says so too;
+- `kstage`, before anything touches the volume, so a good `staged.img` is never replaced;
+- `kstage load` and `kstage arm`, before they vouch;
+- the armed boot (`kstage_autoboot`) and the known-good fallback (`fb_try_good`), before
+  the latch, so a refusal never spends the one automatic jump of a power cycle.
+
+A refusal prints its prefix -- `kexec:` for the command, `kstage:` for `kstage`, `kstage load`,
+`kstage arm` and the armed boot, `good:` for the fallback -- then `the image is shorter than
+its header's image_size, error 484` (or `the image header declares no image_size, error 485`),
+then the header's `image_size` and the bytes actually there, and journals the code. **There is
+no escape hatch**: `kexec go unstaged` is refused the same way, and an `image_size` of 0 is
+refused rather than waved through.
+
+What the check trusts is ApexRift's own build: there, `image_size` is the file length (krc
+and `bp_stamp_header` write it), so for an ApexRift image a refusal means a truncated
+transfer or a builder that did not write the field, and the fix is to rebuild or re-upload.
+**It is not a general arm64 rule.** In the Linux boot protocol `image_size` is the
+*effective* size, BSS included, so a stock Linux `Image` always declares more than its file
+holds -- and a non-ApexRift image is refused here by design, as "shorter than its header's
+image_size". This kexec passes no device tree and enters only ApexRift kernels, so that is
+the intended behaviour, not a false refusal.
+
+`kstage` also refuses, before the size check, an upload under 4096 bytes (`kstage:
+implausibly small for a kernel, error 505`) and one without the arm64 magic at 0x38
+(`kstage: NOT an arm64 kernel image, error 504`): it is the one path with no magic check of
+its own ahead of it, and anything uploaded can be staged. Codes are in `docs/ERRORS.md` (484
+`E_IMAGE_SHORT`, 485 `E_IMAGE_NO_SIZE`, 504 `E_IMAGE_NOT_ARM64`, 505 `E_IMAGE_TINY`). The
+placement of every call is pinned by `tools/check_phobs_wiring.py` (W10-W13, W16, W17, W23).
+
+**An Image without its baked-in blobs is warned about (2026-12-07).** The build
+places three blobs after the kernel -- the on-phone compiler (`krc_begonia.arx`),
+the KernRift runner (`kr_begonia.arx`) and the kernel's own source
+(`self_begonia.kr`) -- and all three are gitignored inputs in `build-phone/`. A
+build from a git-archive scratch has none of them: the Image is 10,035,256 B
+instead of 13,510,212, boots fine, and the phone has no `krc`, `kr` or
+self-compilation. One went to the handset unnoticed. `begonia-swap.sh` now runs
+`tools/image-slots.sh` on the Image before the pre-flight and the upload; each
+empty slot prints a `WARNING` naming the missing blob and what the phone will
+lack. It warns and never refuses.
+
 ### Stage 0: the image runs under a64emu before the phone does (2026-09-26)
 
 Asked for on 2026-09-16 — *"make the unknown images go through the ar64 emu before
@@ -2488,7 +2555,9 @@ The latch now means only that the block layer may write. A separate flag,
 partition. Only the `ufs mount` handler sets it, and only when `rw` was typed.
 Any other `ufs mount`, `ufs umount` and every return to the ramdisk clear it.
 `ufs mkfs` and `ufs wtest` call `beg_ufs_hand_rw_ok()` before their first write
-and otherwise refuse with **338** (`E_SH_UFS_HAND_RW`, docs/ERRORS.md).
+and otherwise refuse with **338** (`E_SH_UFS_HAND_RW`, docs/ERRORS.md). So does
+`fsck fix` on UFS (ArFS integrity stage 1, 2026-12-23; see "fsck and crcbench on
+the phone" below); a plain `fsck` writes nothing and needs no gate.
 
 **No automated path types either command (round 2).** Round 1's handset campaign
 proved the refusal by typing `ufs mkfs` on the phone. The only thing between
@@ -2513,7 +2582,8 @@ perm refused, error 338
 ```
 
 Rules in `test.sh` check, from source, that:
-- `ufs mkfs` and `ufs wtest` call that same gate before any write;
+- `ufs mkfs` and `ufs wtest` call that same gate before any write, and so does
+  `fsck fix` on UFS (`tools/check_begonia_journal.py`, rule `fsck-fix-needs-hand-rw`);
 - `ufs perm` calls it and writes nothing;
 - only `ufs mount rw` sets the flag, and a remount or a return to the ramdisk
   clears it;
@@ -2522,7 +2592,8 @@ Rules in `test.sh` check, from source, that:
   command assembled from pieces at run time; its docstring says so.
 
 **The allowed case of the real commands has never run on the handset**: a
-`ufs mkfs` that is allowed through formats the volume.
+`ufs mkfs` that is allowed through formats the volume, and an allowed `fsck fix`
+on `userdata` repairs the owner's volume, which no gate may do on its own.
 
 The handset campaign ends every run, including a failed one (EXIT trap), by
 swapping its baseline image back in with `begonia-swap.sh --no-build --force`.
@@ -2562,6 +2633,42 @@ the boot's no-ArFS branch, and errtest's own row -- each on the line above the
 `fs_mkfs()` call it authorises. The refusal itself is `errtest`'s, on a block
 layer switched to `BD_BACKEND_NONE`, so no test ever arms a real volume to
 prove it.
+
+### fsck and crcbench on the phone (ArFS integrity stage 1, 2026-12-23)
+
+`fsck` is `core/fsck.kr` on whatever is mounted, the same planner and writer as
+x86_64's command, reported by the same helper (`fsck_fix_report`):
+
+- `fsck` checks and plans, and writes nothing anywhere (CHECK mode has no write
+  in it; `tests/fsck_host.kr`'s dry-run rows prove the device byte-identical).
+  It prints one `FSVERIFY: <code> ...` line per finding, a `would ...` line per
+  planned repair, and ends `FSVERIFY OK` or `FSVERIFY: PROBLEMS FOUND`. After
+  findings it names the next step with **552** (`E_FSCK_FOUND`): `fsck fix`
+  repairs what is marked `would`. Codes 537-540 alone are the residue a power
+  cut normally leaves.
+- `fsck fix` applies that plan in the spec's write order, re-checks, and says
+  `fsck: repair confirmed clean` or names what is left with one code. **On UFS
+  it needs a hand `ufs mount rw` first** and otherwise refuses with **338**,
+  because on a normal boot the journal holds the write latch open; on the RAM
+  disk it needs nothing.
+- Anything else after `fsck` is a usage error (**140**), so `fsck fxi` never
+  runs a check in place of the repair that was meant.
+- The sweep reads every inode and block of `userdata`, which takes longer than
+  the watchdog's window: the watchdog is petted for the whole run (rule
+  `fsck-pets-watchdog`) and the pet is put back on every way out.
+
+Proven on the handset 2026-12-23: a plain `fsck` on a clean `userdata` volume
+(`FSVERIFY OK`, nothing written), and `fsck fix` refused with 338 without a
+`ufs mount rw`. **The allowed `fsck fix` on `userdata` has never run on the
+handset**, as for `ufs mkfs`. Its writer is proven on the host instead
+(`tools/check_fsck.sh`, x86_64 and, under qemu-aarch64, the arm64 build).
+
+`crcbench` times CRC32C on one 4 KiB block against an uncached block read of
+the mounted volume and judges the ratio against the 25% budget. It refuses the
+RAM disk (**520**) and a timed CRC that is not the table's (**521**). On
+`userdata` it measured `crc_ns=35076`, `read_ns` about 829 µs, `ratio_pct=4`,
+WITHIN, on the table; that is why the phone stays on the table
+(docs/BENCHMARKS.md, "CRC32C against one block read").
 
 ### Three other places the volume moves, and all three detach
 
@@ -3828,6 +3935,12 @@ Phone left disarmed, `staged.arm` removed, booting the flashed kernel.
 
 ## The mute swap is decided by the image's code size (2026-09-22 19:10)
 
+> **Superseded 2026-12-14 by "The page rule" near the end of this file.** The size only
+> mattered because it moves the page tables. Do not pad a parent, hold `filesz` constant or
+> flash to "reset" anything: read the two table addresses. The measurements below stand.
+> That these September swaps followed the page rule was **not** checked: their images were
+> not rebuilt.
+
 **The "alive but broken" kexec boot is not intermittent.** It is a deterministic function of what
 `boards/begonia/begonia.kr` compiles to. The same source, the same pinned compiler and the same
 handset: one `filesz` wedges on every attempt, another one hundred bytes away is clean on every
@@ -3852,8 +3965,9 @@ the image size was never held still between attempts.
 `2221f4a` was convicted six times for nothing: its boot path does exactly what its parent's did on
 the records these swaps produce, and the parent padded to the same size is equally guilty. The
 padding is a `beg_pad_shift` of N dead statements called from `beg_cmd_health` under an argument
-that cannot occur -- semantically inert, and it wedges. **Before blaming any change for a mute
-swap, pad its parent to the same filesz and swap that.**
+that cannot occur -- semantically inert, and it wedges. So a mute swap does not convict the
+change that was swapped. (This used to say: pad the parent to the same filesz and swap that.
+Compare the table pages instead.)
 
 **plan 3's machinery caught it exactly as designed, with no power press.** The wedged kernel failed
 its USB check at the 20 s deadline, wrote the kind-12 witness, journalled `verdict BAD` and reset
@@ -3911,14 +4025,14 @@ flash says nothing about where the threshold is after one.
 
 **What survives from the earlier entry:**
 
-- **Never convict a commit for a mute swap without padding its parent to the same filesz.** That
-  control is what proved plan 4's Task 3 innocent after it had been convicted 6/6, and it is right
-  whatever the underlying state turns out to be.
-- **Hold filesz constant when comparing builds**, and record it beside every swap result. Neither
-  of the two swap campaigns before today did, which is why this read as "three in eight".
-- The kind-12 witness and what it said about the wedged boot: QMU dead in both directions, the
+- A mute swap does not convict a commit. The padded parent proved plan 4's Task 3 innocent
+  after it had been convicted 6/6.
+- (Withdrawn 2026-12-14: "pad the parent" and "hold filesz constant". What has to be recorded
+  beside a swap result is the L1 page of **both** kernels, the old one and the new one.)
+- The kind-12 witness and what it said about the wedged boot: the transmit queue dead, the
   armed GPD still HWO-owned, EP0 -- the one endpoint that does not use the QMU -- answering
-  normally throughout.
+  normally throughout. (This said "dead in both directions" until 2026-12-14. That witness
+  had no receive field, so it could not show it.)
 
 **What does NOT survive:** "the mute swap is decided by the image's code size" as a general claim,
 and any threshold quoted as an absolute number.
@@ -3980,7 +4094,9 @@ wedged twice. That is the same shape as before the flash: deterministic per buil
 somewhere between two nearby sizes, and no relation to what the change actually does.
 
 **So the reproducer is live again, which means: do not flash this handset.** A flash is what
-destroyed the last one.
+destroyed the last one. (2026-12-14: a flash changes which kernel is jumped *from*, and so the
+old table's page. That would explain both the "epoch" and its end. No flash is needed or
+forbidden on this account now.)
 
 ## Task 5: what routing a swap through storage costs (2026-09-23 01:20)
 
@@ -4043,8 +4159,8 @@ different ways.
 **The reproducer was therefore spent deliberately, not lost.** What it was needed for -- disproving
 the IP_SW_RST fix -- was measured and recorded first; Task 6 Step 4 wants a flash regardless,
 because the boot reader it tests is the FLASHED kernel and every flashed kernel to date predates
-plan 4. The next wedge will have to be re-earned, and the entries above say how: hold `filesz`
-constant, pad the parent before convicting a commit, and measure before flashing.
+plan 4. (2026-12-14: there is no size band to outgrow. "The page rule" near the end of this
+file says which pairs fail, before anything is sent.)
 
 ## Task 6: the handset, all five steps (2026-09-23 02:50-03:20)
 
@@ -4247,6 +4363,8 @@ The hlog ladder is the documented signature and not a new failure:
     17  KX BADU       <- its USB check failed at the 20 s deadline
     18  KX NEW        <- and it reset itself into the flashed kernel
 
+(2026-12-14: read "size band" below as "page of the new L1 table"; see "The page rule".)
+
 **No commit is accused, and that is the point.** The previous two attempts in
 this same epoch wedged at 1494568 and at 1494664 -- and 1494664 was a PADDED
 PARENT, semantically inert. The band covers the tree wherever it currently
@@ -4288,7 +4406,9 @@ move. Ten swaps were run that way, all at **filesz 1500072**:
 | after 23,776 bytes of console traffic | clean |
 
 **Two wedges and eight cleans at one size.** No image property can produce
-that. The thirteen swaps of 2026-09-22 separated perfectly by size because
+that. (2026-12-14: a property of the PAIR can. Six back-to-back swaps of one image always
+jump between equal table pages, which is a safe pair. The clean control swap does not
+obviously fit, and these images were not rebuilt to check.) The thirteen swaps of 2026-09-22 separated perfectly by size because
 thirteen samples of a racy failure can, not because size decides it -- and the
 padded-parent rule that came out of it was the right instinct applied to the
 wrong variable. **Do not bisect commits for this. There is nothing in the
@@ -4311,7 +4431,7 @@ re-entry guard passes in both, and the difference is expected.)
 
 ### The witness, decoded
 
-`beg_hl_bad_usb_witness` writes eight kind-12 events before the reset. It was
+`beg_hl_bad_usb_witness` writes its kind-12 events (eight then, 41 since 2026-12-14) before the reset. It was
 built on 2026-09-21 to separate two hypotheses and had never been read. From
 the wedged control boot:
 
@@ -4757,3 +4877,706 @@ Three things, and they are worth separating from the retraction:
    handset that is dead and a handset that was never asked look identical from
    the host, and only one of them is worth an evening.
 
+
+## A running program is visible (2026-11-16)
+
+Branch `phone-observe`. Until this change, a program started with `runup` was
+silent until it ended: its output sat in the USB ring, and nothing showed
+whether it was still working, spinning, or whether the kernel had hung. Two
+things change.
+
+**F1: output reaches the host while the program prints.** The end of every
+service call pushes the console ring towards the host. The push is bounded at
+200,000 consecutive mtu3 calls with nothing delivered (`BEG_TX_PUSH_CALLS`,
+which equals `MTU3_TXSTUCK_KICK * 4`; never move one without the other). After
+a give-up the push has its own latch, and while it is latched a push makes one
+call. With no host attached (DTR clear) a push costs nothing.
+
+**F2: a liveness line every 10 s while a program runs:**
+
+    [run upload] 120 s  svcs 1154  last svc 0.1 s ago  arena peak 61 MiB
+
+| field | meaning |
+|---|---|
+| `[run upload]` | the program's name: `upload` for `runup`, `krc` and `kr` for theirs, and for `run <path>` or a bare `/bin` word the basename of what was typed (`run /bin/answer` shows `[run answer]`; at most 56 bytes) |
+| `120 s` | whole seconds since launch, from CNTVCT (not ticks, which undercount across masked spans) |
+| `svcs 1154` | service calls the program has made since launch. Rising means it is talking to the kernel. |
+| `last svc 0.1 s ago` | time since `svcs` last changed, in tenths of a second. Growing towards 30 s means the overrun kill is coming (exit 57344). |
+| `arena peak 61 MiB` | the arena's high-water mark for this run, floor(bytes / 2^20) |
+
+- **Why the label is "arena peak".** The figure is a high-water mark that is
+  refreshed after every successful allocation, not current use. A bare
+  "arena" would claim it is current use, and after frees it is not.
+- **It became per run on 2026-11-16.** Before, `arena_peak_reset()` was never
+  called and the figure was a boot-wide high-water mark. Now each launch resets
+  it and counts the program image. The `arena peak` line of the run report
+  (after `exit`) is per run as well. A figure quoted from before this date,
+  such as the preflight spec's 47,001,968 B, was boot-wide.
+- **Silence means a hung kernel.** On a local run the line comes from the
+  timer interrupt, on ticks that interrupted program code, so a program that
+  spins with no service calls still gets its lines (with `last svc` growing).
+  No line at all for more than ~10 s means the kernel itself is stuck. The
+  watchdog is off during a local run, so that costs holding power.
+- **Remote runs (`runon 600`).** The program's core never prints. The boot core
+  prints the same line from `beg_run_remote`'s loop, outside interrupt context,
+  beside the USB pump. The watchdog stays armed there.
+- **The line starts on a fresh line.** If a program was interrupted between two
+  writes of one line, a CR LF goes out first, so the liveness line never splices
+  into program output.
+- **Its push is one bound.** From the interrupt, the push uses a mover that never
+  reports a delivery, so it is at most 200,000 mtu3 calls (about 1 ms with a
+  healthy host, which needs one packet for one line). It shares the latch with
+  the per-service push.
+- **So is the whole handler.** The line itself goes through the console's
+  ordinary drain, which can also spin to 200,000 calls. Both cannot happen in
+  one interrupt: the last push either emptied the ring (then a ~130-byte line
+  cannot reach the drain's three-quarter mark) or gave up (then the interrupt's
+  push is latched, one call). The worst case is one bound, about 200,130 mtu3
+  calls, once per give-up. USER STOP 4 exercises it with a host that is
+  attached and not reading.
+- **A run started from the panel is not measured.** When `runup` is typed on the
+  on-screen keyboard, the line renders on the glass from the interrupt. That
+  work is bounded (fixed loops over the text grid, no waits), but its cost in
+  the handler has not been measured on hardware.
+
+**Loss accounting.** Against a host that holds the port open and does not read,
+the ring overwrites its oldest bytes. What was lost is the `txdrop` delta plus
+the `cfgdrop` delta (`ub`: a packet in flight when the host re-enumerates, at
+most one per re-configuration), plus up to **512 B per TX re-init** (`reinit` in
+`ub`, tx-wedge): the re-init resets EP2-IN's data toggle, and after traffic has
+flowed a host expecting DATA1 ACKs the DATA0 packet and discards it as a retry
+while the phone counts it delivered. So loss <= txdrop + cfgdrop + 512 x reinit.
+In the post-swap wedge no packet has gone out yet, the
+host expects DATA0, and nothing is lost. mtu3's queue restart loses nothing: it re-offers
+the packet it found in flight (`core/txreplay.kr`, counted as `replay` in `ub`).
+**At most one packet (512 B) may be duplicated per restart.** Exactly-once is not
+established for this hardware: the restart does not flush the EP2-IN FIFO, so a
+packet the engine had already loaded can go out twice, as can one the host
+completes in the restart's own window. Before 76b2e73 the restart abandoned the
+packet, and against a host holding the port unread the main loop restarts every
+200,000 passes, so the whole 16 KiB ring -- the newest output, a run's `exit` and
+`elapsed ms` included -- drained into uncounted loss (USER STOP 5 step 2 below;
+re-measured on 2c25d65: the tail survives, and 250 re-offers produced no duplicate).
+`replayrun` and `replaymax` count re-offers since the last completion: a run
+that keeps climbing while `tp` stands still on a host that IS reading would be a
+packet-specific wedge. `tx drains abandoned` (the `usb` command) counts the
+drain's give-ups plus the push's.
+
+**What the boot health check can and cannot judge about a stalled console**
+(tx-replay re-review C-1, 2026-12-07). Its `usb` check fails a boot -- a BAD
+verdict, which resets a jumped kernel -- only for a
+console that **answers nothing**: the TX queue has collected nothing for two
+full restart cycles and a grace for the second (`nocomp` past 450,000 passes, counted only while
+a host has the port open, so the stall is measured from its attach) while the host
+has taken **under 2,048 bytes since it last opened the port** (`attbytes` in
+`ub`). A host that is reading cannot stall before it has taken ~3,968 bytes
+(Linux n_tty throttles only when its per-open buffer is nearly full), so below
+the floor the engine is at fault. Above it, a stall looks exactly like a desktop
+process holding /dev/apexrift open and not reading -- a reader stopped by job
+control, a paused `cat | less`, a stopped krconsole -- and the check says
+**UNKNOWN**, journalled once as `usb: cannot judge a stall; B=... nocomp=...`.
+Nothing acts on UNKNOWN. A wedge that strikes after the host has taken 2 KB is
+therefore reported, not acted on; that is the price of never resetting a good
+kernel because of a host's comings and goings. **One known exception:** a
+process that drops and raises DTR without closing the port (TIOCMBIC/TIOCMBIS,
+`stty -F ... 0` and back, a terminal program's hang-up, a board-reset tool aimed
+at the wrong port) while another process holds it open and unread restarts the
+byte count against a host that is still throttled, and that stall reads as a
+wedge (FAIL). It is improbable and the device cannot tell it apart.
+
+**Everything above is counted in stuck service calls, so it depends on the
+call rate.** The counts are `mtu3_bulk_service` calls that find the TX
+descriptor still hardware-owned -- not main-loop passes. The main loop calls it
+through `mtu3_bulk_drain(64)`: once per pass, plus up to 63 more while the CDC
+ring still holds bytes. Measured after the 972a838 swaps (`diag`): **main loop
+10,436 Hz** (782,746 loops). So:
+
+| state of the stall | stuck calls/s | RESUME (50,000) | restart (200,000) | verdict (450,000) |
+|---|---|---|---|---|
+| bytes still queued behind the stuck packet (a boot log, a reply) | ~668,000 (64 x 10,436) | 0.075 s | **0.30 s** | 0.67 s |
+| only the stuck packet, ring empty | ~10,400 (1 x 10,436) | 4.8 s | **19 s** | 43 s |
+
+These are idle-loop figures; a busy command lowers the loop rate. **A host must
+keep the port open at least that long for the recovery to act.** With bytes
+queued -- the post-swap case, where the boot log and every `version` reply are
+waiting -- begonia-swap.sh's ~4 s windows clear the restart and the verdict by
+an order of magnitude. A wedge on the very last packet with nothing behind it
+needs a 19 s window before the restart fires and 43 s before the verdict; the
+boot health check (judged 15-20 s) reads such a boot PASS, as it did before
+this branch. The swap BAD boot's stuckmax (35.5 M) fits the queued rate: about
+53 s at 668,000/s. `ub` prints `passes` (service calls) beside `ticks`
+(100 Hz), and the kind-12 witness records both (indices 14, 15), so the rate is
+readable after any boot. The witness also records EP2-IN's live control/status
+(index 13, `ep2csr` in `ub`), so a BAD boot after a restart can tell a halted or
+stalling endpoint -- which neither RESUME nor the restart clears -- from a stuck
+queue.
+
+**Queued: the health deadlines are shorter than the boot's own blocking work** (found 2026-12-14). They count
+from the start of the shell: `rate` 12 s, `usb` 20 s, and `usb` gives up at 19 s when no host has the port open.
+But the boot then joins the WiFi, and the first `hl_poll` comes only 37 to 39 s after that start (+3700 to +3950 ticks
+in the logs). All those times have passed by then, so `usb` is decided by that one look: port open = it
+can pass; port not open = **UNKNOWN for the whole boot**. Opening the port later changes nothing.
+
+- A healthy boot with nobody on the port is therefore always UNKNOWN. For a kernel swapped in from
+  `staged.img` that means no promotion, however long it runs. (A flashed kernel never promotes itself anyway.)
+- UNKNOWN is not a failure: nothing resets, and it clears the count of failed boots.
+- Until it is fixed, whoever wants a verdict must hold the port open over that moment: one session from before
+  the join until 75 s after the jump, or, on a normal boot, 75 s after the port appears. Short polls make it a race: one swap of a good kernel read UNKNOWN that way.
+
+To decide when it is taken up: count the deadlines from the first poll after the blocking work, or let `usb` stay
+undecided until a host has opened the port. Neither may turn a wedge into anything but BAD.
+
+**The 972a838 swaps (2026-12-07): 3 of 3 clean, no wedge struck.** Swap 1
+(`begonia-swap.sh --no-build`, 2c25d65 -> 972a838, boot 705 -> 706) and swaps 2
+and 3 (fresh-stamped builds; boots 707, 708) all SWAPPED; last verdict GOOD, usb
+PASS at +40.03 s. `ub` after swap 3: rekick 0, restart 0, replay 0, nocomp 0,
+atrun 0, attbytes 10, stuckmax 3,425,207. The new recovery path has therefore
+not yet been exercised by a real wedge on hardware (about 1 swap in 5 wedged
+historically).
+
+**The swap that judged itself BAD (2026-12-07, image 2c25d65).** A swap with
+`tools/begonia-swap.sh` booted the new kernel to `KX SHELL`, which then failed
+its usb check and reset into the flashed kernel (`previous boot verdict BAD codes
+0x00000001`). Its kind-12 witness says what happened: **`txpkts 0`, `txbytes
+0`** -- the TX engine completed not one packet in that whole boot, while the swap
+opened the port and asked for `version` every ~2 s and got nothing -- and
+**`rekick 0`, `restart 0`** with `stuckmax` ~35 M. So it was a genuine
+"answers nothing" (the known intermittent post-swap TX wedge), and the check
+called it by its own rule. What was wrong is that **the recovery never ran**:
+it was timed by `stuckrun`, which counts from the moment a packet is armed
+whether or not a host is attached, and it fired on equality at 50,000 and
+200,000. The boot log's first packet was armed before any host opened the port,
+so by the time one did, the run was far past both and RESUME and the restart
+could never fire. The same image staged by hand with nobody touching the port
+for 45 s booted normally (its first packet went out when a host finally
+opened). Since that day the recovery is timed by a run that counts only while
+a host has the port open, zeroed while it has not, and restarted by each
+restart (`atrun` in `ub`; `core/txwedge.kr`): a packet stuck since boot gets
+RESUME 50,000 and a restart 200,000 attached passes after each open. A wedge the
+restart cures is now cured before the check can judge it; one it does not cure
+is still judged a wedge.
+
+**Known limit: a host that opens the port during a local run never attaches.**
+EP0 is serviced only by the main loop, so DTR stays clear for the rest of that
+run and every push is skipped. Open the port before `runup`. Servicing EP0 from
+the push is deliberately not done (plan "Later", F4).
+
+### Measured on the handset (2026-12-07, kernel 20261207-061956-6f0fb90)
+
+The old kernel (20261207-054638-1284c01) was the negative control. The little
+cluster ran at **1085 MHz** (`vproc`, "cluster PLL now"), and every figure below
+is at that clock.
+
+| | old kernel | this branch |
+|---|---|---|
+| `running...` after the command | at the end, with every line (burst within 0.05 s) | **0.13 s** |
+| `tick` cadence | all lines at once after 10 s | **1.00 s** gaps, 7 of 7 |
+| liveness line | none | at 10 s and 20 s; local busy `svcs` 745 -> 1485, quiet `svcs` 82 = 82 with `last svc` 10.0 s apart; remote (core 600) `svcs` 1523 -> 3041 |
+| overrun kill (`spin`) | -- | lines at 10/20 s, `exit 57344` at 30.0 s, phone answers |
+| flood 1024 to a reading host | elapsed **13 ms** | elapsed **78 ms** (+65 ms); txdrop +0, abandoned +0 |
+| truncated image (2,000,000 of 13,510,212 B) | `looks loadable` | refused, error 484, on `kexec`, `kexec go` and `kstage`; `staged.img` unchanged |
+| flood 1024 to a host holding the port unread 60 s (STOP 5 step 2) | the tail lost: ~18 KB dropped by 35 restarts, uncounted | **2c25d65:** capture 21,660 B = the flood's head + its last 16 KiB ending `exit 0`, `elapsed ms 240`; txdrop +44,247 (predicted ~44,700); restart +250 == replay +250; **no repeat** (332 whole lines strictly increasing, so no duplicate across 250 re-offers) |
+| `quiet 25` against a host already throttled (STOP 4 step 6, corrected) | not produced | **2c25d65:** `exit 0`, `elapsed ms 26,359` (one bound, then latched); txdrop +0; abandoned +1; restart +44 == replay +44 |
+
+**A host holding the port and not reading (STOP 5 step 2) found a defect.**
+`runup flood 1024` against an fd held open and unread for 60 s and for 120 s gave
+identical counters both times:
+- txdrop +43,543;
+- restart +35;
+- txstuck +7,000,007 (35 x 200,000);
+- tx drains abandoned +2.
+
+Of the flood's ~66,751 bytes, about 5.2 KB reached the host (its tty buffer,
+then cdc_acm throttled). The other ~18 KB, 35 restarts of ~512 B each, were lost
+uncounted. That emptied the ring, so the run's tail could never arrive. The phone
+answered within seconds; nothing hung. Commit 76b2e73 makes the restart re-offer
+its packet, and the re-run on 2c25d65 (boot 705) passed on every criterion: the
+capture held the flood's head and its last 16 KiB ending `exit 0` and `elapsed
+ms 240`, txdrop +44,247 against a predicted ~44,700, restart +250 == replay
++250, and its 332 whole numbered lines never repeated -- no FIFO duplicate
+across 250 re-offers.
+
+**That run's own capture came back empty, and not because of the phone.** The
+capture's reader was stopped by job control. The shell that ran it was a session
+leader with no controlling terminal, so `exec 3<` on the port made ttyACM0 its
+controlling terminal, and `timeout` runs `cat` in a background process group,
+which gets SIGTTIN on its first read and stops. Use `timeout --foreground` (or
+open the port with O_NOCTTY) in any such capture.
+
+**STOP 4 step 6 (a non-reading host during `quiet 25`) was not produced in the
+first session**: `quiet 25` prints far less than the host buffers, and `kc`
+exiting closes the port. The corrected step (ledger `user-stops-analysis.md`
+section 2) fills the host buffer with five `diag` outputs first; on 2c25d65 it
+produced the condition and passed: elapsed 26,359 ms (within 1,000 of 26,000),
+txdrop +0, abandoned +1, restart +44 == replay +44.
+
+**A host that closes the port mid-run (kc exiting at 3 s, `tick 20`)** cost
+nothing: the phone answered, restart +0. **The cable pulled at ~20 s and
+re-plugged by ~45 s** (`tick 60`): `/dev/apexrift` came back, `version` answered,
+same boot.
+
+## Running programs from the volume: `run`, `/bin`, `save`, `cd`, `pwd`, `mkdir`, `rmdir` (2026-12-06)
+
+Branch `phone-run`. Until this change a program reached the phone only as a
+blob: `krc` and `kr` (baked into the image) or `runup` (the upload buffer), each
+copied to a fixed name in the root first. Now a program that is a file on the
+volume runs where it is, the shell has a working directory, and an upload can
+be kept as a file.
+
+**On a normal boot these commands write the phone's PERSISTENT storage.** The
+volume is the UFS `userdata` window, mounted read-write by `beg_journal_volume`
+on every boot ("journal: ... on `userdata`, write latch open"). `save`, `put`,
+`rm`, `mkdir`, `rmdir` and `krc -o` change files that survive a power cycle.
+The RAM disk (7 MiB, blank every boot) is only the fallback when there is no
+UFS backend, no ArFS on `userdata`, or the journal cannot start. `ufs mount`
+without `rw` makes the volume read-only, and every write then refuses with
+**254**.
+
+### The commands
+
+| command | what it does | resolves against |
+|---|---|---|
+| `run <path> [args]` | loads the ARX file **in place** and runs it through the same launch as `krc`/`kr`/`runup` (so `runon`, the liveness line and the run report apply) | the session's directory |
+| `<word> [args]` | when no built-in has that name, runs `/bin/<word>` if it exists; otherwise `unknown:` as before | the root, never the directory |
+| `cd [path]` | changes this session's directory; `..` and absolute paths work; `cd` alone is a no-op, as on x86_64; a file is **145**, a missing path ArFS's own code, and the directory is unchanged on any failure | the session's directory |
+| `pwd` | prints the directory, computed fresh by walking `..` (at most 32 levels; a partial walk is **142** or **143**, and no path is printed) | |
+| `mkdir <path>` | makes a directory; an existing name is **64** | the session's directory |
+| `rmdir <path>` | removes an empty directory that no session stands in (below) | the session's directory |
+| `save <path>` | writes the uploaded file to a NEW file (below) | the session's directory |
+| `ls`, `cat`, `sum`, `rm`, `put`, `insmod` | as before, but relative to the session's directory; `rm` takes any path (it still cannot remove a directory: **93**) | the session's directory |
+
+The machine's own files stay in the root whatever the directory is: the
+journal, `wifi save`, the ARSH keys and allow-list, the report's config,
+`kstage*`, `good`, `badlst`, `src`, and the `fstest`/`errtest` volumes. A record
+that moved with the operator's `cd` would be lost. `vendor ls/stat` (the ext4
+vendor partition) and `netload`'s HTTP path are not volume paths and are
+unchanged.
+
+**Nothing mounted.** Every command in the table except the bare-word lookup
+refuses with **141** ("<cmd>: nothing is mounted"). The lookup skips the search
+instead, so a typo still reads as `unknown:`, not as a storage problem.
+
+### `/bin` and bare words
+
+- **Built-ins always win.** Bare `krc` and `kr` are still the compilers baked
+  into this image. A `/bin/krc` on the volume runs as `run /bin/krc`. The
+  operator who types `krc` must not silently get a different compiler because a
+  file appeared.
+- **Nothing is appended.** `/bin/hello` is invoked as `hello`; there is no
+  `.arx` rule, exactly as on x86_64, so one word names one file on both
+  machines. A file `/bin/hello.arx` runs as the bare word `hello.arx` (or
+  `run /bin/hello.arx`); typing `hello` does not find it.
+- **A word containing `/` is never looked up**, and neither are `.` and `..`.
+  `./x` typed bare is `unknown:`; paths go through `run`.
+- **Nothing creates `/bin`.** `mkdir /bin` once (it persists on `userdata`).
+  Then either `upload` + `save /bin/<name>`, or `krc ... -o /bin/<name>`.
+- **Errors are the loader's:** a directory is **93**, a file that is not an
+  ARX is its own code (`E_ARX_MAGIC`, or `E_ARX_TOO_SMALL` under 64 bytes),
+  and a **module** (`.arxm`) is refused with **283**, for `run` and the lookup
+  alike. Modules go through `insmod`. A file larger than the kernel heap can
+  hold is refused with **506** (it used to be read into address 0).
+
+### What a program sees
+
+- `argv[0]` is the basename of what was typed (`run /bin/answer` and bare
+  `answer` both give `answer`), as on x86_64.
+- The command line is the rest of the line, **quotes included**; the program
+  splits on spaces (docs/SHELL.md). There is no redirection on the phone, so
+  `run x > f` passes `>` and `f` to the program.
+- **A program's own file calls resolve from the root**, not from the shell's
+  directory, on both machines. `cd /src` then `krc x.kr -o x.arx` opens `/x.kr`.
+- **Over ARSH the whole command line is capped at 255 bytes.** A longer
+  `run <path> <args>` loses its tail silently and the program sees fewer
+  arguments. This is ARSH's buffer, it applies to every command sent that way,
+  and widening it is protocol work.
+
+### `run` makes no copy; the four staged names do
+
+`run` never creates or deletes a file. It reads the ARX into a kernel buffer
+and loads it, so it can be repeated for as long as the file exists, and
+`run /upload.arx` does not delete what it runs. The blob launchers still stage
+a copy in the root first, and on a normal boot that root is **persistent**:
+
+| launcher | staged as |
+|---|---|
+| `krc` | `/krc.arx` |
+| `kr` | `/kr.arx` |
+| `runup` | `/upload.arx` |
+| `bat load` | `/batload.arx` |
+
+So `runup` followed later by `run /upload.arx` re-runs it without a new upload.
+The reverse is the hazard: **a file of yours with one of those four names in the
+root is overwritten by the next launch of that blob.** Keep programs in `/bin`
+or another directory.
+
+### The arena and the upload buffer are the same memory (limit A)
+
+| | `runup` | `run` |
+|---|---|---|
+| source of the program | the upload buffer | the volume, read into the kernel heap |
+| needs a fresh `upload` before each run | yes | no |
+| overwrites the upload buffer | yes | **yes**: the program's stack, image and heap live in the arena (0x50000000, 256 MiB), and the upload buffer is its first 32 MiB |
+
+**The kernel enforces the ordering.** Every launch (`krc`, `kr`, `runup`, `run`,
+a bare `/bin` word, `bat load`, `spin`) first claims the arena: it zeroes the
+upload length and clears the `kstage load` record, and it rebuilds the arena's
+free list and forgets the kernel's arena-held objects (the command line, the
+program name, the EL0 exit thunk, the last image), because an upload may have
+overwritten all of them. After any program has run:
+
+- `save`, `runup` and `kstage` say "nothing uploaded" (`save`'s is **418**);
+  `kexec go` refuses at "nothing uploaded" too;
+- so the order is: **`upload` → `save` / `kstage load` → only then run**, and
+  `kstage load` must come after the last program run and before `kexec go`.
+
+`runup` always needed a fresh upload; it used to re-run a small image by luck,
+and now it says so.
+
+### `save <path>`
+
+Writes the upload payload (whatever `upload`, an ARSH PUT, `netload` or
+`kstage load` left in the buffer) to a new file. In order, it refuses:
+
+| check | refusal |
+|---|---|
+| nothing mounted | 141 |
+| no argument | `usage: save <path> (E140)` |
+| nothing uploaded, or a program has run since | **418** "save: nothing uploaded (a program run since clears it)" |
+| the UFS volume is read-only | **254** "the volume is read-only (ufs mount rw)", before anything is created |
+| the session's directory went stale | 507 |
+| the name exists (file **or** directory) | **64** "exists -- rm it first" |
+| a missing or non-directory parent, an over-long name, a device error | ArFS's own code |
+
+- **It never overwrites.** ArFS has no rename, so a replace would be
+  unlink-then-write, and a failure in between would leave neither the old
+  program nor the new one; on `userdata` the old one may be the only copy. To
+  replace: `rm /bin/hello`, then `save /bin/hello`.
+- **A failed write leaves nothing behind.** It writes in 64 KiB chunks with a
+  watchdog pet every 1 MiB, removes the partial file on a short write, and
+  reports the write's code. If even that removal fails it says "a partial file
+  remains: rm <path>".
+- **Then it flushes** (a failed flush is **14**) and only then prints `saved
+  bytes N`, `fnv1a <hex>` (as `upload` prints it) and `fnv1a (as sum)
+  <decimal>` (as `sum` prints it), so either command can be compared directly.
+
+The flow this exists for: `upload` the program, `save /bin/hello`, then `hello`.
+
+### The working directory is per session
+
+There are three directories, one per session: **the panel** (the glass), **the
+cable**, and **one "other" slot** for everything with no session entered: ARSH,
+the diagnostic report and the boot WiFi join. Someone at the glass typing
+`cd /tmp` does not change which file the cable's `rm x` deletes.
+
+- ARSH takes one command per connection, so its directory persists across
+  connections: `arsh <phone> cd /bin` then `arsh <phone> ls` lists `/bin`.
+- The report and the boot join run fixed command lists that take no paths and
+  contain no `cd`. A `wifi auto` typed on the cable or the glass runs its steps
+  in that session's directory, which is harmless for the same reason.
+- The prompt stays `apex > ` (x86_64's does not show the directory either).
+
+**A directory on a volume that has since changed is refused once: 507.** A
+directory is an inode number, which means something only on the volume it was
+taken on. `ufs mount`/`umount`/`mkfs`/`rescue`, `kstage` falling back to the RAM disk,
+and `fstest`/`errtest` all change the volume underneath. ArFS keeps a mount
+generation, bumped the moment a mount, a format or a rescue begins. A session whose
+directory was taken under an older generation gets "your directory was on a
+volume that has since changed; it is / now" (**507**), its directory is reset to
+`/`, and **the command is not run**: `rm notes.txt` typed in `/work` after a
+remount would otherwise delete `/notes.txt`. The next command works from `/`. A
+session already at `/` never sees it. A remount of the *same* volume also
+bumps the generation, which costs one refusal; a normal boot's `kstage` reuses
+the boot's mount and does not.
+
+### `rmdir <path>`
+
+Refuses, in this order (each refusal but the usage line reads `rmdir: <message>, error N`):
+
+| what | code | message |
+|---|---|---|
+| nothing mounted | **141** | "nothing is mounted" |
+| no argument | **140** | `usage: rmdir <path> (E140)` |
+| this session's directory went stale | **507** | "your directory was on a volume that has since changed; it is / now" |
+| the path does not exist | **60** (or ArFS's own code for another resolve failure) | "cannot remove it" |
+| `/`, however it is spelled | **91** | "cannot remove it" |
+| the walk up from another session's directory did not reach `/` | **90** (or ArFS's own code for a read that failed) | "cannot remove it" |
+| another session's directory, or an ancestor of one | **508** | "in use by the panel session" / "the cable session" / "the ARSH session" (`cd` out **there**) |
+| the last component is `.` or `..` | **87** / **88** | "cannot remove it" (name the directory itself) |
+| not a directory | **145** | "cannot remove it" |
+| not empty | **92** | "cannot remove it" |
+| the walk up from this session's own directory did not reach `/` | **90** (or ArFS's own code, as above) | "cannot remove it" |
+| this session's own directory or an ancestor | **91** | "cannot remove it" (`cd` out here) |
+
+So `rmdir .` is 87 and not 91, unless `.` is `/` (91) or another session stands
+in it (508). 90 means ArFS could not prove the directory is safe to remove, so
+it refuses; it should not happen on a sound volume.
+
+A non-empty directory that is also another session's reports 508: either is
+true, and the one naming the other session is the more useful. `rmdir /` is 91
+here and `E_LEAF_EMPTY` on x86_64, which is a recorded difference: the phone's
+answer names the reason. A successful `rmdir` flushes, and a failed flush is
+**14**.
+
+### Usage errors raise 140
+
+Every usage line on the phone goes through one helper, as on x86_64: it prints
+`usage: <syntax> (E140)`, raises 140, and journals it under the command's
+name. Each line states the command's real current syntax; the audit corrected
+14 that stated the wrong one. Ten subcommands used to swallow their usage line
+when typed bare (`btif raw`, `cmdc`, `cmd`, `wcmd`, `stp2`; `net txserve`,
+`txsend`, `sink`, `arsh`, `resolve`); bare, each now prints its own, before any
+other check (so `net txsend` no longer says "not an address", and `net arsh` no
+longer says "the carrier is not up"). With arguments they run exactly as
+before. btif's byte commands also refuse, with the same usage line and before
+anything is sent, a token that is not one hex byte (`0g`, `1ff`, `-1`; it used
+to send `0g` as 00) and a token past the 24-byte (`wcmd`, `stp2`: 64) cap,
+which used to be dropped silently. Two status queries, `bl` and bare
+`cpufreq`, still print their syntax as an indented hint after succeeding and do
+not raise 140, because nothing failed.
+
+### Other user-visible changes in this branch
+
+- **`put <path> <text>` skips every space after the path**, like x86_64's
+  `write`: `put f   x` writes `x` where it used to write `  x`. Quote to keep
+  leading spaces: `put f "  x"`. The path is no longer cut at 95 bytes (the tail
+  used to become the file's content); an over-long path is ArFS's 84/85.
+- **With nothing mounted**, `ls`, `cat`, `sum`, `rm`, `put` and `insmod` (and
+  the new commands) refuse with **141**, not their old lines. A failed resolve
+  prints ArFS's own code ("<cmd>: cannot open it, error N", journalled), not
+  "no such file".
+- **`put`, `rm`, `mkdir` and `rmdir` report a failed flush as 14** before any
+  success line, theirs or one ArFS made during the command. `rm` did not check
+  its flush before.
+
+### Deliberate absences
+
+x86_64 commands the phone still does not have, so nobody reads them as an
+oversight:
+
+- **`rm -r`.** A recursive delete on the persistent volume, with three
+  sessions' directories in play, would need `rmdir`'s any-session check at
+  every node. `rmdir` is what was asked for.
+- **`write` / `append`.** `put` is the phone's one-line `write`; there is no
+  `append`.
+- **`touch` (the file command).** On the phone `touch` is the touchscreen
+  diagnostic, and the name is taken.
+
+### Handset results
+
+Recorded here when the USER STOPs are run.
+
+## The post-swap wedge is wider than the USB queue (2026-12-13)
+
+**What is shown.** A kernel that wedges after a swap (`KX SHELL` then `KX BADU`,
+`txpkts 0`) also came up without its storage:
+
+- **No log file.** Boot sequence and log number move together on clean boots
+  (728/107, 729/108, 731/109, ... 734/112). The wedged boots 703 and 730 are
+  missing from the numbering: 702/89 then 704/90, and 729/108 then 731/109. `jr_start`
+  writes the counter before anything else and `fs_write` ends in SYNCHRONIZE CACHE, so
+  a started journal would have moved it.
+- **No journal error either** (no kind 11 in the record), so `jr_start` was never called.
+- **The byte count says which refusal.** The witness gives 2,057 bytes queued plus 512
+  in flight, 2,569. A clean boot log of that age is 2,483. Replacing its journal line
+  with `journal: no UFS block backend -- RAM only` and adding the two BAD lines gives
+  2,569. "no ArFS" gives 2,570, an opened log file 2,588. All nine `txpkts 0` witnesses
+  in the console logs from September to 2026-12-08 have the same count.
+- **On one boot receive looked dead too.** Closing the port waits up to 30 s for bytes the
+  phone has not taken. An 8 s open of the unopened boot (NC1, 2026-12-08), 70 s after the
+  jump, came back about 29 s late; healthy boots answer at once by then. That is one boot.
+  A held port early in a boot means nothing: healthy swaps hold it 10-15 s as well. Fields
+  39 and 40 below are the real test.
+
+EP0, which the CPU moves by hand, kept answering. The USB queue and the UFS controller
+both fetch descriptors by DMA from the window at `0x42E00000`, and UFS is tried before the
+bulk endpoints are first set up, so a stuck USB queue is not what takes UFS down.
+
+**The cause is upstream of both engines**: the CPU's writes to the window stay in its cache.
+"The page rule" below has the mechanism and says how much of it is shown.
+
+**The idle ladder (RESUME, then the TX re-init) is diagnostics only.** It has never been
+seen to revive a wedged phone, NC1 stayed mute with it in the image, and against this cause
+it cannot work: it re-writes the same descriptors through the same cache. It stays for now
+because fields 22-33 say whether it ran. Whether to remove it is decided after the fix is
+proven on the phone.
+
+**What a padded layout reproduces.** A pad of 431 statements in `std/font.kr` on this
+branch puts only about the first 16 KB of `mtu3.kr` where pad 474 had it on 063b157, the
+image that wedged once in three swaps. After that the code drifts: the bulk service, the
+main loop, the UFS driver and the data are all at other addresses. So the 1-in-3 rate need
+not carry over, and ten clean swaps at pad 431 mean "not reproduced", nothing more.
+
+**That is what happened (2026-12-13).** 930330f at pad 431 swapped cleanly ten times out
+of ten, boot seq 732 to 741. The wedge did not occur, so the ladder never ran: every
+`idleseen`, `idlekick`, `reinit`, `rekick`, `restart` and `stopfail` was 0. The run says
+nothing about whether the ladder helps. It does give the healthy values below, which were
+the same on all ten boots, each with the port open and its storage up.
+
+**What the witness now records** (kind 12, index in the top byte), on a BAD verdict (tag
+`KX BADU`) and, for a jumped kernel only, on UNKNOWN (tag `KX UNKU`). `KX UNKU` means the
+usb check could not decide: nobody opened the port, or a host held it open without
+reading. `ub` prints 34-36 as `volstate`, `ufsstate` and `dmawindow`, and 39-40 as `rp`
+and `rb`. **`rec tail` and the swap log print the index in hex**, so 34 is the line whose
+arg starts with `22`:
+
+| index | in the log | value | healthy (measured, 10 boots) |
+|---|---|---|---|
+| 34 | `22` | volume mount failed << 32, then the error code: 339 = the timer is stuck, 337 = the log file would not open, anything else is the UFS or ArFS refusal | `00000000` |
+| 35 | `23` | UFS OCS << 40, response type << 32, doorbell (decoded below). Response `21` is the device's normal answer to a command | `21_00000000`, printed `2100000000` |
+| 36 | `24` | PAR_EL1.F << 40, MAIR attribute << 32, L2 descriptor. `ff` as the attribute = the CPU caches the window. A healthy value settles nothing: it is only the CPU's view, read about 20 s later | `4_42e00409`, printed `442e00409` |
+| 37 | `25` | boot sequence | this boot's |
+| 38 | `26` | build id hash, low 56 bits | this build's |
+| 39 | `27` | packets received on the bulk OUT queue | 69-91, after about 45 s of console use |
+| 40 | `28` | bytes received on it | 70-91, likewise |
+| 41 | `29` | who entered this kernel << 48 (1 our trampoline, 2 LK, 3 neither, 4 a kernel still running), then the CNTVCT ticks spent dropping stale lines (13 = 1 us) | not measured yet |
+
+Above 0 in 39 or 40 disproves a USB engine that never reached memory. Zero proves nothing
+on a boot nobody opened.
+
+Index 35, decoded:
+
+| OCS | doorbell | meaning |
+|---|---|---|
+| `0` | 0 | the last command completed |
+| `1`-`8` | 0 | the controller did write its status to memory, and it is an error: against "DMA is blocked" |
+| `f` | 0 | the command completed but its status never reached memory (`f` is what the driver writes first): the strongest sign of blocked or lost DMA |
+| `f` | 1 | a command was issued and never completed: fits a DMA fault |
+| `ff` | 0 | no command was ever issued: the link or controller was down before any DMA, **or** UFS was never tried (index 34 says 339, the stuck timer) |
+
+Read `ub` before typing any `ufs` command: a mount by hand overwrites index 35, and one that
+succeeds with `rw` clears 34.
+
+Read 37 and 38 before believing the rest. After the battery ran flat in December 2026 the record
+came back holding boot 730's entries and counting from there; nothing in this tree writes
+an old copy back, and it is unexplained.
+
+**A jumped kernel nobody reads can strand the phone.** With no host, or one that never
+reads, the usb check resolves UNKNOWN about 20 s after the shell and is never asked
+again. UNKNOWN does not reset, and it clears the boot-attempt counter. If the console is
+dead, only the power button or a command typed on the panel's own keyboard gets the phone
+back.
+
+**A formatted volume is not a mounted one.** `ufs mkfs` by itself does not clear the failed-mount
+code of this boot, so `kexec go unstaged` stays allowed until `ufs mount rw` succeeds.
+
+## The page rule: which jumps fail, and why (2026-12-14)
+
+A kernel jumped from the running one fails when the running kernel's L2 page table lies on
+the wrong page. Both addresses can be read before anything is sent.
+
+| | condition | what is seen |
+|---|---|---|
+| **mute** | new L1 table page = old L2 page (old L1 + `0x1000`) | `KX SHELL`, then `KX BADU`: no USB data, no storage |
+| **hang** | the new kernel's vector statics (`a64_vec_installed`) lie on the old L2 page | the log stops after `KX ROK` |
+
+All 43 jumps logged from 2026-12-07 to 2026-12-14 were checked against rebuilt images. 12 met the first
+condition and 2 the second. Those 14 failed and the other 29 did not.
+
+**Reading the addresses.** `mmu` prints `l1 table` for the running kernel. For an image:
+
+    "$KRC" --asm-strict --arch=x86_64 --target=linux --emit=elfexe tools/tablepages.kr -o /tmp/tp
+    /tmp/tp build-phone/Image [<the running kernel's l1 table>]
+
+It prints `l1`, `vectors` and `drops-stale-lines` (1 = the image has the fix), and exits 3
+when the pair is a bad one. `tools/begonia-swap.sh` does this by itself.
+
+**The mechanism.** The trampoline cleans and invalidates memory with the MMU on. Its own
+table walks use the old L2 table, so that page is back in the cache when it finishes. It
+then switches the caches off and copies the new image; the new kernel fills its tables, also
+uncached. All of that reaches DRAM, and the stale lines stay. When the new kernel turns its
+MMU on, the stale lines are read instead of DRAM. If they sit on the new L1 table, the new
+MMU walks the old table, where the DMA window at `0x42E00000` is ordinary cached memory: the
+CPU's descriptors for USB and UFS never reach DRAM.
+
+**The fix.** `beg_adopt_caches()` runs directly before `mmu_activate()` and drops (`dc ivac`)
+what was written while the caches were off:
+
+| entered by | how it is told | dropped |
+|---|---|---|
+| our trampoline | EL1 and SCTLR `0x30D00800` | both tables; `0x40080000`-`0x41000000`; the first 64 KiB of the heap; the handoff log, crumbs, target, verdict, hold and scratch words |
+| LK | EL2 and SCTLR `0x30C50830` | the two table pages only: LK may have left good bytes in dirty lines |
+| neither | anything else, caches off | as LK, plus error 512 in the record and the journal |
+| a kernel still running | MMU or D-cache already on | nothing: those lines are live |
+
+The crash record is never dropped. Nothing writes it before the MMU is on. Two tags mark the
+work, `KX INV` and `KX INOK`; `mmu` prints the entry and the time, and the witness has both
+in field 41.
+
+**What is shown and what is not.**
+
+- *Shown on the phone:* the rule, on those 43 jumps. One image that differed from a wedging
+  one only by dropping the two tables swapped cleanly 3 times out of 3 from the flashed
+  kernel, on a jump that had wedged 7 times out of 7. Its sham control, the same
+  image dropping two other pages, wedged (boot 764).
+- *Shown in the emulator only:* with the old table preloaded into a modelled cache, an image
+  without the fix gets a cached DMA window, and stops after `KX ROK` in the hang case. With the
+  fix neither happens (`tools/check_adopt.sh`).
+- *Not shown:* no jump has used the fix on the phone. It has only run in boots from flash
+  (766 to 775), which drop the two tables and nothing else. Nor is it settled which word on the
+  page causes the hang. With only the vector statics stale the model also leaves a `KX FAULT`
+  tag, which the phone's two logs do not have. The fix drops the whole page either way.
+
+**A kernel with the fix should be safe to jump into from any page.** Until that is measured, and
+for every image without it, keep to pairs the rule allows. If a pair is bad, `reboot` first
+(that gives the flashed kernel and its page), or move the new image's tables.
+
+## The volume lost its superblock to a test (2026-12-14)
+
+`tools/mutate_ufs_window.sh` and `tools/mutate_blockdev_ufs.sh` were added to a gate that was
+meant to stay on the desktop. Both flash the phone, and neither read `APEX_NO_HANDSET`: only
+`hardtest.sh` did. Ten flashes ran between 02:28 and 03:07.
+
+Boot 773 carried the mutant that opens the write latch. `ufs mount` then showed that a locked
+volume refuses a write by trying one, with a buffer that the failed read just above had zeroed.
+The latch was open, so block 0 of the ArFS volume (LBA 1910784) became zeros. The console log has
+`writable 1`, `write of block 0 1`, then error 245. Boot 775, with no mutant in it, found no ArFS on `userdata`.
+
+Block 0 holds layout and no file data, so the files were intact, but nothing could reach them
+until it was rebuilt, on the same morning (below). Until then the phone had no `/net.cfg`, no staged
+image and no journal.
+
+**Do not run `ufs mkfs` on it.** That clears the inode table, and the files are gone.
+
+**What changed.**
+
+- `ufs mount` asks the latch before it tries its write, and the probe holds block 0's own bytes.
+- Every script that reaches the phone sources `tools/handset_guard.sh` first. It refuses while
+  `APEX_NO_HANDSET` is set. The five that flash also need `APEX_FLASH=1`, and
+  `mutate_begonia_journal.sh`, which opens the volume for writing and swaps mutated kernels in,
+  needs `APEX_MUTANT=1`. A reboot brings the flashed kernel back, not what the mutant wrote.
+  `tools/check_handset_guard.py` fails when a script does not ask.
+- `ufs rescue` rebuilds the block.
+
+**Everything must be checked before block 0 is written.** `fs_mount` looks at block 0 alone, this
+shell had no `fsck` then (2026-12-14; it has one since ArFS integrity stage 1, 2026-12-23), and the next boot mounts, opens the latch and writes at once: the boot
+counter, a new log file, sometimes the deletion of the oldest one. It takes blocks the bitmap calls
+free. If the bitmap is wrong, that overwrites somebody's file.
+
+**The repair** needs a kernel that has `ufs rescue`. Only step 4 writes.
+
+1. `ufs rescue save` prints every metadata block, then runs the full check. On the desktop
+   `tools/rescue_meta.py <capture> <image>` keeps the blocks, judges them again in code of its own, and
+   lists the files. File contents are not in it.
+2. `ufs rescue` runs the check and mounts the volume **from memory, read only**. Expect version 2, total
+   32768 and journal 0. The last counts seen were 18946 free blocks and 170 free inodes (boots 771
+   and 772); boot logs written since take a few more.
+3. `ls`, then `sum <path>` against copies on the desktop.
+4. `ufs rescue write` checks once more, writes block 0, reads it back and mounts, still read only.
+5. `reboot`. The next boot mounts the volume and starts its log.
+
+A refusal (513 to 515) writes nothing and prints the reason. `docs/FORMAT.md`, "Rebuilding block
+0", says what is checked. `tools/check_fsrescue.sh` proves it on modelled volumes.
+
+**It ran on the phone on 2026-12-14, and the volume is back.** The flashed kernel (20261214-030545) had no
+`ufs rescue`, so a kernel that has it (20261214-053903) was swapped in with `kexec go`, boot 776. Every step was as above:
+
+| Step | Result |
+|---|---|
+| `ufs rescue save`, then `rescue_meta.py` | about 9.5 minutes; 37 metadata blocks, 85 files, 0 warnings. 16 of the 17 entries in `/` as listed before the loss; only `staged.img` differed, from a later swap |
+| `ufs rescue` | version 2, total 32768, journal 0, 18946 free blocks, 170 free inodes, 0 leaked. Mounted from memory, read only |
+| `sum` of eight files | seven equal their copies on the desktop; `good-b.img` equals its sum from before the loss |
+| `ufs rescue write` | the same check again, block 0 written and read back. The eight sums unchanged |
+| `reboot` | the flashed kernel, boot 777: volume mounted, log file started, verdict GOOD, WiFi up, the eight sums unchanged |
+
+The save took so long that the swapped kernel passed 600 s of uptime. It could not promote itself:
+its verdict was UNKNOWN (see "Queued: the health deadlines"), and its volume was read only.

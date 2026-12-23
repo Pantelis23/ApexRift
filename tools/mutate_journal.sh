@@ -237,11 +237,11 @@ mutate "$B" "[hand-gate-refuses-with-338] the gate passes when the flag is clear
 '    if beg_ufs_hand_rw != 0 { return 1 }' \
 '    if beg_ufs_hand_rw == 0 { return 1 }'
 mutate "$B" "[mkfs-needs-hand-rw] the mkfs handler skips the hand gate" \
-'            if beg_ufs_hand_rw_ok("refused, error") == 0 { return 0 }
+'            if beg_ufs_hand_rw_ok("ufs", "refused, error") == 0 { return 0 }
 ' \
 ''
 mutate "$B" "[wtest-needs-hand-rw] the wtest handler skips the hand gate" \
-'            if beg_ufs_hand_rw_ok("wtest refused, error") == 0 { return 0 }
+'            if beg_ufs_hand_rw_ok("ufs", "wtest refused, error") == 0 { return 0 }
 ' \
 ''
 mutate "$B" "[hand-rw-set-only-by-mount-rw] the boot journal grants hand writes" \
@@ -345,7 +345,7 @@ mutate "$B" "[run-remote-spin-flushes] the remote-run spin never flushes" \
         if (spins & 0x3FF) == 0 {' \
 '        if (spins & 0x3FF) == 0 {'
 mutate "$B" "[perm-asks-the-same-gate-and-writes-nothing] the probe reads the flag itself" \
-'            if beg_ufs_hand_rw_ok("perm refused, error") == 0 { return 0 }' \
+'            if beg_ufs_hand_rw_ok("ufs", "perm refused, error") == 0 { return 0 }' \
 '            if beg_ufs_hand_rw == 0 { return 0 }'
 mutate "$B" "[perm-asks-the-same-gate-and-writes-nothing] the probe opens the latch" \
 '            beg_sh_line("writes to the whole partition: allowed")' \
@@ -358,6 +358,93 @@ mutate "$B" "[tick-refusal-is-coded-and-journalled] the no-timer refusal only pr
 mutate "$B" "[tick-refusal-is-coded-and-journalled] the no-timer code is renumbered" \
 'static uint64 E_SH_JR_NO_TICK = 339' \
 'static uint64 E_SH_JR_NO_TICK = 337'
+
+# THE PHONE'S fsck (ArFS integrity stage 1, Task 8). On a normal boot the latch is
+# open for the journal, so the hand gate is the only thing between `fsck fix` and
+# the owner's volume; and the sweep must pet the watchdog and put the old tick
+# back. The probe mutant runs a fix inside `ufs perm`: only the probe list's
+# 'fsck_run(' entry can see it.
+mutate "$B" "[fsck-fix-needs-hand-rw] the gate runs after the fix" \
+'        if fix != 0 && bd_backend() == BD_BACKEND_UFS {
+            if beg_ufs_hand_rw_ok("fsck", "fsck fix refused, error") == 0 { return 0 }
+        }
+        uint64 ftick = fsck_tick_fn
+        fsck_tick_fn = fn_addr("begonia_wdt_pet")
+        if fix != 0 {
+            // fsck_run(FIX) prints `fsck: repair confirmed clean` itself on a clean re-check.
+            uint64 fr = fsck_run(FSCK_MODE_FIX)' \
+'        uint64 ftick = fsck_tick_fn
+        fsck_tick_fn = fn_addr("begonia_wdt_pet")
+        if fix != 0 {
+            // fsck_run(FIX) prints `fsck: repair confirmed clean` itself on a clean re-check.
+            uint64 fr = fsck_run(FSCK_MODE_FIX)
+            if fix != 0 && bd_backend() == BD_BACKEND_UFS {
+                if beg_ufs_hand_rw_ok("fsck", "fsck fix refused, error") == 0 { return 0 }
+            }'
+mutate "$B" "[fsck-fix-needs-hand-rw] the fix skips the gate" \
+'        if fix != 0 && bd_backend() == BD_BACKEND_UFS {
+            if beg_ufs_hand_rw_ok("fsck", "fsck fix refused, error") == 0 { return 0 }
+        }
+' \
+''
+mutate "$B" "[fsck-fix-needs-hand-rw] the gate refuses and falls through to the fix" \
+'            if beg_ufs_hand_rw_ok("fsck", "fsck fix refused, error") == 0 { return 0 }' \
+'            if beg_ufs_hand_rw_ok("fsck", "fsck fix refused, error") == 0 { }'
+mutate "$B" "[fsck-pets-watchdog] the sweep never points the tick at the watchdog" \
+'        uint64 ftick = fsck_tick_fn
+        fsck_tick_fn = fn_addr("begonia_wdt_pet")
+' \
+'        uint64 ftick = fsck_tick_fn
+'
+mutate "$B" "[fsck-pets-watchdog] the fix leaves the tick pointing at the pet" \
+'            uint64 fr = fsck_run(FSCK_MODE_FIX)
+            fsck_tick_fn = ftick
+' \
+'            uint64 fr = fsck_run(FSCK_MODE_FIX)
+'
+mutate "$B" "[fsck-pets-watchdog] the check leaves the tick pointing at the pet" \
+'        uint64 cr = fsck_run(FSCK_MODE_CHECK)
+        fsck_tick_fn = ftick
+' \
+'        uint64 cr = fsck_run(FSCK_MODE_CHECK)
+'
+# Task 8 review I-1: a restore moved INTO the error branch runs only when the
+# run failed, so the clean path returns with the tick still on the pet.
+mutate "$B" "[fsck-pets-watchdog] the fix restores the tick only when it did not end clean" \
+'            fsck_tick_fn = ftick
+            if fr != 0 { beg_sh_err("fsck", "fsck fix, error", fsck_fix_report(fr)) }' \
+'            if fr != 0 { fsck_tick_fn = ftick  beg_sh_err("fsck", "fsck fix, error", fsck_fix_report(fr)) }'
+mutate "$B" "[fsck-pets-watchdog] the check restores the tick only when it could not run" \
+'        fsck_tick_fn = ftick
+        if cr == FSCK_ERR { beg_sh_err("fsck", "fsck, error", ar_errno()) }' \
+'        if cr == FSCK_ERR { fsck_tick_fn = ftick  beg_sh_err("fsck", "fsck, error", ar_errno()) }'
+# Final review round 2: a check that found problems names the next step (552).
+mutate "$B" "[fsck-check-names-next-step] a check that found problems says nothing" \
+'        if cr != FSCK_ERR && cr != 0 { beg_sh_err("fsck", "fsck found problems, error", E_FSCK_FOUND) }
+' \
+''
+mutate "$B" "[fsck-check-names-next-step] the found line reports errno, not E_FSCK_FOUND" \
+'        if cr != FSCK_ERR && cr != 0 { beg_sh_err("fsck", "fsck found problems, error", E_FSCK_FOUND) }' \
+'        if cr != FSCK_ERR && cr != 0 { beg_sh_err("fsck", "fsck found problems, error", ar_errno()) }'
+mutate "$B" "[fsck-check-names-next-step] the found line runs only for one result" \
+'        if cr != FSCK_ERR && cr != 0 { beg_sh_err("fsck", "fsck found problems, error", E_FSCK_FOUND) }' \
+'        if cr == 1 { beg_sh_err("fsck", "fsck found problems, error", E_FSCK_FOUND) }'
+mutate "$B" "[fsck-check-names-next-step] the found line sits under a condition that can skip it" \
+'        if cr != FSCK_ERR && cr != 0 { beg_sh_err("fsck", "fsck found problems, error", E_FSCK_FOUND) }' \
+'        if fix == 0 {
+    if cr != FSCK_ERR && cr != 0 { beg_sh_err("fsck", "fsck found problems, error", E_FSCK_FOUND) }
+        }'
+# Task 8 review M-1: the refusal is journalled under the command that was typed.
+mutate "$B" "[hand-gate-journals-the-typed-command] a refused repair is journalled under ufs" \
+'beg_ufs_hand_rw_ok("fsck", "fsck fix refused, error")' \
+'beg_ufs_hand_rw_ok("ufs", "fsck fix refused, error")'
+mutate "$B" "[hand-gate-journals-the-typed-command] the gate journals under a fixed source" \
+'    beg_sh_err(cmd, what, ar_errno())' \
+'    beg_sh_err("ufs", what, ar_errno())'
+mutate "$B" "[perm-asks-the-same-gate-and-writes-nothing] the probe runs a repair" \
+'            beg_sh_line("writes to the whole partition: allowed")' \
+'            fsck_run(FSCK_MODE_FIX)
+            beg_sh_line("writes to the whole partition: allowed")'
 
 # THE TOOLING RULE READS FILES OTHER THAN begonia.kr, so its mutants run the
 # checker against a copy of tools/ and the gate scripts with one line added.

@@ -16,7 +16,8 @@ Parts of ApexRift are licensed under the Apache License, Version 2.0 instead
 1. KernRift-derived files.
    std/ holds copies of files from KernRift's standard library, byte-identical
    to the pinned KernRift commit (ci/KERNRIFT_PIN) or deliberately forked from
-   it (std/alloc.kr, std/gzip.kr, std/net.kr, std/time.kr). They keep
+   it (std/alloc.kr, std/gzip.kr, std/net.kr, std/time.kr, and, temporarily,
+   std/mouse.kr and std/ps2.kr: see .reuse/dep5). They keep
    KernRift's licence and notice:
 
        KernRift

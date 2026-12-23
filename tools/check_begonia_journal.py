@@ -77,6 +77,19 @@ class Src:
                     return open_brace, k + 1
         return None
 
+    def enclosing(self, pos):
+        """Offset of the `{` of the innermost block that contains pos, or -1."""
+        depth = 0
+        for k in range(pos - 1, -1, -1):
+            ch = self.bare[k]
+            if ch == '}':
+                depth += 1
+            elif ch == '{':
+                if depth == 0:
+                    return k
+                depth -= 1
+        return -1
+
     def fn(self, name):
         m = re.search(r'^fn ' + re.escape(name) + r'\(', self.bare, re.M)
         if not m:
@@ -149,6 +162,25 @@ def main():
          'if beg_ufs_hand_rw != 0 { return 1 }' in g and 'ar_set_err(E_SH_UFS_HAND_RW)' in g
          and re.search(r'^static uint64 E_SH_UFS_HAND_RW = 338$', S.text, re.M) is not None,
          'beg_ufs_hand_rw_ok does not return early on the flag and raise 338')
+    # THE JOURNAL'S SOURCE IS THE COMMAND THAT WAS TYPED. The gate journals under
+    # its `cmd` argument, and every caller passes its own dispatch word: "ufs"
+    # inside the `ufs` block, "fsck" inside the `fsck` block. A refused repair
+    # journalled as `ufs 338` would be filed under a command nobody typed.
+    calls = [m.start() for m in re.finditer(r'(?<![\w.])beg_ufs_hand_rw_ok\(', S.bare)
+             if S.bare[max(0, m.start() - 3):m.start()] != 'fn ']
+    fk_blk = S.sub(0, len(S.text), 'if cstr_eq(p, "fsck") != 0 {')
+    srcbad = []
+    for at in calls:
+        m = re.match(r'beg_ufs_hand_rw_ok\("([a-z]+)", "[^"\n]*"\)', S.text[at:])
+        want = ('ufs' if ufs[0] <= at < ufs[1] else
+                'fsck' if fk_blk is not None and fk_blk[0] <= at < fk_blk[1] else None)
+        if m is None or want is None or m.group(1) != want:
+            srcbad.append('line %d' % (S.text.count('\n', 0, at) + 1))
+    rule('hand-gate-journals-the-typed-command',
+         re.search(r'^fn beg_ufs_hand_rw_ok\(uint64 cmd, uint64 what\) -> uint64 \{', S.text, re.M) is not None
+         and 'beg_sh_err(cmd, what, ar_errno())' in g and len(calls) == 4 and not srcbad,
+         'beg_ufs_hand_rw_ok does not journal under its cmd argument, or a caller (%d found, want 4) '
+         'does not pass its own command word: %s' % (len(calls), ' '.join(srcbad)))
     for name, blk, writes in (('mkfs', mkfs, ('fs_mkfs(',)), ('wtest', wtest, ('bd_write_block(',))):
         c = S.code(blk)
         gpos = c.find('if beg_ufs_hand_rw_ok(')
@@ -176,10 +208,107 @@ def main():
     # --- the probe verb asks the same gate and writes nothing --------------
     pc = S.code(perm)
     writes = [w for w in ('bd_write_block(', 'fs_mkfs(', 'fs_write(', 'bdufs_unlock(',
-                          'bd_zero_block(', 'fs_create(', 'beg_ufs_hand_rw =') if w in pc]
+                          'bd_zero_block(', 'fs_create(', 'beg_ufs_hand_rw =', 'fsck_run(') if w in pc]
     rule('perm-asks-the-same-gate-and-writes-nothing',
          'if beg_ufs_hand_rw_ok(' in pc and not writes,
          'the probe does not call beg_ufs_hand_rw_ok, or it writes: ' + ' '.join(writes))
+
+    # --- the phone's fsck: fix behind the hand gate, the watchdog petted ---
+    # `fsck fix` writes the volume, and on the phone the write latch is OPEN on
+    # every normal boot (the journal holds it), so the latch cannot be what stops
+    # a repair nobody asked for. beg_ufs_hand_rw_ok (338) is, the same gate the
+    # format and the write test take. The sweep reads every inode and block, so
+    # it runs with fsck_tick_fn pointing at begonia_wdt_pet, and puts the old
+    # value back on every way out.
+    fk = S.sub(0, len(S.text), 'if cstr_eq(p, "fsck") != 0 {')
+    if fk is None:
+        why = 'block not found: no `if cstr_eq(p, "fsck") != 0 {` dispatch'
+        rule('fsck-fix-needs-hand-rw', False, why)
+        rule('fsck-pets-watchdog', False, why)
+        rule('fsck-check-names-next-step', False, why)
+    else:
+        c = S.code(fk)
+        fixes = [m.start() for m in re.finditer(r'fsck_run\(FSCK_MODE_FIX\)', S.bare)]
+        fpos = c.find('fsck_run(FSCK_MODE_FIX)')
+        # The gate sits alone inside the UFS test, and that test is the line the
+        # fix's flag is first read on: no other condition can skip it.
+        g = re.search(r'\n\s*if fix != 0 && bd_backend\(\) == BD_BACKEND_UFS \{\s*\n'
+                      r'\s*if beg_ufs_hand_rw_ok\("[^"\n]*", "[^"\n]*"\) == 0 \{ return 0 \}\s*\n\s*\}', c)
+        fdef = [m.start() for m in re.finditer(r'(?<![\w.])fix = ', c)]
+        fdef_ok = (len(fdef) == 1 and
+                   S.raw(fk)[fdef[0] - len('uint64 '):].startswith('uint64 fix = cstr_eq(rest, "fix")\n'))
+        k = c.find('if fix != 0 {', g.end()) if g else -1
+        fblk = S.block_at(fk[0] + k) if k >= 0 else None
+        inside = fblk is not None and fpos >= 0 and fblk[0] <= fk[0] + fpos < fblk[1]
+        rule('fsck-fix-needs-hand-rw',
+             g is not None and fdef_ok and fpos >= 0 and g.end() <= fpos and inside
+             and fixes == [fk[0] + fpos] and fdef[0] < g.start(),
+             'in the fsck block the `ufs mount rw` gate (`if beg_ufs_hand_rw_ok(...) == 0 { return 0 }`, '
+             'alone inside `if fix != 0 && bd_backend() == BD_BACKEND_UFS {`) does not precede the one '
+             'fsck_run(FSCK_MODE_FIX) on the board, inside `if fix != 0 {`')
+        # Walk the block in order: the save, then the set, then every fsck_run,
+        # and every `return` after the set must have a restore since the last run
+        # (and since the set) IN THE SAME BLOCK AS THE RETURN: a restore nested in
+        # `if fr != 0 { ... }` does not run on the clean path, so it licenses no
+        # return outside that branch. Textually, a `return` ends its branch, so
+        # the code after it is back in the "set, not restored" state.
+        raw = S.raw(fk)
+        sets = [m.start() for m in re.finditer(r'fsck_tick_fn = fn_addr\(', c)
+                if raw[m.start():].startswith('fsck_tick_fn = fn_addr("begonia_wdt_pet")')]
+        allsets = [m.start() for m in re.finditer(r'(?<![\w.])fsck_tick_fn = ', c)]
+        save = c.find('uint64 ftick = fsck_tick_fn\n')
+        RESTORE = re.compile(r'(?<![\w.])fsck_tick_fn = ftick(?!\w)')
+        why = ''
+        if len(sets) != 1 or save < 0 or not save < sets[0]:
+            why = 'no `uint64 ftick = fsck_tick_fn` then one `fsck_tick_fn = fn_addr("begonia_wdt_pet")`'
+        else:
+            ev = sorted([(m.start(), 'run') for m in re.finditer(r'(?<![\w.])fsck_run\(', c)]
+                        + [(m.start(), 'restore') for m in RESTORE.finditer(c)]
+                        + [(m.start(), 'return') for m in re.finditer(r'(?<![\w.])return\b', c)])
+            runs = [p for p, t in ev if t == 'run']
+            if not runs or min(runs) < sets[0]:
+                why = 'an fsck_run( in the block comes before the watchdog pet is set'
+            elif [p for p in allsets if p != sets[0] and not RESTORE.match(c, p)]:
+                why = 'fsck_tick_fn is assigned something other than the pet and the saved value'
+            else:
+                last = None                 # the restore since the last run (or the set), if any
+                for p, t in ev:
+                    if p < sets[0]:
+                        continue
+                    if t == 'run':
+                        last = None
+                    elif t == 'restore':
+                        last = p
+                    elif t == 'return':
+                        if last is None:
+                            why = 'a return at offset %d leaves fsck_tick_fn pointing at the pet' % p
+                            break
+                        if S.enclosing(fk[0] + last) != S.enclosing(fk[0] + p):
+                            why = ('the restore before the return at offset %d is inside another block, '
+                                   'so it does not run on every path to that return' % p)
+                            break
+                        last = None
+                if not why and not c.rstrip().rstrip('}').rstrip().endswith('return 0'):
+                    why = 'the fsck block does not end in a return'
+        rule('fsck-pets-watchdog', not why, why)
+        # A check that found problems names the next step with its own code,
+        # E_FSCK_FOUND (552), on the line right after the run, in the same block
+        # as the run (no condition can skip it), for every nonzero result but
+        # FSCK_ERR. A check that ends silent leaves the owner nothing to type.
+        cdef = re.search(r'(?<![\w.])uint64 cr = fsck_run\(FSCK_MODE_CHECK\)\n', c)
+        found = list(re.finditer(r'\n\s*if cr != FSCK_ERR && cr != 0 \{\s*'
+                                 r'beg_sh_err\("[^"\n]*", "[^"\n]*", E_FSCK_FOUND\)\s*\}', c))
+        why = ''
+        if cdef is None:
+            why = 'no `uint64 cr = fsck_run(FSCK_MODE_CHECK)` in the fsck block'
+        elif len(found) != 1 or found[0].start() < cdef.end():
+            why = ('after the check, no single `if cr != FSCK_ERR && cr != 0 { beg_sh_err(..., '
+                   'E_FSCK_FOUND) }`: a check that found problems does not name the next step')
+        elif S.enclosing(fk[0] + cdef.start()) != S.enclosing(fk[0] + found[0].start() + 1):
+            why = 'the E_FSCK_FOUND line is not in the same block as the check, so a condition can skip it'
+        elif len(re.findall(r'(?<![\w.])E_FSCK_FOUND(?!\w)', c)) != 1:
+            why = 'E_FSCK_FOUND appears more than once in the fsck block'
+        rule('fsck-check-names-next-step', not why, why)
 
     # --- nothing automated may type the partition-wide writes ---------------
     # Built from pieces so this file does not match its own pattern.

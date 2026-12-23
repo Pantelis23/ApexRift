@@ -28,13 +28,18 @@ file.
 so `write "a b.txt" hi` does not name a file `a b.txt`. That needs an argument
 vector the dispatchers do not have, and a rule that half-applied to file names
 would be worse than one that says so.
+The same goes for a program's arguments, on both machines: `run`, `runup`,
+`krc` and a bare `/bin` word pass the rest of the line raw, quotes included,
+and the program splits it on spaces, so `run x "a b"` gives the program `"a`
+and `b"`.
 
 ## Redirection (x86_64)
 
 `<command> > <file>` writes the command's output to `file`, and `>>` appends.
 The target is opened before the command runs, so a bad path is refused before
 anything executes. Only a `>` outside a quoted string redirects. begonia's shell
-has no redirection.
+has no redirection, so on the phone `run x > f` hands `>` and `f` to the
+program as two more arguments.
 
 ## Tests
 

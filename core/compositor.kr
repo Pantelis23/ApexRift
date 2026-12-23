@@ -1,0 +1,971 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/compositor.kr -- the compositor behind UI services 13-16 (SP1 Plan B). Architecture-neutral
+// and host-testable: it reaches the screen and the input devices only through `comp_layer_*`
+// hook functions that each layer defines, and the host harness (tools/comp_check.kr) stubs.
+//
+// Task B1 is the pure core: the event queue and its drop policy, the hang and quit verdicts, the
+// console-byte rule, the PS/2 key map, and the clock / tz / hang knobs. Task B2 (below the B1
+// part) is the four services behind `comp_svc`, the blit, the recopy and `comp_end`.
+//
+// No imports, so a layer or a harness imports this file and defines what it calls:
+//   sys_ticks()            the 10 ms tick counter (UI_TICK_MS), the ONLY time source here
+//   comp_layer_time_ms()   the `t_ms` of an event record
+//   feed_key(c)            the terminal's key entry, which a UI app's console bytes must never reach
+//   svc_ptr_ok(p, len)     core/arxsvc.kr: 1 iff the range is the program's arena; records 182 itself
+//   svc_kernel_rsp         core/arxsvc.kr: zero once the program is gone (comp_buf_live)
+//   ar_set_err(code)       the shell-visible error; rec_event is NOT called from here (only 182,
+//                          by svc_ptr_ok, reaches the crash ring from these services)
+//   puts(p), nl()          comp_end's one line (the number is formatted here: `print` is a builtin
+//                          on the host, where the harness could not capture it)
+//   ar_strerror(code)      the reason line's text (comp_say_reason)
+//   svc_in_service_v(), prog_kill_mark(code), prog_kill_code_v(), svc_proc_exit(code),
+//   APP_EXIT_KILLED, APP_EXIT_HUNG
+//                          core/arxsvc.kr: the kill reason and the exit (Task B6, plan D4)
+// and the layer hooks:
+//   comp_layer_take() comp_layer_release() comp_layer_copy(buf, x, y, w, h) comp_layer_tick()
+//   comp_irq_on() comp_irq_off() comp_idle()
+//   comp_layer_display() comp_layer_size(hint) comp_layer_class() comp_layer_ppi()
+//   comp_layer_input() comp_layer_unix()
+// (SPEC 4.4, 5.1, 8; plan decisions D3, D6, D10, D11, D19, D20.)
+
+// ---- error codes (docs/ERRORS.md 397-409; 402 is arm64's and Plan C1's) ------------------------
+static uint64 E_UI_NO_DISPLAY = 397
+static uint64 E_UI_RECT = 398
+static uint64 E_UI_PRESENT_FLAGS = 399
+static uint64 E_UI_BUF_ALIGN = 400
+static uint64 E_UI_NO_SURFACE = 401
+static uint64 E_UI_INFO_SHORT = 403
+static uint64 E_UI_EVBUF = 404
+static uint64 E_UI_APP_KILLED = 405
+static uint64 E_UI_APP_HUNG = 406
+static uint64 E_UI_PRIVILEGED = 407
+static uint64 E_UI_HANG_RANGE = 408
+static uint64 E_UI_TZ_BAD = 409
+
+// ---- event kinds (SPEC 4.4) --------------------------------------------------------------------
+const u64 COMP_EV_TOUCH_DOWN = 1
+const u64 COMP_EV_TOUCH_MOVE = 2
+const u64 COMP_EV_TOUCH_UP = 3
+const u64 COMP_EV_POINTER_MOVE = 4
+const u64 COMP_EV_POINTER_BUTTON = 5
+const u64 COMP_EV_WHEEL = 6
+const u64 COMP_EV_KEY = 7
+const u64 COMP_EV_TEXT = 8
+const u64 COMP_EV_RESIZE = 9
+const u64 COMP_EV_FOCUS = 10
+const u64 COMP_EV_QUIT = 11
+const u64 COMP_EV_OVERFLOW = 12
+
+// key codes: std/ps2.kr's numbers, so the PC side passes them through
+const u64 COMP_KEY_UP = 0x100
+const u64 COMP_KEY_DOWN = 0x101
+const u64 COMP_KEY_LEFT = 0x102
+const u64 COMP_KEY_RIGHT = 0x103
+const u64 COMP_KEY_HOME = 0x104
+const u64 COMP_KEY_END = 0x105
+const u64 COMP_KEY_DEL = 0x106
+const u64 COMP_KEY_PGUP = 0x107
+const u64 COMP_KEY_PGDN = 0x108
+
+const u64 UI_PF_TEXT = 1
+
+// ---- time: named, so no literal sits beside a tick value ---------------------------------------
+const u64 UI_TICK_MS = 10
+const u64 UI_TICK_HZ = 100
+const u64 UI_QUIT_GRACE = 300
+const u64 UI_HANG_DEFAULT = 1000
+const u64 UI_HANG_MAX = 2500
+
+// ---- the pointer's stops (B8: the lost click) -------------------------------------------------
+// mouse_poll_edge() (std/mouse.kr) stops right after a packet that changes a button or turns the wheel
+// and answers 2: that change is then routed at the position where it happened, and the poll is called
+// again. A pass takes at most COMP_STOPS_MAX further stops after the first one and then draws; the
+// NEXT pass carries on in order -- it polls first thing, so no new byte has to arrive.
+const u64 COMP_STOPS_MAX = 8
+fn comp_stop_more(uint64 st, uint64 n) -> uint64 {
+    if st == 2 && n < COMP_STOPS_MAX { return 1 }
+    return 0
+}
+
+// Where a press the app was given is released when its real release was lost (x and y, i32 -32768): outside
+// every client, so whatever the app does on a release over a widget does not happen (SPEC 4.4).
+const u64 COMP_PTR_NOWHERE = 0xFFFF8000
+
+// ---- queue geometry (SPEC 4.4) -----------------------------------------------------------------
+const u64 COMP_Q_SLOTS = 128
+const u64 COMP_Q_RESERVE = 3
+const u64 COMP_Q_MOTION_ROOM = 32
+const u64 COMP_REC = 32
+const u64 COMP_MAX_EVENTS = 64
+
+// event classes
+const u64 COMP_CL_NONE = 0
+const u64 COMP_CL_MOTION = 1
+const u64 COMP_CL_INPUT = 2
+const u64 COMP_CL_STATE = 3
+
+// ---- state (SPEC 5.1) --------------------------------------------------------------------------
+static uint64 comp_have = 0
+static uint64 comp_w = 0
+static uint64 comp_h = 0
+static uint64 comp_vis_h = 0
+static uint64 comp_buf = 0
+static uint64 comp_fg = 0
+static uint64 comp_kbd_want = 0
+static uint64 comp_quit_t = 0
+static uint64 comp_quit_at = 0
+static uint64 comp_last_alive = 0
+static uint64 comp_quit_req = 0
+static uint64 comp_con_discarded = 0
+
+// the queue: records in arrival order from index 0, the oldest first; a removal compacts
+static u8[COMP_Q_SLOTS * COMP_REC] comp_q
+static uint64 comp_qn = 0
+// drops since the last EV_OVERFLOW record, and the cumulative counters
+static uint64 comp_pend_m = 0
+static uint64 comp_pend_i = 0
+static uint64 comp_posts = 0
+static uint64 comp_coalesced = 0
+static uint64 comp_drop_motion = 0
+static uint64 comp_drop_input = 0
+
+// the knobs (SPEC 4.5, 8): tz in seconds as two's complement; hang budget in ticks
+static uint64 ui_tz = 0
+static uint64 ui_tz_usr = 0
+static uint64 ui_hang = UI_HANG_DEFAULT
+
+// ---- the queue ---------------------------------------------------------------------------------
+
+fn comp_class(uint64 kind) -> uint64 {
+    if kind == COMP_EV_TOUCH_MOVE || kind == COMP_EV_POINTER_MOVE { return COMP_CL_MOTION }
+    if kind == COMP_EV_TOUCH_DOWN || kind == COMP_EV_TOUCH_UP { return COMP_CL_INPUT }
+    if kind == COMP_EV_POINTER_BUTTON || kind == COMP_EV_WHEEL { return COMP_CL_INPUT }
+    if kind == COMP_EV_KEY || kind == COMP_EV_TEXT { return COMP_CL_INPUT }
+    if kind == COMP_EV_RESIZE || kind == COMP_EV_FOCUS || kind == COMP_EV_QUIT { return COMP_CL_STATE }
+    return COMP_CL_NONE
+}
+
+// one record, all 32 bytes written (0..2 kind, 2..4 mods, 4..8 t_ms, 8..12 x, 12..16 y,
+// 16..20 a, 20..24 b, 24..32 text), so nothing in a record is ever left as it was
+fn comp_rec_put(uint64 r, uint64 kind, uint64 mods, uint64 x, uint64 y, uint64 a, uint64 b, uint64 text) {
+    store16(r, kind)
+    store16(r + 2, mods)
+    store32(r + 4, comp_layer_time_ms() & 0xFFFFFFFF)
+    store32(r + 8, x & 0xFFFFFFFF)
+    store32(r + 12, y & 0xFFFFFFFF)
+    store32(r + 16, a & 0xFFFFFFFF)
+    store32(r + 20, b & 0xFFFFFFFF)
+    store64(r + 24, text)
+}
+
+fn comp_queue_reset() {
+    uint64 i = 0
+    while i < COMP_Q_SLOTS * COMP_REC / 8 {
+        store64(comp_q + i * 8, 0)
+        i = i + 1
+    }
+    comp_qn = 0
+    comp_pend_m = 0
+    comp_pend_i = 0
+}
+
+fn comp_queue_len() -> uint64 { return comp_qn }
+fn comp_posts_v() -> uint64 { return comp_posts }
+fn comp_coalesced_v() -> uint64 { return comp_coalesced }
+fn comp_drop_motion_v() -> uint64 { return comp_drop_motion }
+fn comp_drop_input_v() -> uint64 { return comp_drop_input }
+
+// the index of the oldest (newest == 0) or newest (newest != 0) queued record of a class;
+// comp_qn when there is none
+fn comp_q_pick(uint64 cls, uint64 newest) -> uint64 {
+    uint64 found = comp_qn
+    uint64 i = 0
+    while i < comp_qn {
+        if comp_class(load16(comp_q + i * COMP_REC)) == cls {
+            found = i
+            if newest == 0 { return found }
+        }
+        i = i + 1
+    }
+    return found
+}
+
+// the index of the oldest queued record of a kind; comp_qn when there is none
+fn comp_q_find(uint64 kind) -> uint64 {
+    uint64 i = 0
+    while i < comp_qn {
+        if load16(comp_q + i * COMP_REC) == kind { return i }
+        i = i + 1
+    }
+    return comp_qn
+}
+
+// remove record i, compacting the ones behind it down
+fn comp_q_remove(uint64 i) {
+    uint64 j = i * (COMP_REC / 8)
+    uint64 end = (comp_qn - 1) * (COMP_REC / 8)
+    while j < end {
+        store64(comp_q + j * 8, load64(comp_q + j * 8 + COMP_REC))
+        j = j + 1
+    }
+    comp_qn = comp_qn - 1
+}
+
+fn comp_q_append(uint64 kind, uint64 mods, uint64 x, uint64 y, uint64 a, uint64 b, uint64 text) {
+    comp_rec_put(comp_q + comp_qn * COMP_REC, kind, mods, x, y, a, b, text)
+    comp_qn = comp_qn + 1
+}
+
+// A drop of a queued motion or input to make room, or of a new motion that finds none to evict
+fn comp_drop_m() {
+    comp_pend_m = comp_pend_m + 1
+    comp_drop_motion = comp_drop_motion + 1
+}
+
+fn comp_drop_i() {
+    comp_pend_i = comp_pend_i + 1
+    comp_drop_input = comp_drop_input + 1
+}
+
+// One pass of the layer's tick (comp_svc_tick and the event_wait loop run it with interrupts on), THEN
+// the quit check (SPEC 8, Task B6), and never the check from inside the tick: the layer's tick posts
+// events through comp_post, so this sits next to it, where mutant 35 moves the check in one edit.
+// Returns 1 when the check killed the app, which only the host harness ever sees: in the kernel
+// svc_proc_exit does not return. The caller then returns at once.
+fn comp_tick_once() -> uint64 {
+    comp_layer_tick()
+    comp_ticks = comp_ticks + 1
+    return comp_quit_check()
+}
+
+// comp_post: 1 queued or coalesced, 0 dropped or discarded. x and y are i32 in the low 32 bits;
+// `text` is up to 8 UTF-8 bytes, little-endian. It does not test comp_have. While the app is in
+// the background (comp_fg == 0) motion and input are discarded UNCOUNTED (they are not
+// overflow); state events are always kept (SPEC 4.4, plan D19).
+fn comp_post(uint64 kind, uint64 mods, uint64 x, uint64 y, uint64 a, uint64 b, uint64 text) -> uint64 {
+    uint64 cls = comp_class(kind)
+    if cls == COMP_CL_NONE { return 0 }
+    if cls != COMP_CL_STATE && comp_fg == 0 { return 0 }
+    comp_posts = comp_posts + 1
+    if cls == COMP_CL_STATE {
+        uint64 old = comp_q_find(kind)
+        if kind == COMP_EV_QUIT {
+            // a second EV_QUIT while one is queued is a no-op
+            if old != comp_qn { return 1 }
+        } else {
+            // RESIZE and FOCUS: the queued one of the same kind goes, the new one takes the tail
+            if old != comp_qn { comp_q_remove(old) }
+        }
+        if comp_qn >= COMP_Q_SLOTS { return 0 }
+        comp_q_append(kind, mods, x, y, a, b, text)
+        return 1
+    }
+    if cls == COMP_CL_MOTION {
+        // coalesce into the newest entry when it is a motion of the same kind and contact
+        if comp_qn > 0 {
+            uint64 last = comp_q + (comp_qn - 1) * COMP_REC
+            if load16(last) == kind && ((load16(last + 2) >> 8) & 15) == ((mods >> 8) & 15) {
+                comp_rec_put(last, kind, mods, x, y, a, b, text)
+                comp_coalesced = comp_coalesced + 1
+                return 1
+            }
+        }
+        if COMP_Q_SLOTS - comp_qn > COMP_Q_MOTION_ROOM {
+            comp_q_append(kind, mods, x, y, a, b, text)
+            return 1
+        }
+        // no headroom for motion: the oldest queued motion goes, or this one is dropped
+        comp_drop_m()
+        uint64 mv = comp_q_pick(COMP_CL_MOTION, 0)
+        if mv == comp_qn { return 0 }
+        comp_q_remove(mv)
+        comp_q_append(kind, mods, x, y, a, b, text)
+        return 1
+    }
+    // input
+    if COMP_Q_SLOTS - comp_qn > COMP_Q_RESERVE {
+        comp_q_append(kind, mods, x, y, a, b, text)
+        return 1
+    }
+    uint64 iv = comp_q_pick(COMP_CL_MOTION, 0)
+    if iv != comp_qn {
+        comp_drop_m()
+        comp_q_remove(iv)
+        comp_q_append(kind, mods, x, y, a, b, text)
+        return 1
+    }
+    uint64 ov = comp_q_pick(COMP_CL_INPUT, 0)
+    if ov == comp_qn { return 0 }
+    comp_drop_i()
+    comp_q_remove(ov)
+    comp_q_append(kind, mods, x, y, a, b, text)
+    return 1
+}
+
+// comp_queue_take: whole 32-byte records into out, at most max. When either pending drop count
+// is non-zero one EV_OVERFLOW leads the return (it takes no slot and counts toward max) and both
+// counts are zeroed. Returns the number of records written.
+fn comp_queue_take(uint64 out, uint64 max) -> uint64 {
+    if max == 0 { return 0 }
+    uint64 k = 0
+    if comp_pend_m != 0 || comp_pend_i != 0 {
+        comp_rec_put(out, COMP_EV_OVERFLOW, 0, 0, 0, comp_pend_m, comp_pend_i, 0)
+        comp_pend_m = 0
+        comp_pend_i = 0
+        k = 1
+    }
+    uint64 n = comp_qn
+    if n > max - k { n = max - k }
+    uint64 j = 0
+    while j < n * (COMP_REC / 8) {
+        store64(out + k * COMP_REC + j * 8, load64(comp_q + j * 8))
+        j = j + 1
+    }
+    uint64 rest = (comp_qn - n) * (COMP_REC / 8)
+    j = 0
+    while j < rest {
+        store64(comp_q + j * 8, load64(comp_q + n * COMP_REC + j * 8))
+        j = j + 1
+    }
+    comp_qn = comp_qn - n
+    return k + n
+}
+
+// ---- present verdicts (SPEC 4.3) ---------------------------------------------------------------
+
+// rect = x | y<<16 | w<<32 | h<<48. 0, or 398 when the rect leaves the surface; w == 0 or
+// h == 0 is flags-only and always fine
+fn comp_rect_verdict(uint64 rect, uint64 w, uint64 h) -> uint64 {
+    uint64 rx = rect & 0xFFFF
+    uint64 ry = (rect >> 16) & 0xFFFF
+    uint64 rw = (rect >> 32) & 0xFFFF
+    uint64 rh = (rect >> 48) & 0xFFFF
+    if rw == 0 || rh == 0 { return 0 }
+    if rx + rw > w || ry + rh > h { return E_UI_RECT }
+    return 0
+}
+
+// 0, or 399 when a flag bit other than UI_PF_TEXT is set
+fn comp_flags_verdict(uint64 f) -> uint64 {
+    if (f & ~UI_PF_TEXT) != 0 { return E_UI_PRESENT_FLAGS }
+    return 0
+}
+
+// ---- the timer verdicts (SPEC 5.1, 8): both are 0 whenever the app is inside a service ----------
+
+fn ui_hang_verdict(uint64 have, uint64 in_svc, uint64 last_alive, uint64 now, uint64 budget) -> uint64 {
+    if have == 0 { return 0 }
+    if in_svc != 0 { return 0 }
+    if now < last_alive { return 0 }
+    if now - last_alive >= budget { return 1 }
+    return 0
+}
+
+fn ui_quit_verdict(uint64 have, uint64 in_svc, uint64 quit_t, uint64 now) -> uint64 {
+    if have == 0 { return 0 }
+    if in_svc != 0 { return 0 }
+    if quit_t == 0 { return 0 }
+    if now >= quit_t { return 1 }
+    return 0
+}
+
+// ---- quit and the console-byte rule (SPEC 5.2, 8; plan D19) ------------------------------------
+
+// The first request starts the grace and queues the one EV_QUIT; a later one extends nothing
+// and queues nothing.
+fn comp_quit_request() {
+    if comp_quit_req != 0 { return }
+    comp_quit_req = 1
+    comp_quit_at = sys_ticks()
+    comp_quit_t = comp_quit_at + UI_QUIT_GRACE
+    comp_post(COMP_EV_QUIT, 0, 0, 0, 0, 0, 0)
+}
+
+// 0x03 asks the app to quit (returns 1); every other console byte is discarded and counted
+// (returns 0), and none ever reaches the terminal (feed_key).
+fn comp_con_byte(uint64 c) -> uint64 {
+    if c == 3 {
+        comp_quit_request()
+        return 1
+    }
+    comp_con_discarded = comp_con_discarded + 1
+    return 0
+}
+
+// foreground flag: EV_FOCUS is posted with a = fg whenever it changes
+fn comp_set_fg(uint64 fg) {
+    uint64 f = 0
+    if fg != 0 { f = 1 }
+    if f == comp_fg { return }
+    comp_fg = f
+    comp_post(COMP_EV_FOCUS, 0, 0, 0, f, 0, 0)
+}
+
+// ---- the PS/2 key map (SPEC 4.4; plan D10) -----------------------------------------------------
+
+// k is std/ps2.kr's code (or, after the D1 merge, a USB key's); `mods` is the modifier word of the record:
+// bit0 shift, bit1 ctrl, bit2 ALT, bit3 caps -- the caller builds it, one word for every keyboard
+// (SPEC 4.4; fix round 1, review I2). Returns the number of records posted, 0 or 1. Enter arrives as 10
+// and is KEY 13; Ctrl+letter arrives as 1..26 and is KEY <lowercase letter> with the ctrl bit; a
+// character is EV_TEXT only (Alt+letter too, with bit 2 set), editing and navigation EV_KEY only.
+fn comp_key_ps2(uint64 k, uint64 mods_in) -> uint64 {
+    uint64 mods = mods_in & 15
+    if k == 0 { return 0 }
+    if (mods & 2) != 0 && k >= 1 && k <= 26 {
+        return comp_post(COMP_EV_KEY, mods, 0, 0, k + 96, 0, 0)
+    }
+    if k == 8 || k == 9 || k == 27 {
+        return comp_post(COMP_EV_KEY, mods, 0, 0, k, 0, 0)
+    }
+    if k == 10 {
+        return comp_post(COMP_EV_KEY, mods, 0, 0, 13, 0, 0)
+    }
+    if k >= COMP_KEY_UP && k <= COMP_KEY_PGDN {
+        return comp_post(COMP_EV_KEY, mods, 0, 0, k, 0, 0)
+    }
+    if k >= 32 && k <= 126 {
+        return comp_post(COMP_EV_TEXT, mods, 0, 0, 1, 0, k)
+    }
+    return 0
+}
+
+// ---- clock, tz and the hang budget (SPEC 4.5, 8; plan D20) -------------------------------------
+
+// a digit's value, or 99 for any other byte
+fn comp_digit(uint64 c) -> uint64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    return 99
+}
+
+// `HH:MM` of unix seconds shifted by tz (two's complement seconds), 24 h, correct across
+// midnight both ways. Writes 5 characters and a NUL (out holds 6) and returns 5.
+fn sb_fmt_clock(uint64 unix, uint64 tz, uint64 out) -> uint64 {
+    uint64 s = unix % 86400
+    if tz >= (1 << 63) {
+        s = (s + 86400 - ((0 - tz) % 86400)) % 86400
+    } else {
+        s = (s + tz % 86400) % 86400
+    }
+    uint64 h = s / 3600
+    uint64 m = (s % 3600) / 60
+    store8(out, 48 + h / 10)
+    store8(out + 1, 48 + h % 10)
+    store8(out + 2, 58)
+    store8(out + 3, 48 + m / 10)
+    store8(out + 4, 48 + m % 10)
+    store8(out + 5, 0)
+    return 5
+}
+
+// `[+-]HH:MM`, exactly, within -12:00..+14:00, minutes 00..59. 0 and the offset stored (and
+// ui_tz_user set), or 409 and nothing changed.
+fn ui_tz_set(uint64 text) -> uint64 {
+    uint64 sign = load8(text)
+    if sign != 43 && sign != 45 { return E_UI_TZ_BAD }
+    uint64 h1 = comp_digit(load8(text + 1))
+    if h1 == 99 { return E_UI_TZ_BAD }
+    uint64 h2 = comp_digit(load8(text + 2))
+    if h2 == 99 { return E_UI_TZ_BAD }
+    if load8(text + 3) != 58 { return E_UI_TZ_BAD }
+    uint64 m1 = comp_digit(load8(text + 4))
+    if m1 == 99 { return E_UI_TZ_BAD }
+    uint64 m2 = comp_digit(load8(text + 5))
+    if m2 == 99 { return E_UI_TZ_BAD }
+    if load8(text + 6) != 0 { return E_UI_TZ_BAD }
+    uint64 mm = m1 * 10 + m2
+    if mm > 59 { return E_UI_TZ_BAD }
+    uint64 secs = (h1 * 10 + h2) * 3600 + mm * 60
+    if sign == 45 {
+        if secs > 43200 { return E_UI_TZ_BAD }
+        ui_tz = 0 - secs
+    } else {
+        if secs > 50400 { return E_UI_TZ_BAD }
+        ui_tz = secs
+    }
+    ui_tz_usr = 1
+    return 0
+}
+
+fn ui_tz_v() -> uint64 { return ui_tz }
+fn ui_tz_user() -> uint64 { return ui_tz_usr }
+
+// `+HH:MM` / `-HH:MM` of a two's complement offset, plus a NUL (out holds 7); returns 6
+fn ui_tz_fmt(uint64 tz, uint64 out) -> uint64 {
+    uint64 a = tz
+    store8(out, 43)
+    if tz >= (1 << 63) {
+        a = 0 - tz
+        store8(out, 45)
+    }
+    uint64 h = a / 3600
+    uint64 m = (a % 3600) / 60
+    store8(out + 1, 48 + h / 10)
+    store8(out + 2, 48 + h % 10)
+    store8(out + 3, 58)
+    store8(out + 4, 48 + m / 10)
+    store8(out + 5, 48 + m % 10)
+    store8(out + 6, 0)
+    return 6
+}
+
+// all decimal digits, 1..2500: 0 and the budget stored, or 408 and nothing changed
+fn ui_hang_set(uint64 text) -> uint64 {
+    uint64 c = load8(text)
+    if c == 0 { return E_UI_HANG_RANGE }
+    uint64 v = 0
+    uint64 i = 0
+    while c != 0 {
+        if comp_digit(c) == 99 { return E_UI_HANG_RANGE }
+        v = v * 10 + c - 48
+        if v > UI_HANG_MAX { return E_UI_HANG_RANGE }
+        i = i + 1
+        c = load8(text + i)
+    }
+    if v < 1 { return E_UI_HANG_RANGE }
+    ui_hang = v
+    return 0
+}
+
+fn ui_hang_v() -> uint64 { return ui_hang }
+
+// =====================================================================================================
+// Task B2: the four services, the blit, the recopy and the teardown
+// =====================================================================================================
+
+const u64 COMP_HI = 0x8000000000000000
+const u64 COMP_DEF_W = 640
+const u64 COMP_DEF_H = 480
+const u64 COMP_MIN_W = 320
+const u64 COMP_MIN_H = 240
+const u64 COMP_INFO_LEN = 48
+const u64 COMP_CLOCK_LEN = 24
+const u64 UI_FMT_XRGB8888 = 1
+
+// B2 state: counters (the `ui` command prints them), the last event_wait's entry and exit ticks,
+// and `present`'s refusals by code (slot 0 = 182, slot n = 396 + n for 397..409)
+static uint64 comp_presents = 0
+static uint64 comp_ticks = 0
+static uint64 comp_wait_entry = 0
+static uint64 comp_wait_exit = 0
+static u8[128] comp_refs
+
+fn comp_have_v() -> uint64 { return comp_have }
+fn comp_size_v() -> uint64 { return comp_w | (comp_h << 16) }
+fn comp_fg_v() -> uint64 { return comp_fg }
+fn comp_presents_v() -> uint64 { return comp_presents }
+fn comp_ticks_v() -> uint64 { return comp_ticks }
+fn comp_discarded_v() -> uint64 { return comp_con_discarded }
+fn comp_wait_entry_v() -> uint64 { return comp_wait_entry }
+fn comp_wait_exit_v() -> uint64 { return comp_wait_exit }
+
+fn comp_ref_slot(uint64 code) -> uint64 {
+    if code == 182 { return 0 }
+    if code >= 397 && code <= 409 { return code - 396 }
+    return 15
+}
+
+// refusals of `present` with this code since boot; 0 for a code present never returns
+fn comp_refused_v(uint64 code) -> uint64 {
+    if code != 182 && (code < 397 || code > 409) { return 0 }
+    return load64(comp_refs + comp_ref_slot(code) * 8)
+}
+
+// the state a surface lives in, and the queue; shared by init and the teardown
+fn comp_app_reset() {
+    comp_queue_reset()
+    comp_have = 0
+    comp_w = 0
+    comp_h = 0
+    comp_vis_h = 0
+    comp_buf = 0
+    comp_fg = 0
+    comp_kbd_want = 0
+    comp_quit_t = 0
+    comp_quit_req = 0
+    comp_last_alive = 0
+    comp_con_discarded = 0
+    comp_kill_in_svc = 0
+}
+
+// boot-time initialisation: the queue is zeroed explicitly, every state static and counter is 0,
+// the hang budget is the default and the zone is UTC
+fn comp_init() {
+    comp_app_reset()
+    comp_quit_at = 0
+    comp_posts = 0
+    comp_coalesced = 0
+    comp_drop_motion = 0
+    comp_drop_input = 0
+    comp_presents = 0
+    comp_ticks = 0
+    comp_wait_entry = 0
+    comp_wait_exit = 0
+    comp_kills_svc = 0
+    comp_kills_timer = 0
+    comp_quit_end = 0
+    comp_quit_end_set = 0
+    uint64 i = 0
+    while i < 16 {
+        store64(comp_refs + i * 8, 0)
+        i = i + 1
+    }
+    ui_hang = UI_HANG_DEFAULT
+    ui_tz = 0
+    ui_tz_usr = 0
+}
+
+// `hint` = w | h << 16, 0 per axis = the default (640 x 480); each axis is clamped to
+// [320 x 240, maxw x maxh]; 0 (no room: a screen with no display) when a bound is below the minimum
+fn comp_size_clamp(uint64 hint, uint64 maxw, uint64 maxh) -> uint64 {
+    if maxw < COMP_MIN_W || maxh < COMP_MIN_H { return 0 }
+    uint64 w = hint & 0xFFFF
+    uint64 h = (hint >> 16) & 0xFFFF
+    if w == 0 { w = COMP_DEF_W }
+    if h == 0 { h = COMP_DEF_H }
+    if w < COMP_MIN_W { w = COMP_MIN_W }
+    if h < COMP_MIN_H { h = COMP_MIN_H }
+    if w > maxw { w = maxw }
+    if h > maxh { h = maxh }
+    return w | (h << 16)
+}
+
+// the tick every service runs once a surface exists (never before: a refused first call is not a
+// tick); 1 when the quit check killed the app (host only, see comp_tick_once)
+fn comp_svc_tick() -> uint64 {
+    if comp_have != 0 {
+        comp_irq_on()
+        return comp_tick_once()
+    }
+    return 0
+}
+
+// ---- the kills (SPEC 8; plan D4, Task B6) ------------------------------------------------------
+
+// THE IN-SERVICE QUIT KILL. An app that ignores EV_QUIT and blocks in event_wait never runs its own
+// code, so the timer cannot kill it (ui_timer_verdict is 0 inside a service). The service kills it
+// itself, ONLY AFTER comp_layer_tick() HAS RETURNED: the tick runs jr_flush, so an exit from inside it
+// could cut a journal write in half, while between ticks no filesystem operation is in flight.
+// Service context, so the compositor write (comp_kill_in_svc) is allowed (SPEC 4.4). IF goes off
+// first: svc_exit_asm runs on a half-switched stack until its popfq. No program (svc_kernel_rsp 0):
+// nothing to exit to, never.
+static uint64 comp_kill_in_svc = 0
+fn comp_quit_check() -> uint64 {
+    if svc_kernel_rsp == 0 { return 0 }
+    if ui_quit_verdict(comp_have, 0, comp_quit_t, sys_ticks()) == 0 { return 0 }
+    comp_irq_off()
+    comp_kill_in_svc = 1
+    prog_kill_mark(APP_EXIT_KILLED)
+    svc_proc_exit(APP_EXIT_KILLED)
+    return 1
+}
+
+// THE TIMER'S VERDICT, called by irq0_handle after prog_tick with sys_ticks(). IRQ context: it READS
+// compositor state and writes nothing (SPEC 4.4); the handler marks and exits. 0 when no program runs,
+// when a kill is already marked for this launch (Review Focus 2: the window between svc_exit_asm's
+// popfq and ring3_run's svc_kernel_rsp = 0), and whenever the app is inside a service (both verdicts
+// say so: the timer lands inside services now, possibly mid-tick). A due quit outranks a hang: the
+// user asked first, and the reason line should say so.
+fn ui_timer_verdict(uint64 now) -> uint64 {
+    if svc_kernel_rsp == 0 { return 0 }
+    if prog_kill_code_v() != 0 { return 0 }
+    uint64 in_svc = svc_in_service_v()
+    if ui_quit_verdict(comp_have, in_svc, comp_quit_t, now) != 0 { return APP_EXIT_KILLED }
+    if ui_hang_verdict(comp_have, in_svc, comp_last_alive, now, ui_hang) != 0 { return APP_EXIT_HUNG }
+    return 0
+}
+
+// 1 iff a surface exists, the app has presented a buffer, and the program is still running:
+// the one guard every reader of comp_buf calls (SPEC 4.3, invariant of 8)
+fn comp_buf_live() -> uint64 {
+    if comp_have == 0 { return 0 }
+    if comp_buf == 0 { return 0 }
+    if svc_kernel_rsp == 0 { return 0 }
+    return 1
+}
+
+// ---- surface_info (nr 13, SPEC 4.2) ------------------------------------------------------------
+
+// the 48-byte surface_info record (SPEC 4.2). Its own function on purpose (B6 review M2): eleven
+// expression statements in comp_svc_info's frame cost it 896 bytes on the IST1 worst path, and the
+// compiler never reuses an expression statement's stack slot (kernrift-compiler-gap-queue).
+fn comp_info_fill(uint64 out) {
+    store32(out, 1)
+    store32(out + 4, COMP_INFO_LEN)
+    store32(out + 8, comp_w)
+    store32(out + 12, comp_h)
+    store32(out + 16, comp_w * 4)
+    store32(out + 20, UI_FMT_XRGB8888)
+    store32(out + 24, comp_vis_h)
+    store32(out + 28, comp_layer_class())
+    store32(out + 32, comp_layer_ppi())
+    store32(out + 36, comp_layer_input())
+    store32(out + 40, COMP_MAX_EVENTS)
+    store32(out + 44, 0)
+}
+
+fn comp_svc_info(uint64 out, uint64 out_len, uint64 hint) -> uint64 {
+    uint64 v = 0
+    uint64 sz = 0
+    if comp_have == 0 {
+        if comp_layer_display() == 0 {
+            v = E_UI_NO_DISPLAY
+        } else {
+            sz = comp_layer_size(hint)
+            if sz == 0 { v = E_UI_NO_DISPLAY }
+        }
+    }
+    if v == 0 && out_len < COMP_INFO_LEN { v = E_UI_INFO_SHORT }
+    if v == 0 && svc_ptr_ok(out, COMP_INFO_LEN) == 0 { v = 182 }
+    if v == 0 {
+        if comp_have == 0 {
+            comp_w = sz & 0xFFFF
+            comp_h = (sz >> 16) & 0xFFFF
+            comp_vis_h = comp_h
+            comp_fg = 1
+            comp_have = 1
+            comp_layer_take()
+        }
+        comp_info_fill(out)
+    }
+    if v != 0 && v != 182 { ar_set_err(v) }
+    comp_svc_tick()
+    if v == 0 { return 1 }
+    return v
+}
+
+// ---- present (nr 14, SPEC 4.3) -----------------------------------------------------------------
+
+// the refusal of SPEC 4.3, in its order; 0 when the call is valid. 182 is stamped and recorded by
+// svc_ptr_ok; every other code is stamped here.
+fn comp_present_verdict(uint64 buf, uint64 rect, uint64 flags) -> uint64 {
+    if comp_have == 0 { return E_UI_NO_SURFACE }
+    uint64 v = comp_flags_verdict(flags)
+    if v != 0 { return v }
+    if (buf & 3) != 0 { return E_UI_BUF_ALIGN }
+    if svc_ptr_ok(buf, comp_w * 4 * comp_h) == 0 { return 182 }
+    return comp_rect_verdict(rect, comp_w, comp_h)
+}
+
+fn comp_svc_present(uint64 buf, uint64 rect, uint64 flags) -> uint64 {
+    uint64 v = comp_present_verdict(buf, rect, flags)
+    if v != 0 {
+        uint64 slot = comp_ref_slot(v) * 8
+        store64(comp_refs + slot, load64(comp_refs + slot) + 1)
+        if v != 182 { ar_set_err(v) }
+        comp_svc_tick()
+        return v
+    }
+    comp_presents = comp_presents + 1
+    comp_buf = buf
+    comp_kbd_want = flags & UI_PF_TEXT
+    uint64 rw = (rect >> 32) & 0xFFFF
+    uint64 rh = (rect >> 48) & 0xFFFF
+    if rw != 0 && rh != 0 {
+        comp_layer_copy(buf, rect & 0xFFFF, (rect >> 16) & 0xFFFF, rw, rh)
+    }
+    // the frame is on the screen before the tick, so it is there when `present` returns
+    comp_svc_tick()
+    return 1
+}
+
+// ---- event_wait (nr 15, SPEC 4.4) --------------------------------------------------------------
+
+fn comp_wait_refuse(uint64 code) -> uint64 {
+    if code != 182 { ar_set_err(code) }
+    return COMP_HI | code
+}
+
+fn comp_svc_wait(uint64 out, uint64 max, uint64 timeout) -> uint64 {
+    if comp_have == 0 { return comp_wait_refuse(E_UI_NO_SURFACE) }
+    uint64 entry = sys_ticks()
+    comp_wait_entry = entry
+    uint64 v = 0
+    if max == 0 || max > COMP_MAX_EVENTS { v = E_UI_EVBUF }
+    if v == 0 && svc_ptr_ok(out, max * COMP_REC) == 0 { v = 182 }
+    if v != 0 {
+        comp_svc_tick()
+        comp_wait_exit = sys_ticks()
+        return comp_wait_refuse(v)
+    }
+    uint64 t = timeout & 0xFFFFFFFF
+    uint64 forever = 0
+    if t == 0xFFFFFFFF { forever = 1 }
+    uint64 deadline = entry + (t + UI_TICK_MS - 1) / UI_TICK_MS
+    if comp_svc_tick() != 0 { return 0 }
+    while comp_qn == 0 {
+        if forever == 0 && sys_ticks() >= deadline { break }
+        comp_idle()
+        if comp_tick_once() != 0 { return 0 }
+    }
+    uint64 n = comp_queue_take(out, max)
+    comp_wait_exit = sys_ticks()
+    return n
+}
+
+// ---- clock (nr 16, SPEC 4.5) -------------------------------------------------------------------
+
+fn comp_svc_clock(uint64 out, uint64 out_len, uint64 unused) -> uint64 {
+    uint64 v = 0
+    if out_len < COMP_CLOCK_LEN { v = E_UI_INFO_SHORT }
+    if v == 0 && svc_ptr_ok(out, COMP_CLOCK_LEN) == 0 { v = 182 }
+    if v == 0 {
+        uint64 unix = comp_layer_unix()
+        uint64 flags = 0
+        if unix != 0 { flags = 1 }
+        if ui_tz_usr != 0 { flags = flags | 2 }
+        store64(out, unix)
+        store64(out + 8, ui_tz)
+        store32(out + 16, flags)
+        store32(out + 20, 0)
+    }
+    if v != 0 && v != 182 { ar_set_err(v) }
+    comp_svc_tick()
+    if v == 0 { return 1 }
+    return v
+}
+
+// ---- the one entry for 13-16, with one exit ----------------------------------------------------
+
+// Every return from a service is "the app is alive" for the hang rule (SPEC 8), refusals included,
+// and the call leaves the interrupts masked as the trap's return path expects.
+fn comp_svc(uint64 nr, uint64 a1, uint64 a2, uint64 a3) -> uint64 {
+    uint64 r = 0
+    if nr == 13 { r = comp_svc_info(a1, a2, a3) }
+    if nr == 14 { r = comp_svc_present(a1, a2, a3) }
+    if nr == 15 { r = comp_svc_wait(a1, a2, a3) }
+    if nr == 16 { r = comp_svc_clock(a1, a2, a3) }
+    if comp_have != 0 { comp_last_alive = sys_ticks() }
+    comp_irq_off()
+    return r
+}
+
+// ---- the blit and the recopy (SPEC 4.3, 8) -----------------------------------------------------
+
+// Copies the surface to `dst` (rows `pitch` bytes apart) with its top-left at (ox, oy), clipped to
+// [cx0, cx1) x [cy0, cy1), alpha forced; returns the pixels copied. 0 unless comp_buf_live() and the
+// buffer is still the program's arena. ox and oy are screen coordinates of a window that is on
+// the screen (D11), so they are not negative.
+fn comp_blit(uint64 dst, uint64 pitch, uint64 ox, uint64 oy, uint64 cx0, uint64 cy0, uint64 cx1, uint64 cy1) -> uint64 {
+    if comp_buf_live() == 0 { return 0 }
+    if svc_ptr_ok(comp_buf, comp_w * 4 * comp_h) == 0 { return 0 }
+    uint64 n = 0
+    uint64 sy = 0
+    while sy < comp_h {
+        uint64 dy = oy + sy
+        if dy >= cy0 && dy < cy1 {
+            uint64 sx = 0
+            while sx < comp_w {
+                uint64 dx = ox + sx
+                if dx >= cx0 && dx < cx1 {
+                    store32(dst + dy * pitch + dx * 4, load32(comp_buf + (sy * comp_w + sx) * 4) | 0xFF000000)
+                    n = n + 1
+                }
+                sx = sx + 1
+            }
+        }
+        sy = sy + 1
+    }
+    return n
+}
+
+// the shared recopy: the whole surface again, from comp_buf as it is NOW, iff it is still live;
+// returns the pixels it asked the layer for
+fn comp_recopy() -> uint64 {
+    if comp_buf_live() == 0 { return 0 }
+    comp_layer_copy(comp_buf, 0, 0, comp_w, comp_h)
+    return comp_w * comp_h
+}
+
+// decimal text of v in comp_numbuf, NUL-terminated; returns its address
+static u8[24] comp_numbuf
+fn comp_dec(uint64 v) -> uint64 {
+    uint64 n = 1
+    uint64 t = v
+    while t >= 10 {
+        n = n + 1
+        t = t / 10
+    }
+    store8(comp_numbuf + n, 0)
+    uint64 i = n
+    t = v
+    while i > 0 {
+        i = i - 1
+        store8(comp_numbuf + i, 48 + t % 10)
+        t = t / 10
+    }
+    return comp_numbuf
+}
+
+// ---- teardown (SPEC 8, plan D6) ----------------------------------------------------------------
+
+// the kills attributed since boot (cmd_ui's third line), and the last quit's request-to-end ticks
+static uint64 comp_kills_svc = 0
+static uint64 comp_kills_timer = 0
+static uint64 comp_quit_end = 0
+static uint64 comp_quit_end_set = 0
+fn comp_kills_v() -> uint64 { return comp_kills_svc + comp_kills_timer }
+fn comp_kills_svc_v() -> uint64 { return comp_kills_svc }
+fn comp_kills_timer_v() -> uint64 { return comp_kills_timer }
+// ticks from the last app's first quit request to its comp_end; COMP_NONE before any app was asked
+const u64 COMP_NONE = 0xFFFFFFFFFFFFFFFF
+fn comp_quit_end_v() -> uint64 {
+    if comp_quit_end_set == 0 { return COMP_NONE }
+    return comp_quit_end
+}
+
+// 405 / 406 iff the compositor itself issued this kill (D4): the exit code is the one marked at the
+// kill site. A program that exits with 0xE001 by its own proc_exit marks nothing and gets 0; so does
+// the overrun (0xE000) and a fault (0xF000 + vector), which are not the compositor's kills.
+fn comp_kill_attr(uint64 rc) -> uint64 {
+    if prog_kill_code_v() != rc { return 0 }
+    if rc == APP_EXIT_KILLED { return E_UI_APP_KILLED }
+    if rc == APP_EXIT_HUNG { return E_UI_APP_HUNG }
+    return 0
+}
+
+// The one teardown point, called by the launcher right after the program returns and before
+// arx_release(). A no-op when no surface was created (so a stale kill code from an earlier launch
+// attributes nothing). Prints `<name>: <N> console bytes discarded` when N > 0, notes how long the
+// last quit took, releases the layer, attributes the kill (D4, D6: `rec_event(13, code, rc)` and
+// `ar_set_err(code)`, counted as a service kill when comp_quit_check issued it, else as a timer
+// kill), and forgets the buffer, the queue and the app state. Returns 0, 405 or 406, which the
+// launcher hands to comp_say_reason after its own exit line.
+fn comp_end(uint64 rc, uint64 name) -> uint64 {
+    if comp_have == 0 { return 0 }
+    uint64 code = comp_kill_attr(rc)
+    if comp_quit_req != 0 {
+        comp_quit_end = sys_ticks() - comp_quit_at
+        comp_quit_end_set = 1
+    }
+    if comp_con_discarded != 0 {
+        puts(name)
+        puts(": ")
+        puts(comp_dec(comp_con_discarded))
+        puts(" console bytes discarded")
+        nl()
+    }
+    comp_layer_release()
+    if code != 0 {
+        if comp_kill_in_svc != 0 { comp_kills_svc = comp_kills_svc + 1 } else { comp_kills_timer = comp_kills_timer + 1 }
+        rec_event(13, code, rc)
+        ar_set_err(code)
+    }
+    comp_app_reset()
+    return code
+}
+
+// The launcher's reason line, after its `<name>: exit=N` (D6): `<name>: APP_EXIT_KILLED: <text> (E405)`
+// or `<name>: APP_EXIT_HUNG: <text> (E406)`, the text ar_strerror's. Nothing for any other code.
+fn comp_say_reason(uint64 name, uint64 code) {
+    uint64 tag = 0
+    if code == E_UI_APP_KILLED { tag = ": APP_EXIT_KILLED: " }
+    if code == E_UI_APP_HUNG { tag = ": APP_EXIT_HUNG: " }
+    if tag == 0 { return }
+    puts(name)
+    puts(tag)
+    puts(ar_strerror(code))
+    puts(" (E")
+    puts(comp_dec(code))
+    puts(")")
+    nl()
+}

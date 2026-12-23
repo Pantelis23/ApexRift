@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arm64_obsprog.kr -- the handset fixture progs/obs.kr, RUN: the real container, at
+// EL0, through the real service path (phone-observe Task 6 fix round 1, review I2).
+//
+// WHY A SEPARATE IMAGE. The compile row proves obs.kr builds; it says nothing about
+// what it DOES, and three USER STOPs depend on three properties of it: quiet makes
+// no service call during its burn (STOP 4 step 3, "equal svcs"), spin makes none
+// (step 4), and partial leaves its line open (step 5). Without this, a fixture bug
+// surfaces as a red handset step blamed on the F2 kernel code. It is NOT part of
+// arm64_preempt.kr: a64emu replays that file byte for byte on an instruction-count
+// clock that cannot afford 2^20-iteration chunks.
+//
+// THE BYTES ARE THE SHIPPED ONES: tests/fixtures/obs_prog_fixture.kr is
+// `krc --emit=arx progs/obs.kr`, unpatched (tools/gen-svc-fixture.sh asserts the
+// flags rather than patching them), and test-arm64.sh re-generates it and fails on
+// any difference (the DRIFT row).
+//
+// WHAT IS NOT ASSERTED: wall-clock gaps between tick lines. Under TCG they depend on
+// host load; the handset measures them (USER STOPs 3-5). Lines and service counts are
+// enough here.
+import "../arch/arm64/arm64_heap.kr"
+import "../std/uart_pl011.kr"
+import "../std/cstr.kr"
+import "../core/heap_core.kr"
+import "../core/arena.kr"
+import "../core/blockdev.kr"
+import "../core/blockdev_noufs.kr"
+import "../core/blockdev_ram.kr"
+import "../core/blockdev_novirtio.kr"
+import "../core/errno.kr"
+import "../core/arfs.kr"
+import "../core/fsjournal.kr"
+import "../core/arx.kr"
+import "../core/arxsvc.kr"
+import "../arch/arm64/arxsvc_a64.kr"
+import "../arch/arm64/a64_vectors.kr"
+import "../arch/arm64/mmu_arm64.kr"
+import "../arch/arm64/a64_svc.kr"
+import "../arch/arm64/a64_gic.kr"
+import "fixtures/obs_prog_fixture.kr"
+
+@builtin_override
+fn alloc(uint64 n) -> uint64 {
+    uint64 want = (n + 15) & 0xFFFFFFFFFFFFFFF0
+    if want > A64_HEAP_LEN - a64_bump {
+        uint64 m = "obsprog: heap exhausted\n"
+        write(1, m, str_len(m))
+        while 1 { }
+    }
+    uint64 p = A64_HEAP_BASE + a64_bump
+    a64_bump = a64_bump + want
+    return p
+}
+@builtin_override
+fn dealloc(uint64 _p) { }
+
+static uint64 A64_ARENA_BASE = 0x50000000
+static uint64 A64_ARENA_LEN  = 4194304
+fn ar_mm_set_nx(uint64 base, uint64 len) -> uint64 { return mmu_el0_protect(base, len, 1, 0) }
+fn ar_mm_sync_icache(uint64 base, uint64 len) { a64_vec_sync_icache(base, len) }
+fn ar_mm_protect(uint64 b, uint64 l, uint64 w, uint64 x) -> uint64 { return mmu_el0_protect(b, l, w, x) }
+fn arx_host_arch() -> uint64 { return 2 }
+static uint64 fs_ready = 0
+static uint64 rec_events = 0
+fn rec_event(uint64 _k, uint64 _c, uint64 _a) { rec_events = rec_events + 1 }
+
+static u8[32] NB
+static u8[32] HB
+static u8[8] ONEC
+// While a program runs, its console output is CAPTURED here instead of going to the
+// UART: svc_con_write reaches the embedder's putc one byte at a time, so this is
+// the exact byte stream the handset's console would carry.
+static u8[8192] CAP
+static uint64 cap_len = 0
+static uint64 cap_on = 0
+fn putc(uint64 c) {
+    if cap_on != 0 {
+        if cap_len < 8192 { store8(CAP + cap_len, c)  cap_len = cap_len + 1 }
+        return
+    }
+    store8(ONEC, c)  write(1, ONEC, 1)
+}
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+fn a64_dec(uint64 v) { uint64 n = fmt_uint(NB, v)  write(1, NB, n) }
+fn put_hex(uint64 v) { cstr_u64_hex0x(HB, 32, v, 8)  puts(HB) }
+@builtin_override
+fn print(uint64 v) -> uint64 { a64_dec(v)  return 0 }
+fn a64_fault_after_report() { putsn("OBSPROG DONE")  while 1 { } }
+
+static uint64 fails = 0
+fn row(uint64 name, uint64 ok) {
+    if ok != 0 { puts("PASS ") } else { puts("FAIL ")  fails = fails + 1 }
+    putsn(name)
+}
+
+// QEMU virt's GICv3, from its own device tree: intc@8000000 reg =
+// <0x8000000 0x10000  0x80a0000 0xf60000>. Distributor then redistributor.
+static uint64 VIRT_GICD = 0x8000000
+static uint64 VIRT_GICR = 0x80a0000
+
+// --- what the per-tick hook records ------------------------------------------
+// prog_live_set's hook runs on every tick that interrupted PROGRAM code, so it
+// sees the program's service count as the machine does. From it:
+//   * the longest stretch of ticks over which the count did not move (a program
+//     that makes no service call has one as long as its burn),
+//   * the number of ticks at which the console capture ended mid-line,
+//   * the count as of the fifth call,
+//   * the tick at which the capture first ended in "/s\n" -- the end of quiet's
+//     "obs: calibrated N/s" line, i.e. the start of its silent burn.
+static uint64 h_n = 0
+static uint64 h_cal = 0
+// The longest silent run counted ONLY over ticks after h_cal (re-review 3 M-4):
+// the calibration window cannot lend the burn a silence it does not have.
+static uint64 h_pflat = 0
+static uint64 h_pflat_max = 0
+static uint64 h_last = 0
+static uint64 h_flat = 0
+static uint64 h_flat_max = 0
+static uint64 h_mid = 0
+static uint64 h_at5 = 0
+fn h_live(uint64 _now) -> uint64 {
+    h_n = h_n + 1
+    uint64 s = prog_svcs_v()
+    if h_n > 1 {
+        if s == h_last { h_flat = h_flat + 1 } else { h_flat = 0 }
+    }
+    if h_flat > h_flat_max { h_flat_max = h_flat }
+    if h_cal != 0 && h_n > h_cal {
+        if s == h_last { h_pflat = h_pflat + 1 } else { h_pflat = 0 }
+        if h_pflat > h_pflat_max { h_pflat_max = h_pflat }
+    }
+    h_last = s
+    if cap_len > 0 {
+        if load8(CAP + cap_len - 1) != 10 { h_mid = h_mid + 1 }
+    }
+    if h_n == 5 { h_at5 = s }
+    if h_cal == 0 && cap_len >= 3 {
+        if load8(CAP + cap_len - 3) == 47 && load8(CAP + cap_len - 2) == 115 && load8(CAP + cap_len - 1) == 10 { h_cal = h_n }
+    }
+    return 0
+}
+
+static uint64 obs_buf = 0
+// Run the REAL obs.arx at EL0 with `cmd` as its command line and `budget` ticks.
+// Returns its exit value; the console bytes are in CAP[0..cap_len).
+fn run_obs(uint64 cmd, uint64 budget) -> uint64 {
+    svc_set_cmdline(cmd)
+    uint64 entry = arx_load_image(obs_buf, OBS_PROG_LEN)
+    if entry == 0 { puts("  obs.arx refused, error ")  a64_dec(ar_errno())  nl()  return 0xBAD }
+    h_n = 0  h_last = 0  h_flat = 0  h_flat_max = 0  h_mid = 0  h_at5 = 0  h_cal = 0  h_pflat = 0  h_pflat_max = 0
+    cap_len = 0
+    cap_on = 1
+    prog_budget_set(budget)
+    uint64 rc = a64_el0_run(entry, svc_stack_top(), 0)
+    cap_on = 0
+    arx_release()
+    svc_handles_reset()
+    return rc
+}
+fn diag(uint64 what) {
+    puts("  ")  puts(what)
+    puts(": rc ")  put_hex(0)  nl()
+}
+fn show(uint64 tag, uint64 rc) {
+    puts("  ")  puts(tag)  puts(" rc ")  put_hex(rc)
+    puts(" ticks ")  a64_dec(h_n)  puts(" flat ")  a64_dec(h_flat_max)
+    puts(" mid ")  a64_dec(h_mid)  puts(" cal ")  a64_dec(h_cal)  puts(" pflat ")  a64_dec(h_pflat_max)  puts(" cap ")  a64_dec(cap_len)  nl()
+}
+
+// The capture is exactly `s`.
+fn cap_eq(uint64 s) -> uint64 {
+    uint64 n = cstr_len(s)
+    if cap_len != n { return 0 }
+    uint64 i = 0
+    while i < n {
+        if load8(CAP + i) != load8(s + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+// The capture, from `off`, starts with `s`.
+fn cap_has(uint64 off, uint64 s) -> uint64 {
+    uint64 n = cstr_len(s)
+    if off + n > cap_len { return 0 }
+    uint64 i = 0
+    while i < n {
+        if load8(CAP + off + i) != load8(s + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// flood line `i` (1-based) at `off`: `obs: flood <i>`, `x` padding, LF, 64 bytes.
+fn flood_line_ok(uint64 off, uint64 i) -> uint64 {
+    if cap_has(off, "obs: flood ") == 0 { return 0 }
+    if load8(CAP + off + 11) != 48 + i { return 0 }
+    uint64 j = 12
+    while j < 63 {
+        if load8(CAP + off + j) != 120 { return 0 }
+        j = j + 1
+    }
+    if load8(CAP + off + 63) != 10 { return 0 }
+    return 1
+}
+
+static uint64 setup_ok = 0
+fn setup() {
+    uint64 bad = 0
+    if a64_vectors_init() == 0 { bad = bad + 1 }
+    mmu_setup()
+    if mmu_el0_window(A64_ARENA_BASE, A64_ARENA_LEN) == 0 { bad = bad + 1 }
+    ar_arena_base = A64_ARENA_BASE
+    ar_arena_len  = A64_ARENA_LEN
+    arena_heap_init()
+    svc_init()
+    svc_stack_init()
+    prog_live_set(fn_addr("h_live"))
+    uint64 dtb = fdt_scan(0x40000000, 0x4C000000)
+    uint64 viafdt = 0
+    if dtb != 0 { viafdt = a64_gic_init_fdt(dtb) }
+    if viafdt == 0 { if a64_gic_init(VIRT_GICD, VIRT_GICR) == 0 { bad = bad + 1 } }
+    if a64_gic_ready() == 0 { bad = bad + 1 }
+    if a64_irq_install() == 0 { bad = bad + 1 }
+    if a64_timer_start(100) == 0 { bad = bad + 1 }
+    a64_irq_unmask()
+    obs_buf = alloc(OBS_PROG_LEN)
+    if obs_buf == 0 { bad = bad + 1 }
+    else { if obs_prog_build(obs_buf) != OBS_PROG_LEN { bad = bad + 1 } }
+    // The timer must be delivering before any row reads a tick count.
+    uint64 t0 = a64_ticks_v()
+    uint64 spins = 0
+    while spins < 40000000 {
+        if a64_ticks_v() - t0 >= 3 { spins = 40000000 } else { spins = spins + 1 }
+    }
+    if a64_ticks_v() - t0 < 3 { bad = bad + 1 }
+    if bad == 0 { setup_ok = 1 } else { puts("FAIL obs-setup ")  a64_dec(bad)  nl()  fails = fails + 1 }
+}
+
+fn main() -> uint64 {
+    pl011_init()
+    putsn("=== the handset fixture obs.arx, run at EL0 ===")
+    setup()
+    if setup_ok == 0 { putsn("OBSPROG DONE")  while 1 { } }
+
+    // tick 2 ------------------------------------------------------------------
+    uint64 rc = run_obs("tick 2", 3000)
+    show("tick", rc)
+    row("obs-tick-lines", rc == 0 && cap_eq("obs: start tick 2\nobs: t=1\nobs: t=2\nobs: done\n"))
+    // It polls the clock once per ~1 ms chunk, so the count moves every few
+    // ticks. h_n guards the measurement: a run that never ticked proves nothing.
+    row("obs-tick-svcs", h_n >= 50 && h_flat_max <= 5)
+
+    // quiet 2: a 2 s burn with no service call -----------------------------------
+    rc = run_obs("quiet 2", 3000)
+    show("quiet", rc)
+    uint64 qok = 0
+    if rc == 0 && cap_has(0, "obs: start quiet 2\nobs: calibrated ") != 0 {
+        uint64 p = cstr_len("obs: start quiet 2\nobs: calibrated ")
+        uint64 d = 0
+        while p + d < cap_len {
+            uint64 c = load8(CAP + p + d)
+            if c < 48 { break }
+            if c > 57 { break }
+            d = d + 1
+        }
+        if d > 0 && cap_has(p + d, "/s\nobs: done\n") != 0 && cap_len == p + d + cstr_len("/s\nobs: done\n") { qok = 1 }
+    }
+    // RELATIVE, NOT ABSOLUTE (phone-run Task 5 review M3). obs calibrates for
+    // 1 s, then burns twice the measured chunks; a host that speeds up between
+    // the phases ends the burn in fewer guest ticks, and the old absolute floor
+    // (150 ticks) failed under parallel gates with no kernel defect. The burn
+    // must instead be silent across at least 80 % of the ticks from the end of
+    // the calibrated line (h_cal) to the end of the run, and that span must be
+    // at least 20 ticks so the measurement means something. The silent run is
+    // measured over the post-calibration ticks ONLY (h_pflat_max; re-review 3
+    // M-4). A service call in the burn (mutant O2) keeps it to a few ticks, and
+    // a single one halfway (O9) to about half.
+    uint64 qpost = 0
+    if h_cal != 0 && h_n > h_cal { qpost = h_n - h_cal }
+    row("obs-quiet-silent-burn", qok != 0 && qpost >= 20 && h_pflat_max * 10 >= qpost * 8)
+
+    // partial 1 ------------------------------------------------------------------
+    rc = run_obs("partial 1", 3000)
+    show("partial", rc)
+    row("obs-partial-open", rc == 0 && cap_eq("obs: partial done\n") && h_mid >= 100)
+
+    // spin: killed by the budget, and silent after its start line ---------------
+    rc = run_obs("spin", 50)
+    show("spin", rc)
+    row("obs-spin-killed", rc == PROG_EXIT_OVERRUN && cap_eq("obs: start spin 0\n") && h_n >= 20 && prog_svcs_v() == h_at5)
+
+    // flood 3 ----------------------------------------------------------------------
+    rc = run_obs("flood 3", 3000)
+    show("flood", rc)
+    uint64 hl = cstr_len("obs: start flood 3\n")
+    uint64 fok = 0
+    if rc == 0 && cap_has(0, "obs: start flood 3\n") != 0 && cap_len == hl + 192 + cstr_len("obs: done\n") {
+        if flood_line_ok(hl, 1) != 0 && flood_line_ok(hl + 64, 2) != 0 && flood_line_ok(hl + 128, 3) != 0 {
+            if cap_has(hl + 192, "obs: done\n") != 0 { fok = 1 }
+        }
+    }
+    row("obs-flood-64", fok)
+
+    // usage: four ways to be wrong ------------------------------------------------
+    uint64 uok = 1
+    uint64 u = "usage: obs tick|quiet|partial S | spin | flood K\n"
+    rc = run_obs("bogus", 3000)
+    if rc != 2 || cap_eq(u) == 0 { uok = 0 }
+    rc = run_obs("tick", 3000)
+    if rc != 2 || cap_eq(u) == 0 { uok = 0 }
+    rc = run_obs("tick 0", 3000)
+    if rc != 2 || cap_eq(u) == 0 { uok = 0 }
+    rc = run_obs("", 3000)
+    if rc != 2 || cap_eq(u) == 0 { uok = 0 }
+    row("obs-usage", uok)
+
+    puts("fails: ")  a64_dec(fails)  nl()
+    if fails == 0 { putsn("OBSPROG OK") }
+    putsn("OBSPROG DONE")
+    while 1 { }
+    return 0
+}
+
+fn arx_mod_alloc(uint64 _n) -> uint64 { return 0 }
+fn arx_mod_free(uint64 _p) { }

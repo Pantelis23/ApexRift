@@ -66,6 +66,10 @@ echo "=== compile (arch/arm64/a64_sysreg.kr witness) ==="
 abi_fail=0
 python3 "$DIR/tools/check_mmu_abi.py" "$RECWBIN" || abi_fail=1
 
+# It reads the scripts and runs none of them. See tools/handset_guard.sh.
+echo "=== no script reaches the phone without asking ==="
+python3 "$DIR/tools/check_handset_guard.py" || { echo "  FAIL: tools/check_handset_guard.py"; abi_fail=1; }
+
 # --- the board sources compile at all -----------------------------------------
 #
 # NOTHING IN EITHER GATE BUILT THESE, and that was found the hard way rather
@@ -121,11 +125,93 @@ if [ $board_fail -eq 0 ]; then
     python3 "$DIR/tools/check_mmu_abi.py" "$DIR/board_compile.img" >/dev/null 2>&1 \
         && echo "  PASS: begonia.kr's raw asm words still get x0 unclobbered" \
         || { echo "  FAIL: check_mmu_abi on begonia.kr"; board_fail=1; }
+    # NO FP/SIMD IN THE KERNEL (phone-observe Task 5 review M1). The exception
+    # stubs save the general registers and no FP state, which is right only
+    # while no service and no interrupt-side hook touches a V register, FPCR or
+    # FPSR; a program using floats would otherwise come back from a tick with
+    # its FP state changed. Decoded from the image's own words, up to the last
+    # `ret`. Its mutant (B35, a f64 add in beg_run_report) is in
+    # tools/mutate_phobs.sh.
+    python3 "$DIR/tools/check_no_fp.py" "$DIR/board_compile.img" \
+        || { echo "  FAIL: begonia.kr's kernel code touches FP/SIMD state"; board_fail=1; }
 fi
 rm -f "$DIR/board_compile.img"
+# The handset fixture (phone-observe Task 6). progs/obs.kr is an EL0 program, not
+# a board entry, so the loop above never sees it; it is built the way the phone
+# builds it (build-phone/obs.arx). Type-checking is the coverage a desktop has:
+# what it DOES is measured by USER STOPs 1 and 3-5 on the handset.
+OBS_TMP="$(mktemp -d)"
+if "$KRC" --asm-strict --arch=arm64 --target=none --emit=arx "$DIR/progs/obs.kr" -o "$OBS_TMP/obs.arx" >/dev/null 2>&1; then
+    echo "  PASS: progs/obs.kr compiles (the handset fixture)"
+else
+    echo "  FAIL: progs/obs.kr does not compile:"
+    "$KRC" --asm-strict --arch=arm64 --target=none --emit=arx "$DIR/progs/obs.kr" -o "$OBS_TMP/obs.arx" 2>&1 | sed 's/^/    /' | head -20
+    board_fail=1
+fi
+rm -rf "$OBS_TMP"
 [ $board_fail -eq 0 ] || abi_fail=1
 
-command -v qemu-system-aarch64 >/dev/null 2>&1 || exit $abi_fail
+# --- the handset's run-observability wiring (phone-observe) ---------------------
+#
+# The pieces are proven under QEMU further down (the obs witness, the preempt and
+# remote harnesses). What connects them on the phone -- begonia registering the
+# flush hook, flushing after `running...` and `on core`, gating every push on
+# DTR -- runs only on the handset, so it is pinned as source rules here, before
+# the qemu guard, so a qemu-less runner still checks it. Every rule has a mutant
+# in tools/mutate_phobs.sh, and the checker fails on a drifted row count.
+echo "=== the handset's run-observability wiring ==="
+python3 "$DIR/tools/check_phobs_wiring.py" || { echo "  FAIL: tools/check_phobs_wiring.py"; abi_fail=1; }
+
+# --- the handset's run / working-directory wiring (phone-run) --------------------
+#
+# The same shape, for phone-run: tests/arm64_phrun.kr proves the pure units under
+# QEMU below; what connects them on the phone -- one launch path (beg_launch) for
+# every program, the shared load, later `run`, `/bin`, `cd` and `save` -- is
+# pinned as source rules, before the qemu guard. Every rule has a mutant in
+# tools/mutate_phrun.sh, and the checker fails on a drifted row count.
+echo "=== the handset's run / working-directory wiring ==="
+python3 "$DIR/tools/check_phrun_wiring.py" || { echo "  FAIL: tools/check_phrun_wiring.py"; abi_fail=1; }
+
+# The kernel swap's stale cache lines, under this tree's own emulator: no qemu, no phone
+# image. Its mutants are TW44-TW75 in tools/mutate_phobs.sh.
+echo "=== the stale cache lines of a kernel swap ==="
+bash "$DIR/tools/check_adopt.sh" || { echo "  FAIL: tools/check_adopt.sh"; abi_fail=1; }
+
+# The superblock repair `ufs rescue` runs, on whole volumes on the host. Mutants:
+# tools/mutate_fsrescue.sh.
+echo "=== rebuilding a lost superblock ==="
+bash "$DIR/tools/check_fsrescue.sh" || { echo "  FAIL: tools/check_fsrescue.sh"; abi_fail=1; }
+
+# CRC32C (ArFS integrity stage 1) against a bitwise reference, on the host. Mutants: tools/mutate_crc32c.sh.
+echo "=== CRC32C known answers ==="
+bash "$DIR/tools/check_crc32c.sh" || { echo "  FAIL: tools/check_crc32c.sh"; abi_fail=1; }
+
+# The fsck planner (ArFS integrity stage 1, Task 3), CHECK mode, on whole volumes on the host.
+# Mutants: tools/mutate_fsck.sh.
+echo "=== fsck plans every structural check ==="
+bash "$DIR/tools/check_fsck.sh" || { echo "  FAIL: tools/check_fsck.sh"; abi_fail=1; }
+
+# THE SAME TWO HARNESSES AS ARM64 CODE. The two calls above build --arch=x86_64; the phone runs
+# the arm64 build of fsck and the table CRC, and KernRift has miscompiled arm64 twice. So both are
+# built again --arch=arm64 --target=linux and run under the static qemu-aarch64
+# (tools/qemu-user.sh, as test.sh's arm64 store rows): every fsck row and image, and the RFC 3720
+# answers through crypto/crc32c_nohw.kr (tools/crc32c_check_a64.kr), against the Python reference
+# rather than against the same table. Without the emulator they are a DECLARED, COUNTED skip.
+. "$DIR/tools/qemu-user.sh"
+if qemu_aarch64_user; then
+    echo "=== CRC32C known answers, arm64 build under qemu-aarch64 ==="
+    bash "$DIR/tools/check_crc32c.sh" --arm64 || { echo "  FAIL: tools/check_crc32c.sh --arm64"; abi_fail=1; }
+    echo "=== fsck plans every structural check, arm64 build under qemu-aarch64 ==="
+    bash "$DIR/tools/check_fsck.sh" --arm64 || { echo "  FAIL: tools/check_fsck.sh --arm64"; abi_fail=1; }
+else
+    echo "  SKIP: 2 arm64 host rows, CRC32C known answers and fsck ($QEMU_AARCH64_WHY)"
+    A64_SKIPPED="${A64_SKIPPED:-}${A64_SKIPPED:+; }2 arm64 host rows (no static qemu-aarch64)"
+fi
+
+if ! command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    [ -n "${A64_SKIPPED:-}" ] && echo "=== arm64 host rows SKIPPED: $A64_SKIPPED ==="
+    exit $abi_fail
+fi
 
 # SERIAL TO A FILE, NOT A PIPE. qemu block-buffers its stdout when that stdout
 # is a pipe, and this guest never exits -- it parks on `b .` and is killed by
@@ -273,6 +359,7 @@ if "$KRC" --asm-strict --freestanding --emit=image --image-header --arch=arm64 -
                     "every job returned the hash the boot core computes:SMP WORK OK" \
                     "a post over a running job is refused:SMP BUSY REFUSED OK" \
                     "starting a running slot is refused and it keeps working:SMP RESTART REFUSED OK" \
+                    "the running-core mask counts started and already-on cores, not refused starts:SMP ON MASK OK" \
                     "a secondary has FP and SIMD on:SMP FP OK" \
                     "a fault on a secondary is recorded as EL1 sync, undefined instruction:fault vector 0x0000000000000005 ec 0x0000000000000000" \
                     "and the fault names its instruction and spares the other core:SMP FAULT RECORDED OK" \
@@ -654,7 +741,7 @@ if "$KRC" --asm-strict --freestanding --emit=image --image-header --arch=arm64 -
         sleep 0.2
     done
     pkill -f "kernel $SVCP_BIN" >/dev/null 2>&1
-    for r in arena-ready blockdev mkfs input-create input-write arx-create arx-write svc-table \
+    for r in arena-ready blockdev mkfs mkfs-lostfound input-create input-write arx-create arx-write svc-table \
              svc-stack-in-arena arx-load wants-services-flag direct-call-result \
              program-result output-exists output-length output-matches-input \
              no-pointer-refusals vectors svc-gate-installed el0-arx-write \
@@ -750,7 +837,13 @@ if "$KRC" --asm-strict --freestanding --emit=image --image-header --arch=arm64 -
              gic-init gic-ready irq-vectors-installed timer-start \
              "the timer interrupt is delivered" \
              "a spinning EL0 program is killed" "and the overrun was counted" \
-             "still runs programs after a kill" "a normal program is NOT killed"; do
+             "still runs programs after a kill" "a normal program is NOT killed" \
+             "live: selftest" "live: service calls are counted exactly" \
+             "flush: once per returned service" "flush: services run with IRQs masked" \
+             "flush: it runs inside the service" "live: the hook itself runs at EL1" \
+             "live: the count restarts at each launch" \
+             "live: the hook runs while a program spins" "live: it runs only over EL0 code" \
+             "live: a spinner makes no service calls" "live: never with no program loaded"; do
         if grep -qa "PASS $r" "$PRE_LOG"; then
             echo "  PASS: preempt row '$r'"
         else
@@ -770,6 +863,122 @@ if "$KRC" --asm-strict --freestanding --emit=image --image-header --arch=arm64 -
     fi
 else
     echo "  FAIL: the preemption witness did not compile"; fail=1
+fi
+
+# --- the handset fixture progs/obs.kr, RUN (phone-observe Task 6, review I2) -----
+#
+# The compile row above says obs.kr builds. This runs the real container at EL0
+# through the real service path and checks what USER STOPs 3-5 depend on: quiet and
+# spin make no service call during their burn, partial leaves its line open, tick
+# polls the clock, flood writes 64-byte lines, and the exit values. Its own image,
+# not part of arm64_preempt (a64emu replays that one on an instruction clock).
+#
+# THE FIXTURE IS GENERATED, so a DRIFT row first: regenerate it from progs/obs.kr
+# and compare (line 2 is the regenerate command, which names the output path and is
+# not part of the bytes). A stale fixture would make every behaviour row below prove
+# a program that is no longer the one the handset runs.
+OBSP_DECLARED=7
+echo "=== the handset fixture obs.arx at EL0 ==="
+OBSP_TMP="$(mktemp -d)"
+if ARCH=arm64 SRC=progs/obs.kr OUT="$OBSP_TMP/fx.kr" PREFIX=OBS_PROG FN=obs_prog_build EXPECT=0 \
+        "$DIR/tools/gen-svc-fixture.sh" >/dev/null 2>&1 \
+   && diff <(sed 2d "$OBSP_TMP/fx.kr") <(sed 2d "$DIR/tests/fixtures/obs_prog_fixture.kr") >/dev/null; then
+    echo "  PASS: obs fixture row 'obs-fixture-drift' (tests/fixtures/obs_prog_fixture.kr is progs/obs.kr's container)"
+else
+    echo "  FAIL: obs fixture row 'obs-fixture-drift': regenerate with the command in the fixture's header"; fail=1
+fi
+rm -rf "$OBSP_TMP"
+OBSP_BIN="$DIR/a64_obsprog.img"
+OBSP_LOG="$DIR/a64_obsprog.log"
+if "$KRC" --asm-strict --freestanding --emit=image --image-header --arch=arm64 --target=none \
+        --stack-top=0x40800000 --load-addr=0x40080000 \
+        "$DIR/tests/arm64_obsprog.kr" -o "$OBSP_BIN" >/dev/null 2>&1; then
+    rm -f "$OBSP_LOG"; : > "$OBSP_LOG"
+    timeout 90 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a72 -m 512 \
+        -display none -serial "file:$OBSP_LOG" -monitor none -kernel "$OBSP_BIN" >/dev/null 2>&1 &
+    OBSP_Q=$!
+    for _ in $(seq 1 400); do
+        grep -qa "OBSPROG DONE" "$OBSP_LOG" 2>/dev/null && break
+        sleep 0.2
+    done
+    kill $OBSP_Q >/dev/null 2>&1; wait $OBSP_Q 2>/dev/null
+    OBSP_N=0
+    for r in obs-tick-lines obs-tick-svcs obs-quiet-silent-burn obs-partial-open \
+             obs-spin-killed obs-flood-64 obs-usage; do
+        OBSP_N=$((OBSP_N + 1))
+        if grep -qa "^PASS $r\$" "$OBSP_LOG"; then
+            echo "  PASS: obs fixture row '$r'"
+        else
+            echo "  FAIL: obs fixture row '$r'"; fail=1
+        fi
+    done
+    # THE DECLARED COUNT, so a row added to the harness and not to this list (or the
+    # reverse) fails here instead of going unchecked.
+    OBSP_PASS="$(grep -ac "^PASS " "$OBSP_LOG")"
+    if [ "$OBSP_N" -eq "$OBSP_DECLARED" ] && [ "$OBSP_PASS" -eq "$OBSP_DECLARED" ] \
+       && ! grep -qa '^FAIL' "$OBSP_LOG" && grep -qa "OBSPROG OK" "$OBSP_LOG"; then
+        echo "  PASS: the obs fixture harness printed exactly the $OBSP_DECLARED declared PASS rows"
+    else
+        echo "  FAIL: the obs fixture harness: declared $OBSP_DECLARED, listed $OBSP_N, passed $OBSP_PASS, or it did not finish clean"; fail=1
+    fi
+else
+    echo "  FAIL: the obs fixture harness did not compile"; fail=1
+fi
+
+# --- phone run: the /bin rule, the working directory, the mount generation ----
+#
+# begonia.kr runs only on the handset, so what is a DECISION rather than a device
+# access was split into pure files (core/shpath.kr, core/cwd.kr) and is proven
+# here over ArFS on a RAM disk: the /bin path rule, three per-session working
+# directories validated against the ArFS mount generation (a stale directory is
+# refused with 507, never silently re-rooted), and an EL0 program loaded relative
+# to a directory. tools/mutate_phrun.sh names, for every row, the mutant that must
+# turn it red.
+PHR_DECLARED=43
+echo "=== phone run: /bin, the working directory and the file loader ==="
+PHR_BIN="$DIR/arm64_phrun.img"
+PHR_LOG="$DIR/arm64_phrun.log"
+if "$KRC" --asm-strict --freestanding --emit=image --image-header --arch=arm64 --target=none \
+        --stack-top=0x40800000 --load-addr=0x40080000 \
+        "$DIR/tests/arm64_phrun.kr" -o "$PHR_BIN" >/dev/null 2>&1; then
+    rm -f "$PHR_LOG"; : > "$PHR_LOG"
+    timeout 90 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a72 -m 512 \
+        -display none -serial "file:$PHR_LOG" -monitor none -kernel "$PHR_BIN" >/dev/null 2>&1 &
+    PHR_Q=$!
+    for _ in $(seq 1 400); do
+        grep -qa "PHRUN DONE" "$PHR_LOG" 2>/dev/null && break
+        sleep 0.2
+    done
+    kill $PHR_Q >/dev/null 2>&1; wait $PHR_Q 2>/dev/null
+    PHR_N=0
+    for r in shp-bare shp-slash shp-empty shp-cap shp-dots shp-label-basename shp-label-cap shp-hex-byte-ok shp-hex-byte-bad cwd-default-root cwd-cd-dir \
+             cwd-cd-file-145 cwd-cd-missing cwd-slots-independent cwd-path cwd-path-depth-142 \
+             cwd-stale-507 cwd-stale-mount cwd-root-no-stale load-relative \
+             claim-forgets-kernel-blocks claim-resets-heap arena-reinit-after-overwrite \
+             load-no-buffer-506 load-buffer-freed load-module-283 \
+             rmdir-empty-ok rmdir-nonempty-92 rmdir-root-91 rmdir-own-cwd-91 \
+             rmdir-other-cwd-508 rmdir-other-ancestor-508 rmdir-other-stale-ok \
+             rmdir-file-145 save-new-ok save-exists-64 save-dir-64 save-noparent \
+             save-full-unlinks write-full-keeps-code flush-failure-counted \
+             insmod-before-launch insmod-leaves-upload; do
+        PHR_N=$((PHR_N + 1))
+        if grep -qa "^PASS $r\$" "$PHR_LOG"; then
+            echo "  PASS: phone-run row '$r'"
+        else
+            echo "  FAIL: phone-run row '$r'"; fail=1
+        fi
+    done
+    # THE DECLARED COUNT, so a row added to the harness and not to this list (or the
+    # reverse) fails here instead of going unchecked.
+    PHR_PASS="$(grep -ac "^PASS " "$PHR_LOG")"
+    if [ "$PHR_N" -eq "$PHR_DECLARED" ] && [ "$PHR_PASS" -eq "$PHR_DECLARED" ] \
+       && ! grep -qa '^FAIL' "$PHR_LOG" && grep -qa "PHRUN OK" "$PHR_LOG"; then
+        echo "  PASS: the phone-run harness printed exactly the $PHR_DECLARED declared PASS rows"
+    else
+        echo "  FAIL: the phone-run harness: declared $PHR_DECLARED, listed $PHR_N, passed $PHR_PASS, or it did not finish clean"; fail=1
+    fi
+else
+    echo "  FAIL: the phone-run harness did not compile"; fail=1
 fi
 
 # --- a program on another core, its services served here ----------------------
@@ -803,7 +1012,10 @@ if "$KRC" --asm-strict --freestanding --emit=image --image-header --arch=arm64 -
              "the same page made non-executable is refused on core 1" \
              "the timer kept running here" \
              "this core's tick did not kill a program on core 2" \
-             "and the program is still running there"; do
+             "and the program is still running there" \
+             "live: a remote program's service calls are counted" \
+             "live: the hook never runs for a program on another core" \
+             "flush: never on the program's core"; do
         if grep -qaF "PASS $r" "$RP_LOG"; then echo "  PASS: remote: $r"
         else echo "  FAIL: remote: $r"; fail=1; fi
     done
@@ -923,6 +1135,74 @@ if "$KRC" --asm-strict --freestanding --emit=image --image-header --arch=arm64 -
     fi
 else
     echo "  FAIL: the PWRAP witness did not compile"; fail=1
+fi
+
+# --- phone observability: the pure halves ------------------------------------
+#
+# core/txpush.kr (and, as later tasks land, proglive and kimg) are pure: no device,
+# no kernel, only arithmetic and function pointers. So the whole contract is proven
+# here under QEMU rather than on the handset, and the handset only has to prove the
+# real USB timing. The label list is DECLARED and the PASS count must equal its
+# length, so a row that silently stops printing fails instead of vanishing.
+OBS_BIN="$DIR/a64_obs.img"
+OBS_LOG="$DIR/a64_obs.log"
+echo "=== phone observability: pure halves (txpush, proglive, kimg) ==="
+if "$KRC" --asm-strict --freestanding --emit=image --image-header --arch=arm64 --target=none \
+        --stack-top=0x40800000 --load-addr=0x40080000 \
+        "$DIR/tests/fixtures/a64_obs_witness.kr" -o "$OBS_BIN" >/dev/null 2>&1; then
+    rm -f "$OBS_LOG"; : > "$OBS_LOG"
+    timeout 60 qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512 \
+        -display none -serial "file:$OBS_LOG" -monitor none -kernel "$OBS_BIN" >/dev/null 2>&1 &
+    OBS_QPID=$!
+    for _ in $(seq 1 300); do
+        grep -qa "OBS DONE" "$OBS_LOG" 2>/dev/null && break
+        sleep 0.2
+    done
+    kill "$OBS_QPID" >/dev/null 2>&1; wait "$OBS_QPID" 2>/dev/null
+    OBS_ROWS="txp-empty-no-call txp-empty-unlatches txp-reader-drains
+              txp-no-reader-bounded txp-blocked-one-call txp-blocked-resumed
+              txp-blocked-partial
+              txr-restart-stays-latched txr-stuck-run-entered txr-latched-next-push-one-call
+              txr-flood-bounded txr-reader-drains-pending
+              txr-full-flush-healthy-host txr-latched-stays-uncounted
+              txr-full-counts-while-latched
+              live-not-due-before live-due-at-period live-not-twice
+              live-next-from-now live-svc-change-resets-since
+              live-svc-same-keeps-since live-period-zero-off live-fmt-exact
+              live-fmt-tenths live-fmt-zero live-fmt-large live-fmt-cap
+              kimg-equal-ok kimg-longer-ok kimg-short-refused kimg-zero-refused
+              kimg-header-cut kimg-header-whole-ok kimg-offset-16 kimg-text-485 kimg-text-484
+              txr-restart-loses-nothing txr-replay-then-delivers-all txr-replay-counted
+              txr-replay-only-a-real-packet txr-inflight-only-is-pending
+              txr-replay-run-counts-and-resets txr-new-session-ends-run
+              txw-below-floor-is-wedge txw-at-floor-cannot-tell txw-attach-bytes-reset
+              txw-poll-healthy-never-wedged txw-poll-restart-reaches-old-packet txw-poll-true-wedge-judged
+              txw-slow-reader-never-wedged txw-second-restart-gets-grace
+              txw-idle-active-asks-nothing txw-idle-resume-then-reinit txw-idle-active-restarts-ladder
+              txw-idle-model-revived-without-a-host txw-idle-uncured-still-judged"
+    obs_n=0
+    for r in $OBS_ROWS; do
+        obs_n=$((obs_n+1))
+        if grep -qa "^PASS $r " "$OBS_LOG"; then
+            echo "  PASS: obs row '$r'"
+        else
+            echo "  FAIL: obs row '$r'"; fail=1
+        fi
+    done
+    if grep -qa "^FAIL " "$OBS_LOG"; then
+        echo "  FAIL: the OBS witness printed a FAIL row"; fail=1
+    fi
+    obs_pass="$(grep -ac '^PASS ' "$OBS_LOG")"
+    if [ "$obs_pass" -ne "$obs_n" ]; then
+        echo "  FAIL: OBS printed $obs_pass PASS rows, the declared list has $obs_n"; fail=1
+    else
+        echo "  PASS: obs PASS count equals the declared list ($obs_n)"
+    fi
+    if ! grep -qa "^OBS OK" "$OBS_LOG"; then
+        echo "  FAIL: the OBS witness did not finish clean"; fail=1
+    fi
+else
+    echo "  FAIL: the OBS witness did not compile"; fail=1
 fi
 
 # --- a64emu against QEMU -------------------------------------------------------
@@ -1318,7 +1598,7 @@ else
     # tally to say so -- the shape hardtest's PHONE_IMAGE_CAMPAIGNS fixed for the
     # campaign (krc-repin re-review R-3). A reader of the last line alone now
     # sees which kind of run this was.
-    A64_SKIPPED="${A64_SKIPPED:-}9 begonia-machine rows (no build-phone/Image or phone-os-project)"
+    A64_SKIPPED="${A64_SKIPPED:-}${A64_SKIPPED:+; }9 begonia-machine rows (no build-phone/Image or phone-os-project)"
 fi
 if "$KRC_E" --asm-strict --freestanding --arch=arm64 --target=none --emit=image --image-header \
         --stack-top=0x40800000 --load-addr=0x40080000 \

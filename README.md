@@ -320,11 +320,13 @@ that run the Windows client. A row whose tool is missing says so and skips
 loudly rather than passing. `test.sh` takes about half an hour on a desktop with
 KVM; `hardtest.sh` repeats it and takes hours.
 
-**`APEX_NO_HANDSET=1`** is for any machine without the phone attached. Six
+**`APEX_NO_HANDSET=1`** is for any machine without the phone attached. Five
 mutation campaigns drive a real Redmi Note 8 Pro over USB, and one needs the
 built phone image; with the variable set, `hardtest.sh` skips exactly those
-seven, by name, and counts them on its tally line. Without it, a missing phone
-fails, which is what the developer's own machine wants.
+six, by name, and counts them on its tally line. Without it, a missing phone
+fails, which is what the developer's own machine wants. The scripts in `tools/` that
+reach the phone refuse while it is set. Those that flash it also need **`APEX_FLASH=1`**,
+and the campaign that swaps mutated kernels in needs **`APEX_MUTANT=1`**.
 
 CI (`.github/workflows/ci.yml`) runs `./test.sh` and the hard gate on GitHub's
 runners from a fresh clone, bootstrapping the compiler the same way.

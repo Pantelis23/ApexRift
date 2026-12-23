@@ -299,6 +299,10 @@ fn uc_hit() {
     fake_post(5, 0, x + w + 5, y, 1, 0, 0)
     ck("H2.2", ui_next(ctx, 0) == 0, "a press released outside activates nothing")
     ck("H2.2", uc_click(ctx, x + 3, y + 3) == btn, "the click after it activates")
+    // a press whose release was lost: the compositor releases it at COMP_PTR_NOWHERE (core/compositor.kr)
+    fake_post(5, 0, x + 2, y + 2, 1, 1, 0)
+    fake_post(5, 0, 0xFFFF8000, 0xFFFF8000, 1, 0, 0)
+    ck("H2.2", ui_next(ctx, 0) == 0, "a press cancelled at (-32768, -32768) activates nothing")
     // a right-button click is not a click
     fake_post(5, 0, x + 2, y + 2, 2, 1, 0)
     fake_post(5, 0, x + 2, y + 2, 2, 0, 0)
@@ -2411,7 +2415,125 @@ fn uc_hello_clock_tick() {
     ui_close(ctx)
 }
 
+// ---- scenes (SP1 Plan B D15): `ui_check <dir> scene <id>` ----------------------------------------
+// The host's render of hello after a fixed event list, for the x86 gate's screendump comparisons
+// (rows X1-X4, XB5-XB7, XB10). Scenes are CUMULATIVE: each is the one before it plus its own events.
+//   x1 none | x2 x1 + 2 clicks on `tap` | x3 x2 + click `field`, TEXT a b c, KEY left, KEY backspace,
+//   KEY enter | x4 x3 + FOCUS 0, FOCUS 1, click `tap` | xz x4 + FOCUS 0, FOCUS 1, click `tap` |
+//   xw xz + WHEEL +3 at the `list` centre | xg xw + press at the `list` centre, MOVE to (320, -12),
+//   release there | xc xg + click `tap` | xu xw + WHEEL -3 at the `list` centre (not cumulative: after xw only)
+// Click points are the rect centres of H2.1's class-1 table (tap 8 48 624 32, field 8 88 192 32,
+// list 8 192 624 192), and the events end with EV_QUIT. The file is <dir>/scene_<id>.ppm, 640 x 480 P6,
+// written from the copy of the WHOLE app buffer the fake took at the last successful present.
+
+// the scene's rank (1 = x1 ... 8 = xc), 0 for an id that is not one
+fn uc_scene_rank(uint64 id) -> uint64 {
+    if hello_streq(id, "x1") == 1 { return 1 }
+    if hello_streq(id, "x2") == 1 { return 2 }
+    if hello_streq(id, "x3") == 1 { return 3 }
+    if hello_streq(id, "x4") == 1 { return 4 }
+    if hello_streq(id, "xz") == 1 { return 5 }
+    if hello_streq(id, "xw") == 1 { return 6 }
+    if hello_streq(id, "xg") == 1 { return 7 }
+    if hello_streq(id, "xc") == 1 { return 8 }
+    if hello_streq(id, "xu") == 1 { return 9 }
+    return 0
+}
+
+fn uc_scene_tap() {
+    fake_post(5, 0, 320, 64, 1, 1, 0)
+    fake_post(5, 0, 320, 64, 1, 0, 0)
+}
+
+fn uc_scene_events(uint64 scene) {
+    uint64 rank = scene
+    if scene == 9 { rank = 6 }
+    if rank >= 2 {
+        uc_scene_tap()
+        uc_scene_tap()
+    }
+    if rank >= 3 {
+        fake_post(5, 0, 104, 104, 1, 1, 0)
+        fake_post(5, 0, 104, 104, 1, 0, 0)
+        fake_post(8, 0, 0, 0, 1, 0, "a")
+        fake_post(8, 0, 0, 0, 1, 0, "b")
+        fake_post(8, 0, 0, 0, 1, 0, "c")
+        fake_post(7, 0, 0, 0, 0x102, 0, 0)
+        fake_post(7, 0, 0, 0, 8, 0, 0)
+        fake_post(7, 0, 0, 0, 13, 0, 0)
+    }
+    if rank >= 4 {
+        fake_post(10, 0, 0, 0, 0, 0, 0)
+        fake_post(10, 0, 0, 0, 1, 0, 0)
+        uc_scene_tap()
+    }
+    if rank >= 5 {
+        fake_post(10, 0, 0, 0, 0, 0, 0)
+        fake_post(10, 0, 0, 0, 1, 0, 0)
+        uc_scene_tap()
+    }
+    if rank >= 6 { fake_post(6, 0, 320, 288, 3, 0, 0) }
+    if rank >= 7 {
+        fake_post(5, 0, 320, 288, 1, 1, 0)
+        fake_post(4, 0, 320, 0 - 12, 1, 0, 0)
+        fake_post(5, 0, 320, 0 - 12, 1, 0, 0)
+    }
+    if rank >= 8 { uc_scene_tap() }
+    if scene == 9 { fake_post(6, 0, 320, 288, 0 - 3, 0, 0) }
+}
+
+// the 640 x 480 frame at p as <argv[1]>/scene_<id>.ppm
+fn uc_scene_ppm(uint64 id, uint64 p) -> uint64 {
+    uc_ll = 0
+    uc_s(load64(cli_argv + 8))
+    uc_s("/scene_")
+    uc_s(id)
+    uc_s(".ppm")
+    store8(uc_line + uc_ll, 0)
+    uint64 fd = file_open(uc_line, 1)
+    if fd > 0xFFFFFFFFFFFFF000 { return 0 }
+    uc_ll = 0
+    uc_s("P6\n640 480\n255\n")
+    file_write(fd, uc_line, uc_ll)
+    uint64 y = 0
+    while y < 480 {
+        uint64 x = 0
+        while x < 640 {
+            uint64 px = load32(p + (y * 640 + x) * 4)
+            store8(uc_ppm_row + x * 3, (px >> 16) & 255)
+            store8(uc_ppm_row + x * 3 + 1, (px >> 8) & 255)
+            store8(uc_ppm_row + x * 3 + 2, px & 255)
+            x = x + 1
+        }
+        file_write(fd, uc_ppm_row, 640 * 3)
+        y = y + 1
+    }
+    file_close(fd)
+    uc_ll = 0
+    return 1
+}
+
+// 0 on success; 2 for a bad id or no directory, 3 when hello presented nothing, 4 when the file cannot be written
+fn uc_scene(uint64 id) -> uint64 {
+    uint64 rank = uc_scene_rank(id)
+    if rank == 0 || cli_argc < 4 { return 2 }
+    fake_setup(1)
+    fake_frame_on(1)
+    uc_scene_events(rank)
+    fake_post(11, 0, 0, 0, 0, 0, 0)
+    uc_cap_reset()
+    if app_main() != 0 { return 3 }
+    uint64 p = fake_last_frame()
+    if p == 0 { return 3 }
+    if uc_scene_ppm(id, p) == 0 { return 4 }
+    return 0
+}
+
 fn main() -> uint64 {
+    if cli_argc >= 3 && hello_streq(load64(cli_argv + 16), "scene") == 1 {
+        if cli_argc < 4 { return 2 }
+        return uc_scene(load64(cli_argv + 24))
+    }
     if ui_selftest() != 0 {
         ck("H2.5", 0, "ui_selftest reports failures")
     }

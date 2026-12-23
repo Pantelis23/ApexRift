@@ -16,8 +16,8 @@ Comment:
 Files: std/color.kr std/console.kr std/cstr.kr std/fb.kr std/fixedpoint.kr
  std/fmt.kr std/font.kr std/fw_cfg.kr std/fw_cfg_mmio.kr std/heap_bump.kr
  std/idt.kr std/io.kr std/log.kr std/map.kr std/math_float.kr std/math.kr
- std/memfast.kr std/mem.kr std/mouse.kr std/pci_core.kr std/pci_ecam.kr
- std/pci.kr std/pci_port.kr std/ps2.kr std/ramfb.kr std/serial.kr
+ std/memfast.kr std/mem.kr std/pci_core.kr std/pci_ecam.kr
+ std/pci.kr std/pci_port.kr std/ramfb.kr std/serial.kr
  std/sha256.kr std/string.kr std/uart_16550.kr std/uart_pl011.kr std/vec.kr
  std/vga_text.kr std/widget.kr std/x86.kr
 Copyright: 2025-2026 Panteleimon-Panagiotis ("Pantelis") Christou
@@ -28,12 +28,17 @@ Comment:
  checkout, so they cannot carry a line KernRift's copies do not. KernRift's
  NOTICE is reproduced in NOTICE.
 
-Files: std/alloc.kr std/gzip.kr std/net.kr std/time.kr
+Files: std/alloc.kr std/gzip.kr std/mouse.kr std/net.kr std/ps2.kr std/time.kr
 Copyright: 2025-2026 Panteleimon-Panagiotis ("Pantelis") Christou
 License: Apache-2.0
 Comment:
- Deliberate forks of KernRift's std/ files of the same names (the vendored-std
- row's fork list), modified for ApexRift and reconciled with upstream by hand.
+ std/mouse.kr and std/ps2.kr are TEMPORARY forks: they are the files of KernRift's
+ branch mouse-edge-poll (commit c0571fe2; one button change at a time, lost packets
+ reported and the mouse then asked for its buttons, input from before a window discarded,
+ no modifier held after lost keys). Each goes back to a byte copy when
+ the pinned KernRift carries that work; a fork-expiry row in test.sh turns red then. The others are deliberate forks of KernRift's std/
+ files of the same names (the vendored-std row's fork list), modified for ApexRift and
+ reconciled with upstream by hand.
  They stay under KernRift's licence; see NOTICE.
 
 Files: tools/fonts/apexsans.strokes std/font_data_16.kr std/font_data_24.kr
@@ -54,7 +59,7 @@ Files: crypto/ca_roots.kr tests/chaintest.kr tests/dertest.kr
  tests/fixtures/arx_svc_a64_fixture.kr tests/fixtures/arx_svc_el0_fixture.kr
  tests/fixtures/arx_svc_fixture.kr tests/fixtures/krcimg_prog.kr
  tests/fixtures/mod_e2e_fixture.kr tests/fixtures/mod_sig_fixture.kr
- tools/tls_hs_vectors.py
+ tests/fixtures/obs_prog_fixture.kr tools/tls_hs_vectors.py
 Copyright: 2025-2026 Panteleimon-Panagiotis ("Pantelis") Christou
 License: GPL-3.0-only
 Comment:
@@ -82,3 +87,11 @@ License: LicenseRef-ISRG-root-certificates
 Comment:
  ISRG Root X1 and X2 (Let's Encrypt), unmodified, as published at
  https://letsencrypt.org/certificates/. See NOTICE.
+
+Files: tests/fixtures/strerror_ladder_2c97aef.txt
+Copyright: 2025-2026 Panteleimon-Panagiotis ("Pantelis") Christou
+License: GPL-3.0-only
+Comment:
+ The frozen output of ar_strerror's old if-ladder at 2c97aef (SP1 Plan B,
+ row S-STRERR compares the table-driven version with it, code by code). Its
+ bytes are the evidence, so it carries no added line.

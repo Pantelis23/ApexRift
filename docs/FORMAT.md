@@ -139,10 +139,100 @@ under a version that says none exist. Once stamped, an older, version-1-only
 build refuses the volume outright with `E_FS_VERSION` (246) rather than
 mounting it and mishandling a file it has no tier to index.
 
+## Rebuilding block 0
+
+Block 0 holds layout only, so a volume that lost nothing else can have it rebuilt
+(`core/fsrescue.kr`; `ufs rescue` on the phone). Where each field comes from:
+
+| Field | source |
+|---|---|
+| `magic`, `block_size`, `bitmap_blk`, `root_inode`, reserved | constants |
+| `total`, `bitmap_blocks`, `inode_tbl`, `inode_count`, `data_start` | `fs_layout` on the device's size. A volume made smaller than its device cannot be rebuilt: the check fails on it |
+| `version` | 2 if any inode has `dindirect` ≠ 0, else 1. A volume stamped 2 with no such file comes back as 1, which reads the same and is raised again when needed |
+| `journal_start`, `journal_blks` | `total − 64` and 64 if the last 64 blocks are all marked used **and** the first of them carries `JFS1`; 0 if neither. One without the other is refused, unless only some of those blocks are used, which is ordinary data |
+| `format_nonce` | 0 if unjournalled. Otherwise lost, and needed only by a transaction waiting for replay: with the journal empty any new non-zero value serves, with one waiting the rebuild is refused (515) |
+
+The check reads the whole volume through the proposed fields and writes nothing. It refuses
+unless block 0 is blank, inode 0 is the reserved marker, inode 1 is a directory starting at
+`data_start`, every block pointer is in range and owned once, every block in use is marked
+used, and every directory entry names an allocated inode. Blocks marked used that nobody owns
+are normal after a power cut: they are counted and allowed. Only then is block 0 written, once,
+and read back. `tests/fsrescue_host.kr` proves it on whole volumes, and `tools/rescue_meta.py`
+answers the same question from a copy of the metadata, in code of its own.
+
 ## Blocks 10.. — data
 
 Directories are the same as files, with 64-byte entries: `inode` u32 at 0, then
 a NUL-terminated name of up to 60 bytes. A zero `inode` marks a free slot.
+
+### `/lost+found`
+
+Every mkfs creates `/lost+found` (inode 2 on a fresh volume, one directory block). It is an ordinary directory; nothing depends on its inode number.
+
+It is `fs_mkfs`'s last step, through the ordinary mkdir path: type 2, size 4096
+(64 entries), nlink 2, its one block the data block after the root's, and the
+root's nlink 3. No version or format field changes, so a volume with it is an
+ordinary version-1/2 volume to every kernel, old ones included, and a volume
+made before it existed simply has none: `fsck fix` makes it when it first needs
+it. If making it fails, `fs_mkfs` returns 0 with `E_MKFS_LOSTFOUND` (548) and
+mounts nothing.
+
+### The format's write order: block 0 is the commit point
+
+`fs_mkfs` zeroes block 0 before its first destructive write and writes the
+superblock LAST, after the root and `/lost+found` (with a flush before and
+after). A format that fails, or loses power, at any write therefore leaves block
+0 blank, and `fs_mount` refuses the device with `E_FS_NOT_ARFS` (245): no
+half-made volume ever mounts — not a root without its directory, not a
+`/lost+found` linked with the root's nlink one short. A format refused before
+its first write (342, 21, or a failure of that first zeroing) leaves the device
+untouched. The rows `mkfs-fail-every-write`, `mkfs-fail-every-read` and
+`mkfs-crash-every-write` (tests/fsck_host.kr) prove it at every write and read.
+
+**Both flushes are checked.** The flush before the superblock is what makes
+"everything it describes is on the device first" true on a device that reorders
+writes, so a failed flush there stops the format with block 0 still blank. A
+failed flush after it fails the format too, since the superblock's own
+durability is unknown. Either way `fs_mkfs` returns 0 with the flush's code
+(`E_BD_FLUSH`, 14). The two leave different devices: after a failed flush
+BEFORE the superblock, block 0 is blank and nothing mounts; after a failed flush
+AFTER it, the new superblock is on the device and the new volume mounts, but it
+is not known durable (a power loss may still lose it). Rows `mkfs-flush-fails-before-commit` and
+`mkfs-flush-fails-after-commit` pin both.
+
+**A failed or interrupted format destroys the previous volume.** Once its first
+write (the zeroing of block 0) has landed, a format that fails or loses power
+leaves the device unmountable, and the volume that was there before does not
+mount again. The only exception is a failure of that very first write, which
+leaves the old volume whole, and of a failure after the superblock write (only
+the final flush failed), which leaves the NEW volume mountable. `fs format` and
+`ufs mkfs` (and `crypt format`) say which on failure, from `fs_mkfs_fail_code()`:
+they print the failing code (after **548**, the device's code under it, from
+`fs_mkfs_cause()`), then
+
+- **549** (`E_MKFS_UNFINISHED`) when the format wrote but did not commit
+  (`fs_mkfs_wrote` 1, `fs_mkfs_committed` 0): not mountable now, and the text
+  names the way back;
+- **550** (`E_MKFS_UNFLUSHED`) when the superblock landed (`fs_mkfs_committed`
+  1): the new volume mounts but is not known durable, and it is not mounted;
+  the prompt names the step that mounts it (a reboot on x86_64, `crypt unlock`
+  after `crypt format`, `ufs mount rw` on the phone); format again or check the
+  device;
+- nothing when nothing was written.
+
+For the 549 case the next x86_64 boot names the state by `boot_dev_kind`
+(kernel.kr). The phone's boot has no such classifier: it stays RAM-only
+(`journal: no ArFS on userdata -- RAM only`, the 245 refusal), and `ufs rescue`
+is what checks the volume.
+
+| How far the format got | Boot reports | What helps |
+|---|---|---|
+| block 0 zeroed, inode table not yet zeroed | **519** (the old table still carries its `0xFF` marker) | `fs rescue` / `ufs rescue` rebuilds the OLD volume |
+| inode table zeroed, new `0xFF` stamp not yet written | **517** (the old bitmap or root block, or the new bitmap, is not zero); **518** only on a disk that was blank there before | format again |
+| new stamp written, superblock not | **519** (the new, half-made volume) | rescue refuses it or yields the new empty volume; format again |
+
+`fs rescue` (x86) and `ufs rescue` (the phone) are the way back for the 519
+states; formatting again is the remedy for the rest.
 
 ## Mounting
 

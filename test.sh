@@ -93,6 +93,29 @@ errdoc_codes () {
             if ((st == "live (host)") == (want == "host")) print n
         }' "$DIR/docs/ERRORS.md" | sort -n -u
 }
+# A HOST PORT NOBODY ELSE HOLDS, free for TCP and UDP alike. Fixed numbers
+# (18099, 5354, 5356) made two gates on one machine fight over them: with the
+# gate lock gone (user, 2026-12-06), two parallel runs both failed "the peer did
+# not answer" and the DNS rows. The kernel hands out an unused port for port 0;
+# the loop keeps one that UDP can take too. The port is released before QEMU or
+# the DNS server binds it, so another process could take it in between -- a far
+# smaller window than a constant everyone shares.
+free_port() {
+    python3 -c '
+import socket
+for _ in range(50):
+    t = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    t.bind(("127.0.0.1", 0)); p = t.getsockname()[1]
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        u.bind(("0.0.0.0", p))
+    except OSError:
+        t.close(); continue
+    u.close(); t.close(); print(p); break
+else:
+    raise SystemExit("free_port: no port free for both TCP and UDP")
+'
+}
 # @@preamble-end
 # --- APEX_ONLY: a mutant's own rows, never a gate ---------------------------------
 #
@@ -665,21 +688,29 @@ powered_off "dindtest session" "$DINDOUT"
 # multi-block bitmap and does NOT clamp the volume to 128 MiB, mount honours the
 # layout, and a bit in the SECOND bitmap block (device blocks 32768..) reads and
 # writes to the right on-disk block. Two boots on the SAME disk: the first
-# formats it (mkfs path), the second mounts it (mount path).
+# formats it (mkfs path, by a typed `fs format` -- the boot never formats a
+# persistent disk), the second mounts it (mount path).
 # 0xFF-FILLED, not zero-filled: mkfs must ZERO every bitmap block (1..bblks), and
 # on a zeroed disk a regression that stopped zeroing the 2nd bitmap block would
 # leave it zero (correct-looking) and pass. On a 0xFF disk the 2nd bitmap block
 # would read all-ones (every block allocated) unless mkfs actually zeroed it, so
-# fsspan's probe would not be free and the row goes red. The superblock's magic
-# reads 0xFFFFFFFF so boot 1 still takes the format path.
-FSDISK="$(mktemp)"; head -c 167772160 /dev/zero | tr '\0' '\377' > "$FSDISK"
-fsspanrun() { printf '\nfsspan\nwrite /v.txt hello\nfsck\nfsck fix\npoweroff\n' | timeout 120 qemu-system-x86_64 -m 1024 \
+# fsspan's probe would not be free and the row goes red. THE WHOLE DISK STAYS
+# 0xFF, so the first boot REFUSES it (517: the blocks a format would overwrite
+# are not blank) before `fs format` + YES formats it -- a free refusal row.
+FSDISK="$(mktemp -p /var/tmp ax-fsspan.XXXXXX)"; head -c 167772160 /dev/zero | tr '\0' '\377' > "$FSDISK"
+fsspanrun() { printf "\\n$1fsspan\\nwrite /v.txt hello\\nfsck\\nfsck fix\\npoweroff\\n" | timeout 120 qemu-system-x86_64 -m 1024 \
     -display none -serial stdio -kernel "$IMG" \
     -drive if=virtio,format=raw,file="$FSDISK" 2>/dev/null | tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g'; }
-FSSPAN1="$(fsspanrun)"
-FSSPAN2="$(fsspanrun)"
+FSSPAN1="$(fsspanrun 'fs format\nYES\n')"
+FSSPAN2="$(fsspanrun '')"
 rm -f "$FSDISK"
-if printf '%s' "$FSSPAN1" | grep -qF "FSSPAN OK"; then
+if printf '%s' "$FSSPAN1" | grep -qF "(E517); ArFS not mounted" && ! printf '%s' "$FSSPAN1" | grep -qF "formatting it"; then
+    PASS=$((PASS+1)); echo "  PASS: the boot refuses the 0xFF disk (E517) instead of formatting it"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: the boot did not refuse the 0xFF disk with E517"
+    printf '%s' "$FSSPAN1" | grep -a '^\[fs\]' | sed 's/^/        /'
+fi
+if printf '%s' "$FSSPAN1" | grep -qF "formatted; a fresh ArFS volume is mounted." && printf '%s' "$FSSPAN1" | grep -qF "FSSPAN OK"; then
     PASS=$((PASS+1)); echo "  PASS: mkfs builds a multi-block bitmap and the 2nd block (blocks 32768..) round-trips"
 else
     FAIL=$((FAIL+1)); echo "  FAIL: fsspan after mkfs on a 160 MiB volume"
@@ -695,7 +726,8 @@ else
 fi
 # The second boot MOUNTS the multi-block volume (no reformat) and the 2nd bitmap
 # block still round-trips -- proving fs_mount honours a multi-block layout.
-if printf '%s' "$FSSPAN2" | grep -qF "FSSPAN OK" && ! printf '%s' "$FSSPAN2" | grep -qF "formatting it"; then
+if printf '%s' "$FSSPAN2" | grep -qF "FSSPAN OK" && ! printf '%s' "$FSSPAN2" | grep -qF "[fs] leaving this device untouched" \
+   && ! printf '%s' "$FSSPAN2" | grep -qF "formatted; a fresh"; then
     PASS=$((PASS+1)); echo "  PASS: the multi-block volume MOUNTS (not reformats) on a second boot and round-trips"
 else
     FAIL=$((FAIL+1)); echo "  FAIL: fsspan after mount on the second boot"
@@ -710,7 +742,7 @@ else
     printf '%s' "$FSSPAN2" | grep -aiE "FSVERIFY" | sed 's/^/        /'
 fi
 # `fsck fix` on a HEALTHY multi-block volume must be a safe no-op: it re-verifies
-# clean end to end (command dispatch -> fs_repair -> re-read from disk). This is
+# clean end to end (command dispatch -> fsck_run(FIX) -> re-read from disk). This is
 # the property that a repair must never damage a sound filesystem; if fix wrote a
 # wrong bitmap the re-verify would fail and this row (not just fstest) reddens.
 if printf '%s' "$FSSPAN2" | grep -qF "fsck: repair confirmed clean"; then
@@ -727,6 +759,29 @@ if printf '%s' "$FSSPAN1" | grep -qF "fsck sees the probe leaked in the 2nd bitm
 else
     FAIL=$((FAIL+1)); echo "  FAIL: fsck did not flag the 2nd-bitmap-block probe as leaked"
     printf '%s' "$FSSPAN1" | grep -aiE "FSSPAN|FSVERIFY" | sed 's/^/        /'
+fi
+# A FULL VIRTIO VOLUME SAYS WHY (phone-run Task 4 re-review R-I2). fs_write stops
+# at the allocator's code on a full volume and then flushes, writes the inode and
+# flushes again -- and on virtio a SUCCESSFUL block write and flush each call
+# ar_clear_ok(), which wiped that code: every `append` past the end printed
+# "append: unknown error (E0)". fs_write now restores it after its last flush. A
+# 64 KiB disk (data from block 10, the journal directory in it) fills within a
+# few 470-byte appends; every refusal after that must carry the allocator's 40.
+# tools/mutate_phrun.sh cuts this block out (FULLDISK= through its fi) and runs it
+# for mutant K1, so keep it one block. The boot never formats a persistent disk
+# (crypt-boot-guard, E518 for a blank one), so the session types `fs format` + YES.
+FULLDISK="$(mktemp)"; head -c 65536 /dev/zero > "$FULLDISK"
+FULLLINE="$(head -c 470 /dev/zero | tr '\0' 'x')"
+FULLOUT="$({ printf '\nfs format\nYES\n'; for _ in $(seq 1 16); do printf 'append /big %s\n' "$FULLLINE"; done; printf 'poweroff\n'; } \
+    | timeout 120 qemu-system-x86_64 -no-reboot -m 512 -nic none -display none -serial stdio -kernel "$IMG" \
+      -drive if=virtio,format=raw,file="$FULLDISK" 2>/dev/null | tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g')"
+rm -f "$FULLDISK"
+if printf '%s\n' "$FULLOUT" | grep -qx 'append: no free data block (E40)' \
+   && ! printf '%s\n' "$FULLOUT" | grep -q '(E0)'; then
+    PASS=$((PASS+1)); echo "  PASS: a full virtio volume: a short append reports the allocator's code (E40), never E0"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: a full virtio volume: a short append did not report E40 (or something printed E0)"
+    printf '%s\n' "$FULLOUT" | grep -a '^append:' | sort | uniq -c | sed 's/^/        /'
 fi
 powered_off "fsspan mkfs session" "$FSSPAN1"
 powered_off "fsspan mount session" "$FSSPAN2"
@@ -2075,7 +2130,7 @@ ks_count() {
 }
 
 # THE SUCCESS CHAIN: stage B, arm, reboot into it, reboot into it again.
-KSOUT1="$( (sleep 4; printf '\nkstage /bin/kernb\nkstage arm\n'; sleep 3; printf 'reboot\n'
+KSOUT1="$( (sleep 4; printf '\nfs format\nYES\n'; sleep 3; printf 'kstage /bin/kernb\nkstage arm\n'; sleep 3; printf 'reboot\n'
             sleep 40; printf '\nkstage status\nreboot\n'; sleep 40
             printf '\nkstage status\npoweroff\n'; sleep 3) | ks_boot 110)"
 ks_check "kstage: stages a kernel off the filesystem" "$KSOUT1" "  any earlier arm record was removed"
@@ -2120,7 +2175,7 @@ ks_check "kstage: status agrees after a retry" "$KSOUT2B" "jump latch clear: an 
 # loader behaving correctly and this session testing nothing.
 rm -f "$KS_D/disk.raw"
 qemu-img create -f raw "$KS_D/disk.raw" 64M >/dev/null 2>&1
-KSOUT3="$( (sleep 4; printf '\nkstage /bin/kernb\nkstage arm\ncat /bin/kernh > /staged.img\n'; sleep 3; printf 'reboot\n'
+KSOUT3="$( (sleep 4; printf '\nfs format\nYES\n'; sleep 3; printf 'kstage /bin/kernb\nkstage arm\ncat /bin/kernh > /staged.img\n'; sleep 3; printf 'reboot\n'
             sleep 12; printf '\nkstage /bin/nosuch\nwrite small.txt hello\nkstage small.txt\nkstage disarm\nkstage status\npoweroff\n'; sleep 3) | ks_boot 40)"
 ks_check "kstage: an image that is not the one armed is refused at boot" "$KSOUT3" "[kstage] /staged.img is not the image that was armed -- refusing (E333)"
 ks_count "kstage: and nothing is entered" "$KSOUT3" "[kstage] entering the staged kernel" 0
@@ -2151,7 +2206,7 @@ else
         cp "${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}" "$KS_D/uvars.fd"
         rm -f "$KS_D/disk.raw"
         qemu-img create -f raw "$KS_D/disk.raw" 64M >/dev/null 2>&1
-        KSOUT5="$( (sleep 25; printf '\nkstage /bin/kernel.img\nkstage arm\n'; sleep 4; printf 'reboot\n'
+        KSOUT5="$( (sleep 25; printf '\nfs format\nYES\n'; sleep 4; printf 'kstage /bin/kernel.img\nkstage arm\n'; sleep 4; printf 'reboot\n'
                     sleep 80; printf '\nkstage status\nreboot\n'; sleep 40; printf '\npoweroff\n'; sleep 3) \
             | timeout 170 qemu-system-x86_64 -M q35 -m 2048 -display none -vga none -serial stdio \
                 -device i6300esb -action watchdog=reset \
@@ -2717,7 +2772,7 @@ fi
 powered_off "nettest session" "$NTOUT"
 powered_off "ip+icmp session" "$PINGOUT"
 echo "=== two ApexRift machines on one link ==="
-PEERPORT=18099
+PEERPORT="$(free_port)"
 PEEROUT="$DIR/build-net/peer_b.out"
 PEERPCAP="$DIR/build-net/peer.pcap"
 rm -f "$PEEROUT" "$PEERPCAP"
@@ -3180,10 +3235,11 @@ while True:
     ans = b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 300, 4) + ADDR
     s.sendto(tid + b'\x81\x80' + struct.pack('>HHHH',1,1,0,0) + q + ans, peer)
 DNSEOF
-python3 "$DIR/build-net/dnsd.py" 5354 >/dev/null 2>&1 &
+DNSPORT="$(free_port)"
+python3 "$DIR/build-net/dnsd.py" "$DNSPORT" >/dev/null 2>&1 &
 DNSPID=$!
 sleep 1
-DNSOUT="$(printf '\nresolve gate.test 10.0.2.2 5354\nresolve other.test\nget gate.test /hello\nlink\npoweroff\n' \
+DNSOUT="$(printf '\nresolve gate.test 10.0.2.2 %s\nresolve other.test\nget gate.test /hello\nlink\npoweroff\n' "$DNSPORT" \
     | timeout 180 qemu-system-x86_64 -m 1024 -display none -serial stdio \
       -netdev "user,id=n0,guestfwd=tcp:10.0.2.100:80-cmd:$DIR/build-net/gate_chunked.sh" \
       -device e1000,netdev=n0 -kernel "$IMG" 2>/dev/null \
@@ -4707,13 +4763,16 @@ say(cs_m is not None and arm_m is not None
 # eight fields the brief names, plus the belt-and-braces tag, have to be IN
 # THE FUNCTION THAT RUNS ON THE WAY TO A RESET, not merely declared somewhere
 # in the file.
-uw = fn('beg_hl_bad_usb_witness')
+uw = fn('beg_hl_usb_witness')
 uwb = bare[uw[0]:uw[1]] if uw else ''
+ut = fn('beg_hl_bad_usb_witness')
+utb = bare[ut[0]:ut[1]] if ut else ''
 WITNESS = ('mtu3_d_ready_v()', 'mtu3_d_txbusy_v()', 'mtu3_d_txpkts_v()',
            'mtu3_d_txbytes_v()', 'mtu3_d_txq_v()', 'mtu3_d_txcpr_v()',
            'usb_cdc_tx_count()', 'usb_cdc_tx_dropped()')
 say(uw is not None and all(x in uwb for x in WITNESS)
-    and 'beg_hlog_store(0x4B58204241445520)' in uwb,
+    and 'beg_hl_usb_witness()' in utb
+    and 'beg_hlog_store(0x4B58204241445520)' in utb,
     'the BAD-path USB witness records all eight counters and the reset-'
     'surviving tag -- including the new mtu3_d_txbusy_v accessor')
 
@@ -5611,9 +5670,15 @@ say(kb != ''
 # attached. Drop usb_cdc_attached() and the second stage restarts a perfectly
 # good queue every idle minute, which no test here can see because the console
 # keeps working either way.
+#
+# SINCE phone-observe (the swap BAD boot, 2026-12-07) the gate is the attached
+# argument of core/txwedge.kr's txw_stuck_pass, whose run also counts only while
+# attached -- so a packet armed before any host still gets the recovery once one
+# opens the port. tools/check_phobs_wiring.py W27 and the OBS witness's txw-poll
+# rows pin the rest.
 rc = mfn('mtu3_bulk_service')
 say(rc != ''
-    and 'MTU3_TXSTUCK_KICK != 0 && usb_cdc_attached() != 0' in rc
+    and 'txw_stuck_pass(MTU3_RUN_ST, usb_cdc_attached(), MTU3_TXSTUCK_KICK)' in rc
     and 'mtu3_tx_restart()' in rc,
     'the TX recovery acts only while a host has the port open')
 
@@ -5850,13 +5915,19 @@ say(kab != ''
 # AND A WEDGE IS HL_FAIL. Not UNKNOWN: only FAIL reaches a BAD verdict, and only
 # a BAD verdict resets a jumped kernel into the flashed one. An UNKNOWN here
 # would be a handset that notices it is mute and does nothing about it.
+# BUT ONLY THE WEDGE THE DEVICE CAN TELL APART (phone-observe re-review C-1):
+# mtu3_tx_wedged answers 1 (wedged: stalled before the host took 2,048 B since
+# its open, so it cannot have throttled) or 2 (cannot tell: a host holding the
+# port unread stalls identically), and 2 must be UNKNOWN -- a desktop process
+# must never turn a good kernel BAD. tools/check_phobs_wiring.py W27 pins the
+# predicate's floor.
 ub = fn('beg_hl_eval_usb')
 ubb = sq(bare[ub[0]:ub[1]]) if ub else ''
 say(ubb != ''
     and 'beg_usb_flowed = 1' in ubb
     and 'if beg_usb_flowed == 0 { return HL_PENDING }' in ubb
     and 'BEG_HL_USB_SETTLE' in ubb
-    and 'if mtu3_tx_wedged() != 0 { return HL_FAIL }' in ubb
+    and 'uint64 w = mtu3_tx_wedged() if w == 1 { return HL_FAIL } if w == 2 { beg_hl_usb_cannot_tell() return HL_UNKNOWN }' in ubb
     and 'HL_PASS' in ubb
     and ubb.index('BEG_HL_USB_SETTLE') < ubb.index('mtu3_tx_wedged()')
     and ubb.rstrip().endswith('return HL_PASS }'),
@@ -6419,7 +6490,7 @@ else FAIL=$((FAIL+1)); echo "  FAIL: only $HLN handset health rules were evaluat
 # contain the handset's partition-wide write commands, so no automated path can
 # type them. tools/check_begonia_journal.py prints one PASS or
 # FAIL line per rule and each becomes a row here, so a new rule is a new row
-# without editing this file. Fewer than 19 lines is a FAIL of its own: a checker
+# without editing this file. Fewer than 25 lines is a FAIL of its own: a checker
 # that stopped parsing would otherwise report nothing and look green.
 # tools/mutate_journal.sh breaks each rule once and requires it to go red.
 BJOUT="$(python3 "$DIR/tools/check_begonia_journal.py" "$BEGSRC" 2>&1)"
@@ -6431,8 +6502,8 @@ while IFS= read -r bjl; do
         *) FAIL=$((FAIL+1)); echo "  FAIL: check_begonia_journal.py said: $bjl" ;;
     esac
 done <<< "$BJOUT"
-if [ "$BJN" -ge 19 ]; then PASS=$((PASS+1)); echo "  PASS: all $BJN handset journal rules were evaluated"
-else FAIL=$((FAIL+1)); echo "  FAIL: only $BJN handset journal rules were evaluated (want 19)"; fi
+if [ "$BJN" -ge 26 ]; then PASS=$((PASS+1)); echo "  PASS: all $BJN handset journal rules were evaluated"
+else FAIL=$((FAIL+1)); echo "  FAIL: only $BJN handset journal rules were evaluated (want 26)"; fi
 
 # THE FORMAT FLAG, ON THIS SIDE. fs_mkfs refuses a volume that is not the
 # ramdisk unless `fs_mkfs_confirm` was set (342, core/arfs.kr), and the flag is
@@ -6442,8 +6513,9 @@ else FAIL=$((FAIL+1)); echo "  FAIL: only $BJN handset journal rules were evalua
 # this file may not spell: the rule above forbids any gate script from carrying
 # a partition-wide write a human is supposed to type). This is the same rule
 # for the x86_64 kernel, which legitimately has TWO -- `crypt format` (the
-# volume was rewritten from block 0 a line earlier) and the boot's "this device
-# carries no ArFS at all" branch.
+# volume was rewritten from block 0 a line earlier) and `fs format` (typed YES,
+# fs_format_cmd). The boot sets it nowhere: it formats only the RAM disk, which
+# needs no flag, and refuses every persistent device.
 #
 # THE SECOND HALF OF THE RULE IS WHAT MAKES IT MORE THAN A COUNT: the flag has
 # to sit on the line immediately above the fs_mkfs() call it authorises, so it
@@ -6479,6 +6551,10 @@ for f in sorted(root.glob("**/*.kr")):
     # other 29 .kr files under boards/begonia/ -- drivers that reach the block
     # layer, blockdev_ufs.kr among them -- covered by neither rule.
     if rel == "boards/begonia/begonia.kr" or rel.startswith(("std/", ".claude/")):
+        continue
+    # A HOST PROGRAM, ONE FILE BY NAME. It formats an array it allocated, on the desktop, and
+    # no kernel imports it.
+    if rel in ("tests/fsrescue_host.kr", "tests/fsck_host.kr"):
         continue
     lines = f.read_text().splitlines()
     for i, l in enumerate(lines):
@@ -6625,8 +6701,17 @@ rm -rf "$ASMC_W" "$ASMC_W.b" "$ASMC_W.out" "$ASMC_W.b.out" "$ASMC_OUT"
 # ci/.krc/kernrift/std/ must be byte-identical to it, or be a declared fork.
 # THE FORK LIST IS DELIBERATE AND SHORT: alloc, gzip, net and time diverged on
 # purpose (ApexRift's allocator, its optimal-parsing DEFLATE, its net stack,
-# its clock) and are reconciled by hand, never by copying.
-VS_FORKS=" alloc.kr gzip.kr net.kr time.kr "
+# its clock) and are reconciled by hand, never by copying. mouse.kr and ps2.kr are TEMPORARY
+# members (SP1 Plan B, B8, the lost click): they are KernRift's std/mouse.kr and std/ps2.kr on its branch
+# mouse-edge-poll (commit c0571fe2, with hosted tests and unpushed), byte for byte. mouse.kr gains
+# mouse_poll_edge, which hands over one button change at a time, says when packets were lost and then asks the mouse
+# for its buttons, its _until form, which stops where a key was pressed, and mouse_forget; ps2.kr gains ps2_wait_aux,
+# ps2_discard and the count that orders the two rings, a full keyboard ring no longer makes the mouse resync, and
+# lost keyboard bytes let go of Shift, Ctrl and Alt. ONE EXIT CONDITION EACH: the pinned mouse.kr defines mouse_edge_step, the pinned ps2.kr
+# ps2_wait_aux. The expiry rows after the self-test below turn RED then; re-sync the file from the pin and
+# drop it from this list.
+VS_FORKS=" alloc.kr gzip.kr mouse.kr net.kr ps2.kr time.kr "
+VS_TEMP="mouse.kr:mouse_edge_step ps2.kr:ps2_wait_aux"
 vs_check() {  # <apex std dir> <pinned std dir> -> prints the stale names
     local f b
     for f in "$1"/*.kr; do
@@ -6646,13 +6731,31 @@ if [ -d "$VS_PIN" ]; then
         FAIL=$((FAIL+1)); echo "  FAIL: std/ copies differ from the pinned KernRift std:$VS_BAD (re-sync them, or declare a fork)"
     fi
     # AND IT CAN SAY NO: one shipped copy with a byte added must be named.
-    VS_W="$(mktemp -d)"; cp "$DIR"/std/*.kr "$VS_W/"; printf '\n' >> "$VS_W/ps2.kr"
-    if [ "$(vs_check "$VS_W" "$VS_PIN")" = " ps2.kr" ]; then
-        PASS=$((PASS+1)); echo "  PASS: vendored-std self-test: a one-byte change to std/ps2.kr is named, and nothing else is"
+    VS_W="$(mktemp -d)"; cp "$DIR"/std/*.kr "$VS_W/"; printf '\n' >> "$VS_W/pci.kr"
+    if [ "$(vs_check "$VS_W" "$VS_PIN")" = " pci.kr" ]; then
+        PASS=$((PASS+1)); echo "  PASS: vendored-std self-test: a one-byte change to std/pci.kr is named, and nothing else is"
     else
-        FAIL=$((FAIL+1)); echo "  FAIL: vendored-std self-test: a changed std/ps2.kr gave [$(vs_check "$VS_W" "$VS_PIN")], want [ ps2.kr]"
+        FAIL=$((FAIL+1)); echo "  FAIL: vendored-std self-test: a changed std/pci.kr gave [$(vs_check "$VS_W" "$VS_PIN")], want [ pci.kr]"
     fi
     rm -rf "$VS_W"
+    # A TEMPORARY FORK EXPIRES BY ITSELF: once the pinned copy carries the function it was forked for, the
+    # declaration is stale and the row says so, instead of exempting the file from every check for good.
+    vs_expired() { grep -q "^fn $2(" "$3/$1" 2>/dev/null; }   # <file> <function> <std dir>
+    for VS_T in $VS_TEMP; do
+        VS_F="${VS_T%%:*}"; VS_FN="${VS_T#*:}"
+        if vs_expired "$VS_F" "$VS_FN" "$VS_PIN"; then
+            FAIL=$((FAIL+1)); echo "  FAIL: std/$VS_F fork expiry: the pinned KernRift std/$VS_F now defines $VS_FN -- re-sync std/$VS_F from the pin and drop $VS_F from VS_FORKS and VS_TEMP (and from the fork lists in NOTICE and .reuse/dep5)"
+        else
+            PASS=$((PASS+1)); echo "  PASS: std/$VS_F fork expiry: the pinned KernRift std/$VS_F does not yet define $VS_FN, so the temporary $VS_F fork stands"
+        fi
+        VS_W="$(mktemp -d)"; cp "$DIR/std/$VS_F" "$VS_W/$VS_F"
+        if vs_expired "$VS_F" "$VS_FN" "$VS_W" && ! vs_expired "$VS_F" "$VS_FN" "$DIR/ci"; then
+            PASS=$((PASS+1)); echo "  PASS: std/$VS_F fork expiry self-test: a std dir whose $VS_F defines $VS_FN is expired, one without a $VS_F is not"
+        else
+            FAIL=$((FAIL+1)); echo "  FAIL: std/$VS_F fork expiry self-test: the expiry check cannot say yes (or says yes with no $VS_F)"
+        fi
+        rm -rf "$VS_W"
+    done
 else
     FAIL=$((FAIL+1)); echo "  FAIL: no pinned KernRift std at $VS_PIN -- run ci/bootstrap-krc.sh"
 fi
@@ -7213,9 +7316,13 @@ echo "=== tls 1.3, live, against openssl ==="
 # Several of these cases exist because a mutation survived without them -- the fragmenting
 # relay, the 20 KB certificate, the same-length wrong host name and the last-byte-only wrong
 # pin each killed a mutant that every simpler case let through.
-tls_live () {   # $1 port, $2 server flags, $3 pin line, $4 extra shell lines
+# $1 IS A LABEL, not the port: it names the server's directory and log. The port
+# is free_port's, so two gates on one machine never share a server (they did, and
+# the openssl rows failed in both, when the gate lock was removed on 2026-12-06).
+tls_live () {   # $1 label, $2 server flags, $3 pin line, $4 extra shell lines
+    local port; port="$(free_port)"
     rm -rf "$DIR/build-net/srv$1"; mkdir -p "$DIR/build-net/srv$1"
-    python3 "$DIR/tools/tls_live_server.py" --start "$DIR/build-net/srv$1" --port "$1" $2 \
+    python3 "$DIR/tools/tls_live_server.py" --start "$DIR/build-net/srv$1" --port "$port" $2 \
         > "$DIR/build-net/srv$1.log" 2>&1 &
     local i
     for i in $(seq 1 120); do
@@ -7232,7 +7339,7 @@ tls_live () {   # $1 port, $2 server flags, $3 pin line, $4 extra shell lines
     if [ -n "$3" ]; then
         w="write pins $(printf '%s' "$3" | sed "s/PINHEX/$LIVE_PIN/; s/PINFLIP/$flip/")\n"
     fi
-    LIVE_OUT="$(printf "\n${w}${4}gets 10.0.2.2 kernrift.test /index.html $1\npoweroff\n" \
+    LIVE_OUT="$(printf "\n${w}${4}gets 10.0.2.2 kernrift.test /index.html ${port}\npoweroff\n" \
         | timeout 90 qemu-system-x86_64 -m 1024 -display none -serial stdio \
           -netdev user,id=n0 -device e1000,netdev=n0 -kernel "$IMG" 2>/dev/null \
         | tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g')"
@@ -7250,10 +7357,11 @@ tls_live () {   # $1 port, $2 server flags, $3 pin line, $4 extra shell lines
 # The store is written in 400-hex-digit pieces because the shell reads 512-byte lines and a
 # trust store is bigger than that -- one root is already 370 bytes. Raising the line cap
 # would move the wall rather than remove it.
-tls_chain_live () {   # $1 port, $2 server flags, $3 extra shell lines before the fetch
+tls_chain_live () {   # $1 label (see tls_live), $2 server flags, $3 extra shell lines before the fetch
     local d="$DIR/build-net/srv$1"
+    local port; port="$(free_port)"
     rm -rf "$d"; mkdir -p "$d"
-    python3 "$DIR/tools/tls_live_server.py" --start "$d" --port "$1" $2 > "$d.log" 2>&1 &
+    python3 "$DIR/tools/tls_live_server.py" --start "$d" --port "$port" $2 > "$d.log" 2>&1 &
     local i
     for i in $(seq 1 120); do
         grep -q '^ready' "$d.log" 2>/dev/null && break
@@ -7272,7 +7380,7 @@ lines = ["writehex ca " + h[:400]] + ["appendhex ca " + h[i:i + 400]
 sys.stdout.write("\n".join(lines) + "\n")
 PYEOF
     LIVE_OUT="$( { printf '\n'; cat "$d/script.txt"; printf "$3";
-                   printf 'gets 10.0.2.2 kernrift.test /index.html %s\npoweroff\n' "$1"; } \
+                   printf 'gets 10.0.2.2 kernrift.test /index.html %s\npoweroff\n' "$port"; } \
         | timeout 90 qemu-system-x86_64 -m 1024 -display none -serial stdio \
           -netdev user,id=n0 -device e1000,netdev=n0 -kernel "$IMG" 2>/dev/null \
         | tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g')"
@@ -7948,7 +8056,8 @@ fi
 # source port, the TCP initial sequence number and source port, and the IP
 # identification field. Sequential values pass every rngtest row above.
 RANDPCAP="$DIR/build-net/rand.pcap"; rm -f "$RANDPCAP"
-python3 "$DIR/build-net/dnsd.py" 5356 >/dev/null 2>&1 &
+RDNSPORT="$(free_port)"
+python3 "$DIR/build-net/dnsd.py" "$RDNSPORT" >/dev/null 2>&1 &
 RPID=$!
 sleep 1
 # `dns flush` BETWEEN THE TWO LOOKUPS. Since the resolver cached answers, the
@@ -7956,7 +8065,7 @@ sleep 1
 # capture held ONE transaction id and this check read a working cache as a
 # predictable generator. Flushing keeps the sample size the check needs while
 # leaving what it measures alone.
-printf '\nresolve gate.test 10.0.2.2 5356\ndns flush\nresolve gate.test\nget gate.test /hello\nget gate.test /hello\npoweroff\n' \
+printf '\nresolve gate.test 10.0.2.2 %s\ndns flush\nresolve gate.test\nget gate.test /hello\nget gate.test /hello\npoweroff\n' "$RDNSPORT" \
     | timeout 180 qemu-system-x86_64 -m 1024 -cpu max -display none -serial stdio \
       -netdev "user,id=n0,guestfwd=tcp:10.0.2.100:80-cmd:$DIR/build-net/gate_chunked.sh" \
       -device e1000,netdev=n0 \
@@ -8482,11 +8591,15 @@ echo "=== the error ladder decodes every documented code ==="
 # went red, but a row that names the wrong codes sends the reader to the wrong
 # rungs. The answer is put back in numeric order only for printing.
 LADDER_SRC="$(sed 's,//.*,,' "$DIR/core/arfs.kr")"
+# THE LADDER IS DATA SINCE SP1 B3 fix round 2: one `<code>:<text>\0` record per line inside
+# ar_strerror_tab (it was `if code == N` rungs, whose frame grew 24 bytes a rung). The codes are read from
+# those lines, between the function's `return "` and the closing `"`.
+LADDER_RECS="$(awk '/^fn ar_strerror_tab\(/{f=1; next} f && /^"$/{exit} f && /^[0-9]+:.*\\0$/{sub(/:.*/, ""); print}' "$DIR/core/arfs.kr")"
 LADDER_DOC="$(errdoc_codes kernel)"
 LADDER_MISS="$(LC_ALL=C comm -23 \
     <(printf '%s\n' "$LADDER_DOC" | LC_ALL=C sort -u) \
-    <(printf '%s' "$LADDER_SRC" | grep -oE 'if code == [0-9]+' | grep -oE '[0-9]+' | LC_ALL=C sort -u) | sort -n)"
-LADDER_DUP="$(printf '%s' "$LADDER_SRC" | grep -oE 'if code == [0-9]+' | grep -oE '[0-9]+' | sort -n | uniq -d)"
+    <(printf '%s\n' "$LADDER_RECS" | LC_ALL=C sort -u) | sort -n)"
+LADDER_DUP="$(printf '%s\n' "$LADDER_RECS" | grep . | sort -n | uniq -d)"
 if [ -z "$LADDER_DOC" ]; then
     FAIL=$((FAIL+1)); echo "  FAIL: ar_strerror coverage: the documented kernel codes could not be read"
 elif [ -z "$LADDER_MISS" ] && [ -z "$LADDER_DUP" ]; then
@@ -9535,8 +9648,10 @@ if python3 "$DIR/tools/mkfatimage.py" >/dev/null 2>&1; then
             FAIL=$((FAIL+1)); echo "  FAIL: GOP framebuffer mapped when RAM ends at the BAR (no [gop] line at -m 2048)"
         fi
         rm -rf "$FESP"
+    elif [ -n "${APEX_SKIP_UEFI:-}" ]; then
+        echo "  SKIP: fat image UEFI path (APEX_SKIP_UEFI set)"
     else
-        echo "  SKIP: fat image UEFI path (no OVMF)"
+        echo "  SKIP: fat image UEFI path (no OVMF at $UEFI_CODE)"
     fi
 else
     FAIL=$((FAIL+1)); echo "  FAIL: mkfatimage.py failed"
@@ -10533,10 +10648,18 @@ DTQ=$(mktemp -d /tmp/ardt.XXXX)
 # previous run failed together, and BOTH read dump 1 while every later dump's
 # rows passed. `wait` polls the serial stream with a 60 s deadline, so it costs
 # nothing when the guest is quick and does not lie when it is slow.
+#
+# BUT ONLY ON A LINE THAT REACHES SERIAL (Fable SP1 B3 review M2). These waited on
+# `apex >` and `commands:`, and the desktop turns serial echo off before it prints
+# either: both waits ran their whole 60 s every time (measured) and synchronised
+# nothing. `[nic] rx ring up` is the last boot line on serial before the desktop;
+# keys typed from then on queue in the PS/2 device in order, so `help` and every
+# step after it are processed in sequence, and the first keyboard `termdump`
+# below remains the synchronisation point the rows depend on.
 cat > "$DTQ/steps" <<'DTEOF'
-wait 1 apex >
+wait 1 rx ring up
+sleep 1
 type help\n
-wait 1 commands:
 type echo ac
 key left
 type b
@@ -11645,6 +11768,165 @@ else
     tail -1 "$ARSHOUT" | sed 's/^/        /'
 fi
 
+# @@section crypt-boot
+APX_SEEN="$APX_SEEN crypt-boot"
+echo "=== boot: a persistent disk is never formatted, only refused with a reason ==="
+# NEVER AUTO-FORMAT A DISK (the user, 2026-12-22). The boot formats only the RAM
+# disk. A persistent device that does not mount is left exactly as it was, and
+# the refusal names what is on it (kernel.kr, boot_fs_refuse_device):
+#   ENCRYPTED  -- E516; `crypt unlock` still opens it with the file written
+#                 before the reboot. A header of another version is still 516.
+#                 An encrypted volume whose header block was zeroed is 517.
+#   FOREIGN    -- E517;
+#   BLANK      -- E518, and `fs format` with a typed YES makes a volume;
+#   LOST SB    -- E519, and `fs rescue` / `fs rescue write` rebuild block 0.
+# Every refusing boot is bracketed by a WHOLE-DISK hash of the disk FILE: a
+# kernel that wrote anything and then printed the right code passes every grep
+# and fails these. Disks are sparse (truncate) under /var/tmp/ax-*, not /tmp.
+CB="$(mktemp -d /var/tmp/ax-cryptboot.XXXXXX)"
+cb_boot() {  # <disk> <script>  -> guest output on stdout
+    printf "$2" | timeout 180 qemu-system-x86_64 -m 1024 -nic none \
+        -display none -serial stdio -kernel "$IMG" \
+        -drive "if=virtio,format=raw,file=$1" 2>/dev/null \
+        | tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g'
+}
+cb_row() {  # <1|0> <description> <detail-on-fail>
+    if [ "$1" = 1 ]; then PASS=$((PASS+1)); echo "  PASS: $2"
+    else FAIL=$((FAIL+1)); echo "  FAIL: $2"; [ -n "$3" ] && printf '%s\n' "$3" | sed 's/^/        /'; fi
+}
+cb_b0() { head -c "${2:-8}" "$1" | od -An -c | tr -d ' \n'; }   # block 0's first bytes
+cb_off() { printf '%s' "$1" | grep -qF "[poweroff] ACPI soft-off." && echo 1 || echo 0; }
+cb_fs() { printf '%s' "$1" | grep -a '^\[fs\]' | head -4; }
+cb_sum() { sha256sum < "$1"; }
+# <out> <code>: the boot refused with exactly this code, once, formatted nothing,
+# and did not ALSO claim a read failure (a refusal that fell through would).
+cb_refused() {
+    printf '%s' "$1" | grep -qF "[fs] leaving this device untouched: " \
+    && [ "$(printf '%s' "$1" | grep -cF "(E$2); ArFS not mounted")" = 1 ] \
+    && ! printf '%s' "$1" | grep -qF 'formatting it' \
+    && ! printf '%s' "$1" | grep -qF 'could not be read' && echo 1 || echo 0
+}
+# <disk> <code> <label>: a boot that only powers off, bracketed by the hash.
+cb_refusal_rows() {
+    local h0 out
+    h0="$(cb_sum "$1")"
+    out="$(cb_boot "$1" '\npoweroff\n')"
+    cb_row "$( [ "$(cb_sum "$1")" = "$h0" ] && echo 1 || echo 0)" "$3: the boot leaves the whole disk byte-identical" "$(cb_fs "$out")"
+    cb_row "$(cb_refused "$out" "$2")" "$3: the boot refuses it with E$2 and formats nothing" "$(cb_fs "$out")"
+    cb_row "$(cb_off "$out")" "$3: the refusing boot shut down cleanly" ""
+}
+
+# --- BLANK: refused (518); `fs format` wants YES; then a volume ---------------
+truncate -s 64M "$CB/blank.raw"
+cb_refusal_rows "$CB/blank.raw" 518 "blank disk"
+CBH0="$(cb_sum "$CB/blank.raw")"
+CBN="$(cb_boot "$CB/blank.raw" '\nfs format\nnope\npoweroff\n')"
+cb_row "$( [ "$(cb_sum "$CB/blank.raw")" = "$CBH0" ] && printf '%s' "$CBN" | grep -qF 'fs: not confirmed, nothing written' && echo 1 || echo 0)" \
+    "\`fs format\` without YES writes nothing" "$(printf '%s' "$CBN" | grep -a 'fs' | head -6)"
+cb_row "$(printf '%s' "$CBN" | grep -qF "  it holds      : no volume on this blank device" && echo 1 || echo 0)" \
+    "\`fs format\` says what it is about to destroy, in the boot's words" "$(printf '%s' "$CBN" | grep -a 'holds' | head -2)"
+CBB="$(cb_boot "$CB/blank.raw" '\nfs format\nYES\nwrite /b.txt blank-disk-formatted\ncat /b.txt\npoweroff\n')"
+cb_row "$(printf '%s' "$CBB" | grep -qF 'formatted; a fresh ArFS volume is mounted.' && printf '%s' "$CBB" | grep -qx 'blank-disk-formatted' \
+          && [ "$(cb_b0 "$CB/blank.raw" 4)" = SFrA ] && echo 1 || echo 0)" \
+    "\`fs format\` + YES makes a volume that holds a file" "block 0 starts: $(cb_b0 "$CB/blank.raw"); $(printf '%s' "$CBB" | grep -a 'fs\|format' | head -4)"
+CBM="$(cb_boot "$CB/blank.raw" '\ncat /b.txt\npoweroff\n')"
+cb_row "$(printf '%s' "$CBM" | grep -qx 'blank-disk-formatted' && ! printf '%s' "$CBM" | grep -qF '[fs] leaving' && echo 1 || echo 0)" \
+    "and the next boot mounts it" "$(cb_fs "$CBM")"
+
+# --- AN ArFS VOLUME THIS BUILD CANNOT MOUNT (246): refused, and `fs format`
+# names it as ArFS, not as 517's "neither ArFS nor encrypted".
+cp --sparse=always "$CB/blank.raw" "$CB/ver3.raw"
+printf '\003' | dd of="$CB/ver3.raw" bs=1 seek=4 conv=notrunc status=none
+CBV0="$(cb_sum "$CB/ver3.raw")"
+CBV="$(cb_boot "$CB/ver3.raw" '\nfs format\nnope\npoweroff\n')"
+cb_row "$( [ "$(cb_sum "$CB/ver3.raw")" = "$CBV0" ] && printf '%s' "$CBV" | grep -qF '(E246); ArFS not mounted' && echo 1 || echo 0)" \
+    "an ArFS volume of version 3 is refused with E246 and left byte-identical" "$(cb_fs "$CBV")"
+cb_row "$(printf '%s' "$CBV" | grep -qF '  it holds      : an ArFS volume this build cannot mount' && echo 1 || echo 0)" \
+    "\`fs format\` names it as an ArFS volume this build cannot mount" "$(printf '%s' "$CBV" | grep -a 'holds' | head -2)"
+
+# --- LOST SUPERBLOCK: block 0 alone zeroed over that volume (519), rescued ----
+cp --sparse=always "$CB/blank.raw" "$CB/lost.raw"
+dd if=/dev/zero of="$CB/lost.raw" bs=4096 count=1 conv=notrunc status=none
+cb_refusal_rows "$CB/lost.raw" 519 "lost superblock"
+CBLD="$(cb_sum "$CB/lost.raw")"
+CBRN="$(cb_boot "$CB/lost.raw" '\nfs rescue write\nnope\npoweroff\n')"
+cb_row "$( [ "$(cb_sum "$CB/lost.raw")" = "$CBLD" ] && printf '%s' "$CBRN" | grep -qF 'RESCUE CHECK OK' \
+          && printf '%s' "$CBRN" | grep -qF 'fs: not confirmed, nothing written' && echo 1 || echo 0)" \
+    "\`fs rescue write\` without YES writes nothing" "$(printf '%s' "$CBRN" | grep -a 'RESCUE\|fs:' | head -4)"
+CBL0="$(cb_sum "$CB/lost.raw")"
+CBR1="$(cb_boot "$CB/lost.raw" '\nfs rescue\npoweroff\n')"
+cb_row "$(printf '%s' "$CBR1" | grep -qF '(E519); ArFS not mounted' && echo 1 || echo 0)" \
+    "after a declined rescue the boot still reads a lost superblock (E519)" "$(cb_fs "$CBR1")"
+cb_row "$( [ "$(cb_sum "$CB/lost.raw")" = "$CBL0" ] && printf '%s' "$CBR1" | grep -qF 'RESCUE CHECK OK' && echo 1 || echo 0)" \
+    "\`fs rescue\` checks the volume and writes nothing" "$(printf '%s' "$CBR1" | grep -a 'RESCUE\|fs:' | head -4)"
+CBR2="$(cb_boot "$CB/lost.raw" '\nfs rescue write\nYES\ncat /b.txt\npoweroff\n')"
+cb_row "$(printf '%s' "$CBR2" | grep -qF 'rescued; the volume is mounted.' && printf '%s' "$CBR2" | grep -qx 'blank-disk-formatted' \
+          && [ "$(cb_b0 "$CB/lost.raw" 4)" = SFrA ] && echo 1 || echo 0)" \
+    "\`fs rescue write\` + YES rebuilds block 0 and the file reads back" "$(printf '%s' "$CBR2" | grep -a 'RESCUE\|fs:\|rescued' | head -4)"
+CBR3="$(cb_boot "$CB/lost.raw" '\ncat /b.txt\npoweroff\n')"
+cb_row "$(printf '%s' "$CBR3" | grep -qx 'blank-disk-formatted' && ! printf '%s' "$CBR3" | grep -qF '[fs] leaving' && echo 1 || echo 0)" \
+    "and the rescued volume mounts at the next boot" "$(cb_fs "$CBR3")"
+
+# --- ENCRYPTED: made by the kernel's own `crypt format`, then rebooted --------
+truncate -s 64M "$CB/enc.raw"
+CBE1="$(cb_boot "$CB/enc.raw" '\ncrypt format\nYES\ncb-pass-1\ncb-pass-1\nwrite /secret.txt kept-across-the-reboot\npoweroff\n')"
+cb_row "$( [ "$(cb_b0 "$CB/enc.raw")" = rCrA1tpy ] && echo 1 || echo 0)" \
+    "crypt format left its header at device block 0 (the rows' precondition)" "block 0 starts: $(cb_b0 "$CB/enc.raw")"
+cb_row "$(cb_off "$CBE1")" "the crypt-format session shut down cleanly" ""
+cp --sparse=always "$CB/enc.raw" "$CB/encv.raw"
+cp --sparse=always "$CB/enc.raw" "$CB/encz.raw"
+cp --sparse=always "$CB/enc.raw" "$CB/encl.raw"
+cp --sparse=always "$CB/enc.raw" "$CB/encw.raw"
+cb_refusal_rows "$CB/enc.raw" 516 "encrypted disk"
+CBE2="$(cb_boot "$CB/enc.raw" '\ncrypt unlock\ncb-pass-1\ncat /secret.txt\npoweroff\n')"
+cb_row "$(printf '%s' "$CBE2" | grep -qx 'kept-across-the-reboot' && echo 1 || echo 0)" \
+    "\`crypt unlock\` after the refusing boot mounts the volume and the file written before it reads back" \
+    "$(printf '%s' "$CBE2" | grep -aiE 'crypt|unlock|mount|secret' | head -6)"
+# A header of a version this build does not read is still somebody's encrypted
+# volume: 516, not 517 (bdc_probe would say 0 and 303 for it).
+printf '\002' | dd of="$CB/encv.raw" bs=1 seek=8 conv=notrunc status=none
+cb_refusal_rows "$CB/encv.raw" 516 "encrypted disk, header version 2"
+# The header block zeroed: ciphertext behind it, nothing can rebuild the key.
+dd if=/dev/zero of="$CB/encz.raw" bs=4096 count=1 conv=notrunc status=none
+cb_refusal_rows "$CB/encz.raw" 517 "encrypted disk with its header zeroed"
+# `fs format` ON A LOCKED VOLUME. bdc_on stays 1 after `crypt lock` and after a
+# wrong passphrase, with no crypt hook installed, so a format writes device
+# block 0: the prompt must say what `crypt unlock` would open, never "unlocked".
+CBLK="$(cb_boot "$CB/encl.raw" '\ncrypt unlock\ncb-pass-1\ncrypt lock\nfs format\nnope\npoweroff\n')"
+cb_row "$(printf '%s' "$CBLK" | grep -qF '  it holds      : the device holds an encrypted volume' \
+          && ! printf '%s' "$CBLK" | grep -qF 'an unlocked encrypted volume' && echo 1 || echo 0)" \
+    "after \`crypt lock\`, \`fs format\` names the encrypted volume (516), not an unlocked one" "$(printf '%s' "$CBLK" | grep -a 'holds\|locked' | head -4)"
+CBLK2="$(cb_boot "$CB/encl.raw" '\ncrypt unlock\ncb-pass-1\ncat /secret.txt\npoweroff\n')"
+cb_row "$( [ "$(cb_b0 "$CB/encl.raw")" = rCrA1tpy ] && printf '%s' "$CBLK2" | grep -qx 'kept-across-the-reboot' && echo 1 || echo 0)" \
+    "and declining it leaves the volume unlockable, its file intact" "$(printf '%s' "$CBLK2" | grep -aiE 'crypt|secret' | head -4)"
+CBW0="$(cb_sum "$CB/encw.raw")"
+CBWP="$(cb_boot "$CB/encw.raw" '\ncrypt unlock\nnot-the-pass\nfs format\nnope\npoweroff\n')"
+cb_row "$( [ "$(cb_sum "$CB/encw.raw")" = "$CBW0" ] && printf '%s' "$CBWP" | grep -qF '  it holds      : the device holds an encrypted volume' \
+          && ! printf '%s' "$CBWP" | grep -qF 'an unlocked encrypted volume' && echo 1 || echo 0)" \
+    "after a wrong passphrase, \`fs format\` names the encrypted volume (516) and writes nothing" "$(printf '%s' "$CBWP" | grep -a 'holds\|crypt' | head -4)"
+
+# --- FOREIGN: a non-zero block 0 that is neither ArFS nor a crypto header -----
+# One byte at the end of block 0 makes it non-blank; data deeper in the disk is
+# there so "byte-identical" covers more than block 0.
+truncate -s 64M "$CB/for.raw"
+printf 'X' | dd of="$CB/for.raw" bs=1 seek=4095 conv=notrunc status=none
+printf 'deep-data-nobody-explained' | dd of="$CB/for.raw" bs=4096 seek=777 conv=notrunc status=none
+cb_refusal_rows "$CB/for.raw" 517 "foreign disk"
+
+# --- THE REFUSAL ITSELF, ON THE RAM DISK: device faults and layouts ----------
+# bootfstest drives boot_fs_refuse_device where bd_fail_arm can fail a read: a
+# read error on block 0, on the inode table and on the last footprint block
+# decides nothing and writes nothing; one byte at the end of block 0, of the last
+# inode-table block and of block data_start is foreign. The row count is
+# declared, so a deleted row is a red row here.
+CBT="$(printf '\nbootfstest\npoweroff\n' | timeout 120 qemu-system-x86_64 -m 1024 -nic none \
+    -display none -serial stdio -kernel "$IMG" 2>/dev/null | tr -d '\r')"
+CBTN="$(printf '%s' "$CBT" | grep -c '^BOOTFSTEST PASS: ')"
+cb_row "$(printf '%s' "$CBT" | grep -qx 'BOOTFSTEST OK' && [ "$CBTN" = 14 ] && ! printf '%s' "$CBT" | grep -q '^BOOTFSTEST FAIL' && echo 1 || echo 0)" \
+    "bootfstest: all 14 rows of the boot's refusal on the RAM disk pass" "$(printf '%s' "$CBT" | grep -a 'BOOTFSTEST' | grep -v PASS | head -8) ($CBTN PASS)"
+cb_row "$(cb_off "$CBT")" "the bootfstest session shut down cleanly" ""
+rm -rf "$CB"
+
 # @@section arsh-windows
 APX_SEEN="$APX_SEEN arsh-windows"
 echo "=== ARSH: the Windows client, under Wine, against a Linux server ==="
@@ -11683,6 +11965,19 @@ else
     FAIL=$((FAIL+1)); echo "  FAIL: $AWN Windows-client claims were evaluated (want $AWWANT), or the run did not finish"
 fi
 rm -f "$AWOUT"
+# THE SCRIPT ITSELF, against stubs: a second signal does not cut its cleanup short,
+# a connect failure names its side, and its servers outlive its clients.
+AWC=0
+while IFS= read -r awl; do
+    case "$awl" in
+        "PASS "*) PASS=$((PASS+1)); AWC=$((AWC+1)); echo "  PASS: arsh-windows.sh: ${awl#PASS }" ;;
+        "COUNT 5 0") AWC=$((AWC+100)) ;;
+        "COUNT "*) ;;
+        *) FAIL=$((FAIL+1)); echo "  FAIL: arsh-windows.sh: ${awl#FAIL }" ;;
+    esac
+done < <("$DIR/tools/check_arsh_windows.sh" 2>&1)
+if [ "$AWC" = 105 ]; then PASS=$((PASS+1)); echo "  PASS: all 5 claims about arsh-windows.sh were evaluated"
+else FAIL=$((FAIL+1)); echo "  FAIL: check_arsh_windows.sh did not finish with 5 passes"; fi
 
 # @@section middle
 APX_SEEN="$APX_SEEN middle"
@@ -12056,7 +12351,8 @@ VGAEOF
     # only under QEMU. tools/x86emu.kr now presents the transitional
     # virtio-blk-pci at 00:04.0 that QEMU's `-drive if=virtio` gives, backed by
     # --disk, so the filesystem the guest builds on it is comparable byte for
-    # byte. A blank volume is auto-formatted at boot; `write` creates and fills a
+    # byte. A blank disk is refused at boot (518) and `fs format` + YES makes the
+    # volume (its zeroing and writes go down the virtqueue too); `write` creates and fills a
     # file (block WRITES down the virtqueue), `cat` reads it back (block READS),
     # `ls` walks the directory, and `mem` reports the device's own capacity
     # (volume=16MiB, not the ramdisk default). Each engine gets its OWN fresh
@@ -12065,7 +12361,7 @@ VGAEOF
     XDE="$(mktemp -u /tmp/apex_xde_XXXX.raw)"
     qemu-img create -f raw "$XDQ" 16M >/dev/null 2>&1
     qemu-img create -f raw "$XDE" 16M >/dev/null 2>&1
-    XDSCRIPT='write /hello virtioblkworks\ncat /hello\nls /\nmem\npoweroff\n'
+    XDSCRIPT='fs format\nYES\nwrite /hello virtioblkworks\ncat /hello\nls /\nmem\npoweroff\n'
     printf "\n$XDSCRIPT" | timeout 200 qemu-system-x86_64 -no-reboot -m 512 -nic none \
         -drive "if=virtio,format=raw,file=$XDQ" -display none -serial stdio -kernel "$IMG" 2>/dev/null \
         | tr -d '\r' > "$DIR/build-x86emu/dq.out"
@@ -12090,7 +12386,7 @@ VGAEOF
     # back a write that never landed.
     XDP="$(mktemp -u /tmp/apex_xdp_XXXX.raw)"
     qemu-img create -f raw "$XDP" 16M >/dev/null 2>&1
-    printf 'write /keep survivesreboot\npoweroff\n' | timeout 200 "$XE" --disk "$XDP" "$IMG" 0x400000 300000000 >/dev/null 2>&1
+    printf 'fs format\nYES\nwrite /keep survivesreboot\npoweroff\n' | timeout 200 "$XE" --disk "$XDP" "$IMG" 0x400000 300000000 >/dev/null 2>&1
     XDPR="$(printf 'cat /keep\npoweroff\n' | timeout 200 "$XE" --disk "$XDP" "$IMG" 0x400000 300000000 2>/dev/null | tr -d '\r' | grep -a '^survivesreboot$')"
     if [ -n "$XDPR" ]; then
         PASS=$((PASS+1)); echo "  PASS: a file written to the disk survives a reboot (flush persists to the file)"
@@ -13762,12 +14058,12 @@ lic_mutant 'kernel.kr with its SPDX line removed' 'NO-SPDX kernel.kr' \
     "sed -i '/^\/\/ SPDX-License-Identifier: GPL-3.0-only\$/d' kernel.kr"
 lic_mutant 'a wrong identifier in std/ui.kr' "BAD-ID std/ui.kr 'GPL-2.0-only'" \
     "sed -i 's|^// SPDX-License-Identifier: Apache-2.0\$|// SPDX-License-Identifier: GPL-2.0-only|' std/ui.kr"
-# The paragraph that lists std/ps2.kr, by its first line: the checker names a manifest entry by it.
+# The paragraph that lists std/pci.kr, by its first line: the checker names a manifest entry by it.
 LIC_L="$(grep -n '^Files: std/color.kr ' "$DIR/.reuse/dep5" | cut -d: -f1)"
-lic_mutant 'a stale manifest entry (std/ps2.kr deleted)' "STALE .reuse/dep5:$LIC_L std/ps2.kr names no file" \
-    "rm std/ps2.kr"
-lic_mutant 'a manifest-listed std/ps2.kr that also takes an SPDX line' 'BOTH std/ps2.kr has an SPDX line and a manifest entry' \
-    "sed -i '1i // SPDX-License-Identifier: Apache-2.0' std/ps2.kr"
+lic_mutant 'a stale manifest entry (std/pci.kr deleted)' "STALE .reuse/dep5:$LIC_L std/pci.kr names no file" \
+    "rm std/pci.kr"
+lic_mutant 'a manifest-listed std/pci.kr that also takes an SPDX line' 'BOTH std/pci.kr has an SPDX line and a manifest entry' \
+    "sed -i '1i // SPDX-License-Identifier: Apache-2.0' std/pci.kr"
 lic_mutant 'a new copy of KernRift std/args.kr marked GPL' 'KR-NOT-APACHE std/args.kr is GPL-3.0-only' \
     "{ echo '// SPDX-License-Identifier: GPL-3.0-only'; cat '$LIC_PIN/args.kr'; } > std/args.kr"
 lic_mutant 'a file with no SPDX line and no manifest entry (tools/new.py)' 'NO-SPDX tools/new.py' \
@@ -13778,7 +14074,7 @@ rm -rf "$LIC_W"
 
 # @@section ui-host
 APX_SEEN="$APX_SEEN ui-host"
-echo "=== ui-host: SP1's host rows (font, toolkit, error registry) ==="
+echo "=== ui-host: SP1's host rows (font, toolkit, compositor core, error registry) ==="
 # BOOTS NOTHING, so `APEX_ONLY=ui-host` needs no gate lock and no `compile`.
 # Every row here prints `PASS: <ID> ...` / `FAIL: <ID> ...`, and
 # tools/mutate_ui.sh judges a mutant by that FAIL line. Scratch lives in $UW,
@@ -14734,11 +15030,60 @@ for H26_C in 1 2; do
         FAIL=$((FAIL+1)); echo "  FAIL: H2.6 class $H26_C: frame [$H26_GOT] pin [$H26_PIN]; frame written to $UW/h26_$H26_C.ppm (copy: /tmp/claude-1000/h26_$H26_C.ppm)"
     fi
 done
-UI_PIN='ui_check: 528/528 ok, 0 bad'
+UI_PIN='ui_check: 529/529 ok, 0 bad'
 if [ "$UI_BUILD_OK" = 1 ] && [ "$(printf '%s\n' "$UI_OUT" | tail -1)" = "$UI_PIN" ] && [ "$UI_RC" = 0 ]; then
     PASS=$((PASS+1)); echo "  PASS: H2-count ui_check pins '$UI_PIN'"
 else
     FAIL=$((FAIL+1)); echo "  FAIL: H2-count ui_check ends [$(printf '%s\n' "$UI_OUT" | tail -1)] (want $UI_PIN), exit $UI_RC, build $UI_BUILD_OK"
+fi
+# ---- SP1 Plan B Tasks B1 and B2: core/compositor.kr on the host (tools/comp_check.kr) --------------
+# tools/comp_check.kr runs the compositor's pure core with every layer hook and kernel function it
+# calls stubbed in the harness (a fake clock, the time hook, a feed_key recorder that must stay
+# empty). One row per ID, as for ui_check: PASS iff >= 1 `ok` line, no FAIL line, and the run reached
+# its summary line; H3-count pins the exact total, so a dropped assertion shows (plan: row conventions).
+CC_OUT=""; CC_RC=1; CC_BUILD_OK=1
+"$KRC" "${UI_KFLAGS[@]}" "$DIR/tools/comp_check.kr" -o "$UW/comp_check" >"$UW/comp_check_build.txt" 2>&1 || CC_BUILD_OK=0
+if [ "$CC_BUILD_OK" = 1 ]; then CC_OUT="$(timeout 30 "$UW/comp_check" 2>&1)"; CC_RC=$?; fi
+cc_row () {  # cc_row <ID> <text>
+    local io
+    if [ "$CC_BUILD_OK" != 1 ]; then FAIL=$((FAIL+1)); echo "  FAIL: $1 tools/comp_check.kr did not build: $(grep -m1 error "$UW/comp_check_build.txt")"; return; fi
+    # A CRASH BEFORE THE SUMMARY IS RED: the lines printed before it would otherwise pass the row
+    if [ "$(printf '%s\n' "$CC_OUT" | tail -1 | cut -c1-12)" != "comp_check: " ]; then
+        FAIL=$((FAIL+1)); echo "  FAIL: $1 comp_check did not finish (exit $CC_RC; last line: $(printf '%s\n' "$CC_OUT" | tail -1 | cut -c1-100))"; return
+    fi
+    io="$(ui_ids "$CC_OUT" "$1")"
+    if [ "${io% *}" -ge 1 ] && [ "${io#* }" = 0 ]; then
+        PASS=$((PASS+1)); echo "  PASS: $1 $2 (${io% *} lines)"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL: $1 $2: $io (ok FAIL), exit $CC_RC: $(printf '%s\n' "$CC_OUT" | grep "^$1: FAIL" | head -3 | tr '\n' '|' | cut -c1-300)"
+    fi
+}
+cc_row H3.3 'the event queue (SPEC 4.4): 200 moves coalesce, motion headroom evicts the oldest motion, input evicts motion then the oldest input, EV_OVERFLOW leads once per drop period, state events keep their reserved slots and replace, records land whole'
+cc_row H3.5 'sb_fmt_clock across midnight both ways and with a zone; ui_tz_set stores two'"'"'s complement; ui_tz_fmt'
+cc_row H3.6 'ui_hang_verdict and ui_quit_verdict: 0 with no surface, 0 inside a service, 0 before the budget or the deadline, 1 at it'
+cc_row H3.11 'the console-byte rule: 0x03 is a quit request (grace = request + 300 ticks, never extended), every other byte is discarded and counted, none reaches feed_key'
+cc_row HB1 'the PS/2 key map: Enter -> KEY 13, Ctrl+C -> KEY c + ctrl, Shift+Tab -> KEY 9 + shift, Space -> TEXT, never both kinds for one key'
+cc_row HB2 'the foreground flag: background posts of kinds 1 3 4 5 6 7 8 are discarded uncounted, 9 10 11 queue, EV_FOCUS replaces to the tail and only on a change'
+cc_row HB3 'uihang takes only 1..2500 in digits and tz only [+-]HH:MM within -12:00..+14:00; a refusal keeps the value and the user flag'
+cc_row H3.1 'present refuses in the order 401 399 400 182 398 (SPEC 4.3), records only 182, counts presents and refusals by code, runs the copy and then the tick, and stores nothing on a refusal'
+cc_row H3.2 'comp_blit places the surface by origin and pitch, clips to the given rectangle, forces alpha and returns the pixels copied'
+cc_row H3.8 'event_wait: one tick, then ticks and idles until an event or the deadline (ceil(timeout / 10) ticks), 0 = one tick, 0xFFFFFFFF = forever'
+cc_row H3.9 'the hang verdict is never 1 for an app that only presents; 999 quiet ticks are 0, the 1000th is 1'
+cc_row H3.12 'comp_buf_live and the readers of comp_buf: nothing is read once svc_kernel_rsp is 0, comp_recopy asks the layer for the whole surface otherwise'
+cc_row HB4 'surface_info and clock write every byte (reserved fields 0), refuse 397 403 182 in order, and tick once once the surface exists and never before'
+cc_row HB5 'comp_init zeroes everything; comp_end is a no-op without a surface, else prints the discard line, releases the layer and resets the app state'
+cc_row HB6 'event_wait refusals (401 404 182 with bit 63), max, and EV_OVERFLOW counting toward max'
+cc_row HB7 'every return from 13-16, a refusal included, sets comp_last_alive; the interrupts are off at the exit and on for every tick'
+cc_row HB11 'the pointer'"'"'s stops: another poll only after an answer 2 and below COMP_STOPS_MAX, so twelve edges take two passes'
+cc_row HB10 'comp_size_clamp: the default 640 x 480, clamped to [320 x 240, the screen minus margins], 0 when there is no room'
+cc_row H3.13 'the in-service quit kill: a wait outliving the 300-tick grace exits once with 0xE001, after comp_layer_tick returned (depth 0), the reason marked and the interrupts off first; never before the deadline, never with no program'
+cc_row HB8 'ui_timer_verdict: 0 with no program, with a kill already marked, inside a service and with no surface; a due quit (0xE001) outranks a due hang (0xE002, the uihang budget); it writes nothing'
+cc_row HB9 'comp_end attributes 405 / 406 (crash kind 13, ar_set_err) only for the kill the compositor marked, counts service and timer kills, notes quit->end from the first request; comp_say_reason prints the reason line'
+CC_PIN='comp_check: 639/639 ok, 0 bad'
+if [ "$CC_BUILD_OK" = 1 ] && [ "$(printf '%s\n' "$CC_OUT" | tail -1)" = "$CC_PIN" ] && [ "$CC_RC" = 0 ]; then
+    PASS=$((PASS+1)); echo "  PASS: H3-count comp_check pins '$CC_PIN'"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: H3-count comp_check ends [$(printf '%s\n' "$CC_OUT" | tail -1)] (want $CC_PIN), exit $CC_RC, build $CC_BUILD_OK"
 fi
 # S-FILTER: THE TWO LADDERS READ docs/ERRORS.md THROUGH ONE FILTER, AND ONLY IT.
 # errdoc_codes (preamble) is what exempts the `live (host)` block from both
@@ -14858,6 +15203,635 @@ if [ -z "$UT_BAD" ]; then
 else
     FAIL=$((FAIL+1)); echo "  FAIL: S-TRAPABI$UT_BAD"
 fi
+# S-UINUM (plan B3, D12): the four UI rungs are ONE form each, after rung 12, and the numbers the
+# trap files call are the numbers the kernel dispatches. For K in 13..16 core/syscall.kr holds
+# exactly one `    if n == K { return sys_ui(frame, K, a1, a2, a3) }`, on a line after rung 12;
+# sys_ui's body reads SF_CS (the caller's ring) on a line before its comp_svc( call; and each trap
+# file's UI_SVC_<name> is the K that core/compositor.kr's comp_svc sends to comp_svc_<body>, and that
+# K has a rung (with S-TRAPABI this is SPEC 11.1's "13-16 agree"; C1 adds arch/arm64/a64_svc.kr).
+UN_BAD=""
+UN_R12="$(grep -nxF '    if n == 12 { return svc_progname() }' "$DIR/core/syscall.kr" | cut -d: -f1)"
+[ "$(printf '%s\n' "$UN_R12" | grep -c .)" = 1 ] || UN_BAD="$UN_BAD rung 12 is not one line [$UN_R12];"
+for UN_K in 13 14 15 16; do
+    UN_L="$(grep -nxF "    if n == $UN_K { return sys_ui(frame, $UN_K, a1, a2, a3) }" "$DIR/core/syscall.kr" | cut -d: -f1)"
+    if [ "$(printf '%s\n' "$UN_L" | grep -c .)" != 1 ]; then
+        UN_BAD="$UN_BAD rung $UN_K is not exactly one 'if n == $UN_K { return sys_ui(frame, $UN_K, a1, a2, a3) }' [$UN_L];"
+    elif [ -n "$UN_R12" ] && [ "$UN_L" -le "${UN_R12%%$'\n'*}" ]; then
+        UN_BAD="$UN_BAD rung $UN_K (line $UN_L) is not after rung 12 (line $UN_R12);"
+    fi
+done
+UN_BODY="$(awk '/^fn sys_ui\(/{f=1} f{print} f&&/^}/{exit}' "$DIR/core/syscall.kr" | sed 's,//.*$,,')"
+UN_CS="$(printf '%s\n' "$UN_BODY" | grep -n 'SF_CS' | head -1 | cut -d: -f1)"
+UN_CV="$(printf '%s\n' "$UN_BODY" | grep -n 'comp_svc(' | head -1 | cut -d: -f1)"
+if [ -z "$UN_BODY" ]; then UN_BAD="$UN_BAD core/syscall.kr has no fn sys_ui;"
+elif [ -z "$UN_CS" ] || [ -z "$UN_CV" ] || [ "$UN_CS" -ge "$UN_CV" ]; then
+    UN_BAD="$UN_BAD sys_ui does not read SF_CS (line ${UN_CS:-none}) before its comp_svc( (line ${UN_CV:-none});"
+fi
+for UN_M in SURFACE_INFO:info PRESENT:present EVENT_WAIT:wait CLOCK:clock; do
+    UN_N="${UN_M%%:*}"; UN_B="${UN_M#*:}"
+    UN_KC="$(sed -n "s/^    if nr == \([0-9]*\) { r = comp_svc_${UN_B}(a1, a2, a3) }\$/\1/p" "$DIR/core/compositor.kr")"
+    [ "$(printf '%s\n' "$UN_KC" | grep -c .)" = 1 ] || { UN_BAD="$UN_BAD comp_svc does not send exactly one number to comp_svc_$UN_B [$UN_KC];"; continue; }
+    grep -qxF "    if n == $UN_KC { return sys_ui(frame, $UN_KC, a1, a2, a3) }" "$DIR/core/syscall.kr" \
+        || UN_BAD="$UN_BAD comp_svc_$UN_B is number $UN_KC, which has no rung;"
+    for UN_F in ui_trap_x86.kr ui_trap_a64.kr; do
+        UN_V="$(utbody "$DIR/std/$UN_F" | sed -n "s/^static uint64 UI_SVC_${UN_N} = \([0-9]*\)\$/\1/p")"
+        [ "$UN_V" = "$UN_KC" ] || UN_BAD="$UN_BAD $UN_F: UI_SVC_$UN_N is [$UN_V], the kernel's comp_svc_$UN_B is $UN_KC;"
+    done
+done
+if [ -z "$UN_BAD" ]; then
+    PASS=$((PASS+1)); echo "  PASS: S-UINUM rungs 13-16 are one sys_ui line each after rung 12, sys_ui reads SF_CS before comp_svc, and both trap files call the numbers the kernel dispatches"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: S-UINUM$UN_BAD"
+fi
+# S-UIEND (plan B3, D7): ONE TEARDOWN POINT AT EVERY LAUNCHER. In kernel.kr every function whose
+# body calls ring3_run( or svc_run_program( calls comp_end( on a line after its last such call, and
+# there are exactly 8 of them (run_arx, cmd_runup and the six ring3 self-tests). And arx_run_payload(
+# -- the launcher that has no comp_end, because only arxtest's fixed fixtures use it -- appears in
+# no source of the x86_64 kernel (kernel.kr and what it imports, recursively) except core/arx.kr
+# and its own definition (arm64's begonia launcher is Plan C1's).
+UE_BAD=""
+UE_FNS="$(awk '
+    /^fn /{ name=$2; sub(/\(.*/, "", name); last=0; endl=0; inside=1 }
+    inside { line=$0; sub(/\/\/.*$/, "", line)
+             if (line ~ /ring3_run\(|svc_run_program\(/) last=NR
+             if (line ~ /comp_end\(/) endl=NR }
+    inside && /^}/ { if (last) print name, (endl > last ? "ok" : "MISSING"); inside=0 }
+' "$DIR/kernel.kr")"
+UE_N="$(printf '%s\n' "$UE_FNS" | grep -c .)"
+[ "$UE_N" = 8 ] || UE_BAD="$UE_BAD $UE_N launcher functions in kernel.kr, not 8 [$(printf '%s\n' "$UE_FNS" | cut -d' ' -f1 | tr '\n' ' ')];"
+UE_MISS="$(printf '%s\n' "$UE_FNS" | awk '$2 == "MISSING" { printf "%s ", $1 }')"
+[ -z "$UE_MISS" ] || UE_BAD="$UE_BAD no comp_end( after the launch in: $UE_MISS;"
+# the x86_64 kernel's sources: kernel.kr and its imports, followed to a fixed point
+UE_SRC="kernel.kr"; UE_TODO="kernel.kr"
+while [ -n "$UE_TODO" ]; do
+    UE_NEXT=""
+    for UE_F in $UE_TODO; do
+        for UE_I in $(sed -n 's/^import "\([^"]*\)".*/\1/p' "$DIR/$UE_F" 2>/dev/null); do
+            case " $UE_SRC " in *" $UE_I "*) ;; *) UE_SRC="$UE_SRC $UE_I"; UE_NEXT="$UE_NEXT $UE_I" ;; esac
+        done
+    done
+    UE_TODO="$UE_NEXT"
+done
+UE_NSRC="$(printf '%s\n' $UE_SRC | grep -c .)"
+[ "$UE_NSRC" -gt 50 ] || UE_BAD="$UE_BAD only $UE_NSRC kernel sources found (the import walk is broken: the row would pass vacuously);"
+UE_HITS=""
+for UE_F in $UE_SRC; do
+    [ "$UE_F" = core/arx.kr ] && continue
+    UE_H="$(sed 's,//.*$,,' "$DIR/$UE_F" | grep -n 'arx_run_payload(' | grep -v ':fn arx_run_payload(uint64 entry, uint64 arg) -> uint64 {$' | head -2 | tr '\n' ' ')"
+    [ -z "$UE_H" ] || UE_HITS="$UE_HITS $UE_F:$UE_H"
+done
+[ -z "$UE_HITS" ] || UE_BAD="$UE_BAD arx_run_payload( outside core/arx.kr and its definition:$UE_HITS;"
+if [ -z "$UE_BAD" ]; then
+    PASS=$((PASS+1)); echo "  PASS: S-UIEND the 8 launchers in kernel.kr each call comp_end( after the launch, and arx_run_payload( is used only by core/arx.kr ($UE_NSRC kernel sources)"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: S-UIEND$UE_BAD"
+fi
+# S-UIKILL (plan B6, D4; SPEC 8 and 4.4): EVERY KILL MARKS ITS REASON, AND THE PROGRAM'S OWN EXIT NEVER DOES.
+# No behavioural row can reach the fault-kill window or the tick after an unwind, so the shape is pinned:
+# (a) every function in kernel.kr and arch/x86_64/*.kr whose body calls prog_tick( also calls ui_timer_verdict(
+#     and prog_kill_mark( (irq0_handle on main; D0's lapic_tick_handle after the merge), and there is one;
+# (b) every svc_proc_exit( CALL in kernel.kr, arch/x86_64/*.kr and core/compositor.kr is preceded, in the same
+#     function and after the previous svc_proc_exit( call, by a prog_kill_mark( with the SAME argument text (a
+#     mark with another code would attribute the wrong kill), and there are at least 4 such calls (irq0_handle's
+#     two, the fault kill, comp_quit_check);
+# (c) core/syscall.kr's rung 9 is exactly `if n == 9  { return svc_proc_exit(a1) }`, its only svc_proc_exit(
+#     call, and syscall.kr names prog_kill_mark( nowhere: a mark there would attribute a self-exit of 0xE001;
+# (d) in kernel.kr every function that keeps comp_end's result (`= comp_end(`) hands it to comp_say_reason( on
+#     a later line, and there are 2 (run_arx and cmd_runup; the six self-tests discard it, D6/D7).
+UK_BAD="$(python3 -I - "$DIR" <<'UKEOF'
+import glob, os, re, sys
+d = sys.argv[1]
+bad = []
+def strip(line):
+    i = line.find('//')
+    return line if i < 0 else line[:i]
+def fns(path):
+    out, name, body = [], None, []
+    for ln in open(path, encoding='utf-8', errors='replace'):
+        t = strip(ln.rstrip('\n'))
+        m = re.match(r'fn ([A-Za-z0-9_]+)\(', t)
+        if m:
+            name, body = m.group(1), [t]
+            continue
+        if name is not None:
+            body.append(t)
+            if t.startswith('}'):
+                out.append((name, body)); name = None
+    return out
+def calls(text, fn):
+    # (position, argument text) of every `fn(` call, the argument read to its balanced `)`
+    res = []
+    for m in re.finditer(r'(?<![A-Za-z0-9_])' + fn + r'\(', text):
+        if text[max(0, m.start() - 3):m.start()] == 'fn ': continue
+        i, depth = m.end(), 1
+        while i < len(text) and depth:
+            depth += {'(': 1, ')': -1}.get(text[i], 0); i += 1
+        res.append((m.start(), text[m.end():i - 1].strip()))
+    return res
+x86 = [os.path.join(d, 'kernel.kr')] + sorted(glob.glob(os.path.join(d, 'arch/x86_64/*.kr')))
+ntick = 0
+for f in x86:
+    for name, body in fns(f):
+        b = '\n'.join(body)
+        if not calls(b, 'prog_tick'): continue
+        ntick += 1
+        for need in ('ui_timer_verdict', 'prog_kill_mark'):
+            if not calls(b, need): bad.append('%s calls prog_tick( but not %s(' % (name, need))
+if ntick < 1: bad.append('no function calls prog_tick( (the walk is broken: (a) would pass vacuously)')
+nexit = 0
+for f in x86 + [os.path.join(d, 'core/compositor.kr')]:
+    for name, body in fns(f):
+        if name == 'svc_proc_exit': continue
+        b = '\n'.join(body)
+        ev = sorted([(p, 'm', a) for p, a in calls(b, 'prog_kill_mark')] + [(p, 'x', a) for p, a in calls(b, 'svc_proc_exit')])
+        pend = None
+        for p, k, a in ev:
+            if k == 'm': pend = a; continue
+            nexit += 1
+            if pend is None: bad.append('%s: svc_proc_exit(%s) with no prog_kill_mark( before it' % (name, a))
+            elif pend != a: bad.append('%s: svc_proc_exit(%s) marked as prog_kill_mark(%s)' % (name, a, pend))
+            pend = None
+if nexit < 4: bad.append('%d svc_proc_exit( calls found, not at least 4 (the walk is broken)' % nexit)
+sc = [strip(l.rstrip('\n')) for l in open(os.path.join(d, 'core/syscall.kr'), encoding='utf-8', errors='replace')]
+if sum(1 for l in sc if l == '    if n == 9  { return svc_proc_exit(a1) }') != 1: bad.append('rung 9 is not exactly one `if n == 9  { return svc_proc_exit(a1) }`')
+if sum(len(calls(l, 'svc_proc_exit')) for l in sc) != 1: bad.append('core/syscall.kr has more than rung 9 calling svc_proc_exit(')
+if any(calls(l, 'prog_kill_mark') for l in sc): bad.append('core/syscall.kr calls prog_kill_mark( (a self-exit would be attributed)')
+nkeep = 0
+for name, body in fns(os.path.join(d, 'kernel.kr')):
+    keep = [i for i, l in enumerate(body) if re.search(r'= *comp_end\(', l)]
+    if not keep: continue
+    nkeep += 1
+    if not any(calls(l, 'comp_say_reason') for l in body[keep[-1] + 1:]): bad.append('%s keeps comp_end( but never calls comp_say_reason( after it' % name)
+if nkeep != 2: bad.append('%d kernel.kr functions keep comp_end(, not 2' % nkeep)
+print('; '.join(bad) if bad else 'ok %d %d' % (ntick, nexit))
+UKEOF
+)"
+case "$UK_BAD" in
+    ok\ *) PASS=$((PASS+1)); echo "  PASS: S-UIKILL every prog_tick site also runs ui_timer_verdict and prog_kill_mark ([sites exits] = [${UK_BAD#ok }]), every svc_proc_exit( is marked with its own code, rung 9 is the one unmarked exit, run_arx and cmd_runup print the reason" ;;
+    *) FAIL=$((FAIL+1)); echo "  FAIL: S-UIKILL $UK_BAD" ;;
+esac
+# S-UIIRQ (Fable B3 review I1): THE INTERRUPT STATE OF THE UI SERVICES IS PINNED, because no row can
+# watch the instruction window it protects (a UI service returning with IF = 1 would let a tick land
+# between svc_service_leave and the iretq). (a) arch/x86_64/comp_pc.kr holds exactly the three hooks
+# `fn comp_irq_on() { sti() }`, `fn comp_irq_off() { cli() }`, `fn comp_idle() { hlt() }`; (b) outside
+# comments, no other sti( cli( hlt( or `asm {` appears in comp_pc.kr or core/compositor.kr (the tick never
+# sets IF itself, so comp_irq_on is the one `sti`); (c) in comp_pc_input_forget (a window opens or goes),
+# comp_pc_mouse_step (one poll of the pointer), comp_pc_limit and comp_pc_input (the keys) and comp_pc_drain (serial)
+# every call that uses a ring the IRQ handlers fill -- mouse_poll_edge_until( mouse_forget( ps2_key_no( ps2_poll(
+# ps2_discard( serial_poll( -- lies between a save_flags_cli() line and the next restore_flags(, there are 6, and none
+# anywhere else in comp_pc.kr.
+UQ_BAD=""
+for UQ_L in 'fn comp_irq_on() { sti() }' 'fn comp_irq_off() { cli() }' 'fn comp_idle() { hlt() }'; do
+    [ "$(grep -cxF -- "$UQ_L" "$DIR/arch/x86_64/comp_pc.kr")" = 1 ] || UQ_BAD="$UQ_BAD comp_pc.kr does not hold exactly one [$UQ_L];"
+done
+UQ_HITS="$(for UQ_F in arch/x86_64/comp_pc.kr core/compositor.kr; do
+    sed 's,//.*$,,' "$DIR/$UQ_F" | grep -nE '(^|[^A-Za-z0-9_])(sti|cli|hlt)\(|asm[[:space:]]*\{' | sed "s,^,$UQ_F:,"; done)"
+UQ_OTHER="$(printf '%s\n' "$UQ_HITS" | grep . | grep -vE ':fn comp_(irq_on|irq_off|idle)\(\) \{ (sti|cli|hlt)\(\) \}$' | head -3 | tr '\n' '|')"
+[ -z "$UQ_OTHER" ] || UQ_BAD="$UQ_BAD an interrupt-state instruction outside the three hooks: $UQ_OTHER;"
+[ "$(printf '%s\n' "$UQ_HITS" | grep -c .)" = 3 ] || UQ_BAD="$UQ_BAD $(printf '%s\n' "$UQ_HITS" | grep -c .) interrupt-state lines in the two files, not 3;"
+UQ_POPS="$(for UQ_FN in comp_pc_input_forget comp_pc_mouse_step comp_pc_limit comp_pc_input comp_pc_drain; do awk -v fn="$UQ_FN" '$0 ~ ("^fn " fn "\\(") {f=1} f{ line=$0; sub(/\/\/.*$/, "", line)
+        if (line ~ /save_flags_cli\(/) inb=1
+        if (line ~ /mouse_poll_edge_until\(|mouse_forget\(|ps2_key_no\(|ps2_poll\(|ps2_discard\(|serial_poll\(/) { n++; if (!inb) bad = bad " " fn " line " NR }
+        if (line ~ /restore_flags\(/) inb=0 }
+    f&&/^}/{ print n+0, bad; exit }' "$DIR/arch/x86_64/comp_pc.kr"; done | awk '{ n += $1; $1 = ""; bad = bad $0 } END { print n+0 bad }')"
+[ "${UQ_POPS%% *}" = 6 ] || UQ_BAD="$UQ_BAD comp_pc_input_forget, comp_pc_mouse_step, comp_pc_limit, comp_pc_input and comp_pc_drain use the rings in ${UQ_POPS%% *} places, not 6;"
+UQ_ALL="$(sed 's,//.*$,,' "$DIR/arch/x86_64/comp_pc.kr" | grep -cE '(^|[^A-Za-z0-9_])(mouse_poll_edge(_until)?|mouse_poll|mouse_forget|ps2_key_no|ps2_poll|ps2_discard|serial_poll)\(')"
+[ "$UQ_ALL" = 6 ] || UQ_BAD="$UQ_BAD comp_pc.kr uses the rings in $UQ_ALL places, not only those 6;"
+case "$UQ_POPS" in *line*) UQ_BAD="$UQ_BAD a ring pop outside its save_flags_cli/restore_flags bracket:${UQ_POPS#* };" ;; esac
+if [ -z "$UQ_BAD" ]; then
+    PASS=$((PASS+1)); echo "  PASS: S-UIIRQ comp_irq_on/off/idle are exactly sti/cli/hlt, no other sti cli hlt or asm in comp_pc.kr or compositor.kr, and its 6 uses of the input rings sit inside their flag brackets"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: S-UIIRQ$UQ_BAD"
+fi
+# S-UIPS2 (B4 fix round 1, review M2): THE FACTS OF std/ps2.kr (a file ApexRift does not own: byte-identical to
+# KernRift c0571fe2, a temporary fork of the pinned one until that commit is in the pin: see VS_FORKS)
+# THAT B4's ROUTING RELIES ON. A re-pin that dropped one would break the Ctrl+Alt+Q chord with no
+# compile error. (a) ps2_alt_held() exists once and answers 1 for the left and for the right Alt; (b) ps2_feed sets and
+# clears both (left: 0x38 / 0xB8, right: the same codes behind the E0 prefix); (c) ps2_poll pops the ring exactly
+# once and hands the byte to ps2_feed (the tick's one-byte-per-step reading, and the reason a chord's modifier
+# bytes are state, not events); (d) the modifier getters comp_pc_mods reads exist; (e) comp_pc.kr reads Alt through
+# ps2_alt_held() and does not reach into the keyboard ring itself.
+UP_BAD=""
+UP_F="$DIR/std/ps2.kr"
+[ "$(grep -c '^fn ps2_alt_held() -> u64 {' "$UP_F")" = 1 ] || UP_BAD="$UP_BAD ps2_alt_held is not defined once;"
+UP_ALT="$(awk '/^fn ps2_alt_held\(/{f=1} f{print} f&&/^}/{exit}' "$UP_F")"
+printf '%s\n' "$UP_ALT" | grep -qF 'if ps2_lalt_down != 0 { return 1 }' || UP_BAD="$UP_BAD ps2_alt_held does not answer 1 for the left Alt;"
+printf '%s\n' "$UP_ALT" | grep -qF 'if ps2_ralt_down != 0 { return 1 }' || UP_BAD="$UP_BAD ps2_alt_held does not answer 1 for the right Alt;"
+UP_FEED="$(awk '/^fn ps2_feed\(/{f=1} f{print} f&&/^}/{exit}' "$UP_F")"
+for UP_L in 'if sc == PS2_SC_ALT { ps2_lalt_down = 1  return 0 }' 'if sc == 0xB8 { ps2_lalt_down = 0  return 0 }' 'if sc == PS2_SC_ALT { ps2_ralt_down = 1  return 0 }' 'if sc == 0xB8 { ps2_ralt_down = 0  return 0 }'; do
+    printf '%s\n' "$UP_FEED" | grep -qF -- "$UP_L" || UP_BAD="$UP_BAD ps2_feed lacks [$UP_L];"
+done
+UP_POLL="$(awk '/^fn ps2_poll\(/{f=1} f{print} f&&/^}/{exit}' "$UP_F")"
+[ "$(printf '%s\n' "$UP_POLL" | grep -c 'ps2_kbd_pop(')" = 1 ] || UP_BAD="$UP_BAD ps2_poll does not pop the ring exactly once;"
+[ "$(printf '%s\n' "$UP_POLL" | grep -c 'ps2_feed(')" = 1 ] || UP_BAD="$UP_BAD ps2_poll does not call ps2_feed exactly once;"
+for UP_G in 'fn ps2_shift_held() -> u64' 'fn ps2_ctrl_held() -> u64' 'fn ps2_caps_lock() -> u64'; do
+    [ "$(grep -c "^$UP_G" "$UP_F")" = 1 ] || UP_BAD="$UP_BAD [$UP_G] is not defined once;"
+done
+UP_PC="$(sed 's,//.*$,,' "$DIR/arch/x86_64/comp_pc.kr")"
+printf '%s\n' "$UP_PC" | grep -qF 'ps2_alt_held()' || UP_BAD="$UP_BAD comp_pc.kr does not read Alt through ps2_alt_held();"
+! printf '%s\n' "$UP_PC" | grep -qE 'ps2_kbd_(ring|tail|head)' || UP_BAD="$UP_BAD comp_pc.kr reaches into std/ps2.kr's keyboard ring;"
+if [ -z "$UP_BAD" ]; then
+    PASS=$((PASS+1)); echo "  PASS: S-UIPS2 std/ps2.kr gives B4 ps2_alt_held() (left and right Alt, set and cleared in ps2_feed), one ring pop per ps2_poll, and comp_pc.kr uses nothing deeper"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: S-UIPS2$UP_BAD"
+fi
+# S-UISTACK (B3 fix rounds 2-3, Fable reviews C1 and I4): THE IST1 STACK IS BUDGETED FROM THE RESERVATIONS,
+# NOT THE PAINT. A UI service runs its tick on IST1 (16384 bytes, a guard word below, no guard page) with
+# interrupts on, so every frame the tick can reach is a frame a timer IRQ can land under -- written or not.
+# X10's paint sees only written bytes. tools/stack_depth.py reads the BYTES of the kernel's --emit=asm
+# (direct calls by a byte scan for `e8` onto a function start; frames and indirect calls by objdump), and
+# gives the deepest static path from sys_ui (every UI service) plus the gate chain (CPU frame, stub,
+# sys_dispatch, sys_dispatch_body; both doors) plus the deepest IRQ on top.
+#   Indirect calls are DECLARED, never ignored: the block layer's four call_ptrs reach the crypt layer
+#   (core/blockdev_crypt.kr installs bdc_*); any other indirect call on the path is red. Two cases:
+#   LOCKED (no crypt layer: the call_ptrs are declared and not followed) worst <= 10240, and UNLOCKED
+#   (bdc_* followed) worst <= 10752. The second cap is 1536 bytes under X10's 12288 and 5632 under the
+#   stack's end; it is a static upper bound (every edge a real call could take, and some it cannot).
+#   Every reachable frame <= 2048; the only cycle is jr_flush (its test hook re-enters once, jr_busy
+#   returns at once); and the graph must contain fb_fill -> fb_rect, a backward call a line-based reader
+#   lost, so a scanner that drops edges is red. (Until the phone-run merge this row also accepted a
+#   rec_write cycle, explained as "its own failure path, one level". It was never real: rec_write calls
+#   neither itself nor rec_abandon. It was a false edge rec_write -> rec_abandon, from the `e8` ModRM byte
+#   of `mov rax, r13` followed by an `e9` jmp whose bytes formed a rel32 onto rec_abandon. The tool's
+#   IN SYNC rule drops such hits, and the cycle went away.)
+# A new deep call on the tick's path (B4's routing too) goes red: put it in a helper the tick calls with a
+# small frame, as comp_pc_drain is.
+#   The listing drops some bytes (393 holes on the B3 kernel, zero-filled by the tool), so the tool FAILS on
+#   a hole within 4 bytes after an `e8` or in a reachable prologue, and the PASS line prints the count. Its
+#   checks are proved live on three synthetic listings before the kernel's (B3 fix round 4, Fable re-review
+#   3 M8/M9): a hole in a call's rel32 (hole-call), one in the `sub rsp` (hole-prologue), and `ff d0` inside
+#   a mov immediate behind a hole, which objdump decodes as data (undeclared: the raw `call reg` scan). Each must fail for
+#   exactly that reason, and the same listing with no hole and a plain immediate must pass.
+#   IN SYNC (phone-run merge: a false cycle bd_read_block and a false `undeclared aes_shift_rows`). A raw-scan hit
+#   (an `e8` onto a function start, an `ff d0..d7`) is dropped only where objdump's decode PROVES that the byte
+#   is not an instruction start. See the tool's header: the byte must lie strictly inside a decoded instruction,
+#   with no hole from the function start to that instruction's end. The function's decode must have no (bad)
+#   or .byte and no prefix objdump prints alone, and the AMD64 and intel64 decodes must agree on its
+#   instruction starts. Every branch landing in it, from any function with no (bad), must land on a boundary.
+#   No function with no (bad) may hold an indirect jmp (one untrusts EVERY function). For an `e8`, the
+#   instruction must not itself be a call. The hits that are dropped are
+#   proved on synthetic listings below. One is the `e8` ModRM of `mov rax, r13` before an `e9` jmp whose bytes
+#   land on h: no edge. Another is `ff d2` in a lea's rip displacement: not undeclared. The ff d0 in a plain
+#   mov immediate and in a direct call's rel32 are dropped too. The edge or the indirect call each case would
+#   otherwise lose is KEPT when sync cannot be proved. The cases are a hole before the byte; a (bad) or .byte,
+#   a lone prefix, or a jmp, loop or xbegin into the middle of the mov in the function; a jmp or call into the
+#   mov from another function; an indirect jmp in any function; the 66-prefixed call and je that AMD64 and
+#   Intel size differently; and the prefixed calls `cs call`, `callw`, `cs call *%rdx` and `rex.W call *(%rax)`,
+#   and the far indirect `lcall *(%rsp)`.
+US_BAD=""; US_OUT=""; US_MAX=""; US_HOLES=""
+# synth <out> <omit-addr|none> <variant>: a two-function listing, f (push rbx; sub rsp,0x10; X; call g; ret)
+# and g (ret), where X is a 10-byte mov rax,imm64 whose immediate is plain or holds ff d0 (variant raw)
+# (variant disp: the call's own rel32 is 00 ff d0 00 -- displacement bytes of a DIRECT call, which are not a `call reg`, D1 Task 7 review)
+us_synth () {
+    local out="$1" omit="$2" imm="11 22 33 44 55 66 77 88" rel="05 00 00 00" a=0 b
+    [ "$3" = raw ] && imm="00 00 ff d0 00 00 00 00"
+    [ "$3" = disp ] && rel="00 ff d0 00"
+    { echo "f:"
+      for b in 53 48 81 ec 10 00 00 00 48 b8 $imm e8 $rel c3 90 90 90 90; do
+          [ "$a" = "$omit" ] || printf '  %08x: %s \n' "$a" "$b"
+          a=$((a+1))
+      done
+      echo "g:"; printf '  %08x: c3 \n' "$a"; } > "$out"
+}
+for US_SY in "none plain ok" "19 plain hole-call" "4 plain hole-prologue" "8 raw undeclared" "none raw ok" "none disp ok"; do
+    set -- $US_SY
+    us_synth "$UW/us_synth.s" "$1" "$2"
+    US_SR="$(python3 -I "$DIR/tools/stack_depth.py" "$UW/us_synth.s" f)"; US_SRC=$?
+    if [ "$3" = ok ]; then
+        [ "$US_SRC" = 0 ] || US_BAD="$US_BAD the clean synthetic listing failed (rc $US_SRC): the tool rejects good input;"
+    else
+        [ "$US_SRC" = 1 ] && printf '%s\n' "$US_SR" | grep -q "^$3 f" || US_BAD="$US_BAD the synthetic listing with a planted $3 was not rejected for it (rc $US_SRC);"
+    fi
+done
+# us_mk <out> <omit-addr|none> <token>...: a listing from `name:` labels and hex bytes, one byte a line, with
+# the byte at <omit-addr> left out (a hole). us_pad <n>: n nops.
+us_mk () {
+    local out="$1" omit="$2" a=0 t; shift 2
+    for t in "$@"; do
+        case "$t" in
+            *:) echo "$t" ;;
+            *) [ "$a" = "$omit" ] || printf '  %08x: %s \n' "$a" "$t"; a=$((a+1)) ;;
+        esac
+    done > "$out"
+}
+us_pad () { local k; for k in $(seq 1 "$1"); do printf '90 '; done; }
+# (a) f: push rbx; sub rsp,0x10; nop; mov rax,r13 (4c 89 e8); jmp +0 (e9 00 00 00 00); ret; then X, nops, and h at
+# 249. The `e8` at 11 is the mov's ModRM, and with the jmp's bytes it reads as a call onto 11+5+0xe9 = 249 = h.
+# Run with --expect f=h (and --indirect f=, for the callw row): plain is `missing-edge f=h`, the edge dropped.
+# Every counterpart keeps the edge (rc 0):
+#   - a hole at the nop (8);
+#   - in the bytes after the ret: (bad) `06`; `eb f6`, `e2 f6` and `c7 f8 f2 ff ff ff` (a jmp, a loop and an
+#     xbegin to 10, the middle of the mov); `ff e0` (jmp *%rax); `48 66 90` (objdump prints the 48 alone as
+#     rex.W);
+#   - in h: a jmp or a call to 10 (e9 / e8 0c ff ff ff: a branch from ANOTHER function counts); `ff e0` (an
+#     indirect jmp anywhere untrusts EVERY function);
+#   - P: a real call with a `cs` prefix (push; sub; cs call h; ret);
+#   - C66: `66 e8 rel32` onto h. objdump's AMD64 decode reads a 4-byte callw, an Intel CPU a 7-byte call;
+#   - J66: `66 0f 84` (je). AMD64 reads rel16 and then a movabs that swallows the real `e8` call after it;
+#     only the intel64 decode disagreeing keeps that edge;
+#   - W66: `66 ff 14 e8`, a callw whose SIB byte is the e8: any `call*` mnemonic keeps its e8.
+# Two rows drop again, because the evidence comes from a function that may be data: h holding (bad) and the
+# jump into the mov (06 e9 0b ff ff ff), and h holding (bad) and `ff e0`.
+# Fields: omit | f's head | bytes after it | drop/keep | h's bytes | h's address.
+# (BY, after the loop: h BEFORE f, so f can be the listing's last function. f ends in `0f ff`, which objdump
+# cannot size at the end of the bytes and prints as `.byte 0xf` / `.byte 0xff`: kept. Without that tail the
+# same f drops, so the .byte alone is what keeps the edge. binutils 2.46 prints .byte ONLY where the bytes run
+# out inside an instruction: the review's `ff d8 90 90 90 c3` and `c4 e2 79 ff c0 90..` give .byte as the last
+# bytes of a buffer, and decode as fcoms / rclb once enough bytes follow (checked, stack_depth round 2).)
+US_AH="53 48 81 ec 10 00 00 00 90 4c 89 e8 e9 00 00 00 00 c3"
+US_PH="53 48 81 ec 10 00 00 00 2e e8 eb 00 00 00 c3"
+US_C66="53 48 81 ec 10 00 00 00 66 e8 eb 00 00 00 c3"
+US_J66="53 48 81 ec 10 00 00 00 66 0f 84 00 00 48 b8 e8 e5 00 00 00 c3"
+US_W66="53 48 81 ec 10 00 00 00 66 ff 14 e8 e9 00 00 00 00 c3"
+for US_SY in "none|$US_AH||drop|c3|249" "8|$US_AH||keep|c3|249" "none|$US_AH|06|keep|c3|249" "none|$US_AH|eb f6|keep|c3|249" \
+             "none|$US_AH|e2 f6|keep|c3|249" "none|$US_AH|c7 f8 f2 ff ff ff|keep|c3|249" "none|$US_AH|ff e0|keep|c3|249" \
+             "none|$US_AH|48 66 90|keep|c3|249" "none|$US_AH||keep|e9 0c ff ff ff c3|249" "none|$US_AH||keep|e8 0c ff ff ff c3|249" \
+             "none|$US_AH||keep|ff e0 c3|249" "none|$US_AH||drop|06 e9 0b ff ff ff c3|249" "none|$US_AH||drop|06 ff e0 c3|249" \
+             "none|$US_PH||keep|c3|249" "none|$US_C66||keep|c3|249" \
+             "none|$US_J66||keep|c3|249" "none|$US_W66||keep|c3|249"; do
+    IFS='|' read -r US_O US_H US_X US_V US_G US_HA <<< "$US_SY"
+    US_N=$(( US_HA - $(printf '%s %s\n' "$US_H" "$US_X" | wc -w) ))
+    us_mk "$UW/us_sync.s" "$US_O" f: $US_H $US_X $(us_pad "$US_N") h: $US_G
+    US_SR="$(python3 -I "$DIR/tools/stack_depth.py" "$UW/us_sync.s" f --expect f=h --indirect f=)"; US_SRC=$?
+    if [ "$US_V" = drop ]; then
+        [ "$US_SRC" = 1 ] && printf '%s\n' "$US_SR" | grep -qx 'missing-edge f=h' || US_BAD="$US_BAD IN SYNC: a hit the decode proves is no instruction start still reads as a call onto h (h [$US_G]: rc $US_SRC);"
+    else
+        [ "$US_SRC" = 0 ] || US_BAD="$US_BAD IN SYNC: the call onto h was dropped where sync is not proved (omit $US_O, head [$US_H], extra [$US_X], h [$US_G]: rc $US_SRC);"
+    fi
+done
+for US_SY in "c3 0f ff:keep" "c3:drop"; do
+    us_mk "$UW/us_sync.s" none h: c3 90 90 90 90 90 90 f: 53 48 81 ec 10 00 00 00 90 4c 89 e8 e9 ff ff ff 7f ${US_SY%%:*}
+    US_SR="$(python3 -I "$DIR/tools/stack_depth.py" "$UW/us_sync.s" f --expect f=h)"; US_SRC=$?
+    case "${US_SY#*:}:$US_SRC" in
+        keep:0) ;;
+        drop:1) printf '%s\n' "$US_SR" | grep -qx 'missing-edge f=h' || US_BAD="$US_BAD IN SYNC BY: the drop row failed for another reason;" ;;
+        *) US_BAD="$US_BAD IN SYNC BY: f ending [${US_SY%%:*}] gave rc $US_SRC (want ${US_SY#*:});" ;;
+    esac
+done
+# (b) f: push rbx; sub rsp,0x10; nop; lea rax,[rip+0x10d2ff] (48 8d 05 ff d2 10 00: the displacement holds ff d2);
+# call g; ret; g: ret. Plain passes (the ff d2 is dropped); with a hole at the nop it is `undeclared f`. BP puts
+# a real `cs call *%rdx` (2e ff d2) where the lea was, MH a real `rex.W call *(%rax)` (48 ff 10) and LH a far
+# indirect call `lcall *(%rsp)` (ff 1c 24), neither of which the raw ff d0..d7 scan can see: all three must be
+# `undeclared f`, from the objdump pass (prefix words skipped, call and lcall both calls).
+US_BH="53 48 81 ec 10 00 00 00 90 48 8d 05 ff d2 10 00 e8 01 00 00 00 c3"
+US_BP="53 48 81 ec 10 00 00 00 90 2e ff d2 e8 01 00 00 00 c3"
+US_MH="53 48 81 ec 10 00 00 00 90 48 ff 10 e8 01 00 00 00 c3"
+US_LH="53 48 81 ec 10 00 00 00 90 ff 1c 24 e8 01 00 00 00 c3"
+for US_SY in "none:$US_BH:drop" "8:$US_BH:keep" "none:$US_BP:keep" "none:$US_MH:keep" "none:$US_LH:keep"; do
+    IFS=: read -r US_O US_H US_V <<< "$US_SY"
+    us_mk "$UW/us_sync.s" "$US_O" f: $US_H g: c3
+    US_SR="$(python3 -I "$DIR/tools/stack_depth.py" "$UW/us_sync.s" f)"; US_SRC=$?
+    if [ "$US_V" = drop ]; then
+        [ "$US_SRC" = 0 ] && ! printf '%s\n' "$US_SR" | grep -q '^undeclared' || US_BAD="$US_BAD IN SYNC: ff d2 in a lea's rip displacement still reads as a call reg (rc $US_SRC);"
+    else
+        [ "$US_SRC" = 1 ] && printf '%s\n' "$US_SR" | grep -qx 'undeclared f' || US_BAD="$US_BAD IN SYNC: a call reg was dropped where it must stand (omit $US_O, head [$US_H]: rc $US_SRC);"
+    fi
+done
+# THE UEFI BUILD IS READ TOO (B7; B3 re-review 3). --emit=asm never takes the UEFI lowering, where every
+# call_ptr becomes a Microsoft x64 call (`sub rsp, 0x20` ... `add rsp, 0x20`), so a frame can grow in the PE
+# and nowhere else. tools/uefi_listing.py finds the kernel's functions in the PE (it carries no symbols) and
+# writes a listing stack_depth.py reads with --transient (the shadow space counts at any call, not only the
+# first). Its own mapping is checked inside it; the rows below prove those checks fire.
+US_TR="--transient"
+US_LISTS="multiboot:$UW/kernel.s:"
+if "$KRC" --asm-strict --arch=x86_64 --target=none --emit=asm "$DIR/kernel.kr" -o "$UW/kernel.s" > "$UW/kernel_s.txt" 2>&1; then
+    if "$KRC" --asm-strict --arch=x86_64 --target=none --emit=image --stack-top=0x3F0000 --load-addr=0x400000 "$DIR/kernel.kr" -o "$UW/kernel.img" >/dev/null 2>&1 \
+       && "$KRC" --asm-strict --arch=x86_64 --target=none --emit=uefi "$DIR/kernel.kr" -o "$UW/kernel.efi" >/dev/null 2>&1; then
+        US_UL="$(python3 -I "$DIR/tools/uefi_listing.py" "$UW/kernel.s" "$UW/kernel.img" "$UW/kernel.efi" "$UW/kernel_uefi.s" 2>&1)" \
+            && US_LISTS="$US_LISTS uefi:$UW/kernel_uefi.s:$US_TR" \
+            || US_BAD="$US_BAD the UEFI build's functions could not be located ($US_UL);"
+        # the locator's three checks are live: each corruption below must make it exit 1, for its own reason
+        # (a) a live function's label removed (its body merges into the previous one): a call to a function
+        #     that is not located, on both sides; (b) one image call pointed at another function; (c) one
+        #     PE call pointed at another function
+        grep -v '^comp_svc_clock:$' "$UW/kernel.s" > "$UW/kernel_nolabel.s"
+        python3 -I - "$UW/kernel.img" "$UW/kernel_imgcall.img" <<'USEOF'
+import re, subprocess, sys
+img = bytearray(open(sys.argv[1], "rb").read())
+# the image's first function (the prologue every KernRift function starts with) is its first live function
+base = img.find(bytes.fromhex("53415441554156415755"))
+out = subprocess.run(["objdump", "-D", "-b", "binary", "-mi386:x86-64", "--start-address=%d" % base,
+                      "--stop-address=%d" % (base + 20000), sys.argv[1]], capture_output=True, check=True).stdout.decode(errors="replace")
+for l in out.split("\n"):
+    m = re.match(r"^\s*([0-9a-f]+):\t(e8 (?:[0-9a-f]{2} ){4})\s*\tcall", l)
+    if m:
+        i = int(m.group(1), 16)
+        rel = (base - (i + 5)) & 0xFFFFFFFF
+        img[i + 1:i + 5] = rel.to_bytes(4, "little")
+        break
+else:
+    sys.exit("no call found")
+open(sys.argv[2], "wb").write(img)
+USEOF
+        python3 -I - "$UW/kernel_uefi.s" "$UW/kernel.efi" "$UW/kernel_pecall.efi" <<'USEOF'
+import re, sys
+lst = open(sys.argv[1]).read().split("\n")
+pe = bytearray(open(sys.argv[2], "rb").read())
+hdr = int.from_bytes(pe[int.from_bytes(pe[0x3C:0x40], "little") + 24 + 60:][:4], "little")
+cur = None; start = None
+for l in lst:
+    m = re.match(r"^([A-Za-z_]\w*):$", l)
+    if m: cur = m.group(1); continue
+    m = re.match(r"^  ([0-9a-f]{8}): ((?:[0-9a-f]{2} )+)", l)
+    if cur == "comp_svc" and m and start is None: start = int(m.group(1), 16)
+for i in range(hdr + start, hdr + start + 400):
+    if pe[i] == 0xE8:
+        rel = (0 - (i - hdr + 5)) & 0xFFFFFFFF
+        pe[i + 1:i + 5] = rel.to_bytes(4, "little")
+        break
+open(sys.argv[3], "wb").write(pe)
+USEOF
+        for US_NEG in "kernel_nolabel.s:kernel.img:kernel.efi:a label removed" "kernel.s:kernel_imgcall.img:kernel.efi:an image call retargeted" "kernel.s:kernel.img:kernel_pecall.efi:a PE call retargeted"; do
+            IFS=: read -r US_NA US_NI US_NB US_NT <<< "$US_NEG"
+            python3 -I "$DIR/tools/uefi_listing.py" "$UW/$US_NA" "$UW/$US_NI" "$UW/$US_NB" "$UW/neg.s" >"$UW/neg.txt" 2>&1; US_NC=$?
+            [ "$US_NC" = 1 ] && grep -q '^uefi_listing: ' "$UW/neg.txt" || US_BAD="$US_BAD the UEFI locator accepted ($US_NT: rc $US_NC);"
+        done
+        # --transient adds the shadow space of a call that is not the first (synthetic: f's second call sits under
+        # a `sub rsp, 0x20`, the first under none)
+        { echo "f:"; printf '  %08x: %s \n' 0 "53 48 81 ec 10 00 00 00 e8 13 00 00 00 48 83 ec"
+          printf '  %08x: %s \n' 16 "20 e8 0a 00 00 00 48 83 c4 20 5b c3 90 90 90 90"
+          echo "g:"; printf '  %08x: %s \n' 32 "c3"; } > "$UW/us_tr.s"
+        US_T0="$(python3 -I "$DIR/tools/stack_depth.py" "$UW/us_tr.s" f 2>&1 | sed -n 's/^worst \([0-9]*\)$/\1/p')"
+        US_T1="$(python3 -I "$DIR/tools/stack_depth.py" "$UW/us_tr.s" f $US_TR 2>&1 | sed -n 's/^worst \([0-9]*\)$/\1/p')"
+        [ -n "$US_T0" ] && [ "$US_T1" = "$((US_T0 + 32))" ] || US_BAD="$US_BAD --transient does not add the second call's 32 (without [$US_T0], with [$US_T1]);"
+    else
+        US_BAD="$US_BAD the kernel's --emit=image / --emit=uefi did not build;"
+    fi
+    # prog_live_tick (core/arxsvc.kr, phone-observe) is the tick's liveness hook: a call_ptr through prog_live_fn, which
+    # only begonia (and the arm64 tests) set with prog_live_set. The x86_64 kernel never does, so on this path the
+    # hook is the empty target set -- DECLARED, with the fact it rests on proved right here: no prog_live_set( call
+    # in any directory the x86_64 kernel imports from (the arm64-only tests/arm64_* and boards/ are not among them). A kernel that set it would have to declare the hook's real depth.
+    US_LV="$(grep -rl 'prog_live_set(' "$DIR/kernel.kr" "$DIR/arch/x86_64" "$DIR/core" "$DIR/crypto" "$DIR/net" "$DIR/std" "$DIR/tests" --include=*.kr 2>/dev/null | grep -v -e 'core/arxsvc.kr$' -e '/tests/arm64_')"
+    [ -z "$US_LV" ] || US_BAD="$US_BAD the x86_64 kernel tree calls prog_live_set in $US_LV (the liveness hook is no longer the empty target set S-UISTACK declares);"
+    for US_CASE in locked:10240:bd_read_block=,bd_write_block=,bd_zero_block=,bd_block_count=,prog_live_tick= \
+                   unlocked:10752:bd_read_block=bdc_read,bd_write_block=bdc_write,bd_zero_block=bdc_zero,bd_block_count=bdc_blocks,prog_live_tick=; do
+        US_NAME="${US_CASE%%:*}"; US_R2="${US_CASE#*:}"; US_CAP="${US_R2%%:*}"; US_IND="${US_R2#*:}"
+        for US_LST in $US_LISTS; do
+            US_LN="${US_LST%%:*}"; US_LR="${US_LST#*:}"; US_LF="${US_LR%%:*}"; US_LX="${US_LR#*:}"
+            for US_STUB in syscall_stub syscall_fast_stub; do
+                # the declarations are one comma list per case: `f=t` items, each passed as its own word
+                US_R="$(python3 -I "$DIR/tools/stack_depth.py" "$US_LF" sys_ui --prefix "$US_STUB" sys_dispatch sys_dispatch_body \
+                    --irq irq0_stub irq1_stub irq12_stub --indirect $(printf '%s\n' "$US_IND" | sed 's/,\([a-z_]*=\)/ \1/g') \
+                    --expect fb_fill=fb_rect --cap "$US_CAP" --fn-cap 2048 $US_LX)"; US_RC=$?
+                US_OUT="$US_OUT[$US_NAME $US_LN $US_STUB]"$'\n'"$US_R"$'\n'
+                US_W="$(printf '%s\n' "$US_R" | sed -n 's/^worst \([0-9]*\)$/\1/p')"
+                [ "$US_RC" = 0 ] && [ -n "$US_W" ] || US_BAD="$US_BAD $US_NAME $US_LN $US_STUB: worst ${US_W:-none} (cap $US_CAP), or a frame over 2048, an undeclared indirect call, a missing edge or function;"
+                US_CY="$(printf '%s\n' "$US_R" | sed -n 's/^cycle //p' | tr '\n' ' ')"
+                [ "$US_CY" = "jr_flush " ] || US_BAD="$US_BAD $US_NAME $US_LN $US_STUB: recursion [$US_CY], want exactly jr_flush;"
+                [ "$(printf '%s\n' "$US_R" | sed -n 's/^reachable \([0-9]*\)$/\1/p')" -gt 100 ] 2>/dev/null || US_BAD="$US_BAD $US_NAME $US_LN $US_STUB: the call graph was not read (too few functions: the row would pass vacuously);"
+                US_MAX="$US_MAX $US_NAME/$US_LN:${US_W:-none}"
+                US_HOLES="$(printf '%s\n' "$US_R" | sed -n 's/^holes \([0-9]*\)$/\1/p')"
+                [ -n "$US_HOLES" ] || US_BAD="$US_BAD $US_NAME $US_LN $US_STUB: no holes count (the hole checks did not run);"
+            done
+        done
+    done
+else
+    US_BAD=" the kernel's --emit=asm did not build"
+fi
+if [ -z "$US_BAD" ]; then
+    PASS=$((PASS+1)); echo "  PASS: S-UISTACK the UI services' worst IST1 path (both doors, an IRQ on top; the multiboot listing and the --emit=uefi build located in the PE):$US_MAX (caps locked 10240, unlocked 10752), every reachable frame <= 2048, indirect calls declared, ${US_HOLES:-?} listing holes none after an e8 or in a reachable prologue (checks proved on 6 synthetic listings (a direct call's displacement bytes are not a call reg); IN SYNC proved on 24 (5 drops, 19 kept); the UEFI locator refuses 3 corruptions; --transient proved on 1)"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: S-UISTACK$US_BAD"
+    printf '%s\n' "$US_OUT" | grep -E '^(\[|depth|prefix|irq|frame|worst|undeclared|missing|hole)' | cut -c1-300 | sed 's/^/        /'
+fi
+# S-QWAIT (B7 final gates, the XB15 flake): `wait <n> <text>` counts the text ANYWHERE in the serial log, so it also
+# counts the `|text|` rows of every earlier termdump. A step that waits for an app's OWN line after dumps that already
+# quote it returned at once, the next step (`serial \x03`, the Ctrl+Alt+Q chord) raced the app's start-up, and under
+# host load the key went to a window that did not exist yet (XB15 and X8's second row timed out, five 60 s waits in a
+# row). `waitl` counts only a LINE that is exactly the text. Proved here against a fake QMP/serial pair: the log holds
+# only the quoted row `|ui_hostile: info 1|`; `wait 1` returns (the flaw, kept visible), `waitl 1` times out,
+# and after the app's own line arrives `waitl 1` returns. And the hostile group's three app-line waits must be waitl.
+QW_BAD=""
+QW_D="$(mktemp -d "${TMPDIR:-/tmp}/qwait.XXXXXX")"
+cat > "$QW_D/fake.py" <<'QWEOF'
+import socket, sys, threading, time, os
+d = sys.argv[1]
+def srv(name):
+    p = os.path.join(d, name)
+    s = socket.socket(socket.AF_UNIX); s.bind(p); s.listen(1); return s
+q, s = srv("q"), srv("s")
+def qmp():
+    c, _ = q.accept(); f = c.makefile("rw"); f.write('{"QMP":{}}\n'); f.flush()
+    for line in f:
+        f.write('{"return":{}}\n'); f.flush()
+def ser():
+    # the quoted row; the app's own line after argv[2] seconds, or never; then until the driver hangs up
+    c, _ = s.accept()
+    try:
+        c.sendall(b"|ui_hostile: info 1|\r\n")
+        if sys.argv[2] != "never":
+            time.sleep(float(sys.argv[2]))
+            c.sendall(b"ui_hostile: info 1\r\n")
+        while c.recv(4096): pass
+    except OSError:
+        pass
+threading.Thread(target=qmp, daemon=True).start()
+ser()
+QWEOF
+# qw_run <step> <late seconds, or never> <cap seconds>: the drive's stderr is in err. No clock is read, so a slow host
+# changes nothing: a step that must return gets 60 s to do it, and one that must time out waits for a line that is
+# never sent, however long its short cap takes.
+qw_run () {
+    rm -f "$QW_D/q" "$QW_D/s"
+    printf '%s\n' "$1" > "$QW_D/steps"
+    python3 "$QW_D/fake.py" "$QW_D" "$2" & local fp=$!
+    for _ in $(seq 1 600); do [ -S "$QW_D/s" ] && [ -S "$QW_D/q" ] && break; sleep 0.1; done
+    QMP_WAIT_CAP="$3" python3 "$DIR/tools/qmp-drive.py" "$QW_D/q" "$QW_D/s" "$QW_D/steps" "$QW_D/log" 2> "$QW_D/err"
+    QW_RC=$?
+    wait "$fp" 2>/dev/null
+}
+qw_run "wait 1 ui_hostile: info 1" never 60
+[ "$QW_RC" = 0 ] && [ ! -s "$QW_D/err" ] || QW_BAD="$QW_BAD wait did not return on a quoted row;"
+qw_run "waitl 1 ui_hostile: info 1" never 1
+grep -q "timed out waiting for 1 x line" "$QW_D/err" || QW_BAD="$QW_BAD waitl counted a quoted |row| as the app's line;"
+qw_run "waitl 1 ui_hostile: info 1" 0.5 60
+[ "$QW_RC" = 0 ] && [ ! -s "$QW_D/err" ] || QW_BAD="$QW_BAD waitl did not see the app's own line when it arrived;"
+qw_run "waitp 1 ui_hostile: info" never 1
+grep -q "timed out waiting for 1 x line starting" "$QW_D/err" || QW_BAD="$QW_BAD waitp counted a quoted |row| as the app's line;"
+qw_run "waitp 1 ui_hostile: info" 0.5 60
+[ "$QW_RC" = 0 ] && [ ! -s "$QW_D/err" ] || QW_BAD="$QW_BAD waitp did not see a line starting with its text;"
+# and a batch that QEMU's PS/2 queue would cut short is refused, not sent
+qw_run "batch down up down up down" never 1
+grep -q "5 packets do not fit" "$QW_D/err" || QW_BAD="$QW_BAD a batch of 5 packets was not refused;"
+rm -rf "$QW_D"
+QW_N="$(grep -c '^waitl [0-9]* ui_hostile: \(waiting\|info 1\)$' "$DIR/test.sh")"
+[ "$QW_N" = 3 ] || QW_BAD="$QW_BAD the hostile group has $QW_N waitl steps for an app's own line, not 3;"
+# ALL GROUPS: a plain wait is allowed for a line only the kernel's serial port carries (rx ring up, termdump end,
+# [ui] window, [ui] closed) and for the FIRST sighting of a text (n = 1: nothing has quoted it yet). Any other
+# plain wait with n > 1 counts text the terminal also holds, so an earlier termdump's |row| may satisfy it.
+QW_PLAIN="$(grep -E '^wait [0-9]+ ' "$DIR/test.sh" | grep -vE '^wait [0-9]+ (rx ring up|termdump end|\[ui\] window|\[ui\] closed)$' | grep -vE '^wait 1 ' | head -3 | tr '\n' '|')"
+[ -z "$QW_PLAIN" ] || QW_BAD="$QW_BAD a plain wait with n > 1 on text the terminal also prints (use waitl/waitp): $QW_PLAIN"
+QW_PN="$(grep -cE '^waitp [0-9]+ (hello: clock|ui_hostile: ev 10 )$' "$DIR/test.sh")"
+[ "$QW_PN" = 8 ] || QW_BAD="$QW_BAD $QW_PN waitp steps for hello: clock / ui_hostile: ev 10, not 8;"
+if [ -z "$QW_BAD" ]; then
+    PASS=$((PASS+1)); echo "  PASS: S-QWAIT waitl counts only an exact serial line (a quoted termdump row does not satisfy it, the app's own line does; plain wait does, which is why the hostile group's app-line waits are waitl, and every group's later waits on terminal text are waitl/waitp: no plain wait with n > 1 on such text)"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: S-QWAIT$QW_BAD"
+fi
+# S-RUNWAIT (B8, the hostile flake): AFTER A RUN, WAIT FOR THE RIGHT THING. An app's surface is taken and let go with
+# the PS/2 keyboard and mouse forgotten (comp_pc_input_forget, before `[ui] window` and before `[ui] closed`), so a
+# key or click sent before those lines may be thrown away: the hostile group typed `termdump` straight after
+# `run0 --fastinfo`, and 1 gate run in 5 lost that dump and read every later one off by one. tools/check_runwait.py
+# reads every ui-x86 step script in this file: after a run that opens a surface, the next input (typed, key, chord,
+# serial, wheel or any mouse step) must wait for that run's own `[ui] window` (counted), an app line printed only
+# after the surface exists, or the next `[ui] closed` (counted); a typed line while an app runs waits for the close,
+# whatever wait came before; every wait's count is beyond the last one for its text; a `sleep` is not a wait. Every
+# exempt mode has a marker line. The UART-less group waits on the screen (the close box, `waitbox`). Modes that never take a
+# surface are declared with their reason and their number of runs per group pinned; ui-x86's XRUN rows anchor that at
+# run time (each log's window/closed lines against the model, and no exempt mode's own line on serial, where the console
+# goes only while a surface exists). Its own 28 refusals and 7 passes run first.
+RW_OUT="$(python3 "$DIR/tools/check_runwait.py" selftest 2>&1; python3 "$DIR/tools/check_runwait.py" check "$DIR/test.sh" 2>&1)"
+RW_BAD=""
+printf '%s\n' "$RW_OUT" | grep -qx 'selftest 28 refused, 7 passed, 0 wrong' || RW_BAD="$RW_BAD the checker's own fixtures did not all hold;"
+printf '%s\n' "$RW_OUT" | grep -qx 'groups 7 violations 0' || RW_BAD="$RW_BAD the step scripts break the rule (or not all 7 were read);"
+if [ -z "$RW_BAD" ]; then
+    PASS=$((PASS+1)); echo "  PASS: S-RUNWAIT every ui-x86 step script waits, after each run, for that run's counted [ui] window, an after-surface app line, or the next counted [ui] closed before any key, chord, serial byte or mouse step (a sleep is not a wait; 7 scripts; 6 exempt runs declared; 28 refusals proved; no typed line, and no shell word then Enter by any step that sends one, while an app runs, whatever wait came before; every wait count beyond the last for its text; the last typed command waited for before quit)"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: S-RUNWAIT$RW_BAD"
+    printf '%s\n' "$RW_OUT" | grep -E '^(violation|selftest (not|refused))' | head -8 | sed 's/^/        /'
+fi
+# S-MOUSE (B8, the lost click): NO KERNEL SOURCE CALLS mouse_poll(). It keeps only the buttons' final state, so a press
+# and a release polled together leave no edge; the x86_64 kernel's two consumers, the desktop loop and the
+# compositor's tick, use mouse_poll_edge(). What they DO with it is proved by running them (ui-x86, group pointer: XB18,
+# XB20-XB30), the bound by HB11, std/mouse.kr by KernRift's hosted rows. This row is for a consumer those do not
+# drive: one added later, or brought in by a merge. Comments are cut off, not the lines that carry one.
+sm_calls () { awk '{ l = $0; sub(/\/\/.*$/, "", l) } l ~ /(^|[^A-Za-z0-9_])mouse_poll[ \t]*\(/ { print FILENAME ":" FNR }' "$@" | head -3 | tr '\n' ' '; }
+SM_BAD=""
+SM_OLD="$(cd "$DIR" && sm_calls kernel.kr $(find arch core -name '*.kr' | sort))"
+[ -z "$SM_OLD" ] || SM_BAD="$SM_BAD mouse_poll() is called at $SM_OLD;"
+SM_T="$(mktemp)"
+printf '%s\n' 'fn a() {' '    // mouse_poll() is named here' '    m = mouse_poll_edge()' '    uint64 m = mouse_poll()     // a trailing comment' '}' > "$SM_T"
+[ "$(sm_calls "$SM_T")" = "$SM_T:4 " ] || SM_BAD="$SM_BAD self-test: a call with a trailing comment gave [$(sm_calls "$SM_T")], want line 4 only;"
+rm -f "$SM_T"
+if [ -z "$SM_BAD" ]; then
+    PASS=$((PASS+1)); echo "  PASS: S-MOUSE no kernel source (kernel.kr, arch/, core/) calls mouse_poll(), which drops a click read in one go; the check sees a call behind a trailing comment"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: S-MOUSE$SM_BAD"
+fi
+# S-STRERR (B3 fix round 2): THE ERROR LADDER AS DATA DECODES EXACTLY AS WRITTEN. ar_strerror and its
+# record table, compiled on the host from core/arfs.kr, answer every code 0..REC_CODE_MAX+5; (a) each answer
+# is what the table's `<code>:<text>\0` lines say (the text after the first `:`, or "unknown error"), and
+# (b) for the 337 codes the old `if code == N` rungs decoded, the text is the one they returned
+# (tests/fixtures/strerror_ladder_2c97aef.txt, the old function's own output, captured when it was converted).
+SE_BAD=""
+SE_RCM="$(sed -n 's/^static uint64 REC_CODE_MAX *= *\([0-9]*\).*/\1/p' "$DIR/core/record.kr")"
+{ awk '/^fn ar_strerror_tab\(|^fn ar_strerror\(/{f=1} f{print} f&&/^}/{f=0}' "$DIR/core/arfs.kr"
+  printf 'fn se_put(uint64 p) {\n    uint64 n = 0\n    while load8(p + n) != 0 { n = n + 1 }\n    write(1, p, n)\n}\n'
+  printf 'fn main() -> uint64 {\n    uint64 c = 0\n    while c <= %s + 5 {\n        print(c)\n        print(":")\n        se_put(ar_strerror(c))\n        println("")\n        c = c + 1\n    }\n    return 0\n}\n' "${SE_RCM:-0}"
+} > "$UW/strerr.kr"
+if [ -n "$SE_RCM" ] && "$KRC" --asm-strict --target=linux --emit=elfexe "$UW/strerr.kr" -o "$UW/strerr" > "$UW/strerr_build.txt" 2>&1; then
+    "$UW/strerr" > "$UW/strerr.txt" 2>&1
+    SE_V="$(python3 -I "$DIR/tools/strerr_check.py" "$DIR/core/arfs.kr" "$UW/strerr.txt" "$DIR/tests/fixtures/strerror_ladder_2c97aef.txt" "$SE_RCM")"
+    case "$SE_V" in ok*) ;; *) SE_BAD=" $SE_V" ;; esac
+else
+    SE_BAD=" the host build of ar_strerror did not build (REC_CODE_MAX '$SE_RCM')"
+fi
+if [ -z "$SE_BAD" ]; then
+    set -- $SE_V
+    PASS=$((PASS+1)); echo "  PASS: S-STRERR ar_strerror answers codes 0..$((SE_RCM + 5)) exactly as its $3 records say, and the $4 codes the old rungs decoded read the same text"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: S-STRERR$SE_BAD"
+fi
 # S-CONCAT: the file list tools/build-app.sh concatenates is SPEC 7.1's, in its order, in ONE cat line,
 # and each architecture names its own trap file.
 SC_CAT="$(grep -E '^if ! cat ' "$DIR/tools/build-app.sh")"
@@ -14927,8 +15901,12 @@ else
 fi
 # S-SWAPGS: no new swapgs. Over every .kr outside ci/ (and .git and this section's scratch), the
 # non-comment lines of the RAW source (not string-stripped: the instruction is a string) hold
-# `"swapgs` exactly twice, both in core/syscall.kr.
-SG_HITS="$(find "$DIR" \( -path "$DIR/ci" -o -path "$DIR/.git" -o -path "$DIR/.uihost" \) -prune -o -name '*.kr' -type f -print0 | xargs -0 grep -n '"swapgs' 2>/dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//')"
+# `"swapgs` exactly twice, both in core/syscall.kr. build-phone/ is pruned like ci/: it is
+# gitignored build output, and a complete phone build puts KernRift's own compiler source there
+# (self_begonia.kr, the krc.kr+shim concatenation tools/build-phone-arx.sh writes), whose
+# assembler matches "swapgs" -- so in any tree holding a full phone image the row went red on a
+# file that is not ApexRift source (phone-run Task 8, hardtest gate run 1).
+SG_HITS="$(find "$DIR" \( -path "$DIR/ci" -o -path "$DIR/.git" -o -path "$DIR/.uihost" -o -path "$DIR/build-phone" \) -prune -o -name '*.kr' -type f -print0 | xargs -0 grep -n '"swapgs' 2>/dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//')"
 SG_N="$(printf '%s\n' "$SG_HITS" | grep -c .)"
 SG_K="$(printf '%s\n' "$SG_HITS" | grep -c "^$DIR/core/syscall.kr:")"
 if [ "$SG_N" = 2 ] && [ "$SG_K" = 2 ]; then
@@ -14985,6 +15963,1760 @@ fi
 echo "  NOTE: ui-host counted SKIPs: $UWSKIP [$(printf '%s\n' $UWSKIPS | LC_ALL=C sort -u | tr '\n' ' ')]"
 rm -rf "$UW"
 
+# @@section ui-x86
+APX_SEEN="$APX_SEEN ui-x86"
+echo "=== ui-x86: SP1 Plan B's kernel rows (the compositor under QEMU, x86_64) ==="
+# SELF-CONTAINED (plan review I-3). This section builds everything it boots or compares, itself,
+# into $UX, and reads no variable another section sets: `APEX_ONLY=compile,ui-x86` must work
+# with ui-host cut away. It needs $IMG, hence `compile`. EVERY BOOT IS TCG (QEMU 10.2.1 + KVM + a
+# SATA boot can stall about 220 s), and every QEMU run has its own `timeout`.
+#
+# The groups are env UIX_GROUPS (default all), so a mutation judge boots only the groups its rows
+# live in: `hello` (desktop), `hostile` (desktop), `events` (desktop), `pointer` (desktop, RAM in a file), `text` (no ramfb), `nouart` (desktop,
+# `-serial none`), `uefi` (OVMF + GOP). Plan B3a
+# landed `text`; B3 adds `hello` and `hostile`, B4 the scenes, B6 the kills and `events`, B7 `uefi`, B8 `pointer`.
+#
+# WHICH CHANNEL A ROW READS. A line the script must `wait` on mid-run is a SERIAL line, printed
+# after the surface exists. Everything else a desktop row asserts is read from a `termdump` taken
+# after the app exited. The TEXT group has no desktop: serial echo is on, so it reads plain serial.
+UIX_GROUPS="${UIX_GROUPS:-hello hostile events pointer text nouart uefi}"
+uix_on () { case " $UIX_GROUPS " in *" $1 "*) return 0 ;; esac; return 1; }
+UX="$DIR/.uix"; rm -rf "$UX"; mkdir -p "$UX"
+# The section's own builds, with the SAME source list and flags as ui-host's ui_check build line
+# (re-declared here, never read from ui-host): the host scenes (B4), hello.arx for the desktop
+# groups (`tools/build-app.sh hello x86_64`), and the hostile app (plan D16: the app and the x86_64
+# trap file, nothing else).
+UI_KFLAGS=(--asm-strict --arch=x86_64 --target=linux --emit=elfexe)
+UXB_BAD=""
+"$KRC" "${UI_KFLAGS[@]}" "$DIR/tools/ui_check.kr" -o "$UX/ui_check" >"$UX/ui_check_build.txt" 2>&1 || UXB_BAD="$UXB_BAD ui_check"
+if KRC="$KRC" "$DIR/tools/build-app.sh" hello x86_64 >"$UX/hello_build.txt" 2>&1; then
+    cp "$DIR/build-app/hello_x86_64.arx" "$UX/hello.arx" || UXB_BAD="$UXB_BAD hello.arx"
+else
+    UXB_BAD="$UXB_BAD hello.arx"
+fi
+cat "$DIR/tools/ui_hostile.kr" "$DIR/std/ui_trap_x86.kr" > "$UX/ui_hostile.kr" 2>"$UX/ui_hostile_build.txt" || UXB_BAD="$UXB_BAD ui_hostile.kr"
+"$KRC" --asm-strict --arch=x86_64 --target=none --emit=arx "$UX/ui_hostile.kr" -o "$UX/ui_hostile.arx" >>"$UX/ui_hostile_build.txt" 2>&1 || UXB_BAD="$UXB_BAD ui_hostile.arx"
+for UXB_F in ui_check hello.arx ui_hostile.arx; do
+    [ -s "$UX/$UXB_F" ] || UXB_BAD="$UXB_BAD missing-$UXB_F"
+done
+if [ -z "$UXB_BAD" ]; then
+    PASS=$((PASS+1)); echo "  PASS: XB-BUILD ui-x86 builds its own ui_check, hello.arx and ui_hostile.arx"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: XB-BUILD ui-x86 could not build:$UXB_BAD"
+    cat "$UX/ui_check_build.txt" "$UX/hello_build.txt" "$UX/ui_hostile_build.txt" 2>/dev/null | grep -m3 -i 'error' | sed 's/^/        /'
+fi
+# uix_row <ID> <ok 1|0> <text> <evidence>: one PASS/FAIL line; a FAIL carries its evidence, indented. While the group's
+# boot is desynchronised (uix_sync) every row FAILs unjudged: a lost termdump shifts every later uix_dump by one, so
+# what the row would read is another step's screen, and neither its PASS nor its FAIL means anything.
+UIX_DESYNC=""
+uix_row () {
+    if [ -n "$UIX_DESYNC" ]; then
+        FAIL=$((FAIL+1)); echo "  FAIL: $1 not judged: group $UIX_DESYNC desynchronised"
+        return
+    fi
+    if [ "$2" = 1 ]; then PASS=$((PASS+1)); echo "  PASS: $1 $3"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL: $1 $3"
+        printf '%s\n' "$4" | head -12 | sed 's/^/        /'
+    fi
+}
+# --- group text: a boot with no ramfb and no GOP; the shell is on serial -----------------------
+if uix_on text; then
+    # ORDER IS THE POINT: the run comes first, so that X10's `ui` reads an IST1 that a ring-3 trap
+    # has already used. The app is imported from fw_cfg (`opt/<name>`), as every fixture is.
+    UXT_OUT="$(printf '\nimport opt/ui_hostile.arx /h.arx\nrun /h.arx --info\nui\nuihang 0\nuihang 2501\nuihang x\ntz +15:00\ntz 3\nuihang\ntz\nuihang 2500\ntz -12:00\nuihang\ntz\npoweroff\n' \
+        | timeout 120 qemu-system-x86_64 -m 1024 -no-reboot -display none -serial stdio \
+            -rtc base=2026-10-20T12:34:00,clock=vm -kernel "$IMG" \
+            -fw_cfg "name=opt/ui_hostile.arx,file=$UX/ui_hostile.arx" 2>/dev/null \
+        | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/\x1b//g; s/\r//g')"
+    # XB1 (Review Focus 3; replaces B3a's XB0): a text console is no display. surface_info answers
+    # 397 (no `hi`: it is not event_wait), the program still runs to its end, and `ui` shows that
+    # no surface and no window ever existed.
+    UXT_BAD=""
+    for UXT_L in 'ui_hostile: info 397' 'run: exit=0' 'ui: surface none' 'ui: last window none'; do
+        printf '%s\n' "$UXT_OUT" | grep -qxF -- "$UXT_L" || UXT_BAD="$UXT_BAD [$UXT_L]"
+    done
+    if [ -z "$UXT_BAD" ]; then
+        uix_row XB1 1 "a text-console boot: surface_info answers 397, run: exit=0, ui: surface none, ui: last window none" ""
+    else
+        uix_row XB1 0 "a text-console boot is missing:$UXT_BAD" "$(printf '%s\n' "$UXT_OUT" | tail -12)"
+    fi
+    # X12 (SP1 Plan B B5, plan D20): the two knobs' grammar, typed after `ui`. Three refused uihang values and two
+    # refused tz values each print their refusal line ending (E408) / (E409) and change nothing (the first reads
+    # still show the defaults); then the extremes 2500 and -12:00 are accepted silently and read back.
+    # Knob lines are matched in order by python3: the reads whole, the refusals by command prefix and code suffix
+    # (the message text is ar_strerror's, held by the ladder rows); the count must be exactly nine, so an accepted
+    # value that printed anything fails.
+    UXT_X12="$(printf '%s\n' "$UXT_OUT" | python3 -I -c '
+import sys
+L = sys.stdin.read().split("\n")
+i = None
+for k, l in enumerate(L):
+    if l == "ui: surface none": i = k
+if i is None: print("no ui output"); sys.exit()
+R = [l for l in L[i + 1:]]
+want = [("uihang: ", "(E408)"), ("uihang: ", "(E408)"), ("uihang: ", "(E408)"), ("tz: ", "(E409)"), ("tz: ", "(E409)"),
+        ("uihang: 1000 ticks", None), ("tz: +00:00", None), ("uihang: 2500 ticks", None), ("tz: -12:00", None)]
+# keep only the lines the knobs print (the prompt echoes are dropped by the prefix filter)
+got = [l for l in R if l.startswith("uihang: ") or l.startswith("tz: ")]
+bad = []
+if len(got) != len(want): bad.append("expected %d knob lines, got %d: %r" % (len(want), len(got), got))
+else:
+    for g, (p, e) in zip(got, want):
+        if e is None:
+            if g != p: bad.append("[%s] is not [%s]" % (g, p))
+        elif not (g.startswith(p) and g.endswith(" " + e)): bad.append("[%s] does not end %s" % (g, e))
+print("; ".join(bad))
+')"
+    if [ -z "$UXT_X12" ]; then
+        uix_row X12 1 "uihang 0 / 2501 / x end (E408), tz +15:00 / 3 end (E409), the defaults read back 1000 and +00:00, then uihang 2500 and tz -12:00 are accepted and read back" ""
+    else
+        uix_row X12 0 "the knobs:$UXT_X12" "$(printf '%s\n' "$UXT_OUT" | tail -16)"
+    fi
+    # X10: `ui` prints the IST1 line, and the depth is measured, not zero and not the whole stack:
+    # 40 < N < 12288 of 16384 bytes (the paint is what makes N mean anything)
+    UXT_N="$(printf '%s\n' "$UXT_OUT" | sed -n 's/^ui: ist1 high-water \([0-9][0-9]*\) of 16384 bytes$/\1/p' | head -1)"
+    if [ -n "$UXT_N" ] && [ "$UXT_N" -gt 40 ] && [ "$UXT_N" -lt 12288 ]; then
+        uix_row X10 1 "ui: ist1 high-water $UXT_N of 16384 bytes (40 < N < 12288; text group)" ""
+    else
+        uix_row X10 0 "ui: ist1 high-water N of 16384 bytes with 40 < N < 12288 (N='${UXT_N:-none}'; text group)" "$(printf '%s\n' "$UXT_OUT" | tail -12)"
+    fi
+fi
+# --- the desktop groups (hello, hostile): ramfb, the PS/2 keyboard through QMP ----------------
+# uix_desk <tag> <cap s> [-fw_cfg ...]: boot the desktop, drive $UX/<tag>.steps with
+# tools/qmp-drive.py, and leave the serial log (ANSI and CR stripped) in $UX/<tag>.log. Sockets live
+# under /tmp/claude-1000 (AF_UNIX's 108-byte path), QEMU is killed by its saved PID, and both the
+# boot and the driver are capped by <cap>.
+#
+# COMMANDS ARE TYPED ON THE PS/2 KEYBOARD: the desktop's shell reads no serial byte, and while an
+# app has a surface every serial byte goes to comp_con_byte (0x03 is the quit). The first step is a
+# keyboard `termdump`, waited for: the boot-time serial line `[nic] rx ring up` is the last thing
+# before the desktop, and keys typed then queue in the PS/2 device in order.
+# UIX_RAM=1 before the call: the guest's RAM is a file the driver can reach (its `waitgate` and `opengate`, see
+# tools/ui_hostile.kr). It is sparse, under /dev/shm, and gone when the boot is.
+uix_desk () {
+    local tag="$1" cap="$2" sd pid ram=""
+    shift 2
+    if [ "${UIX_RAM:-0}" = 1 ]; then
+        ram="$(mktemp /dev/shm/sp1b-uix.XXXX)"
+        set -- -object "memory-backend-file,id=uixram,size=1024M,mem-path=$ram,share=on" -machine memory-backend=uixram "$@"
+    fi
+    mkdir -p /tmp/claude-1000
+    sd="$(mktemp -d /tmp/claude-1000/sp1b-uix.XXXX)"
+    timeout "$cap" qemu-system-x86_64 -m 1024 -no-reboot -display none -vga none -device ramfb \
+        -rtc base=2026-10-20T12:34:00,clock=vm \
+        -serial "unix:$sd/s.sock,server,nowait" -qmp "unix:$sd/q.sock,server,nowait" \
+        -kernel "$IMG" "$@" >/dev/null 2>&1 &
+    pid=$!
+    QMP_RAM="$ram" timeout "$cap" python3 "$DIR/tools/qmp-drive.py" "$sd/q.sock" "$sd/s.sock" "$UX/$tag.steps" "$sd/serial.log" \
+        2>"$UX/$tag.drive"
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/\x1b//g; s/\r//g' "$sd/serial.log" > "$UX/$tag.log" 2>/dev/null
+    cp "$sd/serial.log.settle" "$UX/$tag.settle" 2>/dev/null || : > "$UX/$tag.settle"
+    rm -rf "$sd"
+    [ -z "$ram" ] || rm -f "$ram"
+}
+# uix_dump <tag> <n>: the Nth termdump of that boot's log (its rows, `|text|`)
+uix_dump () { awk -v n="$2" '/^termdump view=/{k++; next} /^termdump end/{if(k==n)exit; next} k==n{print}' "$UX/$1.log"; }
+# uix_sync <tag>: IS THE BOOT THE SCRIPT IT RAN? (the hostile flake: a termdump typed into a release's discard was
+# never taken, and seven rows read the dump after the one they meant). One row per group: every `type termdump` step
+# has its `termdump view=` block in the log, and no wait in the .drive timed out. When either fails, the group's rows
+# that follow are FAILed unjudged (uix_row), never passed and never skipped. Then XRUN, S-RUNWAIT's run-time anchor:
+# the log's `[ui] window` and `[ui] closed` lines are as many as tools/check_runwait.py expects from the steps the
+# driver ran, and no exempt mode's own line is on serial (the console reaches serial only while a surface exists), so
+# a run the model exempts as surface-free (--ring0, --fastexit, --gate) that opens a window is red.
+uix_sync () {
+    local tag="$1" n k to miss m
+    UIX_DESYNC=""
+    n="$(grep -cxF 'type termdump\n' "$UX/$tag.steps")"
+    k="$(grep -c '^termdump view=' "$UX/$tag.log" 2>/dev/null)"; k="${k:-0}"
+    to="$(grep -m1 'timed out' "$UX/$tag.drive" 2>/dev/null)"
+    if [ "$n" = "$k" ] && [ -z "$to" ]; then
+        PASS=$((PASS+1)); echo "  PASS: XSYNC group $tag: $k of $n termdumps taken, no wait timed out"
+    else
+        miss="$(printf '%s\n' "$to" | sed -n "s/^qmp-drive: timed out waiting for \([0-9]*\) x 'termdump end'\$/\1/p")"
+        [ -n "$miss" ] || { [ "$k" -lt "$n" ] && miss=$((k + 1)); }
+        FAIL=$((FAIL+1)); echo "  FAIL: XSYNC group $tag desynchronised: $k of $n termdumps taken (first missing: dump ${miss:-none}), first timeout: [${to:-none}]"
+        grep -m4 'timed out' "$UX/$tag.drive" 2>/dev/null | sed 's/^/        /'
+        UIX_DESYNC="$tag"
+    fi
+    [ -s "$UX/$tag.log" ] || return 0                   # no serial port (nouart): XB11 reads its window from the disk
+    # XRUN reads the whole log, not a dump, so a desynchronised group's XRUN is still red on its own account; only
+    # its PASS is withheld there (a group that lost its sync passes nothing).
+    m="$(python3 "$DIR/tools/check_runwait.py" runtime "$UX/$tag.steps" "$tag" "$UX/$tag.log" 2>&1)"
+    if printf '%s\n' "$m" | grep -q '^violation' || ! printf '%s\n' "$m" | grep -q '^windows [0-9]* closes [0-9]*$'; then
+        FAIL=$((FAIL+1)); echo "  FAIL: XRUN group $tag: the serial log is not what the steps' runs predict"
+        printf '%s\n' "$m" | head -6 | sed 's/^/        /'
+    else
+        uix_row XRUN 1 "group $tag: $(printf '%s\n' "$m" | sed -n 's/^windows \([0-9]*\) closes \([0-9]*\)$/\1 [ui] window and \2 [ui] closed lines/p'), as the steps' runs and moves predict; no exempt run's own line on serial (none had a surface)" ""
+    fi
+}
+# uix_has <text> <needle>: 0 iff a line of <text> is exactly <needle>
+uix_has () { printf '%s\n' "$1" | grep -qxF -- "$2"; }
+# uix_ui_n <text> <sed-ERE> : the first number the pattern's \1 captures in a `|ui: ...|` row
+uix_ui_n () { printf '%s\n' "$1" | sed -nE "s/^\|ui: $2\|\$/\1/p" | head -1; }
+# uix_x10 <text> <group>: X10's IST1 bounds, read from that group's own `ui`
+uix_x10 () {
+    local n
+    n="$(uix_ui_n "$1" 'ist1 high-water ([0-9]+) of 16384 bytes')"
+    if [ -n "$n" ] && [ "$n" -gt 40 ] && [ "$n" -lt 12288 ]; then
+        uix_row X10 1 "ui: ist1 high-water $n of 16384 bytes (40 < N < 12288; $2 group)" ""
+    else
+        uix_row X10 0 "ui: ist1 high-water N of 16384 bytes with 40 < N < 12288 (N='${n:-none}'; $2 group)" "$1"
+    fi
+}
+# uix_evlog <tag> <n>: the `ui_hostile: ev ...` lines of the nth --events (or --late) run of that boot (after its nth
+# `ui_hostile: events` line, up to the next `[ui] closed`), the prefix removed
+uix_evlog () { awk -v n="$2" '$0 == "ui_hostile: events" { k++; on = (k == n); next } on && $0 == "[ui] closed" { on = 0 } on && index($0, "ui_hostile: ev ") == 1 { print substr($0, 16) }' "$UX/$1.log"; }
+# --- group hello: apps/hello.kr on the desktop (SP1 Plan B B4: input routing, the window's behaviour) ----
+# THE GATE'S OWN PIXEL COMPARISONS (cmp.py): independent of qmp-drive's `settle`, which waits for a frame to
+# match; this reads the saved dump again. `client` counts the pixels of a 640 x 480 reference that differ from the
+# dump at (ox, oy) outside one mask rect; `strip` says whether one rectangle of two dumps is identical;
+# `region` counts the differing pixels of a rectangle outside up to two excluded rectangles (and how many it compared).
+cat > "$UX/cmp.py" <<'CMPEOF'
+import sys
+def rd(p):
+    d = open(p, 'rb').read()
+    parts = d.split(b'\n', 3)
+    assert parts[0] == b'P6' and parts[2] == b'255', 'not a P6 255 PPM'
+    w, h = map(int, parts[1].split())
+    return w, h, parts[3]
+mode = sys.argv[1]
+if mode == 'client':
+    dw, dh, dp = rd(sys.argv[2]); rw, rh, rp = rd(sys.argv[3])
+    ox, oy, mx, my, mw, mh = map(int, sys.argv[4:10])
+    if ox + rw > dw or oy + rh > dh:
+        print(-1, 0); sys.exit(0)
+    bad = 0
+    for y in range(rh):
+        a = rp[y * rw * 3:(y + 1) * rw * 3]
+        o = ((oy + y) * dw + ox) * 3
+        b = dp[o:o + rw * 3]
+        if a == b: continue
+        for x in range(rw):
+            if mw and mx <= x < mx + mw and my <= y < my + mh: continue
+            if a[x * 3:x * 3 + 3] != b[x * 3:x * 3 + 3]: bad += 1
+    print(bad, rw * rh - mw * mh)
+elif mode == 'strip':
+    aw, ah, ap = rd(sys.argv[2]); bw, bh, bp = rd(sys.argv[3])
+    x, y, w, h = map(int, sys.argv[4:8])
+    same = 1
+    for r in range(y, y + h):
+        if ap[(r * aw + x) * 3:(r * aw + x + w) * 3] != bp[(r * bw + x) * 3:(r * bw + x + w) * 3]: same = 0
+    print(same)
+elif mode == 'strip2':
+    # the same w x h rectangle at two places of two dumps: 1 when identical
+    aw, ah, ap = rd(sys.argv[2]); ax, ay = map(int, sys.argv[3:5])
+    bw, bh, bp = rd(sys.argv[5]); bx, by, w, h = map(int, sys.argv[6:10])
+    print(int(all(ap[((ay + r) * aw + ax) * 3:((ay + r) * aw + ax + w) * 3] == bp[((by + r) * bw + bx) * 3:((by + r) * bw + bx + w) * 3] for r in range(h))))
+elif mode == 'region':
+    aw, ah, ap = rd(sys.argv[2]); bw, bh, bp = rd(sys.argv[3])
+    x, y, w, h = map(int, sys.argv[4:8])
+    ex = [tuple(map(int, sys.argv[i:i + 4])) for i in range(8, len(sys.argv), 4)]
+    bad = n = 0
+    for r in range(y, y + h):
+        for c in range(x, x + w):
+            if any(e[0] <= c < e[0] + e[2] and e[1] <= r < e[1] + e[3] for e in ex): continue
+            n += 1
+            i = (r * aw + c) * 3
+            if ap[i:i + 3] != bp[i:i + 3]: bad += 1
+    print(bad, n)
+CMPEOF
+# uix_settled <tag> <ref>: 0 iff qmp-drive's `settle` ended `ok 0` for that reference
+uix_settled () { grep -qxF "settle $2 ok 0" "$UX/$1.settle"; }
+# uix_cmp_client <dump> <ref> <ox> <oy> [<mx> <my> <mw> <mh>]: "<differing> <compared>"
+uix_cmp_client () { python3 -I "$UX/cmp.py" client "$1" "$2" "$3" "$4" "${5:-0}" "${6:-0}" "${7:-0}" "${8:-0}" 2>&1; }
+if uix_on hello; then
+    # the host's renders of the eight scenes (plan D15), written by the section's own ui_check
+    UXH_SC_BAD=""
+    for UXH_ID in x1 x2 x3 x4 xz xw xg xc xu; do
+        "$UX/ui_check" "$UX" scene "$UXH_ID" >/dev/null 2>&1 && [ -s "$UX/scene_$UXH_ID.ppm" ] || UXH_SC_BAD="$UXH_SC_BAD $UXH_ID"
+    done
+    cat > "$UX/hello.steps" <<UXEOF
+wait 1 rx ring up
+sleep 1
+type termdump\n
+wait 1 termdump end
+home
+screendump $UX/pre.ppm
+type import opt/hello.arx /hello.arx\n
+type run /hello.arx --rects\n
+wait 1 [ui] window
+waitp 1 hello: clock
+settle $UX/x1.ppm $UX/scene_x1.ppm clock
+click @tap
+click @tap
+settle $UX/x2.ppm $UX/scene_x2.ppm clock
+click @field
+type abc
+key left backspace ret
+wait 1 hello: echo 61 63 ac
+settle $UX/x3.ppm $UX/scene_x3.ppm clock
+drag @title 100 0
+wait 2 [ui] window
+click 100 400
+home
+screendump $UX/busy.ppm
+type zz
+click @tap
+click @tap
+settle $UX/x4.ppm $UX/scene_x4.ppm clock
+click 1000 60
+click 400 400
+click @tap
+settle $UX/xz.ppm $UX/scene_xz.ppm clock
+move @list
+wheel wheel-down 3
+settle $UX/xw.ppm $UX/scene_xw.ppm clock
+move @list
+wheel wheel-up 3
+settle $UX/xu.ppm $UX/scene_xu.ppm clock
+move @list
+wheel wheel-down 3
+settle $UX/xw2.ppm $UX/scene_xw.ppm clock
+drag @list 0 -300
+settle $UX/xg.ppm $UX/scene_xg.ppm clock
+move @close
+down
+move -100 100
+up
+sleep 2
+mark xb10 [ui] closed
+click @tap
+settle $UX/xc.ppm $UX/scene_xc.ppm clock
+click @closeout
+sleep 2
+mark xb10b [ui] closed
+click @close
+wait 1 [ui] closed
+type ui\n
+type termdump\n
+wait 2 termdump end
+home
+screendump $UX/post.ppm
+type run /hello.arx\n
+wait 3 [ui] window
+waitp 2 hello: clock
+click @field
+type q
+chord alt+q
+chord ctrl+q
+key ret
+wait 1 hello: echo 71 71 qq
+mark xb13 [ui] closed
+chord ctrl+alt+q
+wait 2 [ui] closed
+mark xb13a [ui] closed
+type termdump\n
+wait 3 termdump end
+type run /hello.arx\n
+wait 4 [ui] window
+waitp 3 hello: clock
+serial echo LEAK\n
+serial \x03
+wait 1 run: 10 console bytes discarded
+wait 3 [ui] closed
+type ui\n
+type termdump\n
+wait 4 termdump end
+type run /hello.arx\n
+wait 5 [ui] window
+waitp 4 hello: clock
+click 100 400
+chord ctrl+q
+sleep 2
+mark xb13b [ui] closed
+chord ctrl+alt_r+q
+wait 4 [ui] closed
+mark xb13c [ui] closed
+type termdump\n
+wait 5 termdump end
+type tz +03:00\n
+type run /hello.arx\n
+wait 6 [ui] window
+waitp 5 hello: clock
+serial \x03
+wait 5 [ui] closed
+type tz +00:00\n
+type tz\n
+type termdump\n
+wait 6 termdump end
+quit
+UXEOF
+    uix_desk hello 460 -fw_cfg "name=opt/hello.arx,file=$UX/hello.arx"
+    uix_sync hello
+    UXH_LOG="$(cat "$UX/hello.log")"
+    UXH_D2="$(uix_dump hello 2)"
+    UXH_D3="$(uix_dump hello 3)"
+    UXH_D="$(uix_dump hello 4)"
+    UXH_D5="$(uix_dump hello 5)"
+    UXH_D6="$(uix_dump hello 6)"
+    # XB3: the window opens where D11 puts a 640x480 client (x 192, y 146, title included), hello
+    # reads the clock, a serial Ctrl-C closes it (the window goes, `[ui] closed`), it exits 0, and
+    # `ui` reads the window gone with its last rect, at least one present and one frame. (The THIRD run.)
+    UXH_BAD=""
+    uix_has "$UXH_LOG" '[ui] window 192 146 640 504' || UXH_BAD="$UXH_BAD serial [ui] window 192 146 640 504;"
+    printf '%s\n' "$UXH_LOG" | grep -q '^hello: clock ' || UXH_BAD="$UXH_BAD serial hello: clock;"
+    uix_has "$UXH_LOG" '[ui] closed' || UXH_BAD="$UXH_BAD serial [ui] closed (the Ctrl-C never closed it);"
+    for UXH_L in '|run: exit=0|' '|ui: surface none|' '|ui: last window 192 146 640 504|'; do
+        uix_has "$UXH_D" "$UXH_L" || UXH_BAD="$UXH_BAD termdump $UXH_L;"
+    done
+    UXH_P="$(uix_ui_n "$UXH_D" 'presents ([0-9]+) refused .*')"
+    UXH_F="$(uix_ui_n "$UXH_D" 'presents [0-9]+ refused .* frames ([0-9]+) kills .*')"
+    UXH_T="$(uix_ui_n "$UXH_D" 'presents [0-9]+ refused .* ticks ([0-9]+) frames .*')"
+    [ -n "$UXH_P" ] && [ "$UXH_P" -ge 1 ] || UXH_BAD="$UXH_BAD presents [${UXH_P:-none}] not >= 1;"
+    [ -n "$UXH_F" ] && [ "$UXH_F" -ge 1 ] || UXH_BAD="$UXH_BAD frames [${UXH_F:-none}] not >= 1;"
+    if [ -n "$UXH_F" ] && [ -n "$UXH_T" ] && [ "$UXH_T" -gt 0 ]; then
+        UXH_RATE="frames $UXH_F over $UXH_T compositor ticks (frames x 100 / ticks = $((UXH_F * 100 / UXH_T)); information, not asserted)"
+    else
+        UXH_RATE="no frame rate"
+    fi
+    if [ -z "$UXH_BAD" ]; then
+        uix_row XB3 1 "hello opens [ui] window 192 146 640 504, prints its clock, closes on a serial Ctrl-C with run: exit=0; $UXH_RATE" ""
+    else
+        uix_row XB3 0 "hello on the desktop:$UXH_BAD" "$(printf '%s\n' "$UXH_LOG" | grep -E '^\[ui\]|^hello:|^qmp' | head -6; printf '%s\n' "$UXH_D" | tail -10; cat "$UX/hello.drive")"
+    fi
+    uix_x10 "$UXH_D" hello
+    # XB4 (extends XB3's run): with hello up, serial `echo LEAK\n` (10 bytes) then the Ctrl-C: the 10 bytes are
+    # discarded and COUNTED ("run: 10 console bytes discarded", before `[ui] closed`), and none of them reached the
+    # shell: the termdump after has no line that is exactly LEAK.
+    UXH_BAD=""
+    UXH_N1="$(printf '%s\n' "$UXH_LOG" | grep -nxF 'run: 10 console bytes discarded' | head -1 | cut -d: -f1)"
+    UXH_N2="$(printf '%s\n' "$UXH_LOG" | grep -nxF '[ui] closed' | sed -n 3p | cut -d: -f1)"
+    [ -n "$UXH_N1" ] || UXH_BAD="$UXH_BAD no serial line [run: 10 console bytes discarded];"
+    { [ -n "$UXH_N1" ] && [ -n "$UXH_N2" ] && [ "$UXH_N1" -lt "$UXH_N2" ]; } || UXH_BAD="$UXH_BAD the discard line [${UXH_N1:-none}] is not before the third [ui] closed [${UXH_N2:-none}];"
+    ! uix_has "$UXH_D" '|LEAK|' || UXH_BAD="$UXH_BAD the shell ran the bytes (a termdump row is exactly LEAK);"
+    ! printf '%s\n' "$UXH_LOG" | grep -q 'unknown command' || UXH_BAD="$UXH_BAD the shell saw them (unknown command);"
+    if [ -z "$UXH_BAD" ]; then
+        uix_row XB4 1 "serial 'echo LEAK' while hello is up: 'run: 10 console bytes discarded' before [ui] closed, and the shell never saw it" ""
+    else
+        uix_row XB4 0 "console bytes during an app:$UXH_BAD" "$(printf '%s\n' "$UXH_LOG" | tail -14)"
+    fi
+    # the scenes themselves: eight 640 x 480 P6 files, every pair different, or a comparison against one could
+    # not tell a state from its neighbour (XB14)
+    UXH_BAD="$UXH_SC_BAD"
+    [ -z "$UXH_BAD" ] || UXH_BAD=" ui_check could not write scene(s):$UXH_BAD;"
+    UXH_SUMS=""
+    for UXH_ID in x1 x2 x3 x4 xz xw xg xc; do
+        if [ "$(head -c 15 "$UX/scene_$UXH_ID.ppm" 2>/dev/null | head -2 | tr '\n' ' ')" != "P6 640 480 " ]; then UXH_BAD="$UXH_BAD scene_$UXH_ID.ppm is not a 640x480 P6;"; fi
+        UXH_SUMS="$UXH_SUMS $(md5sum < "$UX/scene_$UXH_ID.ppm" 2>/dev/null | cut -c1-32)"
+    done
+    [ "$(printf '%s\n' $UXH_SUMS | sort -u | wc -l)" = 8 ] || UXH_BAD="$UXH_BAD the eight scenes are not pairwise different;"
+    if [ -z "$UXH_BAD" ]; then
+        uix_row XB14 1 "ui_check scene writes eight 640x480 reference frames (x1 x2 x3 x4 xz xw xg xc), pairwise different" ""
+    else
+        uix_row XB14 0 "the host scenes:$UXH_BAD" ""
+    fi
+    # the window's origin from the serial line, as the drive resolved it
+    UXH_W1="$(printf '%s\n' "$UXH_LOG" | sed -n 's/^\[ui\] window \([0-9]*\) \([0-9]*\) 640 504$/\1 \2/p' | sed -n 1p)"
+    UXH_W2="$(printf '%s\n' "$UXH_LOG" | sed -n 's/^\[ui\] window \([0-9]*\) \([0-9]*\) 640 504$/\1 \2/p' | sed -n 2p)"
+    # a reference row: the gate compares the saved dump itself (outside the clock rect) and reads the settle result
+    # uix_scene_row <ID> <ref id> <dump> <window "x y"> <text>: PASS iff settle ended ok 0 AND the gate's own
+    # comparison of the saved dump finds 0 differing pixels outside the clock rect (the count compared is printed)
+    uix_scene_row () {
+        local id="$1" sc="$2" dump="$3" win="$4" text="$5" ox oy ck r bad n
+        ox="${win%% *}"; oy=$(( ${win##* } + 24 ))
+        ck="$(sed -n 's/^hello: rect clock \([0-9]*\) \([0-9]*\) \([0-9]*\) \([0-9]*\)$/\1 \2 \3 \4/p' <<< "$UXH_LOG" | tail -1)"
+        if [ -z "$win" ] || [ -z "$ck" ]; then
+            uix_row "$id" 0 "$text: no window origin [$win] or clock rect [$ck] in the serial log" "$(printf '%s\n' "$UXH_LOG" | grep -E '^\[ui\]|^hello: rect' | head -6)"
+            return
+        fi
+        r="$(uix_cmp_client "$dump" "$UX/scene_$sc.ppm" "$ox" "$oy" $ck)"
+        bad="${r%% *}"; n="${r##* }"
+        if uix_settled hello "scene_$sc" && [ "$bad" = 0 ] && [ "${n:-0}" -gt 100000 ]; then
+            uix_row "$id" 1 "$text (settle ok; the gate's own compare: $bad of $n pixels differ outside the clock rect)" ""
+        else
+            uix_row "$id" 0 "$text: settle [$(grep "^settle scene_$sc " "$UX/hello.settle" | tail -1)] own compare [$r]" "$(cat "$UX/hello.drive"; tail -5 "$UX/hello.settle")"
+        fi
+    }
+    # X1: `run /hello.arx --rects` prints H2.1's class-1 table, and the first frame equals the host's render
+    UXH_BAD=""
+    UXH_RECTS="$(printf '%s\n' "$UXH_LOG" | grep '^hello: rect ' | head -7)"
+    UXH_WANT="$(printf 'hello: rect title 8 8 624 32\nhello: rect tap 8 48 624 32\nhello: rect field 8 88 192 32\nhello: rect echo 208 88 424 32\nhello: rect echoed 8 128 624 24\nhello: rect clock 8 160 624 24\nhello: rect list 8 192 624 192')"
+    [ "$UXH_RECTS" = "$UXH_WANT" ] || UXH_BAD="$UXH_BAD the seven rect lines are [$(printf '%s' "$UXH_RECTS" | tr '\n' ';')];"
+    if [ -n "$UXH_BAD" ]; then
+        uix_row X1 0 "hello --rects:$UXH_BAD" "$(printf '%s\n' "$UXH_LOG" | grep -E '^\[ui\]|^hello:' | head -10)"
+    else
+        uix_scene_row X1 x1 "$UX/x1.ppm" "$UXH_W1" "hello --rects prints H2.1's seven class-1 rects and the first frame equals the host's scene x1"
+    fi
+    uix_scene_row X2 x2 "$UX/x2.ppm" "$UXH_W1" "two clicks on the tap button (pointer events in client coordinates) match scene x2"
+    if uix_has "$UXH_LOG" 'hello: echo 61 63 ac'; then
+        uix_scene_row X3 x3 "$UX/x3.ppm" "$UXH_W1" "click the field, type abc, left, backspace, enter: 'hello: echo 61 63 ac' and scene x3"
+    else
+        uix_row X3 0 "the field's echo line is missing" "$(printf '%s\n' "$UXH_LOG" | grep '^hello:' | head -8)"
+    fi
+    # X4: dragging the title 100 px right gives a second [ui] window at x 292 (same y), a terminal click takes
+    # focus away, and (the first tap click only refocusing) N is exactly one more than x3's two taps
+    # AND the screendump taken right after the terminal click (the app unfocused, the terminal focused) shows the
+    # app window ON TOP: its client at the new origin equals scene x3 (the drag changed nothing in the client)
+    UXH_CK="$(sed -n 's/^hello: rect clock \([0-9]*\) \([0-9]*\) \([0-9]*\) \([0-9]*\)$/\1 \2 \3 \4/p' <<< "$UXH_LOG" | tail -1)"
+    UXH_BUSY="x"
+    [ -n "$UXH_W2" ] && [ -n "$UXH_CK" ] && UXH_BUSY="$(uix_cmp_client "$UX/busy.ppm" "$UX/scene_x3.ppm" "${UXH_W2%% *}" "$(( ${UXH_W2##* } + 24 ))" $UXH_CK)"
+    if [ "$UXH_W2" = "292 146" ] && [ "${UXH_BUSY%% *}" != 0 ]; then
+        uix_row X4 0 "with the terminal focused the app window is not on top: its client differs from scene x3 in [$UXH_BUSY] (differing, compared) pixels" ""
+    elif [ "$UXH_W2" = "292 146" ]; then
+        uix_scene_row X4 x4 "$UX/x4.ppm" "$UXH_W2" "the title drag moved the window to 292 146, the app stays on top after a terminal click (busy.ppm = scene x3), and one refocus click and one tap match scene x4"
+    else
+        uix_row X4 0 "the second [ui] window is [$UXH_W2], not 292 146 (the drag did not move the app window by exactly 100)" "$(printf '%s\n' "$UXH_LOG" | grep '^\[ui\]' | head -6)"
+    fi
+    # XB8: `type zz` between the terminal click and the first tap click reaches nobody: scene x4 still matches
+    # (the app got nothing; X4's compare is the same screenshot) and no termdump row after the app exits is `zz`
+    # on a prompt line (the shell never saw it)
+    if ! printf '%s\n' "$UXH_D2" | grep -qE '^\|.*zz' && ! printf '%s\n' "$UXH_D3" | grep -qE '^\|.*zz' && ! printf '%s\n' "$UXH_D" | grep -qE '^\|.*zz' && uix_settled hello scene_x4; then
+        uix_row XB8 1 "'zz' typed while the terminal has focus reaches neither the app (scene x4 still matches) nor the shell (no prompt line holds it)" ""
+    else
+        uix_row XB8 0 "'zz' typed while the terminal had focus was seen" "$(printf '%s\n' "$UXH_D2" | tail -8; tail -3 "$UX/hello.settle")"
+    fi
+    uix_scene_row XB5 xz "$UX/xz.ppm" "$UXH_W2" "a monitor click, a click on the app drawn over the terminal (refocus only) and a tap match scene xz: the app window is on top"
+    uix_scene_row XB7 xw "$UX/xw.ppm" "$UXH_W2" "three wheel-down notches over the list scroll it exactly as scene xw (+ = down)"
+    uix_scene_row XB19 xu "$UX/xu.ppm" "$UXH_W2" "three wheel-up notches after the three down ones take the list back to the top, exactly as scene xu (xw + WHEEL -3; - = up); the list is then scrolled down again for the drag (xw2)"
+    uix_scene_row XB6 xg "$UX/xg.ppm" "$UXH_W2" "a drag that ends above the client delivers its moves and release (the grab): scene xg"
+    # XB10: press in the close button, move away, release outside: nothing closed (no `[ui] closed` yet, marked
+    # after the 2 s), and the app still takes a click (scene xc)
+    UXH_M10="$(sed -n 's/^mark xb10 \([0-9]*\)$/\1/p' "$UX/hello.settle" | head -1)"
+    # and (fix round 1, M6) a click 22 px from the right edge of the title, just LEFT of the 20 px box, closes nothing
+    # either (a wider box would), and, being a click with no motion, prints no second [ui] window
+    UXH_M10B="$(sed -n 's/^mark xb10b \([0-9]*\)$/\1/p' "$UX/hello.settle" | head -1)"
+    UXH_NW1="$(printf '%s\n' "$UXH_LOG" | awk '/^\[ui\] closed$/{exit} /^\[ui\] window /{c++} END{print c+0}')"
+    if [ "$UXH_M10" = 0 ] && [ "$UXH_NW1" != 2 ]; then
+        uix_row XB10 0 "$UXH_NW1 [ui] window lines before the first [ui] closed, not 2 (creation and the one title drag: a title click with no motion is not a drag)" "$(printf '%s\n' "$UXH_LOG" | grep '^\[ui\]' | head -8)"
+    elif [ "$UXH_M10" = 0 ] && [ "$UXH_M10B" != 0 ]; then
+        uix_row XB10 0 "[ui] closed had appeared ${UXH_M10B:-never marked} time(s) after a click just left of the 20 px close box (the box is wider than 20 px)" "$(cat "$UX/hello.settle")"
+    elif [ "$UXH_M10" = 0 ]; then
+        uix_scene_row XB10 xc "$UX/xc.ppm" "$UXH_W2" "a press in the close button released outside it closes nothing, and the app still takes a click (scene xc)"
+    else
+        uix_row XB10 0 "[ui] closed had appeared ${UXH_M10:-never marked} time(s) 2 s after a press in the close button released elsewhere" "$(cat "$UX/hello.settle")"
+    fi
+    # XB9: while the app runs the terminal's title says it is busy (the strip of the screendump taken after the
+    # terminal click differs from pre.ppm), and after the app exits the strip equals pre.ppm again
+    UXH_S1="$(python3 -I "$UX/cmp.py" strip "$UX/pre.ppm" "$UX/busy.ppm" 24 48 728 24 2>&1)"
+    UXH_S2="$(python3 -I "$UX/cmp.py" strip "$UX/pre.ppm" "$UX/post.ppm" 24 48 728 24 2>&1)"
+    if [ "$UXH_S1" = 0 ] && [ "$UXH_S2" = 1 ]; then
+        uix_row XB9 1 "the terminal's title strip (x 24..752, y 48..72) differs from pre.ppm while the app runs (busy title) and equals it after the app exits" ""
+    else
+        uix_row XB9 0 "the terminal title strip: busy-vs-pre equal=$UXH_S1 (want 0), post-vs-pre equal=$UXH_S2 (want 1)" ""
+    fi
+    # X6: a click on the close button (released inside it) quits hello: run: exit=0, `[ui] closed`, `ui` reads the
+    # window gone with its last rect; in that rect minus the live terminal and monitor rects the post-exit
+    # screendump equals the pre-run one. The row prints how many pixels it compared and fails below 1000.
+    UXH_LW="$(printf '%s\n' "$UXH_D2" | sed -n 's/^|ui: last window \([0-9]*\) \([0-9]*\) \([0-9]*\) \([0-9]*\)|$/\1 \2 \3 \4/p' | head -1)"
+    UXH_BAD=""
+    uix_has "$UXH_D2" '|run: exit=0|' || UXH_BAD="$UXH_BAD termdump |run: exit=0|;"
+    uix_has "$UXH_D2" '|ui: surface none|' || UXH_BAD="$UXH_BAD termdump |ui: surface none|;"
+    uix_has "$UXH_LOG" '[ui] closed' || UXH_BAD="$UXH_BAD no [ui] closed;"
+    if [ -z "$UXH_LW" ]; then
+        UXH_BAD="$UXH_BAD no |ui: last window ...| row;"; UXH_R="0 0"
+    else
+        [ "$UXH_LW" = "$UXH_W2 640 504" ] || UXH_BAD="$UXH_BAD ui: last window [$UXH_LW] is not the dragged rect [$UXH_W2 640 504];"
+        UXH_R="$(python3 -I "$UX/cmp.py" region "$UX/pre.ppm" "$UX/post.ppm" $UXH_LW 24 48 728 696 768 48 240 214 2>&1)"
+        [ "${UXH_R%% *}" = 0 ] || UXH_BAD="$UXH_BAD ${UXH_R%% *} pixels of the last window rect differ from pre.ppm;"
+        [ "${UXH_R##* }" -ge 1000 ] 2>/dev/null || UXH_BAD="$UXH_BAD only ${UXH_R##* } pixels compared (< 1000);"
+    fi
+    if [ -z "$UXH_BAD" ]; then
+        uix_row X6 1 "click @close: run: exit=0, [ui] closed, ui: surface none; the last window rect ($UXH_LW) minus the terminal and monitor equals pre.ppm ($UXH_R: differing, compared)" ""
+    else
+        uix_row X6 0 "closing hello:$UXH_BAD" "$(printf '%s\n' "$UXH_D2" | tail -10; cat "$UX/hello.drive")"
+    fi
+    # XB13 (B4's half of the Ctrl+Alt+Q decision, 2026-11-17): in the second run a plain q and Alt+Q reach the app
+    # (the field echoes 71 71 qq: both are the letter q) and neither, nor a plain Ctrl+Q, closes it (no new [ui] closed
+    # when marked); Ctrl+Alt+Q then closes it (the kernel's quit, the app exits 0). THAT A PLAIN Ctrl+Q IS DELIVERED
+    # is NOT proven here (hello's field ignores it, so a swallowed Ctrl+Q reads the same): the event-log row in B6 is
+    # what proves it (review I3)
+    UXH_M13="$(sed -n 's/^mark xb13 \([0-9]*\)$/\1/p' "$UX/hello.settle" | head -1)"
+    UXH_BAD=""
+    uix_has "$UXH_LOG" 'hello: echo 71 71 qq' || UXH_BAD="$UXH_BAD no serial 'hello: echo 71 71 qq' (q and Alt+Q did not arrive as q, q);"
+    [ "$UXH_M13" = 1 ] || UXH_BAD="$UXH_BAD [ui] closed appeared ${UXH_M13:-never marked} time(s) before the chord, not 1 (the run-1 close only);"
+    [ "$(printf '%s\n' "$UXH_LOG" | grep -cxF '[ui] closed')" -ge 2 ] || UXH_BAD="$UXH_BAD Ctrl+Alt+Q did not close the app (fewer than 2 [ui] closed);"
+    uix_has "$UXH_D3" '|run: exit=0|' || UXH_BAD="$UXH_BAD termdump |run: exit=0| after the chord;"
+    # the fourth run is closed by the RIGHT Alt's chord (E0 38) pressed while the TERMINAL has focus (a click on it first):
+    # the chord is the kernel's whatever has focus. The fourth [ui] closed, exit 0
+    # and a plain Ctrl+Q in that run, with the app unfocused, does not close it: the Alt the run-2 chord left
+    # "held" (its release is popped by the shell after the app exits) must not survive into the next window
+    UXH_M13B="$(sed -n 's/^mark xb13b \([0-9]*\)$/\1/p' "$UX/hello.settle" | head -1)"
+    [ "$UXH_M13B" = 3 ] || UXH_BAD="$UXH_BAD [ui] closed appeared ${UXH_M13B:-never marked} time(s) after a plain Ctrl+Q in the fourth run, not 3 (a stale Alt from the earlier chord);"
+    [ "$(printf '%s\n' "$UXH_LOG" | grep -cxF '[ui] closed')" -ge 4 ] || UXH_BAD="$UXH_BAD Ctrl+AltGr+Q did not close the fourth run (fewer than 4 [ui] closed);"
+    # THE CLOSES ARE COUNTED AT THE MOMENT OF THE CHORD (B7, found by the full campaign: B4e and B4r SURVIVED because
+    # the 4th close the totals above wait for was supplied by the LATER serial 0x03 on the next run's app, so a chord that
+    # closed nothing still read as green). The marks are taken right after each chord's own wait.
+    UXH_M13A="$(sed -n 's/^mark xb13a \([0-9]*\)$/\1/p' "$UX/hello.settle" | head -1)"
+    UXH_M13C="$(sed -n 's/^mark xb13c \([0-9]*\)$/\1/p' "$UX/hello.settle" | head -1)"
+    [ "$UXH_M13A" = 2 ] || UXH_BAD="$UXH_BAD [ui] closed was seen ${UXH_M13A:-never marked} time(s) right after Ctrl+Alt+Q, not 2;"
+    [ "$UXH_M13C" = 4 ] || UXH_BAD="$UXH_BAD [ui] closed was seen ${UXH_M13C:-never marked} time(s) right after the right-Alt chord, not 4 (a later close must not stand in for it);"
+    uix_has "$UXH_D5" '|run: exit=0|' || UXH_BAD="$UXH_BAD termdump |run: exit=0| after the right-Alt chord;"
+    if [ -z "$UXH_BAD" ]; then
+        uix_row XB13 1 "plain q and Alt+Q reach hello (echo 71 71 qq), and neither they nor a plain Ctrl+Q close it; Ctrl+Alt+Q and Ctrl+AltGr+Q each close it with run: exit=0" ""
+    else
+        uix_row XB13 0 "the Ctrl+Alt+Q chord:$UXH_BAD" "$(printf '%s\n' "$UXH_LOG" | grep -E '^\[ui\]|^hello: echo' | tail -8; printf '%s\n' "$UXH_D3" | tail -6; cat "$UX/hello.settle")"
+    fi
+    # X5 (SP1 Plan B B5): the guest's clock. Run 1's `hello: clock HH:MM UTC+00:00 unix=<n>` has n inside the 300 s
+    # after the RTC base (2026-10-20T12:34:00 UTC = 1792499640) and HH:MM is the host's own formatting of n
+    # (time.gmtime, a judge that shares no code with the guest). After `tz +03:00` the fifth run prints UTC+03:00 and
+    # HH:MM = the formatting of ITS OWN n + 10800; `tz +00:00` then `tz` reads back +00:00.
+    UXH_C1="$(printf '%s\n' "$UXH_LOG" | grep '^hello: clock ' | sed -n 1p)"
+    UXH_C5="$(printf '%s\n' "$UXH_LOG" | grep '^hello: clock ' | sed -n 5p)"
+    UXH_X5="$(python3 -I - "$UXH_C1" "$UXH_C5" <<'PYEOF'
+import re, sys, time
+bad = []
+def chk(line, tzs, off, lo, hi, tag):
+    m = re.fullmatch(r'hello: clock (\d\d):(\d\d) (UTC[+-]\d\d:\d\d) unix=(\d+)', line)
+    if not m:
+        bad.append(tag + ' line [' + line + '] is not hello: clock HH:MM UTC+hh:mm unix=<n>'); return
+    n = int(m.group(4))
+    if not (lo <= n <= hi): bad.append(tag + ' unix %d outside [%d,%d]' % (n, lo, hi))
+    want = time.strftime('%H:%M', time.gmtime(n + off))
+    if m.group(1) + ':' + m.group(2) != want: bad.append(tag + ' HH:MM %s:%s is not %s (unix %d + %d)' % (m.group(1), m.group(2), want, n, off))
+    if m.group(3) != tzs: bad.append(tag + ' zone %s is not %s' % (m.group(3), tzs))
+chk(sys.argv[1], 'UTC+00:00', 0, 1792499640, 1792499940, 'run 1')
+chk(sys.argv[2], 'UTC+03:00', 10800, 1792499640, 1792499640 + 3600, 'run 5')
+print('; '.join(bad))
+PYEOF
+)"
+    UXH_BAD=""
+    [ -z "$UXH_X5" ] || UXH_BAD="$UXH_BAD $UXH_X5;"
+    uix_has "$UXH_D6" '|tz: +00:00|' || UXH_BAD="$UXH_BAD termdump |tz: +00:00| after tz +00:00;"
+    if [ -z "$UXH_BAD" ]; then
+        uix_row X5 1 "hello's clock: run 1 [$UXH_C1] is UTC+00:00 with HH:MM = gmtime(n); after tz +03:00 run 5 [$UXH_C5] is UTC+03:00 with HH:MM = gmtime(n + 10800); tz +00:00 reads back" ""
+    else
+        uix_row X5 0 "hello's clock and tz:$UXH_BAD" "$(printf '%s\n' "$UXH_LOG" | grep -E '^hello: clock |^tz|unknown' | head -8; printf '%s\n' "$UXH_D6" | tail -8)"
+    fi
+fi
+# --- group hostile: tools/ui_hostile.kr on the desktop -----------------------------------------
+if uix_on hostile; then
+    cat > "$UX/hostile.steps" <<'UXEOF'
+wait 1 rx ring up
+sleep 1
+type termdump\n
+wait 1 termdump end
+type import opt/hostile.arx /h.arx\n
+type run /h.arx --tickcheck\n
+wait 1 [ui] closed
+type ui\n
+type termdump\n
+wait 2 termdump end
+type clear\n
+type run /h.arx --no-spin\n
+wait 2 [ui] closed
+type rec tail 6\n
+type termdump\n
+wait 3 termdump end
+type clear\n
+type run0 /h.arx --ring0\n
+type ui\n
+type termdump\n
+wait 4 termdump end
+type clear\n
+type run /h.arx --fastexit\n
+type run0 /h.arx --fastinfo\n
+# --fastinfo takes a surface, and its release forgets the keyboard: a key typed before `[ui] closed` may be lost
+wait 3 [ui] closed
+type termdump\n
+wait 5 termdump end
+type clear\n
+type uihang 50\n
+type run /h.arx\n
+wait 4 [ui] closed
+type rec tail 4\n
+type echo alive\n
+type uihang 1000\n
+type ui\n
+type termdump\n
+wait 6 termdump end
+type clear\n
+type run /h.arx --ignore-quit\n
+waitl 1 ui_hostile: waiting
+serial \x03
+wait 5 [ui] closed
+type ui\n
+type termdump\n
+wait 7 termdump end
+type clear\n
+type run /h.arx --quit-spin\n
+waitl 5 ui_hostile: info 1
+serial \x03
+wait 1 ui_hostile: quit seen
+wait 6 [ui] closed
+type ui\n
+type termdump\n
+wait 8 termdump end
+type clear\n
+type run /h.arx --ignore-quit\n
+waitl 2 ui_hostile: waiting
+chord ctrl+alt+q
+wait 7 [ui] closed
+type ui\n
+type termdump\n
+wait 9 termdump end
+quit
+UXEOF
+    # opt/hostile.arx, not opt/ui_hostile.arx: the name is TYPED on the PS/2 keyboard, and qmp-drive's
+    # `type` has no shifted punctuation (the `_`) until B4 (D14). THE CAP IS 420 s: the kill rows add
+    # four runs, and under mutant PB41 (no timer verdict) the --quit-spin run lasts until the 3000-tick
+    # overrun, 30 s, which the cap must outlast with the rows after it.
+    uix_desk hostile 420 -fw_cfg "name=opt/hostile.arx,file=$UX/ui_hostile.arx"
+    uix_sync hostile
+    UXS_LOG="$(cat "$UX/hostile.log")"
+    # XB2 (Review Focus 4): time runs inside a UI service. An event_wait(out, 1, 500) with nothing
+    # posted returns 0 after 50..95 ticks: the int 0x80 gate cleared IF, so only the service's own
+    # `sti` lets the PIT advance sys_ticks and end the `hlt`. A hang (no [ui] closed) is a FAIL.
+    UXS_D="$(uix_dump hostile 2)"
+    UXS_E="$(uix_ui_n "$UXS_D" 'last wait ticks ([0-9]+) [0-9]+')"
+    # THE `hlt` IS PROVEN BY THE TICK COUNT (Fable B3 review I2): with comp_idle halting, the wait runs one
+    # compositor tick per PIT wake (52 measured); emptied, it spins (541185 measured). At most 80.
+    UXS_K="$(uix_ui_n "$UXS_D" 'presents [0-9]+ refused .* ticks ([0-9]+) frames .*')"
+    UXS_X="$(uix_ui_n "$UXS_D" 'last wait ticks [0-9]+ ([0-9]+)')"
+    UXS_BAD=""
+    printf '%s\n' "$UXS_LOG" | grep -qxF '[ui] closed' || UXS_BAD="$UXS_BAD no [ui] closed: the tickcheck app never returned (hung in hlt?);"
+    uix_has "$UXS_D" '|ui_hostile: wait 0|' || UXS_BAD="$UXS_BAD termdump |ui_hostile: wait 0|;"
+    if [ -n "$UXS_E" ] && [ -n "$UXS_X" ]; then
+        UXS_W=$((UXS_X - UXS_E))
+        # THE UPPER BOUND IS 95, NOT 70 (B3 fix round 3, Fable re-review 2): a host that deschedules the vCPU
+        # makes QEMU's virtual-time PIT deliver ticks in a burst inside one slow compositor pass, so the wait
+        # overshoots its 50-tick deadline (72 measured at load 50 on 24 cores). Overshoot only ever ADDS, so a
+        # doubled deadline (mutant B3fr5) can never read under 100: 95 still kills it.
+        [ "$UXS_W" -ge 50 ] && [ "$UXS_W" -le 95 ] || UXS_BAD="$UXS_BAD the wait spanned $UXS_W ticks, not 50..95;"
+    else
+        UXS_W=none; UXS_BAD="$UXS_BAD no 'ui: last wait ticks E X' line;"
+    fi
+    [ -n "$UXS_K" ] && [ "$UXS_K" -le 80 ] || UXS_BAD="$UXS_BAD the compositor ran [${UXS_K:-none}] ticks, not at most 80 (the wait does not halt between ticks);"
+    if [ -z "$UXS_BAD" ]; then
+        uix_row XB2 1 "event_wait(out, 1, 500) with nothing posted returns 0 after $UXS_W ticks (50..95) and $UXS_K compositor ticks (<= 80): IF = 1 and the wait halts" ""
+    else
+        uix_row XB2 0 "time inside a UI service:$UXS_BAD" "$(printf '%s\n' "$UXS_D" | tail -10; cat "$UX/hostile.drive")"
+    fi
+    # X7, the refusal half: from ring 3, each refusal by its own code, in SPEC's order (D16's nine
+    # lines), the program then exits 0; the kernel-pointer present is in the crash ring as 182 with
+    # its argument, and none of 398-404 is (SPEC 9: only 182, 405, 406 are recorded).
+    UXS_D="$(uix_dump hostile 3)"
+    UXS_GOT="$(printf '%s\n' "$UXS_D" | sed -n 's/^|\(ui_hostile: .*\)|$/\1/p' | tr '\n' ';')"
+    UXS_WANT='ui_hostile: wait-nosurf 401 hi;ui_hostile: present-nosurf 401;ui_hostile: info-short 403;ui_hostile: info 1;ui_hostile: present-kptr 182;ui_hostile: present-rect 398;ui_hostile: present-flags 399;ui_hostile: present-align 400;ui_hostile: wait-max0 404 hi;'
+    UXS_BAD=""
+    [ "$UXS_GOT" = "$UXS_WANT" ] || UXS_BAD="$UXS_BAD the app's lines are [$UXS_GOT];"
+    uix_has "$UXS_D" '|run: exit=0|' || UXS_BAD="$UXS_BAD termdump |run: exit=0|;"
+    UXS_REC="$(printf '%s\n' "$UXS_D" | grep -E '^\|[0-9]+ kind=')"
+    printf '%s\n' "$UXS_REC" | grep -qE ' kind=4 code=182 .* arg=0x0*400000\|$' || UXS_BAD="$UXS_BAD rec tail has no kind=4 code=182 entry with arg 0x...400000;"
+    ! printf '%s\n' "$UXS_REC" | grep -qE ' code=(398|399|400|401|403|404)( |$)' || UXS_BAD="$UXS_BAD rec tail holds a 398-404 entry;"
+    if [ -z "$UXS_BAD" ]; then
+        uix_row X7 1 "from ring 3 the nine refusals answer 401 401 403 1 182 398 399 400 404 in order, run: exit=0, rec holds the 182 (arg 0x...400000) and no 398-404" ""
+    else
+        uix_row X7 0 "the hostile app's refusals:$UXS_BAD" "$UXS_D"
+    fi
+    # X11: from ring 0 (`run0`) every one of 13-16 answers 407 before anything else (event_wait with
+    # bit 63), and no window appears: `ui` has no surface and the serial log holds only the two
+    # windows the ring-3 runs opened.
+    UXS_D="$(uix_dump hostile 4)"
+    UXS_BAD=""
+    for UXS_L in '|ui_hostile: info 407|' '|ui_hostile: present 407|' '|ui_hostile: wait 407 hi|' '|ui_hostile: clock 407|' '|run0: exit=0|' '|ui: surface none|'; do
+        uix_has "$UXS_D" "$UXS_L" || UXS_BAD="$UXS_BAD termdump $UXS_L;"
+    done
+    # counted up to X11's own termdump: XB12's run below opens a window of its own
+    UXS_NW="$(printf '%s\n' "$UXS_LOG" | awk '/^termdump end/{k++; if (k == 4) exit} /^\[ui\] window /{c++} END{print c+0}')"
+    [ "$UXS_NW" = 2 ] || UXS_BAD="$UXS_BAD $UXS_NW [ui] window lines, not 2 (the ring-0 run opened one?);"
+    if [ -z "$UXS_BAD" ]; then
+        uix_row X11 1 "from ring 0 info, present, wait (hi) and clock each answer 407, and no window opens" ""
+    else
+        uix_row X11 0 "the ring-0 refusal:$UXS_BAD" "$(printf '%s\n' "$UXS_D" | tail -12; printf '%s\n' "$UXS_LOG" | grep '^\[ui\]')"
+    fi
+    UXS_D4="$UXS_D"
+    # XB12 (B3 fix round 2, Fable review M1; plan D12's door row): a ring-3 program that exits through the
+    # SYSCALL door leaves GS swapped (the stub's closing swapgs never runs). The ring-0 launcher must put it
+    # back as ring3_run does, or a run0 program's own `syscall` enters with GS base 0 and the machine resets.
+    # And the door SERVES a ring-0 caller (its frame says ring 3, sysretq lands in ring 3): info 1, not 407.
+    UXS_D="$(uix_dump hostile 5)"
+    UXS_BAD=""
+    for UXS_L in '|ui_hostile: fastexit|' '|run: exit=0|' '|ui_hostile: fastinfo 1|' '|run0: exit=0|'; do
+        uix_has "$UXS_D" "$UXS_L" || UXS_BAD="$UXS_BAD termdump $UXS_L;"
+    done
+    if [ -z "$UXS_BAD" ]; then
+        uix_row XB12 1 "after a SYSCALL-door exit a run0 program's own syscall is served (fastinfo 1) and returns: run0 restores GS" ""
+    else
+        uix_row XB12 0 "run0 after a SYSCALL-door exit:$UXS_BAD" "$(printf '%s\n' "$UXS_D" | tail -10; cat "$UX/hostile.drive")"
+    fi
+    # ---- the kills (plan B6, D4, D6; SPEC 8) ----
+    # Each kill row reads its own termdump, taken after the app is gone: the exit line and the reason line
+    # right under it, and `ui`'s kill counts and quit->end. THE COUNTS ARE READ FROM THE JOINED ROWS: `ui:
+    # presents ...` outgrows the terminal's 88 columns once the refusals are counted, and termdump trims each
+    # row's trailing spaces, so the rows are concatenated and the pattern allows a missing space anywhere.
+    # Each row compares the counts with the previous `ui` (dump 4, X11's), so every kill moves exactly its own.
+    uix_kills () { printf '%s\n' "$1" | sed 's/^|//; s/|$//' | tr -d '\n' | grep -oE 'kills ?[0-9]+ ?\(service ?[0-9]+, ?timer ?[0-9]+\)' | tail -1 | sed -E 's/[^0-9]+/ /g; s/^ //; s/ $//'; }
+    uix_qe () { uix_ui_n "$1" 'last quit->end ([0-9]+|-) ticks, console discarded [0-9]+'; }
+    # uix_follow <text> <row> <next>: 0 iff a row is exactly <row> and the row after it exactly <next>
+    uix_follow () { printf '%s\n' "$1" | awk -v a="$2" -v b="$3" 'p && $0 == b { f = 1 } { p = ($0 == a) } END { exit !f }'; }
+    # uix_kill_row <ID> <dump> <prev-dump> <exit> <reason> <dsvc> <dtimer> <quit 1|0> <text>
+    uix_kill_row () {
+        local id="$1" d="$2" pd="$3" rc="$4" why="$5" ds="$6" dt="$7" qt="$8" txt="$9" bad="" k pk qe
+        uix_follow "$d" "|run: exit=$rc|" "|run: $why|" || bad="$bad no |run: exit=$rc| followed by |run: $why|;"
+        k="$(uix_kills "$d")"; pk="$(uix_kills "$pd")"
+        if [ -n "$k" ] && [ -n "$pk" ]; then
+            set -- $k; local kn="$1" ks="$2" kt="$3"; set -- $pk
+            [ "$kn" = $((ks + kt)) ] || bad="$bad kills $kn is not service $ks + timer $kt;"
+            [ "$ks" = $(($2 + ds)) ] && [ "$kt" = $(($3 + dt)) ] || bad="$bad kills went from (service $2, timer $3) to (service $ks, timer $kt), not +$ds, +$dt;"
+        else
+            bad="$bad no kills line [${k:-none}] / [${pk:-none}];"
+        fi
+        qe="$(uix_qe "$d")"
+        if [ "$qt" = 1 ]; then
+            [ -n "$qe" ] && [ "$qe" != - ] && [ "$qe" -ge 300 ] && [ "$qe" -le 330 ] || bad="$bad last quit->end [${qe:-none}] ticks, not 300..330 (the grace, not the hang);"
+        else
+            [ "$qe" = - ] || bad="$bad last quit->end [${qe:-none}], not - (no app has been asked to quit yet);"
+        fi
+        if [ -z "$bad" ]; then uix_row "$id" 1 "$txt (kills $k, quit->end ${qe:-none})" ""
+        else uix_row "$id" 0 "$txt:$bad" "$(printf '%s\n' "$d" | tail -12; cat "$UX/hostile.drive")"; fi
+    }
+    # X7, the kill half: `uihang 50`, then the refusal app spins in its own code. The timer's verdict kills it
+    # as hung: exit 57346 (0xE002) with the E406 reason line, a crash-record kind 13 code 406 whose argument is
+    # the exit code, the desktop keeps working (`echo alive`), one more timer kill and no quit->end yet.
+    UXS_D6="$(uix_dump hostile 6)"
+    uix_kill_row X7 "$UXS_D6" "$UXS_D4" 57346 'APP_EXIT_HUNG: UI app killed as hung (E406)' 0 1 0 \
+        "the kill half: a UI app spinning past uihang 50 ends exit=57346 with the E406 reason line"
+    UXS_BAD=""
+    printf '%s\n' "$UXS_D6" | grep -qE '^\|[0-9]+ kind=13 code=406 .* arg=0x0*e002\|$' || UXS_BAD="$UXS_BAD rec tail has no kind=13 code=406 entry with arg 0x...e002;"
+    uix_has "$UXS_D6" '|alive|' || UXS_BAD="$UXS_BAD termdump |alive|;"
+    if [ -z "$UXS_BAD" ]; then
+        uix_row X7 1 "the kill half: rec tail holds kind=13 code=406 arg=0x...e002 and the shell answers echo alive" ""
+    else
+        uix_row X7 0 "the kill half:$UXS_BAD" "$UXS_D6"
+    fi
+    # X8: a quit the app ignores ends in a kill when the 300-tick grace runs out, wherever the app is. First
+    # --ignore-quit, blocked inside event_wait for good: the service kills it after its tick (a SERVICE kill).
+    # Then --quit-spin, which sees the EV_QUIT and spins in its own code: the timer kills it (a TIMER kill).
+    # Both exit 57345 (0xE001) with the E405 reason line, and quit->end is the grace (300..330 ticks), not
+    # the 1000-tick hang.
+    UXS_D7="$(uix_dump hostile 7)"
+    UXS_D8="$(uix_dump hostile 8)"
+    uix_kill_row X8 "$UXS_D7" "$UXS_D6" 57345 'APP_EXIT_KILLED: UI app killed after the quit grace (E405)' 1 0 1 \
+        "an app blocked in event_wait that ignores the quit is killed by the service after the grace (exit=57345, E405)"
+    uix_kill_row X8 "$UXS_D8" "$UXS_D7" 57345 'APP_EXIT_KILLED: UI app killed after the quit grace (E405)' 0 1 1 \
+        "an app spinning in its own code after the quit is killed by the timer after the grace (exit=57345, E405)"
+    # XB15 (the user's decision of 2026-11-17: Ctrl+Alt+Q is the kernel's quit and must end even an app that
+    # ignores it): the chord, typed on the PS/2 keyboard against --ignore-quit, ends it through the same
+    # in-service kill: exit=57345, E405, one more service kill, quit->end the grace.
+    UXS_D9="$(uix_dump hostile 9)"
+    uix_kill_row XB15 "$UXS_D9" "$UXS_D8" 57345 'APP_EXIT_KILLED: UI app killed after the quit grace (E405)' 1 0 1 \
+        "Ctrl+Alt+Q against an app that ignores the quit ends it by the kill (exit=57345, E405)"
+    # X10 is read last in this group (G11): after the kills, whose ticks ran the journal flush with the
+    # 182 and the kind-13 entries to write
+    uix_x10 "$UXS_D9" hostile
+fi
+# --- group events: tools/ui_hostile.kr --events, the log of what the compositor DELIVERS (plan B6) --------
+# hello cannot show the records it receives; `ui_hostile --events` logs each one on serial while it has its
+# surface (`ui_hostile: ev <kind> <mods> <a> <b> <x> <y> <text>`). Two runs. Run 1, keys (XB16): plain q,
+# Alt+Q, Ctrl+Q, then the Ctrl+Alt+Q chord, which must END the app through the quit and NEVER be delivered.
+# Run 2, the pointer (XB17): a terminal click (EV_FOCUS 0), a refocus click in the client (EV_FOCUS 1 and no
+# button record), the right and middle buttons in the client (EV_POINTER_BUTTON a = 2 and 3), a wheel notch
+# over the system monitor (nothing), and a press on the app's own task button held while moving into the
+# client (EV_POINTER_MOVE with a = 0: the app never saw that press; review M7); serial 0x03 ends it.
+if uix_on events; then
+    cat > "$UX/events.steps" <<'UXEOF'
+wait 1 rx ring up
+sleep 1
+type termdump\n
+wait 1 termdump end
+type import opt/hostile.arx /h.arx\n
+type run /h.arx --events\n
+waitl 1 ui_hostile: events
+type q
+chord alt+q
+chord ctrl+q
+wait 1 ui_hostile: ev 7 2 113 
+chord ctrl+alt+q
+wait 1 [ui] closed
+type termdump\n
+wait 2 termdump end
+type clear\n
+type run /h.arx --events\n
+waitl 2 ui_hostile: events
+click 100 400
+waitp 1 ui_hostile: ev 10 
+click 400 400
+waitp 2 ui_hostile: ev 10 
+rdown
+rup
+mdown
+mup
+home
+move 900 100
+wheel wheel-down 1
+home
+move 500 14
+down
+move 0 300
+up
+sleep 1
+serial \x03
+wait 2 [ui] closed
+type termdump\n
+wait 3 termdump end
+quit
+UXEOF
+    uix_desk events 400 -fw_cfg "name=opt/hostile.arx,file=$UX/ui_hostile.arx"
+    uix_sync events
+    # XB16: the records of run 1, motion aside, are exactly TEXT q (mods 0), TEXT q (mods 4: Alt, D10 as
+    # amended), KEY 113 (mods 2: Ctrl+Q reaches the app) and the EV_QUIT the chord raised; the chord itself
+    # never arrives (no KEY 113 with mods 6), and the app exits 0.
+    UXE_G="$(uix_evlog events 1 | awk '$1 != 4' | tr '\n' ';')"
+    UXE_W='8 0 1 0 0 0 q;8 4 1 0 0 0 q;7 2 113 0 0 0 -;11 0 0 0 0 0 -;'
+    UXE_BAD=""
+    [ "$UXE_G" = "$UXE_W" ] || UXE_BAD="$UXE_BAD the app received [$UXE_G], not [$UXE_W];"
+    uix_has "$(uix_dump events 2)" '|run: exit=0|' || UXE_BAD="$UXE_BAD termdump |run: exit=0| after the chord;"
+    if [ -z "$UXE_BAD" ]; then
+        uix_row XB16 1 "the app receives q, Alt+Q (TEXT q mods 4) and Ctrl+Q (KEY 113 mods 2); Ctrl+Alt+Q is never delivered and ends it through EV_QUIT (exit=0)" ""
+    else
+        uix_row XB16 0 "the keys the app receives:$UXE_BAD" "$(uix_evlog events 1; cat "$UX/events.drive")"
+    fi
+    # XB17: the records of run 2, motion aside, are exactly FOCUS 0, FOCUS 1 (the refocus press and release
+    # are consumed: no button record), the right button down and up (a = 2) and the middle (a = 3) at the
+    # client point (208, 230), and the EV_QUIT; so the wheel over the monitor delivered nothing. Every motion
+    # record has a = 0, and the last record before the EV_QUIT is the motion that ended at (308, 144) in the
+    # client with the left button held since the task-button press (review M7: a = buttons the APP saw).
+    UXE_L="$(uix_evlog events 2)"
+    UXE_G="$(printf '%s\n' "$UXE_L" | awk '$1 != 4' | tr '\n' ';')"
+    UXE_W='10 0 0 0 0 0 -;10 0 1 0 0 0 -;5 0 2 1 208 230 -;5 0 2 0 208 230 -;5 0 3 1 208 230 -;5 0 3 0 208 230 -;11 0 0 0 0 0 -;'
+    UXE_BAD=""
+    [ "$UXE_G" = "$UXE_W" ] || UXE_BAD="$UXE_BAD the app received [$UXE_G], not [$UXE_W];"
+    UXE_MA="$(printf '%s\n' "$UXE_L" | awk '$1 == 4 && $3 != 0' | head -3 | tr '\n' ';')"
+    [ -z "$UXE_MA" ] || UXE_BAD="$UXE_BAD motion records with a != 0: [$UXE_MA];"
+    UXE_LAST="$(printf '%s\n' "$UXE_L" | tail -2 | head -1)"
+    [ "$UXE_LAST" = '4 0 0 0 308 144 -' ] || UXE_BAD="$UXE_BAD the record before EV_QUIT is [$UXE_LAST], not the held-button motion [4 0 0 0 308 144 -];"
+    uix_has "$(uix_dump events 3)" '|run: exit=0|' || UXE_BAD="$UXE_BAD termdump |run: exit=0| after serial 0x03;"
+    if [ -z "$UXE_BAD" ]; then
+        uix_row XB17 1 "EV_FOCUS 0 and 1 with no record of the refocus press, right and middle buttons as a = 2 and 3, nothing for the wheel over the monitor, a = 0 on motion under a press the app never saw" ""
+    else
+        uix_row XB17 0 "the pointer records the app receives:$UXE_BAD" "$(printf '%s\n' "$UXE_L"; cat "$UX/events.drive")"
+    fi
+fi
+# --- group pointer: presses, releases and motion the kernel reads TOGETHER (B8 and its fix round) -----------
+# A click is lost, or a drag ends in the wrong place, when several packets wait for one poll. Two boots bring that
+# about for certain instead of hoping for it: a guest program stands at the gate (tools/ui_hostile.kr), nobody
+# polls the mouse, IRQ12 fills the kernel's ring, and the poll that comes when the driver opens the gate finds all of it.
+#   --gate    no surface: the DESKTOP LOOP (wm_run) is what was waiting for the program to end
+#   `g` typed at an --events app: its window is up, and the COMPOSITOR'S TICK is what was waiting
+#   --late    no surface YET: the input is older than the window
+# QEMU's PS/2 queue holds four packets and drops the next one silently. The driver never sends more than that at
+# once, and XB20 compares what it sent with what the kernel counted, so a dropped packet has its own red row.
+# The monitor's title bar (24 rows and the accent line under it) says where that window is and whether it has the focus: it is compared with
+# the same bar in a dump taken after plain, separate events.
+if uix_on pointer; then
+    cat > "$UX/edges.steps" <<UXEOF
+wait 1 rx ring up
+sleep 1
+type termdump\n
+wait 1 termdump end
+type import opt/hostile.arx /h.arx\n
+type uihang 2500\n
+click 900 60
+home
+screendump $UX/ptr_mon.ppm
+click 100 400
+home
+screendump $UX/ptr_term.ppm
+move 900 200
+type run /h.arx --gate\n
+waitgate
+batch down up
+opengate
+type termdump\n
+wait 2 termdump end
+home
+screendump $UX/ptr_click.ppm
+click 100 400
+home
+move 900 60
+type run /h.arx --gate\n
+waitgate
+batch down mv-60,40 up+mv-60,20
+opengate
+type termdump\n
+wait 3 termdump end
+home
+screendump $UX/ptr_drag.ppm
+click 100 400
+move 0 -342
+down
+type run /h.arx --events\n
+waitl 1 ui_hostile: events
+move 230 -44
+up
+serial \x03
+wait 1 [ui] closed
+batch down up
+type termdump\n
+wait 4 termdump end
+home
+screendump $UX/ptr_after.ppm
+click 100 400
+type run /h.arx --events\n
+waitl 2 ui_hostile: events
+home
+move 800 120
+down
+serial \x03
+wait 2 [ui] closed
+batch mv5,0 mv60,60
+up
+type termdump\n
+wait 5 termdump end
+home
+screendump $UX/ptr_held.ppm
+move 500 400
+type run /h.arx --late\n
+waitgate
+batch down up
+move 324 -242
+batch down up wdn
+type q
+down
+opengate
+waitl 3 ui_hostile: events
+sleep 1
+up
+move -324 242
+batch down up
+type z
+waitl 1 ui_hostile: ev 8 0 1 0 0 0 z
+serial \x03
+wait 3 [ui] closed
+home
+move 300 300
+type run /h.arx --events\n
+waitl 4 ui_hostile: events
+type g
+waitgate
+batch down up
+move 100 50
+batch down up down up
+move 100 0
+batch down mv40,0 up+mv10,5
+batch wdn mv10,0 down up
+opengate
+waitl 1 ui_hostile: ev 5 0 1 0 368 185 -
+down
+waitl 2 ui_hostile: ev 5 0 1 1 368 185 -
+type g
+waitgate
+batch up
+type ab
+batch down up
+kdown ctrl
+batch down up
+kup ctrl
+batch down up mv10,0
+type c
+batch mv10,0 down up
+opengate
+waitl 1 ui_hostile: ev 5 0 1 0 388 185 -
+type g
+waitgate
+move -348 -197
+batch down mv40,30 up+mv0,10
+move 585 0
+batch down up
+opengate
+wait 4 [ui] closed
+click 100 400
+home
+move 330 14
+type uihang 800\n
+type run /h.arx --events\n
+waitl 5 ui_hostile: events
+type g
+waitgate
+batch down up
+type LEAK
+key ret
+wait 5 [ui] closed
+type ui\n
+type termdump\n
+wait 6 termdump end
+packets edges
+home
+screendump $UX/ptr_hung.ppm
+quit
+UXEOF
+    UIX_RAM=1
+    uix_desk edges 400 -fw_cfg "name=opt/hostile.arx,file=$UX/ui_hostile.arx"
+    uix_sync edges
+    # uix_bar <mon|term> <dump> <x> <y>: 1 iff the monitor's title bar in <dump> at (x, y) is the one of the plain
+    # dump where the monitor (mon) or the terminal (term) has the focus. Its right half, with the accent line: the terminal, in front,
+    # covers the left half of a monitor moved left of x 752. 0 when the two plain dumps are the same there: then they tell
+    # nothing (the plain clicks and drags went wrong) and no comparison with them may pass.
+    uix_refs () { python3 -I "$UX/cmp.py" strip2 "$UX/ptr_mon.ppm" 888 48 "$UX/ptr_term.ppm" 888 48 120 28 2>&1 | tail -1; }
+    UXP_SAME="$(uix_refs)"
+    uix_bar () { [ "$UXP_SAME" = 0 ] || { echo 0; return; }; python3 -I "$UX/cmp.py" strip2 "$UX/ptr_$1.ppm" 888 48 "$UX/ptr_$2.ppm" "$(($3 + 120))" "$4" 120 28 2>&1 | tail -1; }
+    # XB20, THE INSTRUMENT: every packet the driver caused reached the kernel and none was thrown away by a resync.
+    # When it is red the other rows of this boot say nothing about a lost click.
+    UXP_D="$(uix_dump edges 6)"
+    UXP_SENT="$(sed -n 's/^packets edges \([0-9]*\)$/\1/p' "$UX/edges.settle" | head -1)"
+    UXP_GOT="$(uix_ui_n "$UXP_D" 'pointer packets ([0-9]+) resyncs 0')"
+    UXP_NOTE=""
+    if [ -n "$UXP_SENT" ] && [ "$UXP_SENT" -gt 200 ] && [ "$UXP_SENT" = "$UXP_GOT" ] && [ "$UXP_SAME" = 0 ]; then
+        uix_row XB20 1 "the instrument: all $UXP_SENT mouse packets the driver caused reached the kernel, no resync, and the monitor's title bar tells focused from not" ""
+    else
+        UXP_NOTE=" [XB20 is red: ${UXP_SENT:-?} packets sent, ${UXP_GOT:-?} received with no resync: a packet may have been dropped on the way, which is not a lost click]"
+        [ -n "$UXP_SENT" ] || UXP_NOTE=" [XB20 is red: the boot's steps stopped early, so a later step of this row may never have run: $(head -1 "$UX/edges.drive" | cut -c1-120)]"
+        uix_row XB20 0 "PACKETS DROPPED OR THE BOOT DID NOT FINISH: ${UXP_SENT:-none} sent, the kernel counted ${UXP_GOT:-none} with no resync (or the two reference title bars are the same)" "$(cat "$UX/edges.drive"; printf '%s\n' "$UXP_D" | grep '^|ui: ')"
+    fi
+    # XB21, XB22: the desktop loop. A press and its release in one poll are a click (the monitor takes the focus); a
+    # press on its title, motion, and a release in the same packet as the last motion move it by the WHOLE motion,
+    # (-120, +60), and it does not follow the pointer home afterwards.
+    if [ "$(uix_bar mon click 768 48)" = 1 ]; then
+        uix_row XB21 1 "the desktop loop: a press and a release read in one poll are a click (the monitor has the focus)" ""
+    else
+        uix_row XB21 0 "the desktop loop lost a click whose press and release were read in one poll (the monitor's title bar is not the focused one)$UXP_NOTE" "$(cat "$UX/edges.drive")"
+    fi
+    if [ "$(uix_bar mon drag 648 108)" = 1 ]; then
+        uix_row XB22 1 "the desktop loop: a title drag read in one poll ends where the button was let go (the monitor went from 768 48 to 648 108)" ""
+    else
+        uix_row XB22 0 "the desktop loop: after a title drag read in one poll the monitor is not at 648 108 (still at 768 48: $(uix_bar mon drag 768 48))$UXP_NOTE" "$(cat "$UX/edges.drive")"
+    fi
+    # XB23: the app's window by the compositor's tick: title drag (+40, +40, the last 10 with the release) and then a
+    # click on the close box where the drag has put it, all in one gate
+    UXP_BAD=""
+    UXP_W="$(grep '^\[ui\] window ' "$UX/edges.log" | sed -n '5p')"
+    [ "$UXP_W" = '[ui] window 232 186 640 504' ] || UXP_BAD="$UXP_BAD the window after the drag is [$UXP_W], not [[ui] window 232 186 640 504];"
+    UXP_T="$(uix_evlog edges 4 | awk '$1 == 8 && $7 == "g" { k++ } k == 3' | tail -n +2 | tr '\n' ';')"
+    [ "$UXP_T" = '11 0 0 0 0 0 -;' ] || UXP_BAD="$UXP_BAD the app received [$UXP_T], not just its EV_QUIT;"
+    if [ -z "$UXP_BAD" ]; then
+        uix_row XB23 1 "the app's window: a title drag and a click on its close box, read together, move it to 232 186 and close it" ""
+    else
+        uix_row XB23 0 "the app's window, title drag and close in one gate:$UXP_BAD$UXP_NOTE" "$(grep '^\[ui\]' "$UX/edges.log"; cat "$UX/edges.drive")"
+    fi
+    # XB18: what an app receives, motion INCLUDED and in order: a click; motion, then two clicks; motion, then a drag
+    # whose last motion is in the release's packet; a wheel notch BEFORE the motion that followed it; a click. Eleven
+    # stops, more than the nine one tick takes, so the second tick carries on from the ring with no new byte.
+    UXP_G="$(uix_evlog edges 4 | awk '$1 == 8 && $7 == "g" { k++ } k == 1' | head -16 | tr '\n' ';')"
+    UXP_X='8 0 1 0 0 0 g;5 0 1 1 108 130 -;5 0 1 0 108 130 -;4 0 0 0 208 180 -;5 0 1 1 208 180 -;5 0 1 0 208 180 -;5 0 1 1 208 180 -;5 0 1 0 208 180 -;4 0 0 0 308 180 -;5 0 1 1 308 180 -;4 0 1 0 358 185 -;5 0 1 0 358 185 -;6 0 1 0 358 185 -;4 0 0 0 368 185 -;5 0 1 1 368 185 -;5 0 1 0 368 185 -;'
+    if [ "$UXP_G" = "$UXP_X" ]; then
+        uix_row XB18 1 "an app receives eleven presses, releases and notches that waited together, with the motion between them, each at its own place and in order" ""
+    else
+        uix_row XB18 0 "the records of pointer input that waited together: the app received [$UXP_G], not [$UXP_X]$UXP_NOTE" "$(cat "$UX/edges.drive")"
+    fi
+    # XB32: KEYS AND THE POINTER, IN ONE ORDER. A button let go and then a key; a key and then a click; a click with
+    # Ctrl held only for it, then one without; motion, a key, motion and a click: all of it waited together. Each
+    # record once, in the order it was made, and the modifiers are those of the moment.
+    UXP_G="$(uix_evlog edges 4 | awk '$1 == 8 && $7 == "g" { k++; next } k == 2' | tr '\n' ';')"
+    UXP_X='5 0 1 0 368 185 -;8 0 1 0 0 0 a;8 0 1 0 0 0 b;5 0 1 1 368 185 -;5 0 1 0 368 185 -;5 2 1 1 368 185 -;5 2 1 0 368 185 -;5 0 1 1 368 185 -;5 0 1 0 368 185 -;4 0 0 0 378 185 -;8 0 1 0 0 0 c;4 0 0 0 388 185 -;5 0 1 1 388 185 -;5 0 1 0 388 185 -;'
+    if [ "$UXP_G" = "$UXP_X" ]; then
+        uix_row XB32 1 "keys and the pointer that waited together reach the app once each in the order they were made, a click with the modifiers held at it" ""
+    else
+        uix_row XB32 0 "the order of keys and the pointer that waited together: the app received [$UXP_G], not [$UXP_X]$UXP_NOTE" "$(cat "$UX/edges.drive")"
+    fi
+    # XB24: the button's state does not cross from the desktop to an app or back. (a) pressed on the desktop, let go
+    # in the app: the drag its press began does not go on with the app's window (a drag moves what has the focus), and the next
+    # click on the desktop, with no motion before it, works (the monitor's task button). (b)
+    # pressed in the app's run (on the monitor's title, which focuses it), the app ends: moving on with the button held
+    # drags nothing.
+    UXP_BAD=""
+    UXP_W="$(grep '^\[ui\] ' "$UX/edges.log" | head -2 | tr '\n' ';')"
+    [ "$UXP_W" = '[ui] window 192 146 640 504;[ui] closed;' ] || UXP_BAD="$UXP_BAD the first app's window lines are [$UXP_W], so the drag begun before it went on with its window;"
+    [ "$(uix_bar mon after 648 108)" = 1 ] || UXP_BAD="$UXP_BAD after an app, with a press on the terminal's title from before it, the next click did nothing;"
+    [ "$(uix_bar mon held 648 108)" = 1 ] || UXP_BAD="$UXP_BAD a button held since the app's run dragged the monitor;"
+    if [ -z "$UXP_BAD" ]; then
+        uix_row XB24 1 "a button pressed before an app and let go in it does not eat the next click, and one held when the app ends presses and drags nothing on the desktop" ""
+    else
+        uix_row XB24 0 "the left button across an app's run:$UXP_BAD$UXP_NOTE" "$(cat "$UX/edges.drive")"
+    fi
+    # XB25: input older than the window. Before it existed: a click where its client will be, a click on its close box, a
+    # notch, the key q, and a press held on the close box. The app sees none of it and is not closed, by the
+    # held button's release either; then a click and the key z arrive.
+    UXP_G="$(uix_evlog edges 3 | awk '$1 != 4' | tr '\n' ';')"
+    UXP_X='5 0 1 1 308 230 -;5 0 1 0 308 230 -;8 0 1 0 0 0 z;11 0 0 0 0 0 -;'
+    if [ "$UXP_G" = "$UXP_X" ]; then
+        uix_row XB25 1 "clicks, a notch and a key from before the window existed reach neither the app nor its close box, nor does the release of a button held since then; input after it does" ""
+    else
+        uix_row XB25 0 "input from before the window: the app received [$UXP_G], not [$UXP_X]$UXP_NOTE" "$(cat "$UX/edges.drive")"
+    fi
+    # XB30: the same at the other end. An app stops reading, the user clicks (the monitor's task button) and types at
+    # it, the hang rule ends it: the desktop's windows and its shell are given none of that.
+    UXP_BAD=""
+    grep -q 'APP_EXIT_HUNG' "$UX/edges.log" || printf '%s\n' "$UXP_D" | grep -q 'APP_EXIT_HUNG' || UXP_BAD="$UXP_BAD the hang rule did not end the app;"
+    ! printf '%s\n' "$UXP_D" | grep -q 'LEAK' || UXP_BAD="$UXP_BAD the shell was given the keys;"
+    [ "$(uix_bar term hung 648 108)" = 1 ] || UXP_BAD="$UXP_BAD the desktop was given the click (the monitor has the focus);"
+    if [ -z "$UXP_BAD" ]; then
+        uix_row XB30 1 "what was typed and clicked at an app that hung goes with it: not to the shell, not to the desktop's windows" ""
+    else
+        uix_row XB30 0 "input left over by an app that hung:$UXP_BAD$UXP_NOTE" "$(printf '%s\n' "$UXP_D" | tail -14; cat "$UX/edges.drive")"
+    fi
+    # THE SECOND BOOT: MORE THAN THE RING HOLDS. 70 packets wait at the gate, 63 fit (255 bytes), the rest are lost,
+    # and with them, as far as the kernel can know, the release. What fitted counts: positions below are off by
+    # exactly 63. Five times with the button down: a press in the client, one that only gives the window the focus, one on
+    # the close box, a title drag, and a drag on the desktop; and twice with none down, in the app and on the desktop.
+    # Then the keyboard's ring (255 bytes). THE WITNESS that a loss (or a release the app is not told of) has been dealt
+    # with, before the next input is sent: a key typed behind it, which the kernel takes after it, has reached the app.
+    cat > "$UX/lost.steps" <<UXEOF
+wait 1 rx ring up
+waitlit 900 5
+type termdump\n
+wait 1 termdump end
+type import opt/hostile.arx /h.arx\n
+type uihang 2500\n
+home
+move 400 400
+type run /h.arx --events\n
+waitl 1 ui_hostile: events
+down
+waitl 1 ui_hostile: ev 5 0 1 1 208 230 -
+type g
+waitgate
+flood 70 1 0
+type k
+opengate
+waitl 1 ui_hostile: ev 8 0 1 0 0 0 k
+move 10 10
+up
+batch down up
+type g
+waitgate
+batch mv-100,0 mv-100,0 mv-100,0 mv-100,0
+batch down up mv100,0 mv100,0
+batch mv100,0 mv27,0 down
+flood 70 1 0
+type k
+opengate
+waitl 2 ui_hostile: ev 8 0 1 0 0 0 k
+up
+batch down up
+type g
+waitgate
+opengate
+move @close
+down
+type g
+waitgate
+flood 35 1 0
+flood 35 -1 0
+type k
+opengate
+waitl 3 ui_hostile: ev 8 0 1 0 0 0 k
+up
+type m
+waitl 1 ui_hostile: ev 8 0 1 0 0 0 m
+mark lostclose [ui] closed
+move -100 100
+move @title
+down
+type g
+waitgate
+flood 70 1 0
+opengate
+wait 2 [ui] window
+move 5 5
+move 50 50
+up
+type m
+waitl 2 ui_hostile: ev 8 0 1 0 0 0 m
+mark lostdrag [ui] window
+type g
+waitgate
+flood 70 1 0
+type k
+opengate
+waitl 4 ui_hostile: ev 8 0 1 0 0 0 k
+batch down up
+type m
+waitl 3 ui_hostile: ev 8 0 1 0 0 0 m
+type g
+waitgate
+kdown ctrl
+kflood a 300
+kup ctrl
+opengate
+waitl 1 ui_hostile: ev 7 2 97 0 0 0 -
+batch down up
+type m
+waitl 4 ui_hostile: ev 8 0 1 0 0 0 m
+key ctrl
+click @close
+wait 1 [ui] closed
+home
+move 900 60
+down
+type run /h.arx --gate\n
+waitgate
+flood 70 -1 0
+opengate
+type termdump\n
+wait 2 termdump end
+move 0 5
+move 0 95
+up
+home
+screendump $UX/ptr_lost.ppm
+click 100 400
+home
+screendump $UX/ptr_lost2.ppm
+move 760 60
+type run /h.arx --gate\n
+waitgate
+flood 70 1 0
+opengate
+type termdump\n
+wait 3 termdump end
+batch down up
+type termdump\n
+wait 4 termdump end
+home
+screendump $UX/ptr_lost3.ppm
+type ui\n
+type termdump\n
+wait 5 termdump end
+quit
+UXEOF
+    uix_desk lost 400 -fw_cfg "name=opt/hostile.arx,file=$UX/ui_hostile.arx"
+    uix_sync lost
+    UIX_RAM=0
+    UXP_D="$(uix_dump lost 5)"
+    UXP_R="$(uix_ui_n "$UXP_D" 'pointer packets [0-9]+ resyncs ([0-9]+)')"
+    UXP_NOTE=""
+    [ "$UXP_R" = 7 ] || UXP_NOTE=" [the kernel counted ${UXP_R:-no} resyncs, not 7: the ring did not overflow as this boot needs, or the boot did not finish]"
+    # XB26: the grab. The app's press is taken back by a release outside everything (i32 -32768), the button
+    # still held presses nothing, and the next click and the key typed meanwhile arrive.
+    UXP_G="$(uix_evlog lost 1 | awk '$1 == 8 && $7 == "g" { k++ } k < 2 && $1 != 8' | tr '\n' ';')"
+    UXP_X='5 0 1 1 208 230 -;4 0 1 0 271 230 -;5 0 1 0 -32768 -32768 -;4 0 0 0 281 240 -;5 0 1 1 281 240 -;5 0 1 0 281 240 -;'
+    if [ "$UXP_G" = "$UXP_X" ] && [ -z "$UXP_NOTE" ]; then
+        uix_row XB26 1 "packets lost while an app has the button: the motion that fitted, then a release outside every widget, no second press from the button still held, and the next click works" ""
+    else
+        uix_row XB26 0 "packets lost while an app has the button: it received [$UXP_G], not [$UXP_X]$UXP_NOTE" "$(cat "$UX/lost.drive")"
+    fi
+    # XB31: the press that refocuses. All at one gate: a click on the terminal (the window loses the focus), then a press
+    # in the client (it only gives the focus back; it and its release are the kernel's), then the loss. The next
+    # click, at the same place, is the app's: both halves of it. (The 11 packets before the flood leave room for 52.)
+    UXP_G="$(uix_evlog lost 1 | awk '$1 == 8 && $7 == "g" { k++; next } k == 2 && $1 != 10 && $1 != 8' | tr '\n' ';')"
+    UXP_X='5 0 1 1 260 240 -;5 0 1 0 260 240 -;'
+    if [ "$UXP_G" = "$UXP_X" ] && [ -z "$UXP_NOTE" ]; then
+        uix_row XB31 1 "packets lost while a press that only focuses the window is held: the next click is the app's, press and release" ""
+    else
+        uix_row XB31 0 "packets lost while a press that only focuses the window is held: the app then received [$UXP_G], not [$UXP_X]$UXP_NOTE" "$(cat "$UX/lost.drive")"
+    fi
+    # XB27: the close box. Pressed, packets lost, let go inside the box: not a click, and the press is over: the app sees
+    # the pointer move again. Afterwards a real one closes.
+    UXP_M="$(sed -n 's/^mark lostclose \([0-9]*\)$/\1/p' "$UX/lost.settle" | head -1)"
+    if [ "$UXP_M" = 0 ] && grep -qxF '[ui] closed' "$UX/lost.log" && uix_evlog lost 1 | grep -qxF '4 0 0 0 532 88 -' && [ -z "$UXP_NOTE" ]; then
+        uix_row XB27 1 "packets lost while the close box is pressed close nothing, nor does the late release inside it, and the app has the pointer again; a click on it then does" ""
+    else
+        uix_row XB27 0 "packets lost while the close box is pressed: [ui] closed was seen ${UXP_M:-never marked} time(s) before the real click, the motion after it reached the app $(uix_evlog lost 1 | grep -cxF '4 0 0 0 532 88 -') time(s)$UXP_NOTE" "$(grep '^\[ui\]' "$UX/lost.log"; cat "$UX/lost.drive")"
+    fi
+    # XB28, XB29: a window drag stops where the packets that fitted took it, and the button still held moves it no more
+    UXP_M="$(sed -n 's/^mark lostdrag \([0-9]*\)$/\1/p' "$UX/lost.settle" | head -1)"
+    UXP_W="$(grep '^\[ui\] window ' "$UX/lost.log" | sed -n 2p)"
+    if [ "$UXP_M" = 2 ] && [ "$UXP_W" = '[ui] window 255 146 640 504' ] && [ -z "$UXP_NOTE" ]; then
+        uix_row XB28 1 "packets lost while the app's title is dragged: the window stays 63 px on, where the last packet that fitted had it" ""
+    else
+        uix_row XB28 0 "packets lost while the app's title is dragged: the window is at [$UXP_W], not [[ui] window 255 146 640 504], after ${UXP_M:-no} window lines, not 2$UXP_NOTE" "$(cat "$UX/lost.drive")"
+    fi
+    UXP_BAD=""
+    [ "$(uix_bar mon lost 705 48)" = 1 ] || UXP_BAD="$UXP_BAD the monitor is not at 705 48, with the focus;"
+    [ "$(uix_bar term lost2 705 48)" = 1 ] || UXP_BAD="$UXP_BAD the click on the terminal afterwards did not take the focus, or the monitor moved;"
+    if [ -z "$UXP_BAD" ] && [ -z "$UXP_NOTE" ]; then
+        uix_row XB29 1 "packets lost while the desktop loop drags the monitor: it stays 63 px on, the button still held moves it no more, and the next click works" ""
+    else
+        uix_row XB29 0 "packets lost while the desktop loop drags the monitor:$UXP_BAD$UXP_NOTE" "$(cat "$UX/lost.drive")"
+    fi
+    # XB33 (re-review R-I1): THE NEXT CLICK AFTER A LOSS, WITH THE MOUSE AT REST. No button was down, and an idle mouse
+    # sends nothing that says so: the first packet after the loss is the press. In the app, and on the desktop.
+    UXP_BAD=""
+    UXP_G="$(uix_evlog lost 1 | awk '$1 == 8 && $7 == "g" { k++; next } k == 6 && $1 != 4' | tr '\n' ';')"
+    UXP_X='8 0 1 0 0 0 k;5 0 1 1 158 43 -;5 0 1 0 158 43 -;8 0 1 0 0 0 m;'
+    [ "$UXP_G" = "$UXP_X" ] || UXP_BAD="$UXP_BAD the app received [$UXP_G], not [$UXP_X];"
+    [ "$(uix_bar mon lost3 705 48)" = 1 ] || UXP_BAD="$UXP_BAD the click on the monitor's title did not give it the focus;"
+    if [ -z "$UXP_BAD" ] && [ -z "$UXP_NOTE" ]; then
+        uix_row XB33 1 "after lost packets the next click works although the mouse did not move before it, in an app and on the desktop" ""
+    else
+        uix_row XB33 0 "the click after lost packets, the mouse at rest:$UXP_BAD$UXP_NOTE" "$(cat "$UX/lost.drive")"
+    fi
+    # XB34 (re-review R-M1): A KEYBOARD RING THAT OVERFLOWED WITH CTRL DOWN. The release of Ctrl is among the bytes lost.
+    # The keys that fitted are Ctrl+A; the click and the key after them are plain. `ui` has counted the loss.
+    # (The tap on Ctrl afterwards is for the rows that follow when this one is red.)
+    UXP_G="$(uix_evlog lost 1 | awk '$1 == 8 && $7 == "g" { k++; next } k == 7 && $1 != 4 && $1 != 12 && $0 != "7 2 97 0 0 0 -" && $1 != 11' | tr '\n' ';')"
+    UXP_X='5 0 1 1 158 43 -;5 0 1 0 158 43 -;8 0 1 0 0 0 m;'
+    UXP_K="$(uix_ui_n "$UXP_D" 'keyboard bytes lost ([0-9]+)')"
+    if [ "$UXP_G" = "$UXP_X" ] && [ "${UXP_K:-0}" -gt 40 ]; then
+        uix_row XB34 1 "a key release lost in a full keyboard ring leaves no Ctrl held: the click and the key after it are plain ($UXP_K bytes lost)" ""
+    else
+        uix_row XB34 0 "the keyboard ring overflowed with Ctrl down: the app then received [$UXP_G], not [$UXP_X], ${UXP_K:-no count of} bytes lost" "$(cat "$UX/lost.drive")"
+    fi
+fi
+# --- group nouart: the desktop on a machine with NO UART (Fable B3 review I3) -------------------
+# QEMU `-serial none`: port 0x3F8 is absent and reads 0xFF, which serial_poll takes for a byte (D0
+# measured it; the laptop's case). Nothing can be read on serial, so the result goes to the volume:
+# boot 1 (desktop, typed through QMP with no serial socket) runs the --events app (ended by the quit chord) and `ui` with their
+# output redirected to files on a virtio disk; boot 2 (text, serial) cats them. XB11: an app on a
+# UART-less desktop discards NO console bytes (a tick that read the absent port would discard 256 per
+# tick: 10496 measured), and it really had a window (`ui: last window`).
+if uix_on nouart; then
+    # NO SERIAL, SO THE SCREEN SAYS WHEN: the desktop's first frame (waitlit), and the app window's close box, which is
+    # (191, 97, 106) at (817, 158) exactly while the window is up (waitbox on / off: S-RUNWAIT's `[ui] window` and
+    # `[ui] closed` for a guest that cannot print them). Sleeps only made the keys after the run rarely meet the
+    # release's discard. BOTH WINDOWS STAY UNTIL THE SCRIPT ENDS THEM, so `on` cannot miss one: --events ends on the
+    # quit the Ctrl+Alt+Q chord posts (exit 0; a half-second --tickcheck window could fall between two screen reads
+    # under load). The second app, killed by the chord, is how the script knows `ui > /u.txt` is done: the shell runs
+    # one command at a time, so its window cannot open before that write returned.
+    cat > "$UX/nouart.steps" <<'UXEOF'
+waitlit 900 5
+type import opt/hostile.arx /h.arx\n
+type run /h.arx --events > /r.txt\n
+waitbox 817 158 191 97 106 on
+chord ctrl+alt+q
+waitbox 817 158 191 97 106 off
+type ui > /u.txt\n
+type run /h.arx --ignore-quit\n
+waitbox 817 158 191 97 106 on
+chord ctrl+alt+q
+waitbox 817 158 191 97 106 off
+quit
+UXEOF
+    head -c 67108864 /dev/zero > "$UX/nouart.disk"
+    # THE BOOT NEVER FORMATS A PERSISTENT DISK, and this one is typed into
+    # through QMP with no serial, so it gets its volume from a text boot first.
+    printf '\nfs format\nYES\npoweroff\n' | timeout 120 qemu-system-x86_64 -m 1024 -no-reboot -display none -serial stdio \
+        -drive "if=virtio,format=raw,file=$UX/nouart.disk" -kernel "$IMG" >/dev/null 2>&1
+    mkdir -p /tmp/claude-1000
+    UXN_SD="$(mktemp -d /tmp/claude-1000/sp1b-uix.XXXX)"
+    timeout 120 qemu-system-x86_64 -m 1024 -no-reboot -display none -vga none -device ramfb -serial none \
+        -rtc base=2026-10-20T12:34:00,clock=vm -qmp "unix:$UXN_SD/q.sock,server,nowait" \
+        -drive "if=virtio,format=raw,file=$UX/nouart.disk" -kernel "$IMG" \
+        -fw_cfg "name=opt/hostile.arx,file=$UX/ui_hostile.arx" >/dev/null 2>&1 &
+    UXN_PID=$!
+    timeout 120 python3 "$DIR/tools/qmp-drive.py" "$UXN_SD/q.sock" - "$UX/nouart.steps" "$UXN_SD/none.log" 2>"$UX/nouart.drive"
+    kill "$UXN_PID" 2>/dev/null
+    wait "$UXN_PID" 2>/dev/null
+    rm -rf "$UXN_SD"
+    uix_sync nouart
+    UXN_OUT="$(printf '\ncat /r.txt\necho UXN-MID\ncat /u.txt\npoweroff\n' \
+        | timeout 120 qemu-system-x86_64 -m 1024 -no-reboot -display none -serial stdio \
+            -drive "if=virtio,format=raw,file=$UX/nouart.disk" -kernel "$IMG" 2>/dev/null \
+        | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/\x1b//g; s/\r//g')"
+    UXN_R="$(printf '%s\n' "$UXN_OUT" | sed -n '/^apex > cat \/r.txt$/,/^apex > echo UXN-MID$/p')"
+    UXN_U="$(printf '%s\n' "$UXN_OUT" | sed -n '/^apex > cat \/u.txt$/,/^apex > poweroff$/p')"
+    UXN_BAD=""
+    for UXN_L in 'ui_hostile: events' 'run: exit=0'; do
+        uix_has "$UXN_R" "$UXN_L" || UXN_BAD="$UXN_BAD /r.txt has no [$UXN_L];"
+    done
+    ! printf '%s\n' "$UXN_R" | grep -q 'console bytes discarded' || UXN_BAD="$UXN_BAD [$(printf '%s\n' "$UXN_R" | grep 'console bytes discarded')];"
+    uix_has "$UXN_U" 'ui: last window 192 146 640 504' || UXN_BAD="$UXN_BAD /u.txt has no window (the app never had a surface);"
+    printf '%s\n' "$UXN_U" | grep -qE '^ui: last quit->end [0-9]+ ticks, console discarded 0$' || UXN_BAD="$UXN_BAD /u.txt does not read a quit that ended the app with console discarded 0;"
+    if [ -z "$UXN_BAD" ]; then
+        uix_row XB11 1 "with no UART (-serial none) an app's window comes and goes and no console byte is discarded: the tick never reads the absent port" ""
+    else
+        uix_row XB11 0 "the desktop with no UART:$UXN_BAD" "$(printf '%s\n' "$UXN_R" "$UXN_U"; cat "$UX/nouart.drive")"
+    fi
+fi
+# --- group uefi: hello under OVMF, on the GOP (SP1 Plan B B7, X9) -----------------------------------
+# X9: the same kernel, booted as BOOTX64.EFI by OVMF on q35 (TCG; the PS/2 keyboard and mouse q35 provides),
+# puts the app window where D11's formula puts it for the GOP size the firmware chose: `run /hello.arx
+# --rects` prints `[ui] window x y 640 504` with x = (W - 640) / 2 and y = 28 + (H - 28 - 504) / 2, W x H
+# being the size of the screendump (the dump IS the GOP framebuffer); and `settle` finds the 640 x 480
+# client equal to the host's scene x1 at that origin, outside the clock. A kernel that centred on a size it
+# assumed (1024 x 768 on the multiboot desktop) lands somewhere else on any other GOP.
+uix_uefi () {  # uix_uefi <tag> <cap> <fw_cfg args...>: the desktop group's drive, on OVMF + q35 instead of -kernel
+    local tag="$1" cap="$2" sd pid
+    shift 2
+    mkdir -p /tmp/claude-1000
+    sd="$(mktemp -d /tmp/claude-1000/sp1b-uix.XXXX)"
+    timeout "$cap" qemu-system-x86_64 -M q35 -m 2048 -no-reboot -display none \
+        -netdev user,id=un0 -device e1000,netdev=un0,mac=52:54:00:be:ef:01 \
+        -rtc base=2026-10-20T12:34:00,clock=vm \
+        -serial "unix:$sd/s.sock,server,nowait" -qmp "unix:$sd/q.sock,server,nowait" \
+        -drive "if=pflash,format=raw,unit=0,readonly=on,file=$UXU_CODE" \
+        -drive "if=pflash,format=raw,unit=1,file=$UX/uvars.fd" \
+        -drive "format=raw,file=fat:rw:$UX/uesp" "$@" >/dev/null 2>&1 &
+    pid=$!
+    timeout "$cap" python3 "$DIR/tools/qmp-drive.py" "$sd/q.sock" "$sd/s.sock" "$UX/$tag.steps" "$sd/serial.log" \
+        2>"$UX/$tag.drive"
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/\x1b//g; s/\r//g' "$sd/serial.log" > "$UX/$tag.log" 2>/dev/null
+    cp "$sd/serial.log.settle" "$UX/$tag.settle" 2>/dev/null || : > "$UX/$tag.settle"
+    rm -rf "$sd"
+}
+if uix_on uefi; then
+    UXU_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
+    UXU_VARS="${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
+    if [ -n "${APEX_SKIP_UEFI:-}" ] || [ ! -r "$UXU_CODE" ] || [ ! -r "$UXU_VARS" ]; then
+        echo "  SKIP: X9 (APEX_SKIP_UEFI set, or no OVMF firmware)"
+    else
+        UXU_BAD=""
+        mkdir -p "$UX/uesp/EFI/BOOT"
+        "$KRC" --asm-strict --arch=x86_64 --target=none --emit=uefi "$DIR/kernel.kr" -o "$UX/uesp/EFI/BOOT/BOOTX64.EFI" >"$UX/uefi_build.txt" 2>&1 \
+            || UXU_BAD="$UXU_BAD the kernel did not build as --emit=uefi;"
+        cp "$UXU_VARS" "$UX/uvars.fd" || UXU_BAD="$UXU_BAD no OVMF vars copy;"
+        "$UX/ui_check" "$UX" scene x1 >/dev/null 2>&1 && [ -s "$UX/scene_x1.ppm" ] || UXU_BAD="$UXU_BAD ui_check wrote no scene x1;"
+        cat > "$UX/uefi.steps" <<UXEOF
+wait 1 rx ring up
+sleep 2
+type import opt/hello.arx /hello.arx\n
+type run /hello.arx --rects\n
+wait 1 [ui] window
+waitp 1 hello: clock
+settle $UX/x9.ppm $UX/scene_x1.ppm clock
+serial \x03
+wait 1 [ui] closed
+quit
+UXEOF
+        uix_uefi uefi 400 -fw_cfg "name=opt/hello.arx,file=$UX/hello.arx"
+        uix_sync uefi
+        UXU_LOG="$(cat "$UX/uefi.log")"
+        UXU_WH="$(head -c 24 "$UX/x9.ppm" 2>/dev/null | sed -n 2p)"
+        UXU_W="${UXU_WH% *}"; UXU_H="${UXU_WH#* }"
+        UXU_WIN="$(printf '%s\n' "$UXU_LOG" | sed -n 's/^\[ui\] window \([0-9]* [0-9]* 640 504\)$/\1/p' | sed -n 1p)"
+        if [ -n "$UXU_W" ] && [ -n "$UXU_H" ] && [ "$UXU_W" -gt 640 ] 2>/dev/null && [ "$UXU_H" -gt 532 ] 2>/dev/null; then
+            UXU_WANT="$(( (UXU_W - 640) / 2 )) $(( 28 + (UXU_H - 28 - 504) / 2 )) 640 504"
+        else
+            UXU_WANT=""; UXU_BAD="$UXU_BAD no screendump size (x9.ppm header [$UXU_WH]);"
+        fi
+        [ -n "$UXU_WIN" ] && [ "$UXU_WIN" = "$UXU_WANT" ] || UXU_BAD="$UXU_BAD the window is [${UXU_WIN:-none}], D11's formula for ${UXU_W:-?}x${UXU_H:-?} says [${UXU_WANT:-none}];"
+        UXU_SETTLE="settle scene_x1 ok 0"
+        grep -qxF "$UXU_SETTLE" "$UX/uefi.settle" || UXU_BAD="$UXU_BAD settle scene_x1 is not ok 0 ($(tr '\n' ' ' < "$UX/uefi.settle"));"
+        if [ -z "$UXU_BAD" ]; then
+            uix_row X9 1 "under OVMF the GOP is ${UXU_W}x${UXU_H} and hello's window opens at [ui] window $UXU_WIN (D11's formula), its client equal to the host's scene x1" ""
+        else
+            uix_row X9 0 "hello under OVMF:$UXU_BAD" "$(printf '%s\n' "$UXU_LOG" | grep -E '^\[ui\]|^hello:|^\[mem\]|^qmp' | head -6; cat "$UX/uefi.drive" "$UX/uefi.settle" 2>/dev/null | tail -6)"
+        fi
+    fi
+fi
+rm -rf "$UX"
+
+# @@section arfs-integrity
+APX_SEEN="$APX_SEEN arfs-integrity"
+echo "=== ArFS integrity: CRC32C (stage 1) ==="
+# Judged by the host harness, not by a QEMU boot: tools/check_crc32c.sh builds
+# tools/crc32c_check.kr and compares it with a bitwise Python reference.
+# Mutants: tools/mutate_crc32c.sh. The same harness also pins crcbench's pure half
+# (core/crcbench.kr: the 25/26 verdict edge, the ratio, the median on 3/5/64 samples).
+CRC_OUT="$(bash "$DIR/tools/check_crc32c.sh" 2>&1)"; CRC_RC=$?
+if [ "$CRC_RC" = 0 ] && printf '%s\n' "$CRC_OUT" | grep -q '^  PASS: crc32c matches the bitwise reference and the RFC 3720 check values$'; then
+    PASS=$((PASS+1)); echo "  PASS: crc32c matches the bitwise reference and the RFC 3720 check values"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: crc32c matches the bitwise reference and the RFC 3720 check values"
+    printf '%s\n' "$CRC_OUT" | sed 's/^/        /' | head -6
+fi
+# THE HARDWARE PATH (Task 2H): crypto/crc32c_x86.kr runs SSE4.2 `crc32` when CPUID.1:ECX bit 20 is
+# set. The same harness asserts crc32c_hw_available() == 1 on this host (a declared SKIP naming the
+# bit on a CPU without it), the bit test on exact values (bit 19, SSE4.1, must not pass), 1033
+# hardware-vs-table comparisons with 0 disagreements (the Task 1 vectors, split runs handed between
+# the two paths, 1000 xorshift64 buffers of 0..4100 bytes at offsets 0..7), and the vectors through
+# the hardware alone against the Python reference. Mutants H1-H4: tools/mutate_crc32c.sh.
+if [ "$CRC_RC" = 0 ] && printf '%s\n' "$CRC_OUT" | grep -q '^  SKIP: crc32c hardware and table paths agree (this CPU has no SSE4.2'; then
+    echo "  SKIP: crc32c hardware and table paths agree (this CPU has no SSE4.2: CPUID.1:ECX bit 20)"
+elif [ "$CRC_RC" = 0 ] && printf '%s\n' "$CRC_OUT" | grep -q '^  PASS: crc32c hardware and table paths agree$'; then
+    PASS=$((PASS+1)); echo "  PASS: crc32c hardware and table paths agree"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: crc32c hardware and table paths agree"
+    printf '%s\n' "$CRC_OUT" | grep -v '^  PASS: ' | sed 's/^/        /' | head -6
+fi
+
+# FSCK, CHECK AND FIX (Tasks 3-6): core/fsck.kr over whole volumes held in memory, judged by
+# tests/fsck_host.kr through tools/check_fsck.sh. CHECK rows pin counters (fsck_count / fsck_would per
+# code), never printed text, and every damaged image gets the dry-run row (byte-identical, no write
+# asked for). FIX rows judge steps 1-5 by their outcome counts, the device's write/flush log and a
+# CHECK re-run. Task 6 adds what every mkfs makes (/lost+found, inode 2, and E_MKFS_LOSTFOUND when it
+# cannot) and fix-crash-every-write-v2: a fix crashed after each of its W writes, W from a counting run. check_fsck.sh exits 0 only when every row passed AND the count is its EXPECT_ROWS, so
+# the exit status is the whole verdict: no sentence of its output is pinned. Mutants: tools/mutate_fsck.sh.
+FSCK_OUT="$(bash "$DIR/tools/check_fsck.sh" 2>&1)"; FSCK_RC=$?
+if [ "$FSCK_RC" = 0 ]; then
+    PASS=$((PASS+1)); echo "  PASS: fsck plans every structural check by path without writing, and fix applies steps 1-5 in order, crash-safe at every write"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: fsck plans every structural check by path without writing, and fix applies steps 1-5 in order, crash-safe at every write"
+    printf '%s\n' "$FSCK_OUT" | sed 's/^/        /' | head -8
+fi
+
+# A FAILED FORMAT SAYS WHAT IT LEFT (Task 6 rounds 2-3, M-A/M-B). fs_mkfs zeroes block 0 first and
+# writes the superblock last. A failure past the first write and before the superblock leaves the
+# device unmountable and the old volume gone: E_MKFS_UNFINISHED (549, whose text names `fs rescue` /
+# `ufs rescue`). A failure after the superblock landed (only the last flush failed) leaves the new
+# volume MOUNTABLE but not known durable: E_MKFS_UNFLUSHED (550). A refusal that wrote nothing (21,
+# 342): neither. fs_mkfs_fail_code (core/arfs.kr) makes that choice, committed before wrote, and the
+# two commands that format a persistent device, x86's `fs format` (fs_format_cmd, kernel.kr) and the
+# phone's format command (the one confirmed fs_mkfs in begonia.kr), must print what it returns; so must
+# `crypt format` (cmd_crypt, kernel.kr), the third persistent format (final review M-7). At each of the
+# three, the failure block must also print 548's kept cause (`if fs_mkfs_cause() != 0 { ...
+# fs_mkfs_cause() ... }`, M-8) and branch on `<code> == E_MKFS_UNFLUSHED` to name the step that mounts
+# the 550 volume (M-6). Pinned by identifiers on comment- and string-blanked source (printed text is blanked, so it cannot
+# be pinned); the flags' values at each point are tests/fsck_host.kr's (mutants FW0/FW1, FC0-FC3).
+FMT_UNF="$(python3 - "$DIR/kernel.kr" "$DIR/boards/begonia/begonia.kr" "$DIR/core/arfs.kr" <<'PY'
+import re, sys
+def strip(s):
+    out, i, n = [], 0, len(s)
+    while i < n:
+        c = s[i]
+        if c == '/' and i + 1 < n and s[i + 1] == '/':
+            j = s.find('\n', i)
+            if j < 0: j = n
+            out.append(' ' * (j - i)); i = j
+        elif c == '"':
+            j = i + 1
+            while j < n and s[j] != '"':
+                j += 2 if s[j] == '\\' else 1
+            out.append('"' + ' ' * (j - i - 1) + '"'); i = j + 1
+        else:
+            out.append(c); i += 1
+    return ''.join(out)
+def block(s, at):
+    i = s.index('{', at); d = 0
+    for j in range(i, len(s)):
+        if s[j] == '{': d += 1
+        elif s[j] == '}':
+            d -= 1
+            if d == 0: return s[i:j + 1]
+    return ''
+GATE = re.compile(r'(\w+) = fs_mkfs_fail_code\(\)\s*\n\s*if (\w+) != 0 \{[^}]*\b(\w+)\)\s*\}')
+def gate_ok(m):
+    return m is not None and m.group(1) == m.group(2) == m.group(3)
+def site_ok(src, start, end):
+    m = [x.start() for x in re.finditer(r'fs_mkfs_confirm = 1\s*\n\s*if fs_mkfs\(\) == 0 \{', src[start:end])]
+    if len(m) != 1: return False
+    b = block(src, start + m[0])
+    g = GATE.search(b)
+    r = b.rfind('return')
+    if not gate_ok(g) or r < g.start(): return False
+    c = CAUSE.search(b)
+    u = UNFL.search(b)
+    return c is not None and c.start() < r and u is not None and u.group(1) == g.group(1) and u.start() > g.start() and u.start() < r
+CAUSE = re.compile(r'if fs_mkfs_cause\(\) != 0 \{[^}]*\bfs_mkfs_cause\(\)[^}]*\}')
+UNFL = re.compile(r'if (\w+) == E_MKFS_UNFLUSHED \{')
+k = strip(open(sys.argv[1]).read())
+f = k.index('fn fs_format_cmd(')
+e = k.find('\nfn ', f + 1)
+b = strip(open(sys.argv[2]).read())
+ok_k = site_ok(k, f, e if e > 0 else len(k))
+fc = k.index('fn cmd_crypt(')
+ec = k.find('\nfn ', fc + 1)
+ok_c = site_ok(k, fc, ec if ec > 0 else len(k))
+ok_b = site_ok(b, 0, len(b))
+a = strip(open(sys.argv[3]).read())
+fa = a.find('fn fs_mkfs_fail_code(')
+body = block(a, fa) if fa >= 0 else ''
+ok_a = re.fullmatch(r'\{\s*if fs_mkfs_committed != 0 \{ return E_MKFS_UNFLUSHED \}\s*if fs_mkfs_wrote != 0 \{ return E_MKFS_UNFINISHED \}\s*return 0\s*\}', body) is not None
+print('OK' if ok_k and ok_b and ok_c and ok_a else 'BAD fs_format_cmd=%s ufs_mkfs=%s crypt_format=%s fail_code=%s' % (ok_k, ok_b, ok_c, ok_a))
+PY
+)"
+if [ "$FMT_UNF" = OK ]; then
+    PASS=$((PASS+1)); echo "  PASS: fs format, crypt format and the phone's format command print what a failed format left: E_MKFS_UNFINISHED (549) before the superblock, E_MKFS_UNFLUSHED (550) after it, 548's cause, and the step that mounts a 550 volume"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: fs format, crypt format and the phone's format command print what a failed format left, 548's cause, and the step that mounts a 550 volume"
+    echo "        $FMT_UNF"
+fi
+
+# crcbench (Task 2): CRC32C of a 4 KiB block against a 4 KiB block read, judged at the 25%
+# budget. A blank 16 MiB virtio disk, formatted by a typed `fs format`; crcbench is read-only.
+# The nonzero check catches a broken timer. AN EMPTY TIMING LOOP is caught by the kernel, not by a
+# speed floor (Task 2H replaced `crc_ns >= 1000`, which a hardware CRC under a microsecond fails):
+# cmd_crcbench checks every timed CRC against the table's CRC of the same block and refuses with
+# E521 and no CRCBENCH line otherwise. So the line, and the absence of E521, is the check; it does
+# not depend on how fast the CRC is. Proven by the empty-loop mutant (the timed crc32c() deleted).
+# A second boot on a BLANK disk is refused at boot (518), so no volume is mounted, and
+# crcbench must be refused with the not-mounted code every other volume command uses (E141).
+CB_DISK="$(mktemp -p /var/tmp ax-crcbench.XXXXXX)"; head -c 16777216 /dev/zero > "$CB_DISK"
+# -cpu max: TCG then emulates SSE4.2, so the kernel takes crypto/crc32c_x86.kr's hardware path and
+# every timed hardware CRC is checked against the table here (the default qemu64 has no SSE4.2 and
+# would time the table against itself).
+CB_OUT="$(printf '\nfs format\nYES\ncrcbench\npoweroff\n' | timeout 120 qemu-system-x86_64 -cpu max -m 512 -nic none -no-reboot \
+    -display none -serial stdio -kernel "$IMG" -drive if=virtio,format=raw,file="$CB_DISK" 2>/dev/null \
+    | tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g')"
+CB_DISK2="$(mktemp -p /var/tmp ax-crcbench.XXXXXX)"; head -c 16777216 /dev/zero > "$CB_DISK2"
+CB_NOVOL="$(printf '\ncrcbench\npoweroff\n' | timeout 120 qemu-system-x86_64 -m 512 -nic none -no-reboot \
+    -display none -serial stdio -kernel "$IMG" -drive if=virtio,format=raw,file="$CB_DISK2" 2>/dev/null \
+    | tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g')"
+rm -f "$CB_DISK" "$CB_DISK2"
+CB_LINE="$(printf '%s\n' "$CB_OUT" | grep -aE '^CRCBENCH crc_ns=[0-9]+ read_ns=[0-9]+ ratio_pct=[0-9]+ budget=25 (WITHIN|OVER)$' | head -1)"
+CB_CRC="$(printf '%s' "$CB_LINE" | sed -n 's/^CRCBENCH crc_ns=\([0-9]*\) .*/\1/p')"
+if [ -n "$CB_LINE" ] && [ -n "$CB_CRC" ] && [ "$CB_CRC" -ge 1 ] && ! printf '%s\n' "$CB_OUT" | grep -aq '(E521)'; then
+    PASS=$((PASS+1)); echo "  PASS: crcbench prints a CRCBENCH line with a ratio and a verdict (64 timed CRCs checked, no E521)"
+    echo "        $CB_LINE"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: crcbench prints a CRCBENCH line with a ratio and a verdict"
+    # The format's own lines too (fs_format_cmd, kernel.kr), so a red run shows whether the format
+    # ran: the boot's "[fs]" verdict, the warning ("fs format ERASES ...", "it holds", "type YES"),
+    # "fs: not confirmed, nothing written", an "fs: ... (E14)" / "(E549)" / "(E550)" failure and
+    # "fs: no filesystem is mounted.", or "formatted; a fresh ArFS volume is mounted.".
+    printf '%s\n' "$CB_OUT" | grep -aE '^\[fs\]|^fs: |fs format|it holds|type YES|formatted; |not confirmed|\(E(14|549|550)\)|CRCBENCH|crcbench' | sed 's/^/        /' | head -14
+fi
+if printf '%s\n' "$CB_NOVOL" | grep -aqE '^crcbench: .*\(E141\)$' && ! printf '%s\n' "$CB_NOVOL" | grep -aq '^CRCBENCH '; then
+    PASS=$((PASS+1)); echo "  PASS: crcbench refuses with no volume mounted (E141)"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: crcbench with no volume"
+    printf '%s\n' "$CB_NOVOL" | grep -a "crcbench\|CRCBENCH" | sed 's/^/        /' | head -4
+fi
+# THE RAM DISK IS REFUSED (E520). No -drive: the boot mounts the formatted RAM disk, whose
+# "read" is a memcpy, and a ratio against that judges the budget against nothing.
+CB_RAM="$(printf '\ncrcbench\npoweroff\n' | timeout 120 qemu-system-x86_64 -m 512 -nic none -no-reboot \
+    -display none -serial stdio -kernel "$IMG" 2>/dev/null | tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g')"
+if printf '%s\n' "$CB_RAM" | grep -aqE '^crcbench: .*\(E520\)$' && ! printf '%s\n' "$CB_RAM" | grep -aq '^CRCBENCH '; then
+    PASS=$((PASS+1)); echo "  PASS: crcbench refuses the RAM disk (E520)"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: crcbench on the RAM disk"
+    printf '%s\n' "$CB_RAM" | grep -a "crcbench\|CRCBENCH" | sed 's/^/        /' | head -4
+fi
+
+# FSCK ON A DAMAGED VIRTIO VOLUME (Task 7): the x86 `fsck` runs core/fsck.kr's planner, not fs_verify.
+# The image is built on the host by `tools/check_fsck.sh --emit-image` (tests/fsck_host.kr): fs_mkfs
+# makes a v2 volume (so it carries /lost+found at inode 2), one file loses its only name, and the harness
+# proves the image holds exactly that one orphan before it writes it raw. The number of
+# E_FSCK_RES_UNATTACHED comes from the built harness (FSCK_UNATT_CODE), never typed here.
+# Five sentinels cut one boot into: `fsck` (its findings, then the next step named by E_FSCK_FOUND,
+# FSCK_FOUND_CODE), `ls /lost+found` after it (a CHECK writes nothing: no `#`
+# entry yet), `fsck fix`, `ls /lost+found` after that (the orphan is `#N`), and `fsck bogus` (a usage error). A volume fix cannot
+# reconnect into (/lost+found and /lost+found.1 ... .99 are all files) ends `fsck fix` not clean, and
+# the command must say so with a code: E540, the unattached inode the closing re-check still finds. That
+# image also leaks one block (539, a LOWER code that the fix repairs): the line must name 540, what is
+# left, not 539, what was planned (the `(E540)` match is the whole proof: one line cannot end in two codes).
+# A third image has a root of type 0: the fix REFUSES (E536), which fsck_run itself announces
+# (`refused: nothing written`); the command adds only the code line, and must not claim a failed repair.
+T7_DIR="$(mktemp -d -p /var/tmp ax-t7-fsck.XXXXXX)"
+T7_ENV="$(bash "$DIR/tools/check_fsck.sh" --emit-image "$T7_DIR/orphan.img" 2>&1)"; T7_RC=$?
+T7_ENV2="$(bash "$DIR/tools/check_fsck.sh" --emit-image "$T7_DIR/stuck.img" stuck 2>&1)"; T7_RC2=$?
+T7_ENV3="$(bash "$DIR/tools/check_fsck.sh" --emit-image "$T7_DIR/root.img" root 2>&1)"; T7_RC3=$?
+t7_boot() { printf '\nfsck\necho T7A\nls /lost+found\necho T7B\nfsck fix\necho T7C\nls /lost+found\necho T7D\nfsck bogus\necho T7E\npoweroff\n' | timeout 120 qemu-system-x86_64 -m 512 -nic none -no-reboot \
+    -display none -serial stdio -kernel "$IMG" -drive if=virtio,format=raw,file="$1" 2>/dev/null | tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g'; }
+t7_seg() { printf '%s\n' "$1" | awk -v a="^$2\$" -v b="^$3\$" '$0 ~ b { on = 0 } on { print } $0 ~ a { on = 1 }'; }
+if [ "$T7_RC" = 0 ] && [ "$T7_RC2" = 0 ] && [ "$T7_RC3" = 0 ]; then
+    eval "$T7_ENV"
+    T7_OUT="$(t7_boot "$T7_DIR/orphan.img")"
+    T7_OUT2="$(t7_boot "$T7_DIR/stuck.img")"
+    T7_CHECK="$(printf '%s\n' "$T7_OUT" | awk '/^T7A$/ { exit } { print }')"
+    T7_LS1="$(t7_seg "$T7_OUT" T7A T7B)"; T7_FIX="$(t7_seg "$T7_OUT" T7B T7C)"; T7_LS2="$(t7_seg "$T7_OUT" T7C T7D)"
+    T7_FIX2="$(t7_seg "$T7_OUT2" T7B T7C)"; T7_BOGUS="$(t7_seg "$T7_OUT" T7D T7E)"
+    T7_OUT3="$(t7_boot "$T7_DIR/root.img")"; T7_FIX3="$(t7_seg "$T7_OUT3" T7B T7C)"
+else
+    FSCK_UNATT_CODE=""; FSCK_FOUND_CODE=""; T7_OUT=""; T7_OUT2=""; T7_OUT3=""; T7_CHECK=""; T7_LS1=""; T7_FIX=""; T7_LS2=""; T7_FIX2=""; T7_FIX3=""; T7_BOGUS=""
+    printf '%s\n%s\n%s\n' "$T7_ENV" "$T7_ENV2" "$T7_ENV3" | grep -a 'FAIL' | sed 's/^/        /' | head -6
+fi
+if [ -n "$FSCK_UNATT_CODE" ] && printf '%s\n' "$T7_CHECK" | grep -aqE "^FSVERIFY: $FSCK_UNATT_CODE inode" \
+    && printf '%s\n' "$T7_CHECK" | grep -aqE "^fsck: .*\(E$FSCK_FOUND_CODE\)$" \
+    && ! printf '%s\n' "$T7_LS1" | grep -aq '#' \
+    && printf '%s\n' "$T7_FIX" | grep -aqF 'fsck: repair confirmed clean' && ! printf '%s\n' "$T7_FIX" | grep -aq 'did NOT' \
+    && printf '%s\n' "$T7_LS2" | grep -aqE '[[:space:]]#[0-9]+$'; then
+    PASS=$((PASS+1)); echo "  PASS: fsck on a damaged virtio volume names the code (E$FSCK_UNATT_CODE) and the next step (E$FSCK_FOUND_CODE), a check writes nothing, and fix reconnects it into /lost+found"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: fsck on a damaged virtio volume names the code and fix reconnects"
+    printf '%s\n' "$T7_OUT" | grep -aE 'fsck|FSVERIFY|FSCKFIX|#[0-9]|^T7|lost\+found|\(E[0-9]+\)|\[fs\]' | sed 's/^/        /' | head -24
+fi
+if [ -n "$FSCK_UNATT_CODE" ] && printf '%s\n' "$T7_FIX2" | grep -aqE "^fsck: .*\(E$FSCK_UNATT_CODE\)$" \
+    && printf '%s\n' "$T7_FIX2" | grep -aq 'did NOT' && ! printf '%s\n' "$T7_FIX2" | grep -aqF 'repair confirmed clean'; then
+    PASS=$((PASS+1)); echo "  PASS: fsck fix that cannot reconnect says the volume is not clean, with the code of what is left (E$FSCK_UNATT_CODE, not the repaired leak E$FSCK_LEAK_CODE)"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: fsck fix that cannot reconnect says not clean with a code"
+    printf '%s\n' "$T7_OUT2" | grep -aE 'fsck|FSVERIFY|FSCKFIX|^T7|\(E[0-9]+\)|\[fs\]' | sed 's/^/        /' | head -24
+fi
+if [ -n "$FSCK_UNATT_CODE" ] && printf '%s\n' "$T7_FIX3" | grep -aqE "^fsck: .*\(E$FSCK_ROOT_CODE\)$" \
+    && ! printf '%s\n' "$T7_FIX3" | grep -aq 'did NOT' && ! printf '%s\n' "$T7_FIX3" | grep -aqF 'repair confirmed clean' \
+    && printf '%s\n' "$T7_FIX3" | grep -aqE "^FSCKFIX: $FSCK_ROOT_CODE "; then
+    PASS=$((PASS+1)); echo "  PASS: fsck fix that refuses (a damaged root, E$FSCK_ROOT_CODE) names the refusal and does not claim a failed repair"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: fsck fix that refuses names the refusal code and not a failed repair"
+    printf '%s\n' "$T7_OUT3" | grep -aE 'fsck|FSVERIFY|FSCKFIX|^T7|\(E[0-9]+\)|\[fs\]' | sed 's/^/        /' | head -24
+fi
+# Any argument but `fix` is a usage error (E140), as on the phone, and runs nothing: no FSVERIFY and no
+# FSCKFIX line, where a check would print `FSVERIFY OK` on the volume the fix above just repaired.
+if [ -n "$FSCK_UNATT_CODE" ] && printf '%s\n' "$T7_BOGUS" | grep -aqE 'usage: fsck .*\(E140\)$' \
+    && ! printf '%s\n' "$T7_BOGUS" | grep -aqE 'FSVERIFY|FSCKFIX'; then
+    PASS=$((PASS+1)); echo "  PASS: fsck with an argument other than fix prints its usage line (E140) and runs nothing"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: fsck with an argument other than fix prints its usage line and runs nothing"
+    printf '%s\n' "$T7_BOGUS" | sed 's/^/        /' | head -8
+fi
+rm -rf "$T7_DIR"
+
 # @@section arm64
 APX_SEEN="$APX_SEEN arm64"
 echo "=== arm64 (delegated to test-arm64.sh) ==="
@@ -15039,10 +17771,10 @@ APX_FORM="$(awk '
     prev != "" { if ($0 != "APX_SEEN=\"$APX_SEEN " prev "\"") bad = bad " " prev "-no-seen-line"; prev = "" }
     /^# @@section / { n++; if (seen[$3]++) bad = bad " dup-" $3; if (pel == 0) bad = bad " before-preamble-" $3; last = NR; prev = $3 }
     END { if (pe != 1) bad = bad " preamble-end-x" pe; if (tl != 1) bad = bad " tail-x" tl
-          if (tll < last) bad = bad " tail-before-a-section"; if (n != 10) bad = bad " sections-" n
+          if (tll < last) bad = bad " tail-before-a-section"; if (n != 13) bad = bad " sections-" n
           print (bad == "" ? "OK" : bad) }' "$DIR/test.sh")"
 if [ "$APX_FORM" = OK ]; then
-    PASS=$((PASS+1)); echo "  PASS: the section markers are well formed (10 sections, one tail)"
+    PASS=$((PASS+1)); echo "  PASS: the section markers are well formed (13 sections, one tail)"
 else
     FAIL=$((FAIL+1)); echo "  FAIL: section markers:$APX_FORM"
 fi

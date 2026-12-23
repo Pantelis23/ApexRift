@@ -12,6 +12,7 @@
 # first with tools/begonia-cycle.sh if the image is stale.
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$DIR/tools/handset_guard.sh" talk || exit 5
 KRC="${KRC:-$DIR/ci/.krc/kernrift/build/krc2}"
 [ -x "$KRC" ] || KRC="$DIR/../KernRift/build/krc2"
 OUT="${OUT:-/tmp}"

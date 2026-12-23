@@ -69,7 +69,7 @@ block *N+1*.
 
 | Off | Size | Field |
 |---|---|---|
-| 0 | 8 | magic `ArCrypt1` |
+| 0 | 8 | magic: two little-endian u32s `0x41724372`, `0x79707431` ("ArCr", "ypt1" read as numbers); the bytes on the disk are `rCrA1tpy` |
 | 8 | 4 | version = 1 |
 | 12 | 4 | PBKDF2 iterations |
 | 16 | 16 | salt |

@@ -96,9 +96,11 @@
 # combination of the test hooks * 9 self-test mode reached the exit path.
 #
 # HOT SWAP ONLY (tools/begonia-swap.sh). No fastboot, no `kstage arm`, never a
-# format.
+# format. It needs APEX_MUTANT=1 (exit 5 without it): it opens the volume for
+# writing and then runs mutated kernels, which can damage the volume by themselves.
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$DIR/tools/handset_guard.sh" mutant || exit 5
 cd "$DIR" || exit 1
 B="$DIR/boards/begonia/begonia.kr"
 BAKB="$(mktemp)"; cp "$B" "$BAKB"

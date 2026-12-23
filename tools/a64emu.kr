@@ -1614,10 +1614,89 @@ static uint64 emu_xlat_active = 0
 fn emu_walks_v() -> uint64       { return emu_walks }
 fn emu_xlat_active_v() -> uint64 { return emu_xlat_active }
 
+// --- what the cache held across a kernel swap ------------------------------------
+//
+// This interpreter has no cache. A kernel entered by another kernel's trampoline does: the
+// D-cache is bypassed and not emptied, so a line the old kernel left is served again the
+// moment SCTLR.C comes on. The swap that wedged USB and UFS on begonia was one: the new L1
+// table sat on the old L2 table's page. Two checks, both opt-in, for that one moment:
+//
+//   --cachecheck   counts the 64-byte lines the guest wrote with the caches off and never
+//                  invalidated with `dc ivac`. They are the lines that may come back stale.
+//                  ONCE SINCE ENTRY is enough, before or after the write: with C, M and I
+//                  off nothing refills a line. Device and non-cacheable memory is exempt by
+//                  its mapping. The invalidated ranges are printed, so a caller can also
+//                  require that nothing else was invalidated.
+//   --stale=<pa>   at that moment the 4 KiB page at <pa> (or `l1`: the page TTBR0 names)
+//                  still holds an old kernel's L2 table. Walks and data reads hit it, line
+//                  by line, until the line is invalidated or cleaned and invalidated. The
+//                  contents are a copy of the guest's own L2 table: both kernels build it
+//                  with the same code, for the same board.
+//
+// --drop-ivac makes `dc ivac` do nothing: the negative control for both.
+//
+// NOT MODELLED: refills after entry, other cores, lines the bootloader left dirty, a line
+// size other than 64, a missing barrier, eviction. Only hardware shows those.
+//
+// --entry= says who handed the machine over, because a guest may ask:
+//   jump   the kexec trampoline: EL1, SCTLR_EL1 0x30D00800. Every line of the image, and the
+//          trampoline's breadcrumb line, count as written with the caches off.
+//   lk     begonia's bootloader: EL2, SCTLR_EL2 0x30C50830.
+//   live   a kernel that was still running: EL1 with SCTLR.C already set.
+// Without it: EL1 and SCTLR 0x00C50838, QEMU's reset value, as before.
+static uint64 EMU_ENTRY_JUMP = 1
+static uint64 EMU_ENTRY_LK   = 2
+static uint64 EMU_ENTRY_LIVE = 3
+static uint64 emu_entry      = 0
+static uint64 emu_cc         = 0
+static uint64 emu_cc_live    = 0       // the MMU and D-cache have come on
+static uint64 emu_cc_drop    = 0
+static uint64 emu_cc_wr      = 0       // bitmaps over guest RAM, one bit per line
+static uint64 emu_cc_inv     = 0
+static uint64 emu_cc_unc     = 0
+static uint64 emu_stale      = 0       // asked for
+static uint64 emu_stale_l1   = 0       // at the page TTBR0 names
+static uint64 emu_stale_pa   = 0
+static uint64 emu_stale_walks = 0
+static uint64 emu_stale_reads = 0
+static uint64 emu_stale_first = 0
+static uint64 emu_stale_attr  = 0
+static u8[4096] EMU_STALE_PG
+static u8[64]   EMU_STALE_OK
+static uint64 EMU_STALE_PROBE = 0x42E00000      // begonia's DMA window, mapped Device-nGnRE
+
+fn emu_cc_set(uint64 bm, uint64 pa) {
+    if pa < EMU_RAM_BASE || pa >= EMU_RAM_BASE + EMU_RAM_SIZE { return }
+    uint64 n = (pa - EMU_RAM_BASE) >> 6
+    store8(bm + (n >> 3), load8(bm + (n >> 3)) | (1 << (n & 7)))
+}
+fn emu_cc_get(uint64 bm, uint64 n) -> uint64 { return (load8(bm + (n >> 3)) >> (n & 7)) & 1 }
+
+// The valid stale line holding `pa`, as its index + 1, or 0.
+fn emu_stale_line(uint64 pa) -> uint64 {
+    if emu_cc_live == 0 || emu_stale == 0 { return 0 }
+    if (pa & 0xFFFFFFFFFFFFF000) != emu_stale_pa { return 0 }
+    uint64 n = (pa & 4095) >> 6
+    if EMU_STALE_OK[n] == 0 { return 0 }
+    return n + 1
+}
+
+// `dc ivac` (clean 0) or `dc civac` (clean 1) on one line.
+fn emu_cc_op(uint64 pa, uint64 clean) {
+    if clean == 0 && emu_cc_drop != 0 { return }
+    uint64 n = emu_stale_line(pa)
+    if n != 0 { EMU_STALE_OK[n - 1] = 0 }
+    if emu_cc_live == 0 && clean == 0 { emu_cc_set(emu_cc_inv, pa) }
+}
+
 // A descriptor read, which must NOT translate: table walks are physical by
 // definition, and routing them through emu_translate would recurse forever.
 fn emu_desc(uint64 pa) -> uint64 {
     if emu_in_ram(pa, 8) == 0 { return 0 }
+    if emu_stale_line(pa) != 0 {
+        emu_stale_walks = emu_stale_walks + 1
+        return load64(EMU_STALE_PG + (pa & 4095))
+    }
     return load64(emu_ram + (pa - EMU_RAM_BASE))
 }
 
@@ -1735,13 +1814,77 @@ fn emu_vread(uint64 va, uint64 size) -> uint64 {
     uint64 pa = emu_translate(va, 0)
     if emu_halt != 0 { return 0 }
     if emu_took_exc != 0 { return 0 }
+    if emu_stale_line(pa) != 0 {
+        if emu_stale_reads == 0 { emu_stale_first = pa }
+        emu_stale_reads = emu_stale_reads + 1
+        uint64 sv = 0
+        uint64 sb = 0
+        while sb < size { sv = sv | (load8(EMU_STALE_PG + ((pa + sb) & 4095)) << (sb * 8))  sb = sb + 1 }
+        return sv
+    }
     return emu_read(pa, size)
 }
 fn emu_vwrite(uint64 va, uint64 v, uint64 size) {
     uint64 pa = emu_translate(va, 1)
     if emu_halt != 0 { return }
     if emu_took_exc != 0 { return }
+    if emu_cc != 0 {
+        if emu_cc_live == 0 { emu_cc_set(emu_cc_wr, pa)  emu_cc_set(emu_cc_wr, pa + size - 1) }
+        else if emu_stale_line(pa) != 0 {
+            // A store that hits the line updates it; memory is kept in step, so a later
+            // clean has nothing to write back.
+            uint64 wb = 0
+            while wb < size { EMU_STALE_PG[(pa + wb) & 4095] = (v >> (wb * 8)) & 0xFF  wb = wb + 1 }
+        }
+    }
     emu_write(pa, v, size)
+}
+
+// The MAIR byte the tables give `va`, or 0x100 for no mapping. Goes through emu_desc, so a
+// stale line answers it as it would answer the walker.
+fn emu_cc_attr(uint64 va) -> uint64 {
+    uint64 t0sz = emu_sr_read(EMU_SR_TCR_EL1) & 0x3F
+    if t0sz == 0 { t0sz = 25 }
+    uint64 tbl = emu_sr_read(EMU_SR_TTBR0_EL1) & 0xFFFFFFFFF000
+    uint64 level = emu_start_level(64 - t0sz)
+    while level < 4 {
+        uint64 d = emu_desc(tbl + ((va >> (12 + 9 * (3 - level))) & 0x1FF) * 8)
+        if (d & 1) == 0 { return 0x100 }
+        if (d & 2) == 0 || level == 3 { return (emu_sr_read(EMU_SR_MAIR_EL1) >> (((d >> 2) & 7) * 8)) & 0xFF }
+        tbl = d & 0xFFFFFFFFF000
+        level = level + 1
+    }
+    return 0x100
+}
+
+// The guest has just set SCTLR.M and SCTLR.C for the first time.
+fn emu_cc_activate() {
+    uint64 n = 0
+    while n < (EMU_RAM_SIZE >> 6) {
+        if emu_cc_get(emu_cc_wr, n) != 0 && emu_cc_get(emu_cc_inv, n) == 0 {
+            // Normal write-back only: any other mapping never reads the line.
+            uint64 a = emu_cc_attr(EMU_RAM_BASE + n * 64)
+            if a != 0x100 && (a >> 4) != 0 && (a >> 4) != 4 { emu_cc_unc = emu_cc_unc + 1 }
+            else { store8(emu_cc_wr + (n >> 3), load8(emu_cc_wr + (n >> 3)) & (255 - (1 << (n & 7)))) }
+        }
+        n = n + 1
+    }
+    if emu_stale != 0 {
+        uint64 l1 = emu_sr_read(EMU_SR_TTBR0_EL1) & 0xFFFFFFFFF000
+        if emu_stale_l1 != 0 { emu_stale_pa = l1 }
+        uint64 l2 = emu_desc(l1 + 8) & 0xFFFFFFFFF000
+        memcpy(EMU_STALE_PG, emu_ram + (l2 - EMU_RAM_BASE), 4096)
+        n = 0
+        while n < 64 {
+            EMU_STALE_OK[n] = 1 - emu_cc_get(emu_cc_inv, ((emu_stale_pa - EMU_RAM_BASE) >> 6) + n)
+            n = n + 1
+        }
+    }
+    emu_cc_live = 1
+    if emu_stale != 0 {
+        emu_stale_attr = emu_cc_attr(EMU_STALE_PROBE)
+        emu_stale_walks = 0
+    }
 }
 
 
@@ -1800,6 +1943,14 @@ static uint64 EMU_SR_SCTLR_EL1 = 49280     // 3,0, 1,0,0
 static uint64 EMU_SR_TTBR0_EL1 = 49408     // 3,0, 2,0,0
 static uint64 EMU_SR_TTBR1_EL1 = 49409     // 3,0, 2,0,1
 static uint64 EMU_SR_TCR_EL1   = 49410     // 3,0, 2,0,2
+static uint64 EMU_SR_MAIR_EL1  = 50448     // 3,0,10,2,0
+// What begonia's drop from EL2 uses, for --entry=lk only.
+static uint64 EMU_SR_SCTLR_EL2 = 57472     // 3,4, 1,0,0
+static uint64 EMU_SR_SPSR_EL2  = 57856     // 3,4, 4,0,0
+static uint64 EMU_SR_ELR_EL2   = 57857     // 3,4, 4,0,1
+static uint64 EMU_SR_SP_EL1    = 57864     // 3,4, 4,1,0
+static uint64 EMU_DC_IVAC      = 17329     // 1,0, 7,6,1
+static uint64 EMU_DC_CIVAC     = 23537     // 1,3, 7,14,1
 // The generic timer and the GICv3 CPU interface. Same packing rule:
 // op0(2) op1(3) CRn(4) CRm(4) op2(3), which SCTLR_EL1 = 49280 verifies.
 static uint64 EMU_SR_CNTP_TVAL   = 57104   // 3,3,14, 2,0
@@ -1979,7 +2130,20 @@ fn emu_vec_group() -> uint64 {
     return 512
 }
 
-fn emu_enter_el1() { emu_cur_el = 1 }
+// TAKING ANY EXCEPTION TO EL1 SETS ALL FOUR OF PSTATE.{D,A,I,F} -- an SVC and
+// a synchronous fault as much as an IRQ (ARM ARM, "PSTATE on taking an
+// exception to AArch64"). This used to set the level alone, so an SVC handler
+// ran with IRQs unmasked and a timer tick could land inside a service, which
+// cannot happen on silicon or under QEMU. Found here (c4c64fd) by
+// tests/arm64_preempt.kr's "flush: services run with IRQs masked"; fixed at
+// source in Morgana_VM 1229793, which this copy now matches.
+//
+// Called AFTER emu_vec_group() and emu_spsr_mode(), which read the level being
+// left.
+fn emu_enter_el1() {
+    emu_cur_el = 1
+    emu_sr_write(EMU_SR_DAIF, emu_sr_read(EMU_SR_DAIF) | 960)   // 0x3C0 = D|A|I|F
+}
 
 // Every pre-existing caller means "external abort", which is what an access
 // outside RAM and every device is.
@@ -2011,11 +2175,6 @@ fn emu_take_irq() {
     emu_sr_write(EMU_SR_ELR_EL1, emu_pc)
     uint64 daif = emu_sr_read(EMU_SR_DAIF) & 960
     emu_sr_write(EMU_SR_SPSR_EL1, (emu_nzcv << 28) | daif | emu_spsr_mode())
-    // Taking an IRQ masks IRQs: PSTATE.I is set on entry, and the handler's
-    // eret restores it from SPSR. Without this the handler would be
-    // re-interrupted on its first instruction and recurse until the stack ran
-    // out, which is a hang rather than a diagnosis.
-    emu_sr_write(EMU_SR_DAIF, emu_sr_read(EMU_SR_DAIF) | 128)
     emu_irqs_taken = emu_irqs_taken + 1
     // 0x280 is the IRQ entry for the CURRENT EL on SP_ELx; 0x480 is the one for
     // a LOWER EL in AArch64. Hardcoding 0x280 sent a timer interrupt that
@@ -2026,6 +2185,14 @@ fn emu_take_irq() {
     // hardware distinguishes them.
     emu_exc_pc = vbar + emu_vec_group() + 128
     emu_took_exc = 1
+    // AND AN IRQ IS AN EXCEPTION TO EL1 LIKE ANY OTHER: the level becomes EL1
+    // (so SP reads SP_EL1, not the program's SP_EL0) and all of DAIF is set;
+    // the handler's eret restores both from SPSR. This used to set PSTATE.I
+    // and nothing else, so an IRQ that interrupted an EL0 program ran the
+    // kernel's handler at EL0, on the program's stack. Ported from Morgana_VM
+    // 1229793; tests/arm64_preempt.kr's "live: the hook itself runs at EL1"
+    // is the row on this side.
+    emu_enter_el1()
 }
 
 // --- decoding helpers ----------------------------------------------------------
@@ -2213,6 +2380,17 @@ fn emu_init() -> uint64 {
     // which is the same defect as DAIF above, found the same way, and was
     // present before any of this exception work.
     emu_sr_write(EMU_SR_SCTLR_EL1, 12912696)
+    emu_cur_el = 1
+    if emu_entry == EMU_ENTRY_JUMP { emu_sr_write(EMU_SR_SCTLR_EL1, 0x30D00800) }
+    if emu_entry == EMU_ENTRY_LIVE { emu_sr_write(EMU_SR_SCTLR_EL1, 0x30D00804) }
+    if emu_entry == EMU_ENTRY_LK   { emu_sr_write(EMU_SR_SCTLR_EL2, 0x30C50830)  emu_cur_el = 2 }
+    if emu_cc != 0 {
+        emu_cc_wr  = alloc(EMU_RAM_SIZE >> 9)
+        emu_cc_inv = alloc(EMU_RAM_SIZE >> 9)
+        if emu_cc_wr == 0 || emu_cc_inv == 0 { return 0 }
+        memset(emu_cc_wr, 0, EMU_RAM_SIZE >> 9)
+        memset(emu_cc_inv, 0, EMU_RAM_SIZE >> 9)
+    }
     return 1
 }
 
@@ -2635,6 +2813,18 @@ fn emu_step() -> uint64 {
             // leave interrupts masked forever after the first one -- a machine
             // that preempts exactly once, and a stall rather than an error.
             if opc == 4 {
+                // FROM EL2 ONLY UNDER --entry=lk: the drop begonia's kernel makes at entry.
+                // It has its own ELR and SPSR, and the level below has its own stack.
+                if emu_cur_el == 2 {
+                    uint64 sp2 = emu_sr_read(EMU_SR_SPSR_EL2)
+                    if (sp2 & 15) != 5 { emu_stop(EMU_HALT_UNDEF)  return 0 }
+                    emu_sr_write(EMU_SR_DAIF, sp2 & 960)
+                    emu_nzcv = (sp2 >> 28) & 15
+                    emu_pc = emu_sr_read(EMU_SR_ELR_EL2)
+                    emu_sp = emu_sr_read(EMU_SR_SP_EL1)
+                    emu_cur_el = 1
+                    return 1
+                }
                 uint64 spsr = emu_sr_read(EMU_SR_SPSR_EL1)
                 emu_sr_write(EMU_SR_DAIF, spsr & 960)
                 emu_nzcv = (spsr >> 28) & 15
@@ -2776,7 +2966,14 @@ fn emu_step() -> uint64 {
             // MRS/MSR against a system register, backed by the store above.
             uint64 key = emu_bits(insn, 20, 5)
             if l != 0 { emu_setx(Rd, emu_sr_read(key)) }
-            else { emu_sr_write(key, emu_x(Rd)) }
+            else if emu_cc != 0 && key == EMU_DC_IVAC  { emu_cc_op(emu_x(Rd), 0) }
+            else if emu_cc != 0 && key == EMU_DC_CIVAC { emu_cc_op(emu_x(Rd), 1) }
+            else {
+                emu_sr_write(key, emu_x(Rd))
+                if emu_cc != 0 && emu_cc_live == 0 && key == EMU_SR_SCTLR_EL1 {
+                    if (emu_x(Rd) & 5) == 5 { emu_cc_activate() }
+                }
+            }
             emu_pc = next
             return 1
         }
@@ -3389,6 +3586,19 @@ fn emu_parse_args() {
             emu_until_tag = cstr_parse_hex(a + 13, ue)
             emu_until_on = 1
         }
+        else if cstr_eq(a, "--cachecheck") != 0 { emu_cc = 1 }
+        else if cstr_eq(a, "--drop-ivac") != 0 { emu_cc = 1  emu_cc_drop = 1 }
+        else if cstr_eq(a, "--stale=l1") != 0 { emu_cc = 1  emu_stale = 1  emu_stale_l1 = 1 }
+        else if cstr_starts_with(a, "--stale=") != 0 {
+            uint64 se = 0
+            emu_stale_pa = cstr_parse_hex(a + 8, se) & 0xFFFFFFFFFFFFF000
+            emu_cc = 1
+            emu_stale = 1
+        }
+        else if cstr_eq(a, "--entry=jump") != 0 { emu_entry = EMU_ENTRY_JUMP }
+        else if cstr_eq(a, "--entry=lk") != 0 { emu_entry = EMU_ENTRY_LK }
+        else if cstr_eq(a, "--entry=live") != 0 { emu_entry = EMU_ENTRY_LIVE }
+        else if cstr_starts_with(a, "--entry=") != 0 { emu_argerr = 1 }
         else {
             if emu_pos_n < 8 { emu_pos[emu_pos_n] = a  emu_pos_n = emu_pos_n + 1 }
         }
@@ -3396,10 +3606,65 @@ fn emu_parse_args() {
     }
 }
 
+// Lines set in `bm` (and clear in `not_bm`, when given), as merged ranges, at most 12.
+fn emu_cc_ranges(uint64 name, uint64 bm, uint64 not_bm) {
+    uint64 total = EMU_RAM_SIZE >> 6
+    uint64 n = 0
+    uint64 st = 0
+    uint64 shown = 0
+    while n <= total {
+        uint64 on = 0
+        if n < total {
+            on = emu_cc_get(bm, n)
+            if on != 0 && not_bm != 0 { on = 1 - emu_cc_get(not_bm, n) }
+        }
+        if on != 0 && st == 0 { st = n + 1 }
+        if on == 0 && st != 0 {
+            if shown < 12 {
+                emu_msg("\n  cache  ")
+                emu_msg(name)
+                emu_msg(" ")
+                emu_hex(EMU_RAM_BASE + (st - 1) * 64)
+                emu_msg("-")
+                emu_hex(EMU_RAM_BASE + n * 64)
+            }
+            shown = shown + 1
+            st = 0
+        }
+        n = n + 1
+    }
+    if shown > 12 { emu_msg("\n  cache  ")  emu_msg(name)  emu_msg(" ...") }
+}
+
+fn emu_cc_report() {
+    if emu_cc == 0 { return }
+    emu_msg("\n  cache  mmu-on ")
+    emu_dec(emu_cc_live)
+    emu_msg("  uncovered ")
+    emu_dec(emu_cc_unc)
+    emu_msg("  l1 ")
+    emu_hex(emu_sr_read(EMU_SR_TTBR0_EL1))
+    if emu_cc_live != 0 {
+        emu_cc_ranges("ivac", emu_cc_inv, 0)
+        emu_cc_ranges("uncovered", emu_cc_wr, emu_cc_inv)
+    }
+    if emu_stale == 0 { return }
+    emu_msg("\n  stale  page ")
+    emu_hex(emu_stale_pa)
+    emu_msg("  walks ")
+    emu_dec(emu_stale_walks)
+    emu_msg("  reads ")
+    emu_dec(emu_stale_reads)
+    emu_msg("  first-read ")
+    emu_hex(emu_stale_first)
+    emu_msg("  window-attr ")
+    emu_hex(emu_stale_attr)
+}
+
 fn main() -> uint64 {
     emu_parse_args()
     if emu_argerr != 0 {
-        emu_msg("a64emu: unknown --machine; the profiles are virt and begonia\n")
+        emu_msg("a64emu: unknown --machine (virt, begonia) or --entry (jump, lk, live)\n")
         return 2
     }
     if emu_pos_n < 2 {
@@ -3414,6 +3679,11 @@ fn main() -> uint64 {
         emu_msg("           store64 writes the characters reversed, so a byte-grep for\n")
         emu_msg("           \"KX SHELL\" finds nothing. That tag is 0x4B58205348454C4C.\n")
         emu_msg("           The trailer prints every tag, in hex and as text.\n")
+        emu_msg("  --entry=jump|lk|live  who handed the machine over: the kexec trampoline,\n")
+        emu_msg("           begonia's bootloader, or a kernel still running.\n")
+        emu_msg("  --cachecheck  count lines written with the caches off and not invalidated.\n")
+        emu_msg("  --stale=l1|<hex>  that page still holds an old L2 table when the MMU comes on.\n")
+        emu_msg("  --drop-ivac   `dc ivac` does nothing: the control for both.\n")
         return 2
     }
     uint64 path = emu_pos[1]
@@ -3459,6 +3729,11 @@ fn main() -> uint64 {
     // image that does not gets a defined SP here rather than zero, so a fault
     // reports the real problem instead of a null dereference on the first push.
     emu_start(load_addr, EMU_RAM_BASE + EMU_RAM_SIZE - 4096)
+    if emu_cc != 0 && emu_entry == EMU_ENTRY_JUMP {
+        uint64 jl = 0
+        while jl < got { emu_cc_set(emu_cc_wr, load_addr + jl)  jl = jl + 64 }
+        emu_cc_set(emu_cc_wr, 0x4D0A0000)
+    }
 
     emu_run(max_steps)
 
@@ -3531,6 +3806,7 @@ fn main() -> uint64 {
     if emu_xlat_active_v() != 0 { emu_msg("on") } else { emu_msg("off") }
     emu_msg("  walks ")
     emu_dec(emu_walks_v())
+    emu_cc_report()
     emu_msg("\n  x0 ")
     emu_hex(emu_reg(0))
     emu_msg("  x1 ")

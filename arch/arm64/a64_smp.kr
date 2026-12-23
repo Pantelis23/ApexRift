@@ -522,6 +522,7 @@ fn a64_smp_their_ticks(uint64 slot) -> uint64 { return a64_smp_field(slot, SMP_T
 // and not the block's FLAG, because DRAM outlives a warm reboot and a flag
 // from the last boot would refuse a core that is off.
 static uint64 a64_smp_started = 0
+static uint64 a64_smp_already_on = 0
 static u8[64] A64_SMP_TARGETS          // the MPIDR started in each slot
 fn a64_smp_start(uint64 slot, uint64 mpidr) -> uint64 {
     if slot >= A64_SMP_SLOTS { return 0xFFFFFFFF }
@@ -563,9 +564,14 @@ fn a64_smp_start(uint64 slot, uint64 mpidr) -> uint64 {
         a64_smp_started = a64_smp_started | (1 << slot)
         store64(A64_SMP_TARGETS + slot * 8, mpidr)
     }
+    // The low word: -4 arrives as 64 bits or as 32, depending on the firmware.
+    if (load64(b + SMP_PSCI) & 0xFFFFFFFF) == 0xFFFFFFFC { a64_smp_already_on = a64_smp_already_on | (1 << slot) }
     return load64(b + SMP_PSCI)
 }
 fn a64_smp_slot_started(uint64 slot) -> uint64 { return (a64_smp_started >> slot) & 1 }
+// Slots whose core is running: started here, or refused by firmware as ALREADY_ON (-4),
+// which is a core an earlier kernel left behind. 0 means no other core is known to run.
+fn a64_smp_on_mask() -> uint64 { return a64_smp_started | a64_smp_already_on }
 
 // Has the secondary reported in? Invalidates first -- the value it wrote may
 // not have gone through this core's caches.

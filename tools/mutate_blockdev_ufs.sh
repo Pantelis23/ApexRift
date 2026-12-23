@@ -14,13 +14,20 @@
 # about ninety seconds. There is no way to shorten it: the guards are about
 # where a read lands on a real device, and QEMU has no UFS controller.
 #
-# SAFE TO RUN. ufs.kr implements INQUIRY, READ CAPACITY and READ(10) and no
-# write opcode of any kind -- `grep -n '0x2A' boards/begonia/ufs.kr` is empty --
-# so even the mutant that opens the write latch cannot put a byte on the media.
-# It gets as far as E_BD_IO_WRITE, which is the point of running it.
+# NOT SAFE ON A PHONE WITH DATA ON IT. This said "SAFE TO RUN" because ufs.kr had no
+# write opcode. It has had WRITE(10) since cb9c106 (2026-08-31), and the claim stayed.
+# On 2026-12-14 mutant M2, which opens the write latch, let `ufs mount`'s own probe write a
+# zeroed block over the ArFS superblock. It also flashes the boot
+# partition five times, three of them with a guard removed: APEX_FLASH=1, and only with the
+# owner's word.
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$DIR/tools/handset_guard.sh" flash || exit 5
 cd "$DIR" || exit 1
+# M2 opens the write latch, so it is only tried on a tree whose `ufs mount` probe asks the latch
+# first. Without that (commit a6e112d) M2 zeroes the superblock of the volume, as on 2026-12-14.
+grep -q 'the write latch is OPEN on a read-only mount' boards/begonia/begonia.kr || {
+    echo "REFUSED: this tree lacks a6e112d, so mutant M2 would destroy the phone's volume" >&2; exit 5; }
 F=boards/begonia/blockdev_ufs.kr
 BK=/tmp/blockdev_ufs.orig
 cp "$F" "$BK"
@@ -78,13 +85,13 @@ sed -i 's|^    if n >= bdufs_count { return 0 }$|    if n >= bdufs_count + 4096 
 grep -q 'bdufs_count + 4096' "$F" || { echo "  M1 did not apply"; exit 2; }
 run_case M1 'read of block n (one past the end) 1' 'refused with error 1$'
 
-# M2 -- the write latch. The write must get past 254 to the unimplemented-opcode
-# code, proving 254 was what stopped it and not something further down.
+# M2 -- the write latch. With it open `ufs mount` must say so. Its own probe
+# no longer writes then (begonia.kr), so the latch line is what catches this mutant.
 echo "=== M2: open the write latch in bdufs_init ==="
 restore
 sed -i 's|^    bdufs_rw    = 0$|    bdufs_rw    = 1|' "$F"
 grep -q 'bdufs_rw    = 1' "$F" || { echo "  M2 did not apply"; exit 2; }
-run_case M2 'refused with error 6' 'refused with error 254'
+run_case M2 'the write latch is OPEN' 'refused with error 254'
 
 # M3 -- the partition. Confinement must actually come from the GPT lookup.
 echo '=== M3: confine to cache instead of userdata ==='

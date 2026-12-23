@@ -68,8 +68,8 @@ nrun() { SKIP=$((SKIP+1)); echo "  SKIP: $1"; }
 
 # --- campaigns that cannot run without the handset ----------------------------
 #
-# SIX OF THEM, NAMED, AND THE LIST IS THE POINT. Each one's every round is a
-# build plus a fastboot flash plus a console read on a real Redmi Note 8 Pro;
+# FIVE OF THEM, NAMED, AND THE LIST IS THE POINT. Each one's every round is a
+# build plus a flash or a swap plus a console read on a real Redmi Note 8 Pro;
 # tools/begonia-cycle.sh exits 2 when no phone answers and the campaign stops.
 #
 # THE CURRENT BEHAVIOUR IS DELIBERATE AND IS STILL RIGHT LOCALLY.
@@ -92,7 +92,14 @@ nrun() { SKIP=$((SKIP+1)); echo "  SKIP: $1"; }
 # exists for: a campaign that has stopped measuring must not be able to go
 # quiet. The list is checked against the filesystem below, so a rename or a
 # deletion is caught rather than silently excusing nothing.
-HANDSET_CAMPAIGNS="mutate_arxsvc_a64 mutate_begonia_journal mutate_blockdev_ufs mutate_el0_iso mutate_shsplit mutate_ufs_window"
+#
+# A campaign that flashes also needs APEX_FLASH=1, and the journal one APEX_MUTANT=1
+# (tools/handset_guard.sh). Without it its baseline row goes red here: running the hard gate
+# is not permission to flash a phone or to run mutants on it.
+#
+# mutate_arxsvc_a64 and mutate_el0_iso were on this list until 2026-12-14. They run under
+# QEMU only, so the variable was skipping coverage any machine can have.
+HANDSET_CAMPAIGNS="mutate_begonia_journal mutate_blockdev_ufs mutate_poweroff mutate_shsplit mutate_ufs_window"
 
 # --- campaigns that cannot measure anything without the phone IMAGE ----------
 #
@@ -480,6 +487,26 @@ for mut in "$DIR"/tools/mutate_*.sh; do
     fi
 done
 
+# --- 4b. handset rows a person runs ---------------------------------------------
+# NOT CAMPAIGNS, AND NOT TYPED BY THIS GATE. Each is proved on the phone by hand,
+# at the USER STOP of the plan that added it, because it touches the owner's
+# volume or the write latch; no script here may talk to the phone for it. It is
+# NAMED and COUNTED as a skip on every run, with or without APEX_NO_HANDSET, so
+# the tally line says what this run did not measure rather than reading as a
+# clean sweep. One row per line.
+# (Not "read-only": on a normal boot the journal holds the UFS write latch OPEN.
+# A plain fsck writes nothing because CHECK mode has no write in it.)
+HANDSET_ROWS="phone fsck writes nothing on userdata and fsck fix is refused with 338 without ufs mount rw"
+echo "=== 4b. handset rows a person runs (declared skips) ==="
+while IFS= read -r hrow; do
+    [ -n "$hrow" ] || continue
+    if [ -n "${APEX_NO_HANDSET:-}" ]; then
+        nrun "$hrow -- needs the handset, and APEX_NO_HANDSET is set"
+    else
+        nrun "$hrow -- run by hand at its plan's USER STOP; this gate does not reach the phone"
+    fi
+done <<< "$HANDSET_ROWS"
+
 # --- 5. the fixed point, from ring 3 -------------------------------------------
 # Stage 1b acceptance #1, and the most expensive single claim in this tree: krc
 # at CPL 3 compiles its own 75 000-line source and reproduces the host compiler
@@ -500,7 +527,7 @@ else
 fi
 
 # THE SKIP COUNT IS ON THE TALLY LINE, not buried in the body. A run that
-# skipped six campaigns measured less than one that skipped none, and the last
+# skipped five campaigns measured less than one that skipped none, and the last
 # line a reader looks at has to say which kind of run it was.
 if [ "$SKIP" -eq 0 ]; then
     echo "=== HARD GATE: $PASS passed, $FAIL failed ==="

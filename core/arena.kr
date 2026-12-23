@@ -105,6 +105,23 @@ fn arena_heap_init() {
     ar_mm_set_nx(ar_arena_base, AR_STACK_BYTES)
 }
 
+// RE-INITIALISE THE FREE LIST, at every launch (phone-run spec 9a, review C2).
+// On begonia the arena and the upload buffer are the same memory, so an upload
+// longer than AR_STACK_BYTES overwrites this heap's in-band headers; the next
+// arena_alloc would walk sizes read out of the uploaded file. Nothing that must
+// outlive a launch lives in the arena (the kernel's own arena blocks are
+// forgotten with it: svc_arena_forget, a64_el0_thunk_forget), so starting from
+// one free block is always right. NOT arena_heap_init: the stack page's NX split
+// was done at the first init, and the page tables live in the kernel's L3 pool,
+// out of the upload's reach -- there is nothing to redo.
+fn arena_heap_reset() {
+    if ar_arena_len <= AR_STACK_BYTES { return }
+    store64(arena_heap_lo(), ar_arena_len - AR_STACK_BYTES - 16)
+    store64(arena_heap_lo() + 8, 0)
+    arena_ready = 1
+    arena_peak = 0
+}
+
 // 242, and its scope is deliberately the same shape as 174's. E_HEAP_EXHAUSTED
 // covers both "no free block large enough, after coalescing" and a request whose
 // 16-byte rounding overflows -- ar_heap_alloc funnels the two into one

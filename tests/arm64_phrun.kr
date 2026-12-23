@@ -1,0 +1,1137 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arm64_phrun.kr -- the phone-run units under QEMU: the /bin rule (core/shpath.kr),
+// the per-session working directories (core/cwd.kr), the ArFS mount generation
+// they are validated against, and a program loaded relative to a directory.
+//
+// THE PHONE'S SHELL RUNS ONLY ON THE HANDSET. begonia.kr cannot be executed under
+// QEMU, so everything that is a DECISION rather than a device access was split
+// into a pure file and is proven here, over ArFS on a RAM disk, with no phone.
+// Each row prints PASS <row> or FAIL <row>; test-arm64.sh counts them against a
+// declared number, so a row added here and not there (or the reverse) is red.
+//
+// Every row has a mutant in tools/mutate_phrun.sh that must turn it red. A row
+// that passed the first time it ran is a claim about the test until then.
+//
+// THE ALLOCATOR RETURNS 0 PAST A SETTABLE CAP. begonia's alloc returns 0 when no
+// block fits (boards/begonia/begonia_heap.kr); the x86_64 one halts instead. The
+// rows that need a refused allocation (arx_load's 506, a later task) set
+// phr_alloc_cap, and everything else runs with it open.
+
+import "../arch/arm64/arm64_heap.kr"
+import "../std/uart_pl011.kr"
+import "../std/cstr.kr"
+import "../core/shpath.kr"
+import "../core/heap_core.kr"
+import "../core/arena.kr"
+import "../core/blockdev.kr"
+import "../core/blockdev_ram.kr"
+import "../core/blockdev_novirtio.kr"
+import "../core/errno.kr"
+import "../core/arfs.kr"
+import "../core/cwd.kr"
+import "../core/fsave.kr"
+import "../core/fsjournal.kr"
+import "../core/arx.kr"
+import "../core/arxsvc.kr"
+import "../arch/arm64/arxsvc_a64.kr"
+import "../arch/arm64/a64_vectors.kr"
+import "../arch/arm64/a64_svc.kr"
+import "fixtures/arx_svc_el0_fixture.kr"
+
+// --- a UFS backend over the RAM disk (phone-run Task 4 re-review R-I2) ----------
+// In place of core/blockdev_noufs.kr's stubs: the same blocks as the RAM disk,
+// selected as BD_BACKEND_UFS, with a flush that fails with 14 on demand -- what
+// begonia's bdufs_flush does when SYNCHRONIZE CACHE fails. It is how
+// write-full-keeps-code puts a failing flush inside fs_write on arm64.
+static uint64 phr_ufs_flush_fails = 0
+fn bdufs_init() -> uint64     { return 0 }
+fn bdufs_blocks() -> uint64   { return bd_blocks }
+fn bdufs_present() -> uint64  { return 0 }
+fn bdufs_writable() -> uint64 { return 1 }
+fn bdufs_first_lba() -> uint64 { return 0 }
+fn bdufs_read(uint64 n, uint64 buf) -> uint64 { return bdram_read(n, buf) }
+fn bdufs_write(uint64 n, uint64 buf) -> uint64 { return bdram_write(n, buf) }
+fn bdufs_zero(uint64 n) -> uint64 { return bdram_zero(n) }
+fn bdufs_flush() -> uint64 {
+    if phr_ufs_flush_fails != 0 { return ar_set_err(E_BD_FLUSH) }
+    return bdram_flush()
+}
+
+// --- the kernel-side allocator, modelled on begonia's ---------------------------
+static uint64 phr_alloc_cap = 0xFFFFFFFFFFFFFFFF
+static uint64 phr_heap_ready = 0
+static uint64 phr_heap_dirty = 0
+
+fn phr_heap_init() {
+    store64(A64_HEAP_BASE, A64_HEAP_LEN - 16)
+    store64(A64_HEAP_BASE + 8, 0)
+    phr_heap_ready = 1
+}
+
+@builtin_override
+fn alloc(uint64 n) -> uint64 {
+    if phr_heap_ready == 0 { phr_heap_init() }
+    if n == 0 { return 0 }
+    if n > phr_alloc_cap { return 0 }
+    if ar_heap_size_overflows(n) != 0 { return 0 }
+    uint64 want = (n + 15) & 0xFFFFFFFFFFFFFFF0
+    uint64 end = A64_HEAP_BASE + A64_HEAP_LEN
+    uint64 p = heap_fit_in(A64_HEAP_BASE, end, want)
+    if p != 0 { return p }
+    if phr_heap_dirty != 0 {
+        phr_heap_dirty = 0
+        heap_coalesce_in(A64_HEAP_BASE, end)
+        p = heap_fit_in(A64_HEAP_BASE, end, want)
+        if p != 0 { return p }
+    }
+    return 0
+}
+
+@builtin_override
+fn dealloc(uint64 p) {
+    if p == 0 { return }
+    if p < A64_HEAP_BASE + 16 { return }
+    if p >= A64_HEAP_BASE + A64_HEAP_LEN { return }
+    store64(p - 8, 0)
+    phr_heap_dirty = 1
+}
+
+// Bytes in live blocks, for the rows that check a refused or finished load gave
+// everything back.
+fn phr_heap_in_use() -> uint64 {
+    if phr_heap_ready == 0 { return 0 }
+    uint64 end = A64_HEAP_BASE + A64_HEAP_LEN
+    uint64 b = A64_HEAP_BASE
+    uint64 t = 0
+    while b < end {
+        uint64 sz = load64(b)
+        if load64(b + 8) != 0 { t = t + 16 + sz }
+        b = b + 16 + sz
+    }
+    return t
+}
+
+// --- what the embedder must supply (see tests/arm64_svcprog.kr) -------------------
+static uint64 A64_ARENA_BASE = 0x46000000
+static uint64 A64_ARENA_LEN  = 16777216
+fn ar_mm_set_nx(uint64 _base, uint64 _len) -> uint64 { return 1 }
+fn ar_mm_sync_icache(uint64 base, uint64 len) { a64_vec_sync_icache(base, len) }
+fn ar_mm_protect(uint64 _base, uint64 _len, uint64 _w, uint64 _x) -> uint64 { return 1 }
+fn arx_host_arch() -> uint64 { return 2 }
+
+static uint64 rec_events = 0
+fn rec_event(uint64 _kind, uint64 _code, uint64 _arg) { rec_events = rec_events + 1 }
+
+static uint64 fs_ready = 0
+
+static u8[32] NB
+fn a64_dec(uint64 v) { uint64 n = fmt_uint(NB, v)  write(1, NB, n) }
+static u8[32] HB
+fn put_hex(uint64 v) { cstr_u64_hex0x(HB, 32, v, 8)  puts(HB) }
+@builtin_override
+fn print(uint64 v) -> uint64 { a64_dec(v)  return 0 }
+fn a64_fault_after_report() {
+    putsn("PHRUN DONE")
+    while 1 { }
+}
+static u8[8] ONEC
+fn putc(uint64 c) { store8(ONEC, c)  write(1, ONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { uint64 c = "\n"  write(1, c, 1) }
+fn putsn(uint64 s) { puts(s)  nl() }
+
+static uint64 fails = 0
+fn row(uint64 name, uint64 ok) {
+    if ok != 0 { puts("PASS ") } else { puts("FAIL ")  fails = fails + 1 }
+    putsn(name)
+}
+
+// The EL0 fixture reads this file from the ROOT (a program resolves its own files
+// from "/", whatever directory the shell stands in) and writes /svc_out.txt.
+fn phr_svcin() -> uint64 { return "the quick brown fox jumps over the lazy dog 0123456789" }
+
+// A small tree: /a, /a/b (directories), /a/f (a file), and the EL0 program at
+// /a/prog. Rebuilt after every format, because the stale rows reformat the volume.
+fn phr_tree() -> uint64 {
+    uint64 ok = 1
+    if fs_mkdir(1, "/a") == 0 { ok = 0 }
+    if fs_mkdir(1, "/a/b") == 0 { ok = 0 }
+    if fs_create(1, "/a/f") == 0 { ok = 0 }
+    return ok
+}
+
+// Put every slot back at the root, on the current generation.
+fn phr_reset_slots() {
+    ar_clear_err()
+    cwd_cd(0, "/")
+    cwd_cd(1, "/")
+    cwd_cd(2, "/")
+    ar_clear_err()
+}
+
+// The tick fsv_save calls every MiB it has written (the board pets the watchdog).
+// A call_ptr target returns a uint64.
+static uint64 phr_ticks = 0
+// THE CORE HALF OF begonia's beg_arena_claim (phone-run Task 6b, spec 9a): what
+// every launch does to the arena after beg_prog_init. The board adds the upload
+// invalidation and beg_prog_init itself; both are board state.
+fn phr_claim() {
+    arena_heap_reset()
+    svc_arena_forget()
+    a64_el0_thunk_forget()
+    arx_forget_prot()
+}
+
+// What an upload past 2 MiB does to the arena on the phone: the upload buffer and
+// the arena are the same memory, and the arena heap starts 2 MiB in.
+fn phr_overwrite() {
+    uint64 a = arena_heap_lo()
+    uint64 i = 0
+    while i < 0x200000 { store64(a + i, 0xA5A5A5A5A5A5A5A5)  i = i + 8 }
+}
+
+fn phr_tick() -> uint64 { phr_ticks = phr_ticks + 1  return 0 }
+
+// A byte pattern that is not periodic at any chunk size, so a chunk written twice
+// or from the wrong offset does not read back equal.
+fn phr_fill(uint64 buf, uint64 n) {
+    uint64 i = 0
+    while i < n {
+        store8(buf + i, (i * 7 + (i >> 8) + (i >> 16)) & 255)
+        i = i + 1
+    }
+}
+
+// 1 when file `ino` reads back byte-for-byte as buf[0..n).
+fn phr_same(uint64 ino, uint64 buf, uint64 n) -> uint64 {
+    u8[4096] rb
+    uint64 r = rb
+    uint64 off = 0
+    while off < n {
+        uint64 c = n - off
+        if c > 4096 { c = 4096 }
+        if fs_read(ino, off, r, c) != c { return 0 }
+        uint64 i = 0
+        while i < c {
+            if load8(r + i) != load8(buf + off + i) { return 0 }
+            i = i + 1
+        }
+        off = off + c
+    }
+    return 1
+}
+
+fn main() -> uint64 {
+    pl011_init()
+    putsn("=== phone run: /bin, the working directory and the file loader ===")
+
+    ar_arena_base = A64_ARENA_BASE
+    ar_arena_len  = A64_ARENA_LEN
+    arena_heap_init()
+
+    uint64 bd = bd_init()
+    if bd == 0 { putsn("PHRUN setup: no block device")  putsn("PHRUN DONE")  while 1 { }  return 0 }
+    fs_bufs_init()
+    if fs_mkfs() == 0 { putsn("PHRUN setup: mkfs failed")  putsn("PHRUN DONE")  while 1 { }  return 0 }
+    fs_ready = 1
+    if phr_tree() == 0 { putsn("PHRUN setup: the test tree could not be built") }
+
+    // ---- core/shpath.kr: the /bin rule ----------------------------------------
+    u8[336] pb
+    uint64 pbuf = pb
+    row("shp-bare", shp_bin_path("hello", pbuf, 320) == 1 && cstr_eq(pbuf, "/bin/hello") == 1)
+
+    uint64 sl = 1
+    if shp_bin_path("./x", pbuf, 320) != 0 { sl = 0 }
+    if load8(pbuf) != 0 { sl = 0 }
+    if shp_bin_path("a/b", pbuf, 320) != 0 { sl = 0 }
+    if shp_bin_path("/bin/x", pbuf, 320) != 0 { sl = 0 }
+    row("shp-slash", sl)
+
+    row("shp-empty", shp_bin_path("", pbuf, 320) == 0)
+
+    // THE BOUNDARY, NOT ONLY A WAY PAST IT: a 400-byte word is refused whichever way
+    // the arithmetic is off by one, so the two words either side of the line are what
+    // pin it. "/bin/" + 314 + NUL is exactly 320; 315 does not fit.
+    u8[512] wb
+    uint64 word = wb
+    uint64 wi = 0
+    while wi < 400 { store8(word + wi, 97)  wi = wi + 1 }
+    store8(word + 400, 0)
+    uint64 cp = 1
+    store8(pbuf + 320, 165)
+    if shp_bin_path(word, pbuf, 320) != 0 { cp = 0 }
+    store8(word + 315, 0)
+    if shp_bin_path(word, pbuf, 320) != 0 { cp = 0 }
+    store8(word + 315, 97)
+    store8(word + 314, 0)
+    if shp_bin_path(word, pbuf, 320) != 1 { cp = 0 }
+    if cstr_len(pbuf) != 319 { cp = 0 }
+    if load8(pbuf + 320) != 165 { cp = 0 }
+    // cap == 0 means the caller owns no byte of `out`: not even the NUL is written.
+    store8(pbuf, 165)
+    if shp_bin_path("x", pbuf, 0) != 0 { cp = 0 }
+    if load8(pbuf) != 165 { cp = 0 }
+    row("shp-cap", cp)
+
+    // `.` and `..` name directories ("/bin/.." is the root), so a bare one is
+    // `unknown:`, never a load of a directory. Names that merely start with a dot
+    // are ordinary words.
+    uint64 dt = 1
+    if shp_bin_path(".", pbuf, 320) != 0 { dt = 0 }
+    if load8(pbuf) != 0 { dt = 0 }
+    if shp_bin_path("..", pbuf, 320) != 0 { dt = 0 }
+    if load8(pbuf) != 0 { dt = 0 }
+    if shp_bin_path("...", pbuf, 320) != 1 { dt = 0 }
+    if cstr_eq(pbuf, "/bin/...") == 0 { dt = 0 }
+    if shp_bin_path(".x", pbuf, 320) != 1 { dt = 0 }
+    row("shp-dots", dt)
+
+    // shp_label: the liveness label of a `run` (phone-run Task 5) is the path's
+    // basename, copied into KERNEL memory -- the timer interrupt reads it, so it
+    // can be neither the program's arena nor the shell's line.
+    u8[80] lb
+    uint64 lab = lb
+    uint64 la = 1
+    store8(lab, 165)
+    if shp_label("/bin/answer", lab, 56) != 6 { la = 0 }
+    if cstr_eq(lab, "answer") == 0 { la = 0 }
+    if shp_label("hello", lab, 56) != 5 { la = 0 }
+    if cstr_eq(lab, "hello") == 0 { la = 0 }
+    if shp_label("a/b/c.arx", lab, 56) != 5 { la = 0 }
+    if cstr_eq(lab, "c.arx") == 0 { la = 0 }
+    // A trailing '/' names no file: the label is empty, never the directory's name.
+    if shp_label("dir/", lab, 56) != 0 { la = 0 }
+    if load8(lab) != 0 { la = 0 }
+    row("shp-label-basename", la)
+
+    // At most `max` bytes and a NUL, so a 56-byte label fits u8[64] with room: a
+    // 70-byte basename is cut to exactly 56, and the byte after the NUL is not
+    // touched.
+    u8[96] lw
+    uint64 lword = lw
+    uint64 lwi = 0
+    store8(lword, 47)
+    while lwi < 70 { store8(lword + 1 + lwi, 98)  lwi = lwi + 1 }
+    store8(lword + 71, 0)
+    uint64 lc = 1
+    lwi = 0
+    while lwi < 80 { store8(lab + lwi, 165)  lwi = lwi + 1 }
+    if shp_label(lword, lab, 56) != 56 { lc = 0 }
+    if cstr_len(lab) != 56 { lc = 0 }
+    if load8(lab + 57) != 165 { lc = 0 }
+    row("shp-label-cap", lc)
+
+    // shp_hex_byte: one byte in hex, or 256. btif's byte commands send what this
+    // returns, so a token that is not exactly a byte must never become one.
+    uint64 hx = 1
+    if shp_hex_byte("0") != 0 { hx = 0 }
+    if shp_hex_byte("7f") != 127 { hx = 0 }
+    if shp_hex_byte("FF") != 255 { hx = 0 }
+    if shp_hex_byte("0xff") != 255 { hx = 0 }
+    if shp_hex_byte("0X1a") != 26 { hx = 0 }
+    if shp_hex_byte("000ff") != 255 { hx = 0 }
+    if shp_hex_byte("a") != 10 { hx = 0 }
+    row("shp-hex-byte-ok", hx)
+    uint64 hb = 1
+    if shp_hex_byte("") != 256 { hb = 0 }
+    if shp_hex_byte("0x") != 256 { hb = 0 }
+    if shp_hex_byte("0g") != 256 { hb = 0 }
+    if shp_hex_byte("g") != 256 { hb = 0 }
+    if shp_hex_byte("-1") != 256 { hb = 0 }
+    if shp_hex_byte("1 2") != 256 { hb = 0 }
+    if shp_hex_byte("100") != 256 { hb = 0 }
+    if shp_hex_byte("1ff") != 256 { hb = 0 }
+    if shp_hex_byte("0x100") != 256 { hb = 0 }
+    if shp_hex_byte("fffffffffffffffff1") != 256 { hb = 0 }
+    row("shp-hex-byte-bad", hb)
+
+    // ---- core/cwd.kr ------------------------------------------------------------
+    // A fresh slot reads as the root, both on the call that adopts the mount
+    // generation and on the one after it.
+    uint64 dr = 1
+    ar_clear_err()
+    if cwd_of(0) != 1 { dr = 0 }
+    if cwd_of(1) != 1 { dr = 0 }
+    if cwd_of(2) != 1 { dr = 0 }
+    if cwd_of(0) != 1 { dr = 0 }
+    if ar_errno() != 0 { dr = 0 }
+    row("cwd-default-root", dr)
+
+    uint64 ia = fs_resolve(1, "/a")
+    uint64 ib = fs_resolve(1, "/a/b")
+    uint64 ifl = fs_resolve(1, "/a/f")
+
+    uint64 cd = 1
+    if ia == 0 { cd = 0 }
+    if ib == 0 { cd = 0 }
+    if cwd_cd(0, "a") != 1 { cd = 0 }
+    if cwd_of(0) != ia { cd = 0 }
+    if cwd_cd(0, "b") != 1 { cd = 0 }
+    if cwd_of(0) != ib { cd = 0 }
+    if cwd_cd(0, "..") != 1 { cd = 0 }
+    if cwd_of(0) != ia { cd = 0 }
+    row("cwd-cd-dir", cd)
+
+    // Slot 0 stands at /a. A file is refused with 145 and the slot stays.
+    uint64 cf = 1
+    ar_clear_err()
+    if cwd_cd(0, "f") != 0 { cf = 0 }
+    if ar_errno() != 145 { cf = 0 }
+    if cwd_of(0) != ia { cf = 0 }
+    row("cwd-cd-file-145", cf)
+
+    uint64 cm = 1
+    ar_clear_err()
+    if cwd_cd(0, "nope") != 0 { cm = 0 }
+    if ar_errno() != 60 { cm = 0 }
+    if cwd_of(0) != ia { cm = 0 }
+    row("cwd-cd-missing", cm)
+
+    // Slot 0 at /a, slot 1 moves to /a/b: slot 0 and slot 2 do not follow. A slot
+    // number past the table reads as the root and cannot be moved.
+    uint64 si = 1
+    if cwd_of(1) != 1 { si = 0 }
+    if cwd_of(2) != 1 { si = 0 }
+    if cwd_cd(1, "/a/b") != 1 { si = 0 }
+    if cwd_of(0) != ia { si = 0 }
+    if cwd_of(1) != ib { si = 0 }
+    if cwd_of(2) != 1 { si = 0 }
+    // Past the table, cwd_of must answer "root" WITHOUT reading whatever lies beyond
+    // the array. Plant a current-generation non-root pair exactly where an unguarded
+    // read would look, check, and put the neighbours' bytes back.
+    uint64 save_i = cwd_ino[3]
+    uint64 save_g = cwd_gen[3]
+    cwd_ino[3] = 77
+    cwd_gen[3] = fs_mount_gen_v()
+    if cwd_of(3) != 1 { si = 0 }
+    cwd_ino[3] = save_i
+    cwd_gen[3] = save_g
+    ar_clear_err()
+    if cwd_cd(3, "/a") != 0 { si = 0 }
+    if ar_errno() != 509 { si = 0 }
+    row("cwd-slots-independent", si)
+
+    // pwd: nested and root. The buffer is CWD_PATH_MAX bytes, fixed: there is no
+    // capacity argument, so no "too small" case.
+    u8[2048] ob
+    uint64 out = ob
+    uint64 pt = 1
+    if cwd_path(1, out) != 1 { pt = 0 }
+    if cstr_eq(out, "/a/b") == 0 { pt = 0 }
+    if cwd_path(2, out) != 1 { pt = 0 }
+    if cstr_eq(out, "/") == 0 { pt = 0 }
+    // A slot parked on a FILE inode cannot be walked up from: the first hop fails,
+    // so the path would read "/" over something that is not the root -- 143.
+    cwd_ino[2] = ifl
+    ar_clear_err()
+    if cwd_path(2, out) != 0 { pt = 0 }
+    if ar_errno() != 143 { pt = 0 }
+    if load8(out) != 0 { pt = 0 }
+    cwd_ino[2] = 0
+    // A walk that names some levels and then cannot find the next one is a real but
+    // INCOMPLETE prefix -- 142, with no path printed. /a/b/x/y with x's entry taken
+    // out of /a/b: from y the walk names "y", climbs to x, and /a/b no longer holds
+    // it. (The 32-level cap, the other way to run out of road, has its own row.)
+    uint64 ix = 0
+    uint64 iy = 0
+    if fs_mkdir(ib, "x") == 0 { pt = 0 }
+    ix = fs_resolve(ib, "x")
+    if ix != 0 {
+        if fs_mkdir(ix, "y") == 0 { pt = 0 }
+        iy = fs_resolve(ix, "y")
+    }
+    if iy == 0 { pt = 0 }
+    if iy != 0 {
+        if dir_remove(ib, "x") == 0 { pt = 0 }
+        cwd_ino[2] = iy
+        ar_clear_err()
+        if cwd_path(2, out) != 0 { pt = 0 }
+        if ar_errno() != 142 { pt = 0 }
+        if load8(out) != 0 { pt = 0 }
+        cwd_ino[2] = 0
+    }
+    row("cwd-path", pt)
+
+    // THE 32-LEVEL CAP. cwd_path stages one 64-byte name per level in CWD_STAGE
+    // (2048 bytes); ArFS's own depth limit is a mutable static (errtest lifts it),
+    // and a corrupt ".." cycle would never end, so the cap is what keeps the walk
+    // inside the array. Lift the limit, build 32 levels of the longest legal name
+    // (59 characters): the path is 1920 bytes and fits the fixed buffer. A 33rd
+    // level is an INCOMPLETE prefix (142), nothing printed, and the byte just past
+    // the staging area is untouched (a canary, because an overrun lands there).
+    uint64 dp = 1
+    uint64 saved_max = fs_max_depth
+    fs_max_depth = 40
+    u8[64] lname
+    uint64 ln = lname
+    uint64 lk = 0
+    while lk < 59 { store8(ln + lk, 97)  lk = lk + 1 }
+    store8(ln + 59, 0)
+    uint64 dcur = 1
+    uint64 dlev = 0
+    while dlev < 32 {
+        ar_clear_err()
+        uint64 dnx = fs_mkdir_raw(dcur, ln)
+        if dnx == 0 { dp = 0  break }
+        dcur = dnx
+        dlev = dlev + 1
+    }
+    if dp != 0 {
+        cwd_ino[2] = dcur
+        cwd_gen[2] = fs_mount_gen_v()
+        if cwd_path(2, out) != 1 { dp = 0 }
+        if cstr_len(out) != 1920 { dp = 0 }
+        ar_clear_err()
+        uint64 d33 = fs_mkdir_raw(dcur, "q")
+        if d33 == 0 { dp = 0 }
+        if d33 != 0 {
+            uint64 canary = CWD_STAGE + 2048
+            uint64 save_c = load64(canary)
+            store64(canary, 0x5A5A5A5A5A5A5A5A)
+            cwd_ino[2] = d33
+            ar_clear_err()
+            if cwd_path(2, out) != 0 { dp = 0 }
+            if ar_errno() != 142 { dp = 0 }
+            if load8(out) != 0 { dp = 0 }
+            if load64(canary) != 0x5A5A5A5A5A5A5A5A { dp = 0 }
+            store64(canary, save_c)
+        }
+        cwd_ino[2] = 0
+    }
+    fs_max_depth = saved_max
+    row("cwd-path-depth-142", dp)
+
+    // ---- a program loaded relative to a directory -------------------------------
+    // The EL0 fixture, written to /a/prog and loaded with the slot's own inode as
+    // the base: `arx_load(cwd_of(0), "prog")`. A program's own file calls still
+    // resolve from the root, which is why /svc_in.txt is there.
+    phr_reset_slots()
+    uint64 lr = 1
+    uint64 e0buf = alloc(ARX_SVC_EL0_LEN)
+    if e0buf == 0 { lr = 0 }
+    if lr != 0 {
+        arx_svc_el0_build(e0buf)
+        uint64 e0file = fs_create(1, "/a/prog")
+        if e0file == 0 { lr = 0 }
+        if e0file != 0 {
+            if fs_write(e0file, 0, e0buf, ARX_SVC_EL0_LEN) != ARX_SVC_EL0_LEN { lr = 0 }
+        }
+        dealloc(e0buf)
+    }
+    uint64 svin = fs_create(1, "/svc_in.txt")
+    if svin == 0 { lr = 0 }
+    if svin != 0 {
+        if fs_write(svin, 0, phr_svcin(), cstr_len(phr_svcin())) != cstr_len(phr_svcin()) { lr = 0 }
+    }
+    svc_init()
+    svc_stack_init()
+    if a64_vectors_init() == 0 { lr = 0 }
+    if a64_svc_install() == 0 { lr = 0 }
+    if cwd_cd(0, "/a") != 1 { lr = 0 }
+    if lr != 0 {
+        // From the root the same name is absent: the load really is relative.
+        if arx_load(1, "prog") != 0 { lr = 0 }
+        uint64 entry = arx_load(cwd_of(0), "prog")
+        if entry == 0 {
+            lr = 0
+            puts("  load error ")  a64_dec(ar_errno())  nl()
+        }
+        if entry != 0 {
+            uint64 rc = a64_el0_run(entry, svc_stack_top(), svc_table_ptr())
+            if rc != ARX_SVC_EL0_EXPECT { lr = 0 }
+            puts("  el0 returned ")  a64_dec(rc)  nl()
+            arx_release()
+            svc_handles_reset()
+        }
+    }
+    row("load-relative", lr)
+
+    // ---- every launch claims the arena (Task 6b, spec 9a, review C2) -----------
+    // After a launch the arena holds the program name, the command line and the
+    // EL0 exit thunk, kernel-owned and kept across launches; an upload overwrites
+    // them. The claim must re-initialise the free list and forget all three.
+    uint64 ck = 1
+    svc_set_progname("/a/prog")
+    svc_set_cmdline("one two")
+    if svc_progname() == 0 { ck = 0 }
+    if svc_cmdline() == 0 { ck = 0 }
+    if a64_el0_thunk_addr_v() == 0 { ck = 0 }
+    if ring3_thunk_blk == 0 { ck = 0 }
+    phr_overwrite()
+    phr_claim()
+    if svc_progname() != 0 { ck = 0 }
+    if svc_cmdline() != 0 { ck = 0 }
+    if a64_el0_thunk_addr_v() != 0 { ck = 0 }
+    if ring3_thunk_blk != 0 { ck = 0 }
+    row("claim-forgets-kernel-blocks", ck)
+
+    // The free list is one block again, the whole heap, and the per-run peak is 0.
+    uint64 ch = 1
+    if arena_largest_free() != ar_arena_len - AR_STACK_BYTES - 16 { ch = 0 }
+    if arena_peak_bytes() != 0 { ch = 0 }
+    row("claim-resets-heap", ch)
+
+    // THE REVIEW'S END-TO-END CASE: launch, an upload past 2 MiB over the arena,
+    // the claim, launch again -- the same exit code, and the arena back to its
+    // post-claim use after the release.
+    uint64 er = 1
+    phr_claim()
+    svc_set_progname("/a/prog")
+    svc_set_cmdline("")
+    uint64 e1 = arx_load(cwd_of(0), "prog")
+    uint64 rc1 = 0
+    if e1 == 0 { er = 0 }
+    if e1 != 0 {
+        rc1 = a64_el0_run(e1, svc_stack_top(), svc_table_ptr())
+        arx_release()
+        svc_handles_reset()
+    }
+    if rc1 != ARX_SVC_EL0_EXPECT { er = 0 }
+    uint64 use1 = arena_in_use()
+    phr_overwrite()
+    phr_claim()
+    svc_set_progname("/a/prog")
+    svc_set_cmdline("")
+    uint64 e2 = arx_load(cwd_of(0), "prog")
+    uint64 rc2 = 0
+    if e2 == 0 { er = 0 }
+    if e2 != 0 {
+        rc2 = a64_el0_run(e2, svc_stack_top(), svc_table_ptr())
+        arx_release()
+        svc_handles_reset()
+    }
+    if rc2 != ARX_SVC_EL0_EXPECT { er = 0 }
+    puts("  relaunch after an overwrite returned ")  a64_dec(rc2)  nl()
+    // What is left is what the kernel keeps on purpose -- the name, the command
+    // line and the thunk -- and the same sequence leaves exactly the same use as
+    // before the overwrite: nothing of the overwritten list survived the claim.
+    if use1 == 0 { er = 0 }
+    if arena_in_use() != use1 { er = 0 }
+    row("arena-reinit-after-overwrite", er)
+
+    // ---- arx_load's allocation (506) and the module refusal (283) ---------------
+    // begonia's alloc returns 0 when no block fits; arx_load used to read the file
+    // into address 0. A 128 KiB file with a valid header, the allocator capped at
+    // 64 KiB: the load must be REFUSED with 506 and the harness must carry on (a
+    // fault or a hang fails the declared count).
+    phr_reset_slots()
+    uint64 nb = 1
+    uint64 big = alloc(131072)
+    if big == 0 { nb = 0 }
+    uint64 bigf = fs_create(1, "/a/big")
+    if big != 0 {
+        memset(big, 0, 131072)
+        arx_fixture(big)
+        if bigf == 0 { nb = 0 }
+        if bigf != 0 {
+            if fs_write(bigf, 0, big, 131072) != 131072 { nb = 0 }
+        }
+        dealloc(big)
+    }
+    uint64 heap0 = phr_heap_in_use()
+    phr_alloc_cap = 65536
+    ar_clear_err()
+    uint64 bigentry = arx_load(1, "/a/big")
+    phr_alloc_cap = 0xFFFFFFFFFFFFFFFF
+    if bigentry != 0 { nb = 0 }
+    if ar_errno() != 506 { nb = 0 }
+    row("load-no-buffer-506", nb)
+
+    // The refusal gave nothing back wrongly, and a good load frees its read buffer:
+    // the heap's live bytes are what they were before either.
+    uint64 bf = 1
+    if phr_heap_in_use() != heap0 { bf = 0 }
+    uint64 goodentry = arx_load(1, "/a/prog")
+    if goodentry == 0 { bf = 0 }
+    if goodentry != 0 { arx_release() }
+    if phr_heap_in_use() != heap0 { bf = 0 }
+    row("load-buffer-freed", bf)
+
+    // A module is not a program: the loader refuses it for `run` and the /bin lookup
+    // alike (modules go through insmod), with 283.
+    uint64 mm = 1
+    u8[256] mb
+    uint64 mbuf = mb
+    uint64 mlen = arx_fixture(mbuf)
+    store16(mbuf + H_FLAGS, ARX_FLAG_PIC + ARX_FLAG_MODULE)
+    store64(mbuf + H_CKSUM, 0)
+    store64(mbuf + H_CKSUM, arx_checksum(mbuf, mlen))
+    uint64 modf = fs_create(1, "/a/mod")
+    if modf == 0 { mm = 0 }
+    if modf != 0 {
+        if fs_write(modf, 0, mbuf, mlen) != mlen { mm = 0 }
+    }
+    ar_clear_err()
+    if arx_load(cwd_of(0), "a/mod") != 0 { mm = 0 }
+    if ar_errno() != 283 { mm = 0 }
+    row("load-module-283", mm)
+
+    // ---- rmdir over three sessions' directories --------------------------------
+    // Slot 0 is the caller. A directory that ANOTHER session stands in (or under) is
+    // refused with 508 before fs_rmdir can free it; the caller's own is 91.
+    phr_reset_slots()
+    uint64 rd = 1
+    uint64 fbase = free_block_count()
+    uint64 fibase = free_inode_count()
+    if fs_mkdir(1, "/t") == 0 { rd = 0 }
+    if cwd_rmdir(0, "t") != 1 { rd = 0 }
+    if fs_resolve(1, "/t") != 0 { rd = 0 }
+    // The directory's blocks and inode are given back: both counts are what they
+    // were before the mkdir.
+    if free_block_count() != fbase { rd = 0 }
+    if free_inode_count() != fibase { rd = 0 }
+    row("rmdir-empty-ok", rd)
+
+    uint64 ne = 1
+    if fs_mkdir(1, "/t") == 0 { ne = 0 }
+    uint64 tf = fs_create(1, "/t/file")
+    if tf == 0 { ne = 0 }
+    ar_clear_err()
+    if cwd_rmdir(0, "t") != 0 { ne = 0 }
+    if ar_errno() != 92 { ne = 0 }
+    if fs_resolve(1, "/t") == 0 { ne = 0 }
+    if fs_resolve(1, "/t/file") == 0 { ne = 0 }
+    row("rmdir-nonempty-92", ne)
+    fs_unlink(1, "/t/file")
+
+    uint64 rt = 1
+    uint64 root_before = fs_resolve(1, "/a")
+    ar_clear_err()
+    if cwd_rmdir(0, "/") != 0 { rt = 0 }
+    if ar_errno() != 91 { rt = 0 }
+    ar_clear_err()
+    if cwd_rmdir(0, ".") != 0 { rt = 0 }
+    if ar_errno() != 91 { rt = 0 }
+    if fs_resolve(1, "/a") != root_before { rt = 0 }
+    row("rmdir-root-91", rt)
+
+    // The caller's own directory: the empty /t itself, then an emptied /t/u.
+    uint64 ow = 1
+    if cwd_cd(0, "/t") != 1 { ow = 0 }
+    ar_clear_err()
+    if cwd_rmdir(0, "/t") != 0 { ow = 0 }
+    if ar_errno() != 91 { ow = 0 }
+    if fs_resolve(1, "/t") == 0 { ow = 0 }
+    if fs_mkdir(1, "/t/u") == 0 { ow = 0 }
+    if cwd_cd(0, "/t/u") != 1 { ow = 0 }
+    ar_clear_err()
+    if cwd_rmdir(0, "/t/u") != 0 { ow = 0 }
+    if ar_errno() != 91 { ow = 0 }
+    if fs_resolve(1, "/t/u") == 0 { ow = 0 }
+    row("rmdir-own-cwd-91", ow)
+
+    // Another session stands IN /t: slot 1, then slot 2. /t holds /t/u, so without
+    // the guard the answer would be 92; here the directory is empty of everything
+    // but the session, and /t/u is what slot 0 just left.
+    phr_reset_slots()
+    fs_rmdir(1, "/t/u", 1)
+    uint64 oc = 1
+    if cwd_cd(1, "/t") != 1 { oc = 0 }
+    ar_clear_err()
+    if cwd_rmdir(0, "/t") != 0 { oc = 0 }
+    if ar_errno() != 508 { oc = 0 }
+    if cwd_rmdir_holder_v() != 1 { oc = 0 }
+    if fs_resolve(1, "/t") == 0 { oc = 0 }
+    if cwd_cd(1, "/") != 1 { oc = 0 }
+    if cwd_cd(2, "/t") != 1 { oc = 0 }
+    ar_clear_err()
+    if cwd_rmdir(0, "/t") != 0 { oc = 0 }
+    if ar_errno() != 508 { oc = 0 }
+    if cwd_rmdir_holder_v() != 2 { oc = 0 }
+    if fs_resolve(1, "/t") == 0 { oc = 0 }
+    // The path is the CALLER's: slot 0 in /a names /a/b as "b", which slot 1 stands in.
+    phr_reset_slots()
+    if cwd_cd(0, "/a") != 1 { oc = 0 }
+    if cwd_cd(1, "/a/b") != 1 { oc = 0 }
+    ar_clear_err()
+    if cwd_rmdir(0, "b") != 0 { oc = 0 }
+    if ar_errno() != 508 { oc = 0 }
+    if cwd_rmdir_holder_v() != 1 { oc = 0 }
+    if fs_resolve(1, "/a/b") == 0 { oc = 0 }
+    phr_reset_slots()
+    row("rmdir-other-cwd-508", oc)
+
+    // Another session stands UNDER /t, in /t/u: /t is an ancestor of its directory,
+    // and /t holds only /t/u, so 92 would be the (less useful) answer without the guard.
+    uint64 oa = 1
+    phr_reset_slots()
+    if fs_mkdir(1, "/t/u") == 0 { oa = 0 }
+    if cwd_cd(2, "/t/u") != 1 { oa = 0 }
+    ar_clear_err()
+    if cwd_rmdir(0, "/t") != 0 { oa = 0 }
+    if ar_errno() != 508 { oa = 0 }
+    if fs_resolve(1, "/t/u") == 0 { oa = 0 }
+    // When the walk cannot PROVE the other session is elsewhere (a slot parked on a
+    // file inode has no ".."), ArFS's own code (here 61, the lookup's) is kept, not
+    // turned into 508: a refusal that names the wrong cause hides the real fault.
+    phr_reset_slots()
+    cwd_ino[1] = ifl
+    cwd_gen[1] = fs_mount_gen_v()
+    ar_clear_err()
+    if cwd_rmdir(0, "/t") != 0 { oa = 0 }
+    if ar_errno() != 61 { oa = 0 }
+    cwd_ino[1] = 0
+    row("rmdir-other-ancestor-508", oa)
+    fs_rmdir(1, "/t/u", 1)
+
+    // A stale session cannot be "in" this directory: its inode belongs to a volume
+    // that is gone. The rmdir neither refuses on its account nor resets it or raises
+    // 507 for it; a stale caller IS refused.
+    phr_reset_slots()
+    uint64 os = 1
+    if cwd_cd(1, "/t") != 1 { os = 0 }
+    if cwd_cd(2, "/a") != 1 { os = 0 }
+    if fs_mount() == 0 { os = 0 }
+    ar_clear_err()
+    if cwd_rmdir(0, "/t") != 1 { os = 0 }
+    if ar_errno() != 0 { os = 0 }
+    if fs_resolve(1, "/t") != 0 { os = 0 }
+    if cwd_peek(1) != 1 { os = 0 }
+    // A slot number past the table peeks as the root without reading past the arrays
+    // (a current-generation pair is planted where an unguarded read would look).
+    uint64 pk_i = cwd_ino[3]
+    uint64 pk_g = cwd_gen[3]
+    cwd_ino[3] = 77
+    cwd_gen[3] = fs_mount_gen_v()
+    if cwd_peek(3) != 1 { os = 0 }
+    cwd_ino[3] = pk_i
+    cwd_gen[3] = pk_g
+    ar_clear_err()
+    if cwd_rmdir(2, "/a/b") != 0 { os = 0 }
+    if ar_errno() != 507 { os = 0 }
+    if fs_resolve(1, "/a/b") == 0 { os = 0 }
+    row("rmdir-other-stale-ok", os)
+
+    // A file is not a directory (145), found relative to the CALLER's directory
+    // (/f does not exist, /a/f does); a missing path keeps ArFS's own code.
+    phr_reset_slots()
+    uint64 rf = 1
+    if cwd_cd(0, "/a") != 1 { rf = 0 }
+    ar_clear_err()
+    if cwd_rmdir(0, "f") != 0 { rf = 0 }
+    if ar_errno() != 145 { rf = 0 }
+    ar_clear_err()
+    if cwd_rmdir(0, "nope") != 0 { rf = 0 }
+    if ar_errno() != 60 { rf = 0 }
+    // fs_rmdir refuses a "." leaf before it resolves, so these would answer 87 (a
+    // parsing detail) were it left to resolve them: the spec says 60 / 145.
+    ar_clear_err()
+    if cwd_rmdir(0, "nope/.") != 0 { rf = 0 }
+    if ar_errno() != 60 { rf = 0 }
+    ar_clear_err()
+    if cwd_rmdir(0, "f/.") != 0 { rf = 0 }
+    if ar_errno() != 81 { rf = 0 }
+    phr_reset_slots()
+    row("rmdir-file-145", rf)
+
+    // ---- fsv_save: a buffer to a NEW file ---------------------------------------
+    uint64 svbuf = alloc(2200000)
+    if svbuf == 0 { putsn("PHRUN setup: no buffer for the save rows") }
+    phr_fill(svbuf, 2200000)
+    uint64 sv = 1
+    phr_ticks = 0
+    if fsv_save(1, "/sv1", svbuf, 300000, fn_addr("phr_tick")) != 300000 { sv = 0 }
+    uint64 sv1 = fs_resolve(1, "/sv1")
+    if sv1 == 0 { sv = 0 }
+    if sv1 != 0 {
+        if phr_same(sv1, svbuf, 300000) == 0 { sv = 0 }
+        u8[24] sst
+        fs_stat(sv1, sst)
+        if load64(sst + 8) != 300000 { sv = 0 }
+    }
+    if phr_ticks != 0 { sv = 0 }
+    if fsv_save(1, "/sv2", svbuf, 2200000, fn_addr("phr_tick")) != 2200000 { sv = 0 }
+    uint64 sv2 = fs_resolve(1, "/sv2")
+    if sv2 == 0 { sv = 0 }
+    if sv2 != 0 {
+        if phr_same(sv2, svbuf, 2200000) == 0 { sv = 0 }
+    }
+    if phr_ticks != 2 { sv = 0 }
+    if fsv_left_partial_v() != 0 { sv = 0 }
+    row("save-new-ok", sv)
+    fs_unlink(1, "/sv2")
+
+    // An existing name is refused, never replaced: ArFS has no rename, so a replace
+    // that failed halfway would leave neither copy.
+    uint64 se = 1
+    uint64 oldf = fs_create(1, "/h")
+    if oldf == 0 { se = 0 }
+    if oldf != 0 {
+        if fs_write(oldf, 0, "old", 3) != 3 { se = 0 }
+    }
+    ar_clear_err()
+    if fsv_save(1, "/h", svbuf, 100, 0) != 0 { se = 0 }
+    if ar_errno() != 64 { se = 0 }
+    if oldf != 0 {
+        u8[8] ob2
+        if fs_read(oldf, 0, ob2, 8) != 3 { se = 0 }
+        if load8(ob2) != 111 { se = 0 }
+    }
+    row("save-exists-64", se)
+
+    uint64 sd = 1
+    uint64 adir = fs_resolve(1, "/a")
+    ar_clear_err()
+    if fsv_save(1, "/a", svbuf, 100, 0) != 0 { sd = 0 }
+    if ar_errno() != 64 { sd = 0 }
+    if fs_resolve(1, "/a") != adir { sd = 0 }
+    row("save-dir-64", sd)
+
+    uint64 sn = 1
+    uint64 fb1 = free_block_count()
+    uint64 fi1 = free_inode_count()
+    ar_clear_err()
+    if fsv_save(1, "/nodir/h", svbuf, 100, 0) != 0 { sn = 0 }
+    if ar_errno() != 60 { sn = 0 }
+    if fs_resolve(1, "/nodir") != 0 { sn = 0 }
+    if free_block_count() != fb1 { sn = 0 }
+    if free_inode_count() != fi1 { sn = 0 }
+    row("save-noparent", sn)
+
+    // A volume that fills mid-write: the partial file is removed and the WRITE's own
+    // code is what comes back (not the unlink's success), with every block returned.
+    uint64 sf = 1
+    uint64 filler = fs_create(1, "/filler")
+    if filler == 0 { sf = 0 }
+    uint64 foff = 0
+    while free_block_count() > 3 {
+        if fs_write(filler, foff, svbuf, 4096) != 4096 { break }
+        foff = foff + 4096
+    }
+    uint64 fb2 = free_block_count()
+    uint64 fi2 = free_inode_count()
+    if fb2 > 3 { sf = 0 }
+    ar_clear_err()
+    if fsv_save(1, "/h2", svbuf, 65536, 0) != 0 { sf = 0 }
+    if ar_errno() != 40 { sf = 0 }
+    if fs_resolve(1, "/h2") != 0 { sf = 0 }
+    if free_block_count() != fb2 { sf = 0 }
+    if free_inode_count() != fi2 { sf = 0 }
+    if fsv_left_partial_v() != 0 { sf = 0 }
+    row("save-full-unlinks", sf)
+
+    // A SHORT WRITE KEEPS ITS CODE THROUGH fs_write'S FLUSHES (re-review R-I2). The
+    // volume is full here; the write stops at the allocator's 40 and then fs_write
+    // flushes, writes the inode and flushes again. With the flush failing (begonia's
+    // UFS on a failed SYNCHRONIZE CACHE sets 14), the caller must still read 40.
+    // x86_64's virtio form of the same loss (a SUCCESSFUL flush clearing it) is
+    // test.sh's "a full virtio volume" row.
+    uint64 wk = 1
+    uint64 wf = fs_create(1, "/wfull")
+    if wf == 0 { wk = 0 }
+    uint64 wfl = bd_flush_fails_v()
+    uint64 wsel = bd_backend_sel
+    bd_backend_sel = BD_BACKEND_UFS
+    phr_ufs_flush_fails = 1
+    ar_clear_err()
+    uint64 wn = fs_write(wf, 0, svbuf, 65536)
+    uint64 wcode = ar_errno()
+    phr_ufs_flush_fails = 0
+    bd_backend_sel = wsel
+    if wn == FS_ERR { wk = 0 }
+    if wn >= 65536 { wk = 0 }
+    if wcode != 40 { wk = 0 }
+    if bd_flush_fails_v() == wfl { wk = 0 }
+    row("write-full-keeps-code", wk)
+    fs_unlink(1, "/wfull")
+    fs_unlink(1, "/filler")
+    dealloc(svbuf)
+
+    // ---- the mount generation ---------------------------------------------------
+    // An fs_mkfs REFUSED as unconfirmed never touched the volume and must not move
+    // anyone's directory. The ramdisk is "scratch", so the refusal is reached by
+    // presenting a backend that is not.
+    phr_reset_slots()
+    uint64 st = 1
+    if cwd_cd(0, "/a") != 1 { st = 0 }
+    uint64 gen0 = fs_mount_gen_v()
+    uint64 keep = bd_backend_sel
+    bd_backend_sel = BD_BACKEND_NONE
+    ar_clear_err()
+    uint64 mr = fs_mkfs()
+    bd_backend_sel = keep
+    if mr != 0 { st = 0 }
+    if ar_errno() != 342 { st = 0 }
+    if fs_mount_gen_v() != gen0 { st = 0 }
+    if cwd_of(0) != fs_resolve(1, "/a") { st = 0 }
+    // A real format: the slot is stale and the command is refused, once.
+    if fs_mkfs() == 0 { st = 0 }
+    if fs_mount_gen_v() == gen0 { st = 0 }
+    ar_clear_err()
+    if cwd_of(0) != 0 { st = 0 }
+    if ar_errno() != 507 { st = 0 }
+    ar_clear_err()
+    if cwd_of(0) != 1 { st = 0 }
+    if ar_errno() != 0 { st = 0 }
+    row("cwd-stale-507", st)
+
+    // The same through a REMOUNT of the (same) volume: the generation moves on the
+    // mount, not only on a format.
+    if phr_tree() == 0 { putsn("PHRUN setup: the test tree could not be rebuilt") }
+    phr_reset_slots()
+    uint64 sm = 1
+    if cwd_cd(0, "/a/b") != 1 { sm = 0 }
+    if cwd_cd(1, "/a/b") != 1 { sm = 0 }
+    if cwd_cd(2, "/a/b") != 1 { sm = 0 }
+    uint64 gen1 = fs_mount_gen_v()
+    if fs_mount() == 0 { sm = 0 }
+    if fs_mount_gen_v() == gen1 { sm = 0 }
+    // cd, pwd and the bare query each refuse a stale directory with 507 (and cd
+    // does not follow an ABSOLUTE path out of one: "/a" resolves from the root with
+    // or without a base, so only the refusal itself says the slot was stale).
+    ar_clear_err()
+    if cwd_cd(0, "/a") != 0 { sm = 0 }
+    if ar_errno() != 507 { sm = 0 }
+    if cwd_of(0) != 1 { sm = 0 }
+    store8(out, 120)
+    store8(out + 1, 0)
+    ar_clear_err()
+    if cwd_path(1, out) != 0 { sm = 0 }
+    if ar_errno() != 507 { sm = 0 }
+    if load8(out) != 0 { sm = 0 }
+    ar_clear_err()
+    if cwd_of(2) != 0 { sm = 0 }
+    if ar_errno() != 507 { sm = 0 }
+    row("cwd-stale-mount", sm)
+
+    // A slot at the root is root on every volume: no refusal across a remount. The
+    // generation really moved, or this row would pass whatever the rule is.
+    phr_reset_slots()
+    uint64 rn = 1
+    uint64 gen2 = fs_mount_gen_v()
+    if fs_mount() == 0 { rn = 0 }
+    if fs_mount_gen_v() == gen2 { rn = 0 }
+    ar_clear_err()
+    if cwd_of(1) != 1 { rn = 0 }
+    if ar_errno() != 0 { rn = 0 }
+    row("cwd-root-no-stale", rn)
+
+    // bd_flush counts every failure (phone-run Task 4 review M5): a success leaves
+    // the count alone, a failure moves it by exactly one and keeps its code. The
+    // RAM disk cannot fail a flush, so the failure is the dispatcher's own
+    // no-backend arm, reached by selecting a backend that does not exist.
+    uint64 fc = 1
+    uint64 ff0 = bd_flush_fails_v()
+    if bd_flush() != 1 { fc = 0 }
+    if bd_flush_fails_v() != ff0 { fc = 0 }
+    uint64 fsel = bd_backend_sel
+    bd_backend_sel = 99
+    ar_clear_err()
+    if bd_flush() != 0 { fc = 0 }
+    if ar_errno() != E_BD_NODEV { fc = 0 }
+    bd_backend_sel = fsel
+    if bd_flush_fails_v() != ff0 + 1 { fc = 0 }
+    if bd_flush() != 1 { fc = 0 }
+    if bd_flush_fails_v() != ff0 + 1 { fc = 0 }
+    row("flush-failure-counted", fc)
+
+    // ---- a module load never touches the arena (Task 6b review I1) -------------
+    // insmod is not a launch and does not claim. Before any launch begonia's arena
+    // is not initialised (arena_ready 0); a module load must still work, because a
+    // module goes in kernel memory.
+    uint64 imb = 1
+    // Its own module file: the volume was reformatted by the stale-directory rows.
+    u8[256] mb2
+    uint64 mbuf2 = mb2
+    uint64 mlen2 = phr_module_build(mbuf2)
+    uint64 modf2 = fs_create(1, "/mod")
+    if modf2 == 0 { imb = 0 }
+    if modf2 != 0 {
+        if fs_write(modf2, 0, mbuf2, mlen2) != mlen2 { imb = 0 }
+    }
+    arx_forget_prot()
+    uint64 was_ready = arena_ready
+    arena_ready = 0
+    arx_set_want_module(1)
+    ar_clear_err()
+    uint64 me = arx_load(1, "/mod")
+    if me == 0 { imb = 0  puts("  module load error ")  a64_dec(ar_errno())  nl() }
+    arx_set_want_module(0)
+    arena_ready = was_ready
+    arx_forget_prot()
+    row("insmod-before-launch", imb)
+
+    // After an upload with no launch since, the arena span holds the uploaded
+    // bytes. A module load must leave them exactly as uploaded: these bytes happen
+    // to look like two free blocks, which an arena walk would merge -- writing a
+    // new size into the upload a later `save` would store.
+    uint64 iu = 1
+    phr_overwrite()
+    uint64 hl = arena_heap_lo()
+    uint64 hlen = ar_arena_len - AR_STACK_BYTES
+    store64(hl, 0x100000 - 16)
+    store64(hl + 8, 0)
+    store64(hl + 0x100000, hlen - 0x100000 - 16)
+    store64(hl + 0x100000 + 8, 0)
+    uint64 f1 = phr_arena_fnv()
+    arx_set_want_module(1)
+    uint64 me2 = arx_load(1, "/mod")
+    if me2 == 0 { iu = 0 }
+    arx_set_want_module(0)
+    arx_forget_prot()
+    if phr_arena_fnv() != f1 { iu = 0 }
+    row("insmod-leaves-upload", iu)
+    arena_heap_reset()
+
+    puts("fails: ")  a64_dec(fails)  nl()
+    if fails == 0 { putsn("PHRUN OK") }
+    putsn("PHRUN DONE")
+    while 1 { }
+    return 0
+}
+
+// core/arx.kr asks the embedder for kernel memory when it loads a MODULE: the
+// harness's kernel-side allocator, as begonia's arx_mod_alloc uses its kernel heap
+// (Task 6b review I1's rows load one).
+fn arx_mod_alloc(uint64 n) -> uint64 { return alloc(n) }
+fn arx_mod_free(uint64 p) { dealloc(p) }
+
+// A minimal arm64 MODULE container: header, a SEGMENT table and a MODINFO table,
+// one 8-byte segment, and MODINFO {abi 1, version 1, 0, "m"}. Nothing enters it;
+// it only has to pass arx_load_image's validation and reach the allocation.
+fn phr_module_build(uint64 b) -> uint64 {
+    memset(b, 0, 256)
+    store32(b + H_MAGIC, ARX_MAGIC)
+    store16(b + H_VERSION, ARX_VERSION)
+    store16(b + H_HDRSIZE, 64)
+    store16(b + H_ARCH, ARX_ARCH_ARM64)
+    store16(b + H_FLAGS, ARX_FLAG_PIC + ARX_FLAG_MODULE)
+    store32(b + H_TABCOUNT, 2)
+    store64(b + H_TABOFF, 64)
+    store64(b + H_ENTRY, 0)
+    store64(b + H_IMGSIZE, 4096)
+    store64(b + H_ALIGN, 4096)
+    store32(b + 64 + T_KIND, ARX_KIND_SEGMENT)
+    store32(b + 64 + T_FLAGS, ARX_TFLAG_MANDATORY)
+    store64(b + 64 + T_OFF, 112)
+    store64(b + 64 + T_SIZE, S_ENTSZ)
+    store32(b + 88 + T_KIND, ARX_KIND_MODINFO)
+    store32(b + 88 + T_FLAGS, ARX_TFLAG_MANDATORY)
+    store64(b + 88 + T_OFF, 168)
+    store64(b + 88 + T_SIZE, 26)
+    store64(b + 112 + S_FILEOFF, 160)
+    store64(b + 112 + S_MEMOFF, 0)
+    store64(b + 112 + S_FILESZ, 8)
+    store64(b + 112 + S_MEMSZ, 8)
+    store32(b + 112 + S_FLAGS, 1 + ARX_SEG_X)
+    store32(b + 112 + S_ALIGN, 0)
+    store32(b + 160, 0xD65F03C0)          // ret
+    store64(b + 168, 1)
+    store64(b + 176, 1)
+    store64(b + 184, 0)
+    store8(b + 192, 109)                  // "m"
+    store8(b + 193, 0)
+    store64(b + H_CKSUM, 0)
+    store64(b + H_CKSUM, arx_checksum(b, 194))
+    return 194
+}
+
+// FNV-1a over the arena heap's first 2 MiB: the span an upload past 2 MiB covers.
+fn phr_arena_fnv() -> uint64 {
+    uint64 a = arena_heap_lo()
+    uint64 h = 0xcbf29ce484222325
+    uint64 i = 0
+    while i < 0x200000 { h = (h ^ load8(a + i)) * 0x100000001b3  i = i + 1 }
+    return h
+}

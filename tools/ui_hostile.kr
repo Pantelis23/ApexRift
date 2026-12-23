@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/ui_hostile.kr -- the hostile UI app (SP1 Plan B, D16; SPEC 11.2 X7, X8, X10, X11, XB0-XB2).
+//
+// It attacks services 13-16 through the only door a ring-3 program has, and prints what each
+// call answered, so the gate can pin every refusal by NUMBER. It uses no toolkit: the gate builds
+// it with `cat tools/ui_hostile.kr std/ui_trap_x86.kr` and
+// `krc --asm-strict --arch=x86_64 --target=none --emit=arx`, so the trap file (which defines the
+// entry, `_start`, calling app_main) comes last. Nothing here is imported.
+//
+// EVERY STEP PRINTS ONE LINE, `ui_hostile: <label> <code>[ hi]`. `code` is the service's return
+// with bit 63 cleared and `hi` is appended when bit 63 was set, because event_wait answers a
+// count or `(1 << 63) | code` (SPEC 4.1). A service that does not exist answers
+// SYS_EBADCALL (all ones), which prints as `9223372036854775807 hi`: that is XB0, the row that
+// proves the app reaches the kernel before the services exist.
+//
+// The mode is the command line the shell typed after the path (`run /h.arx --no-spin`):
+//   (none)         wait-nosurf 401 hi, present-nosurf 401, info-short 403, info 1, present-kptr 182
+//                  (buf 0x400000, the kernel image), present-rect 398, present-flags 399,
+//                  present-align 400, wait-max0 404 hi; then spins forever without a syscall
+//   --no-spin      the same steps, then exit 0
+//   --ring0        info, present, wait, clock, each 407 (wait hi): the ring-0 refusal. The
+//                  gate runs this where the caller is the kernel's own ring (plan B3)
+//   --tickcheck    info 1, then event_wait(out, 1, 500) -> `wait 0`, exit 0: the call must span
+//                  50 ticks with nothing posted (plan Review Focus 4)
+//   --info         `info <code>`, exit 0
+//   --fastexit     prints `ui_hostile: fastexit`, then exits through the SYSCALL door (service 9 by
+//                  `syscall`, not `int 0x80`): the stub's closing `swapgs` never runs, GS stays swapped
+//   --fastinfo     surface_info through the SYSCALL door -> `fastinfo <code>`, exit 0. Run under `run0`
+//                  after --fastexit it proves run0's launcher puts GS back (B3 fix round 2, review M1): a
+//                  swapped GS would hand the door's stub a GS base of 0 and the machine resets. From ring
+//                  0 the door is served (its frame says ring 3, and sysretq lands in ring 3), so 1
+//   --ignore-quit  info 1, `ui_hostile: waiting`, then event_wait(out, 64, 0xFFFFFFFF) in a loop, ignoring
+//                  every record: after the one EV_QUIT it blocks inside the service for good, so its kill
+//                  is the in-service one every time (plan D16, X8; Task B6)
+//   --quit-spin    info 1, then the same wait until an EV_QUIT record, `ui_hostile: quit seen`, then spins
+//                  in its own code with no syscall: its kill is the timer's (X8)
+//   --events       info 1, `ui_hostile: events`, then logs every record it receives, one line each,
+//                  `ui_hostile: ev <kind> <mods> <a> <b> <x> <y> <text>` (x and y signed, text the record's
+//                  bytes up to its first NUL, `-` when empty), and exits 0 after logging an EV_QUIT. It is
+//                  the instrument that shows what the compositor DELIVERS (B6, from B4's review: the
+//                  Ctrl+Alt+Q chord never arrives, plain Ctrl+Q and Alt+Q do, EV_FOCUS, the other buttons).
+//                  The TEXT `g` makes it stop at THE GATE (below) before it goes on, once nothing has arrived for
+//                  300 ms: the letting go of the `g` itself is then not among what waits at the gate
+//   --late         THE GATE first, with no surface yet, then the same as --events
+//   --gate         THE GATE, then `ui_hostile: gate` and exit 0; it never has a surface, so the desktop loop itself is
+//                  what waits. The line reaches serial only if it ever had one (the console is teed only then): XRUN
+//
+// THE GATE (B8 fix round): the app stands still in its own code until the test lets it go on, so whatever is
+// done to the keyboard and the mouse meanwhile is read by the kernel in ONE poll, on any host at any speed.
+// Nothing a ring-3 program can call would tell it, so the word it watches is written from outside: the gate
+// runs the guest with its RAM in a file, and tools/qmp-drive.py (`waitgate`, `opengate`) finds the block
+// { UH_GATE_M1, UH_GATE_M0, 1 } there and sets the 1 to 2. M1 comes first because the compiler lays the
+// constants out in the image as M0, M1, 1: in that order every copy of the image would read as a gate (it did:
+// five of them). The loop calls time_ns so it is not killed as a
+// program that never makes a system call; a UI app must still be let go within `uihang`.
+//
+// Exit codes: 0 (all modes but the spins); 2 an allocation refused (the gate's too); 4 an --events wait refused.
+
+static u8[160] UH_LINE
+static uint64 UH_LL = 0
+static uint64 UH_SPIN = 0
+static uint64 UH_GATE = 0
+const u64 UH_GATE_M0 = 0x3A7C51E90B64D28F
+const u64 UH_GATE_M1 = 0xC5183EF67A9B024D
+
+fn uh_str(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 {
+        if UH_LL < 120 {
+            store8(UH_LINE + UH_LL, load8(s + i))
+            UH_LL = UH_LL + 1
+        }
+        i = i + 1
+    }
+}
+
+fn uh_dec(uint64 v) {
+    u8[24] tmp
+    uint64 n = 0
+    uint64 t = v
+    if t == 0 {
+        store8(tmp, 48)
+        n = 1
+    }
+    while t != 0 {
+        store8(tmp + n, 48 + (t % 10))
+        t = t / 10
+        n = n + 1
+    }
+    uint64 i = 0
+    while i < n {
+        if UH_LL < 120 {
+            store8(UH_LINE + UH_LL, load8(tmp + (n - 1 - i)))
+            UH_LL = UH_LL + 1
+        }
+        i = i + 1
+    }
+}
+
+fn uh_streq(uint64 a, uint64 b) -> uint64 {
+    uint64 i = 0
+    while load8(a + i) == load8(b + i) {
+        if load8(a + i) == 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// `ui_hostile: <label> <code>[ hi]` + newline, in one write
+fn uh_report(uint64 label, uint64 r) {
+    UH_LL = 0
+    uh_str("ui_hostile: ")
+    uh_str(label)
+    uh_str(" ")
+    uh_dec(r & 0x7FFFFFFFFFFFFFFF)
+    if (r >> 63) != 0 { uh_str(" hi") }
+    store8(UH_LINE + UH_LL, 10)
+    write(1, UH_LINE, UH_LL + 1)
+    UH_LL = 0
+}
+
+fn uh_say(uint64 s) {
+    UH_LL = 0
+    uh_str(s)
+    store8(UH_LINE + UH_LL, 10)
+    write(1, UH_LINE, UH_LL + 1)
+    UH_LL = 0
+}
+
+// a signed 32-bit field as decimal (event x and y are i32)
+fn uh_i32(uint64 v) {
+    uint64 t = v & 0xFFFFFFFF
+    if (t >> 31) != 0 {
+        uh_str("-")
+        t = 0x100000000 - t
+    }
+    uh_dec(t)
+}
+
+// one event record (32 bytes at r), logged as `ui_hostile: ev <kind> <mods> <a> <b> <x> <y> <text>`
+fn uh_ev(uint64 r) {
+    UH_LL = 0
+    uh_str("ui_hostile: ev ")
+    uh_dec(load16(r))
+    uh_str(" ")
+    uh_dec(load16(r + 2))
+    uh_str(" ")
+    uh_dec(load32(r + 16))
+    uh_str(" ")
+    uh_dec(load32(r + 20))
+    uh_str(" ")
+    uh_i32(load32(r + 8))
+    uh_str(" ")
+    uh_i32(load32(r + 12))
+    uh_str(" ")
+    uint64 i = 0
+    while i < 8 && load8(r + 24 + i) != 0 {
+        if UH_LL < 120 {
+            store8(UH_LINE + UH_LL, load8(r + 24 + i))
+            UH_LL = UH_LL + 1
+        }
+        i = i + 1
+    }
+    if i == 0 { uh_str("-") }
+    store8(UH_LINE + UH_LL, 10)
+    write(1, UH_LINE, UH_LL + 1)
+    UH_LL = 0
+}
+
+// wait at the gate; 0 when there was no memory for its block
+fn uh_gate() -> uint64 {
+    if UH_GATE == 0 {
+        UH_GATE = alloc(24)
+        if UH_GATE == 0 { return 0 }
+    }
+    store64(UH_GATE, UH_GATE_M1)
+    store64(UH_GATE + 8, UH_GATE_M0)
+    store64(UH_GATE + 16, 1)
+    while load64(UH_GATE + 16) == 1 { UH_SPIN = UH_SPIN ^ time_ns() }
+    return 1
+}
+
+// 1 iff one of the n records at ev is an EV_QUIT (kind 11)
+fn uh_has_quit(uint64 ev, uint64 n) -> uint64 {
+    uint64 i = 0
+    while i < n {
+        if load16(ev + i * 32) == 11 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// rect = x | y<<16 | w<<32 | h<<48
+fn uh_rect(uint64 x, uint64 y, uint64 w, uint64 h) -> uint64 {
+    return x | (y << 16) | (w << 32) | (h << 48)
+}
+
+// the hostile steps, in SPEC's refusal order. out is a 64-byte block (the info record is 48)
+fn uh_steps(uint64 out) -> uint64 {
+    uh_report("wait-nosurf", ui_svc_event_wait(out, 1, 0))
+    uh_report("present-nosurf", ui_svc_present(out, 0, 0))
+    uh_report("info-short", ui_svc_surface_info(out, 47, 0))
+    uint64 r = ui_svc_surface_info(out, 48, 0)
+    uh_report("info", r)
+    // a buffer that IS the whole surface, so the later refusals are the rect, the flags and the
+    // alignment and not the pointer check (which comes before the rect)
+    uint64 w = load32(out + 8)
+    uint64 h = load32(out + 12)
+    uint64 buf = 0
+    if r == 1 { buf = alloc(w * 4 * h) }
+    uh_report("present-kptr", ui_svc_present(0x400000, uh_rect(0, 0, 8, 8), 0))
+    if buf == 0 {
+        uh_say("ui_hostile: alloc 0")
+        return 2
+    }
+    uh_report("present-rect", ui_svc_present(buf, uh_rect(w - 7, 0, 8, 8), 0))
+    uh_report("present-flags", ui_svc_present(buf, uh_rect(0, 0, 8, 8), 2))
+    uh_report("present-align", ui_svc_present(buf + 1, uh_rect(0, 0, 8, 8), 0))
+    uh_report("wait-max0", ui_svc_event_wait(out, 0, 0))
+    return 0
+}
+
+// THE SYSCALL DOOR, locally: the trap file is int 0x80 only (S-TRAPABI pins it), so the two fast-door
+// modes carry their own raw wrappers. rcx and r11 are the instruction's own (return RIP, RFLAGS).
+fn uh_fast1(uint64 n, uint64 a1) -> uint64 {
+    uint64 r = 0
+    asm { "syscall" } in(n -> rax, a1 -> rdi) out(rax -> r) clobbers(rcx, r11)
+    return r
+}
+fn uh_fast3(uint64 n, uint64 a1, uint64 a2, uint64 a3) -> uint64 {
+    uint64 r = 0
+    asm { "syscall" } in(n -> rax, a1 -> rdi, a2 -> rsi, a3 -> rdx) out(rax -> r) clobbers(rcx, r11)
+    return r
+}
+
+// --events at a `g`: log what still comes until 300 ms bring nothing, then wait at the gate. 1, or app_main's
+// exit code: 0 after an EV_QUIT, 2 with no memory
+fn uh_gate_quiet() -> uint64 {
+    uint64 ev = alloc(2048)
+    if ev == 0 { return 2 }
+    uint64 n = 1
+    while n != 0 {
+        n = ui_svc_event_wait(ev, 64, 300)
+        if (n >> 63) != 0 { return 4 }
+        uint64 k = 0
+        while k < n {
+            uh_ev(ev + k * 32)
+            k = k + 1
+        }
+        if uh_has_quit(ev, n) == 1 { return 0 }
+    }
+    if uh_gate() == 0 { return 2 }
+    return 1
+}
+
+fn app_main() -> uint64 {
+    uint64 out = alloc(64)
+    if out == 0 { return 2 }
+    uint64 cl = app_cmdline()
+    uint64 mode = 0
+    if cl != 0 {
+        if uh_streq(cl, "--no-spin") == 1 { mode = 1 }
+        if uh_streq(cl, "--ring0") == 1 { mode = 2 }
+        if uh_streq(cl, "--tickcheck") == 1 { mode = 3 }
+        if uh_streq(cl, "--info") == 1 { mode = 4 }
+        if uh_streq(cl, "--fastexit") == 1 { mode = 5 }
+        if uh_streq(cl, "--fastinfo") == 1 { mode = 6 }
+        if uh_streq(cl, "--ignore-quit") == 1 { mode = 7 }
+        if uh_streq(cl, "--quit-spin") == 1 { mode = 8 }
+        if uh_streq(cl, "--events") == 1 { mode = 9 }
+        if uh_streq(cl, "--late") == 1 { mode = 10 }
+        if uh_streq(cl, "--gate") == 1 {
+            if uh_gate() == 0 { return 2 }
+            uh_say("ui_hostile: gate")
+            return 0
+        }
+    }
+    if mode == 10 {
+        if uh_gate() == 0 { return 2 }
+    }
+    if mode >= 7 {
+        // 64 records of 32 bytes: the most one event_wait may return
+        uint64 ev = alloc(2048)
+        if ev == 0 { return 2 }
+        uh_report("info", ui_svc_surface_info(out, 48, 0))
+        if mode == 7 {
+            uh_say("ui_hostile: waiting")
+            // every record ignored, EV_QUIT included: the wait after it never returns
+            while 1 == 1 {
+                ui_svc_event_wait(ev, 64, 0xFFFFFFFF)
+            }
+        }
+        if mode == 8 {
+            uint64 q = 0
+            while q == 0 {
+                uint64 n = ui_svc_event_wait(ev, 64, 0xFFFFFFFF)
+                if (n >> 63) == 0 { q = uh_has_quit(ev, n) }
+            }
+            uh_say("ui_hostile: quit seen")
+            // no syscall from here on: only the timer can end this
+            while 1 == 1 {
+                UH_SPIN = UH_SPIN + 1
+            }
+        }
+        uh_say("ui_hostile: events")
+        while 1 == 1 {
+            uint64 m = ui_svc_event_wait(ev, 64, 0xFFFFFFFF)
+            if (m >> 63) != 0 {
+                uh_report("events-wait", m)
+                return 4
+            }
+            uint64 k = 0
+            while k < m {
+                uh_ev(ev + k * 32)
+                if load16(ev + k * 32) == 8 && load8(ev + k * 32 + 24) == 103 {
+                    uint64 g = uh_gate_quiet()
+                    if g != 1 { return g }
+                }
+                k = k + 1
+            }
+            if uh_has_quit(ev, m) == 1 { return 0 }
+        }
+    }
+    if mode == 5 {
+        uh_say("ui_hostile: fastexit")
+        uh_fast1(9, 0)
+        return 3
+    }
+    if mode == 6 {
+        uh_report("fastinfo", uh_fast3(13, out, 48, 0))
+        return 0
+    }
+    if mode == 4 {
+        uh_report("info", ui_svc_surface_info(out, 48, 0))
+        return 0
+    }
+    if mode == 3 {
+        uh_report("info", ui_svc_surface_info(out, 48, 0))
+        uh_report("wait", ui_svc_event_wait(out, 1, 500))
+        return 0
+    }
+    if mode == 2 {
+        uh_report("info", ui_svc_surface_info(out, 48, 0))
+        uh_report("present", ui_svc_present(out, 0, 0))
+        uh_report("wait", ui_svc_event_wait(out, 1, 0))
+        uh_report("clock", ui_svc_clock(out, 24))
+        return 0
+    }
+    uint64 rc = uh_steps(out)
+    if rc != 0 { return rc }
+    if mode == 1 { return 0 }
+    // no syscall in the loop: the timer is what has to end this
+    while 1 == 1 {
+        UH_SPIN = UH_SPIN + 1
+    }
+    return 0
+}

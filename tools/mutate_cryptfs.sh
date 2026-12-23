@@ -84,7 +84,7 @@ run_case M1
 # whole volume and two identical plaintext blocks are identical on disk.
 echo "=== M2: every block is encrypted as data unit 0 ==="
 restore
-sed -i 's|    uint64 dev = n + CRYPT_HDR_BLOCKS|    uint64 dev = 0|g' "$F"
+sed -i 's|    uint64 dev = n + CRYPT_HDR_BLOCKS|    uint64 dev = 0|g' "$F"   # lines: 2
 grep -q 'uint64 dev = 0' "$F" || { echo "  M2 did not apply"; exit 2; }
 run_case M2
 

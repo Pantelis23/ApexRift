@@ -64,6 +64,7 @@
 #   real one.
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$DIR/tools/handset_guard.sh" talk || exit 5
 # The pinned compiler, resolved as test.sh resolves it, for the pre-flight run
 # below. A sibling KernRift working tree is the fallback and not the default: the
 # pin is what every other measurement in this tree is taken with.
@@ -111,6 +112,10 @@ WANT="$(grep -aoE '20[0-9]{6}-[0-9]{6}-[0-9a-z]+' "$IMG" | sort -u)"
 [ -n "$WANT" ] || { say "no build id in $IMG"; exit 1; }
 [ "$(printf '%s\n' "$WANT" | wc -l)" = "1" ] || { say "more than one build id in $IMG:"; echo "$WANT"; exit 1; }
 say "new build $WANT, $(stat -c%s "$IMG") bytes"
+# THE BAKED-IN BLOBS (controller, 2026-12-07). An Image built where build-phone/
+# lacks its gitignored inputs boots fine and has no krc, kr or self-source on the
+# phone; one went to the handset unnoticed. Warned about loudly, never refused.
+tools/image-slots.sh "$IMG" | sed 's/^/[swap] /'
 
 # --- STAGE 0: THE IMAGE IS RUN BEFORE THE PHONE IS ----------------------------
 #
@@ -240,6 +245,34 @@ if [ -z "$HAVE" ]; then
 fi
 say "running build $HAVE, boot seq ${SEQ0:-unknown}"
 if [ "$HAVE" = "$WANT" ] && [ "$FORCE" = 0 ]; then say "already running $WANT"; exit 0; fi
+
+# --- THE PAGE RULE (docs/PHONE.md) --------------------------------------------------
+#
+# The trampoline leaves the running kernel's L2 table in the cache. A new kernel that does
+# not drop stale lines goes mute if its L1 table is on that page, and hangs if its vector
+# statics are. Both addresses are known before anything is sent: the running kernel prints
+# its table in `mmu`, and tools/tablepages.kr reads the Image. 14 of the 43 logged jumps
+# met a rule and all 14 failed; no other jump did.
+#
+# WARNED, NEVER REFUSED, like the blob check above: a kernel with beg_adopt_caches is safe
+# on any page and is not warned about. "Could not tell" is said out loud, because silence
+# would read as "safe".
+TPW="$(mktemp -d)"
+if "$KRC" --asm-strict --arch=x86_64 --target=linux --emit=elfexe \
+        "$DIR/tools/tablepages.kr" -o "$TPW/tp" > "$TPW/build.txt" 2>&1; then
+    OLDL1="$(run 5 "mmu" | sed -n 's/^l1 table  *\([0-9a-fx]*\)$/\1/p' | tail -1)"
+    "$TPW/tp" "$IMG" "${OLDL1:-none}" > "$TPW/rule"; TPRC=$?
+    sed 's/^/[swap] /' "$TPW/rule"
+    case "$TPRC" in
+        0) say "page rule: no clash with the running kernel's tables (l1 $OLDL1)" ;;
+        3) say "page rule: THIS JUMP IS EXPECTED TO FAIL. Jump from a kernel with its tables on"
+           say "  another page (a reboot gives the flashed one) or move the image's. Swapping anyway." ;;
+        *) say "page rule: NOT CHECKED (the running kernel's table: ${OLDL1:-not printed})" ;;
+    esac
+else
+    say "page rule: NOT CHECKED (tools/tablepages.kr did not compile)"
+fi
+rm -rf "$TPW"
 if [ "$FORCE" = 1 ] && ! [[ "$SEQ0" =~ ^[0-9]+$ ]]; then
     say "STAGE identity: --force needs the running kernel's boot seq, and \`version\` did not report one"
     say "  without it a fresh boot cannot be told from the old one -- refusing"
@@ -367,8 +400,8 @@ if [ "$GOT" != "$WANT" ]; then
     say "  handoff log from the kernel that answered:"
     run 5 "hlog" | sed 's/^/    /'
     # AND THE USB WITNESS, WHICH IS THE ONE THAT SAYS *WHY*. A wedged swap ends
-    # with the jumped kernel writing eight kind-12 events -- the USB counters as
-    # they stood when it gave up -- and resetting. The handoff log above proves
+    # with the jumped kernel writing its kind-12 events -- the USB counters, and
+    # the volume, UFS and DMA-window state, as they stood when it gave up -- and resetting. The handoff log above proves
     # the kernel reached its shell; only these say what stopped afterwards.
     #
     # It went unread for the whole of the mute-swap hunt because nothing printed
@@ -376,7 +409,7 @@ if [ "$GOT" != "$WANT" ]; then
     # `rec tail 200` by hand, and the ring had already buried it at 40. A
     # diagnosis that depends on someone remembering to look is one that does not
     # happen. Decoded in docs/PHONE.md; the index is the top byte.
-    say "  USB counters the jumped kernel left behind (kind 12, idx in top byte):"
+    say "  USB counters the jumped kernel left behind (kind 12, hex index in the top byte):"
     run 8 "rec tail 200" | grep -a "kind 12" | sed 's/^/    /'
     exit 6
 fi

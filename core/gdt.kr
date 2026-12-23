@@ -96,6 +96,38 @@ fn gdt_ist1_intact() -> uint64 {
     return 0
 }
 
+// THE IST1 HIGH-WATER MARK (SP1 Plan B, D17). The stack is painted at boot with a pattern that no
+// frame, return address or saved register is likely to equal, and the depth the stack has ever
+// reached is the distance from the top to the first qword that is NOT the paint. The paint starts
+// at ist1_stack + 8, past the guard word (which gdt_ist1_intact() keeps checking), and ends at
+// gdt_ist1_top(), where the CPU's first push lands. The scan runs UP from the base, so an overflow
+// that ate the paint shows as a full stack and a never-used one as 0.
+static uint64 IST1_PAINT = 0x5A5A5A5A5A5A5A5A
+
+fn gdt_ist1_paint() {
+    uint64 p = ist1_stack + 8
+    uint64 top = gdt_ist1_top()
+    while p < top {
+        store64(p, IST1_PAINT)
+        p = p + 8
+    }
+}
+
+// bytes of IST1 that have ever been used: gdt_ist1_top() minus the lowest qword that is not paint
+fn gdt_ist1_highwater() -> uint64 {
+    uint64 p = ist1_stack + 8
+    uint64 top = gdt_ist1_top()
+    while p < top {
+        if load64(p) != IST1_PAINT { return top - p }
+        p = p + 8
+    }
+    return 0
+}
+
+// the kernel stacks' size, for the `ui` line (`of N bytes`). The NAME is d0-netcon's
+// (`fn gdt_kstack_size() -> uint64 { return KSTACK_SIZE }`), so the merge takes its line.
+fn gdt_kstack_size() -> uint64 { return 16384 }
+
 // RSP0's top, 16-byte aligned. Same shape as gdt_ist1_top, same reason.
 fn gdt_rsp0_top() -> uint64 {
     uint64 top = rsp0_stack + 16384
@@ -139,6 +171,7 @@ fn gdt_init() -> uint64 {
     memset(tss_body, 0, 104)
     memset(ist1_stack, 0, 16384)
     store64(ist1_stack, IST1_GUARD)
+    gdt_ist1_paint()
     memset(rsp0_stack, 0, 16384)
     store64(rsp0_stack, RSP0_GUARD)
 

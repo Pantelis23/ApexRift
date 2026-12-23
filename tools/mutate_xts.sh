@@ -81,7 +81,7 @@ run_case M1
 # in one block encrypt identically.
 echo "=== M2: the tweak never advances ==="
 restore
-sed -i 's|^        xts_mul_alpha(XTS_T)$|        // xts_mul_alpha(XTS_T)|' "$F"
+sed -i 's|^        xts_mul_alpha(XTS_T)$|        // xts_mul_alpha(XTS_T)|' "$F"   # lines: 2
 grep -q '// xts_mul_alpha(XTS_T)' "$F" || { echo "  M2 did not apply"; exit 2; }
 run_case M2
 

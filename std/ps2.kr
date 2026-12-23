@@ -93,7 +93,16 @@ const u64 PS2_EMPTY = 0xFFFFFFFFFFFFFFFF
 
 // How long the bounded waits spin before giving up. Absent hardware must not
 // hang the machine: on bare metal there is no watchdog and no way out.
+//
+// THIS COUNTS LOOPS, NOT TIME: every turn reads a port, so a wait that ends with nothing took
+// 464 ms in a KVM guest and 14 ms under TCG. ps2_wait_read, which is for the bring-up, is bounded by it alone.
 const u64 PS2_WAIT_SPINS = 100000
+// ps2_wait_aux and ps2_wait_write run while the mouse is in use, with interrupts masked, so they end at this many
+// TSC cycles too, whichever comes first: 40 to 100 ms at 5 to 2 GHz (43 ms in the KVM guest). A PS/2 device must answer
+// within 20 ms, which leaves room up to 10 GHz. Timer ticks are lost for that long.
+// Both look at the clock BEFORE the status, so the last look at the port is never older than the decision: a virtual
+// CPU that was not run for longer than that still finds what came meanwhile.
+const u64 PS2_WAIT_CYCLES = 200000000
 
 // 256 bytes is ~85 mouse packets. A poll loop that runs faster than the mouse
 // reports (100 Hz by default) never gets close.
@@ -103,13 +112,70 @@ static u64 ps2_kbd_tail = 0
 static u8[256] ps2_aux_ring
 static u64 ps2_aux_head = 0
 static u64 ps2_aux_tail = 0
-// Set when a ring was full and a byte was dropped. std/mouse.kr watches this:
-// a lost byte desynchronises the 3-byte packet stream, and the only sound
+// Set when the MOUSE ring was full and a byte was dropped. std/mouse.kr watches
+// this: a lost byte desynchronises the 3-byte packet stream, and the only sound
 // recovery is a device-level reset, not a guess about where a packet starts.
+//
+// IT LATCHES: until it is cleared every further mouse byte is dropped too, so
+// what the ring holds is always an unbroken run of the bytes that came BEFORE
+// the first one lost. Without that, a pop would make room and bytes from after
+// the hole would be appended behind it, and no reader could tell where the
+// good packets end. Flush the ring before clearing it (mouse_resync does).
+//
+// The keyboard ring has its own count and no latch: its bytes need no framing,
+// and a full keyboard ring says nothing about the mouse's packets.
 static u64 ps2_overflow = 0
+static u64 ps2_kbd_drops = 0
+
+// KEYBOARD BYTES WERE LOST HERE: 1 at the slot the first lost byte would have had. When the reader gets
+// that far (ps2_kbd_settle) every Shift, Ctrl and Alt counts as let go, because a
+// release may be among the lost bytes. That can be wrong, and then the key has to be pressed
+// again; keeping them can be wrong too, and then every later key and click is a Ctrl+key
+// and a Ctrl+click until somebody thinks of tapping Ctrl. Caps Lock is not held and is left alone.
+static u8[256] ps2_kbd_hole
+// 1 when the last byte lost was the E0 of a two-byte code: the second one goes with it,
+// or a right Ctrl's would be read as the left Ctrl's, whose release never comes.
+static u64 ps2_kbd_half = 0
+
+// THE ORDER BETWEEN THE TWO RINGS. Mouse bytes are numbered as they are put, and a
+// keyboard byte is given the number of the last mouse byte before it, so a reader of
+// both devices can take a key and a click in the order they were made: a key typed
+// right after a click must not reach the field that had the focus before it, and a
+// Ctrl let go right after a click was held at it.
+static u64 ps2_count = 0
+static u64[256] ps2_kbd_no
+static u64[256] ps2_aux_no
 
 fn ps2_overflowed() -> u64 { return ps2_overflow }
 fn ps2_clear_overflow() { ps2_overflow = 0 }
+// Keyboard bytes dropped since boot because the keyboard ring was full.
+fn ps2_kbd_dropped() -> u64 { return ps2_kbd_drops }
+
+fn ps2_aux_put(u64 b) {
+    u64 nh = (ps2_aux_head + 1) % 256
+    if ps2_overflow != 0 || nh == ps2_aux_tail {
+        ps2_overflow = 1
+        return
+    }
+    store8(ps2_aux_ring + ps2_aux_head, b)
+    ps2_count = ps2_count + 1
+    ps2_aux_no[ps2_aux_head] = ps2_count
+    ps2_aux_head = nh
+}
+
+fn ps2_kbd_put(u64 b) {
+    u64 nk = (ps2_kbd_head + 1) % 256
+    if nk == ps2_kbd_tail || ps2_kbd_half != 0 {
+        ps2_kbd_drops = ps2_kbd_drops + 1
+        store8(ps2_kbd_hole + ps2_kbd_head, 1)
+        ps2_kbd_half = 0
+        if b == PS2_SC_EXTENDED { ps2_kbd_half = 1 }
+        return
+    }
+    store8(ps2_kbd_ring + ps2_kbd_head, b)
+    ps2_kbd_no[ps2_kbd_head] = ps2_count
+    ps2_kbd_head = nk
+}
 
 // Read every byte the controller currently has, routing each to its ring.
 // Cheap when idle: one status read.
@@ -119,21 +185,34 @@ fn ps2_drain() {
         u64 st = inb(PS2_STATUS)
         if (st & PS2_STATUS_OUTPUT_FULL) == 0 { return }
         u64 b = inb(PS2_DATA)
-        if (st & PS2_STATUS_AUX) != 0 {
-            u64 nh = (ps2_aux_head + 1) % 256
-            if nh == ps2_aux_tail { ps2_overflow = 1 } else {
-                store8(ps2_aux_ring + ps2_aux_head, b)
-                ps2_aux_head = nh
-            }
-        } else {
-            u64 nk = (ps2_kbd_head + 1) % 256
-            if nk == ps2_kbd_tail { ps2_overflow = 1 } else {
-                store8(ps2_kbd_ring + ps2_kbd_head, b)
-                ps2_kbd_head = nk
-            }
-        }
+        if (st & PS2_STATUS_AUX) != 0 { ps2_aux_put(b) } else { ps2_kbd_put(b) }
         guard = guard + 1
     }
+}
+
+// The order number of the oldest byte waiting in each ring, PS2_EMPTY when there is none.
+// ps2_key_no() drains the port first; a reader takes it as the limit for
+// std/mouse.kr's mouse_poll_edge_until(), then takes the key. With no key waiting the
+// limit is ps2_last_no(), the last number given out: a key may arrive any moment, and
+// what the mouse does after it must not be taken before it. Interrupts masked.
+fn ps2_last_no() -> u64 { return ps2_count }
+// Afterwards ps2_shift_held() and the others are right for a click made before that key.
+fn ps2_key_no() -> u64 {
+    ps2_drain()
+    ps2_kbd_settle()
+    if ps2_kbd_tail == ps2_kbd_head { return PS2_EMPTY }
+    return ps2_kbd_no[ps2_kbd_tail]
+}
+fn ps2_aux_next_no() -> u64 {
+    if ps2_aux_tail == ps2_aux_head { return PS2_EMPTY }
+    return ps2_aux_no[ps2_aux_tail]
+}
+
+// The reader has taken every byte from before a loss: see ps2_kbd_hole.
+fn ps2_kbd_settle() {
+    if load8(ps2_kbd_hole + ps2_kbd_tail) == 0 { return }
+    store8(ps2_kbd_hole + ps2_kbd_tail, 0)
+    ps2_release_held()
 }
 
 // A POPPED SLOT IS ZEROED. The keyboard ring holds typed input as make/break
@@ -142,6 +221,7 @@ fn ps2_drain() {
 // later keystrokes overwrote it. The mouse ring below is not typed input and
 // keeps the plain pop.
 fn ps2_kbd_pop() -> u64 {
+    ps2_kbd_settle()
     if ps2_kbd_tail == ps2_kbd_head { return PS2_EMPTY }
     u64 b = load8(ps2_kbd_ring + ps2_kbd_tail)
     store8(ps2_kbd_ring + ps2_kbd_tail, 0)
@@ -165,11 +245,14 @@ fn ps2_aux_flush() {
 // Also here rather than in std/mouse.kr, so that every access to 0x60/0x64
 // lives in one file. mouse.kr is protocol only.
 
-// Wait for the input buffer to drain so a write will not be lost. 0 on timeout.
+// Wait for the input buffer to drain so a write will not be lost. 0 on timeout (PS2_WAIT_CYCLES).
 fn ps2_wait_write() -> u64 {
     u64 i = 0
+    u64 t0 = rdtsc()
     while i < PS2_WAIT_SPINS {
+        u64 t = rdtsc() - t0
         if (inb(PS2_STATUS) & PS2_STATUS_INPUT_FULL) == 0 { return 1 }
+        if t > PS2_WAIT_CYCLES { return 0 }
         cpu_relax()
         i = i + 1
     }
@@ -183,6 +266,30 @@ fn ps2_wait_read() -> u64 {
     u64 i = 0
     while i < PS2_WAIT_SPINS {
         if (inb(PS2_STATUS) & PS2_STATUS_OUTPUT_FULL) != 0 { return inb(PS2_DATA) }
+        cpu_relax()
+        i = i + 1
+    }
+    return PS2_EMPTY
+}
+
+// The same wait once streaming HAS started: the next byte from the AUXILIARY
+// device. The keyboard shares the port, so a key pressed while a mouse command
+// waits for its answer can come first; that byte goes to the keyboard ring,
+// where ps2_poll finds it. (Read as the answer and thrown away, a lost release
+// leaves Shift or Ctrl held.) PS2_EMPTY when the mouse says nothing.
+fn ps2_wait_aux() -> u64 {
+    u64 i = 0
+    u64 t0 = rdtsc()
+    while i < PS2_WAIT_SPINS {
+        u64 t = rdtsc() - t0
+        u64 st = inb(PS2_STATUS)
+        if (st & PS2_STATUS_OUTPUT_FULL) != 0 {
+            u64 b = inb(PS2_DATA)
+            if (st & PS2_STATUS_AUX) != 0 { return b }
+            ps2_kbd_put(b)                              // and look again: the answer may be behind it
+        } else {
+            if t > PS2_WAIT_CYCLES { return PS2_EMPTY }
+        }
         cpu_relax()
         i = i + 1
     }
@@ -254,6 +361,13 @@ fn ps2_init() {
     ps2_set(0x34, 46, 62)        // . >
     ps2_set(0x35, 47, 63)        // / ?
     ps2_set(0x01, 27, 27)        // escape
+    ps2_release_held()
+    ps2_caps_on    = 0
+    ps2_ready      = 1
+}
+
+// No Shift, Ctrl or Alt is down, and no code is half read.
+fn ps2_release_held() {
     ps2_shift_down = 0
     ps2_lshift_down = 0
     ps2_rshift_down = 0
@@ -262,9 +376,7 @@ fn ps2_init() {
     ps2_rctrl_down = 0
     ps2_lalt_down  = 0
     ps2_ralt_down  = 0
-    ps2_caps_on    = 0
     ps2_extended   = 0
-    ps2_ready      = 1
 }
 
 // --- modifier state ---------------------------------------------------------
@@ -368,6 +480,19 @@ fn ps2_feed(u64 sc) -> u64 {
         }
     }
     return ch
+}
+
+// Forget every key typed so far: what is pending is consumed and returned to
+// nobody. The modifiers are still tracked, so a Shift held or let go in those
+// bytes is known afterwards. Call it with interrupts masked, like ps2_poll.
+fn ps2_discard() {
+    if ps2_ready == 0 { ps2_init() }
+    ps2_drain()
+    loop {
+        u64 sc = ps2_kbd_pop()
+        if sc == PS2_EMPTY { break }
+        ps2_feed(sc)
+    }
 }
 
 // Block until a key is pressed. Uses PAUSE so the spin is cheap.

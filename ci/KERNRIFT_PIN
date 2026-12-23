@@ -733,6 +733,148 @@ KERNRIFT_REPO=https://github.com/Heniokhos-Systems/KernRift.git
 #     carries both as byte copies and they are re-synced in the same commit.
 # 74 of 219 sweep builds change, and every change is one of the classes
 # above; ARX and hosted builds of code with no atomics are byte-identical.
-KERNRIFT_REF=23ee9d8055e755ef5f8d842bb0599c1e16ac6d89
-SEED_RELEASE=v2.9.0
+# Moved to 6440165a (KernRift main, PUSHED; 43 commits on 23ee9d8) and the seed
+# to v2.11.0 (KernRift's own workflows moved to it in 27e24cfb). A PREFERENCE,
+# not a hard dependency: nothing in ApexRift needs a feature of this range, and
+# the tree builds and passes under 23ee9d8 as it does under this. Why move:
+# to stay near KernRift main instead of letting the gap grow, and to take the
+# fixes below. What the range holds:
+#   - S1 small fixes (#356, #357, #370, #379, #383). #383: a static initialiser
+#     the compiler used to DROP (arrays, structs) or MISREAD (an integer
+#     literal into a float static, a float literal into an integer static) is
+#     now a located compile error, and so is any non-constant initialiser;
+#     `static f64 z = 0`, which used to work, is refused too (KernRift
+#     f5083347). All 301 tracked .kr files were compiled with both compilers:
+#     no #383 refusal anywhere, and the 41 buildable files are byte-identical.
+#     #356: arm64 PE, arm64 Mach-O and Android emitted the static block twice;
+#     now once. In tools/arshcli.kr built --arch=arm64 --target=windows the
+#     removed 242128 B of .text were an unreferenced second copy of the static
+#     block (data), not code (file 602112 -> 359936 B). #357 pins the
+#     reserved-word list; #370 --emit=lkm endbr64; #379 differential-test
+#     harnesses.
+#   - extern float returns move from s0/d0 and xmm0 into x0/rax, and the parser
+#     registers float and signed return types for extern fn declarations
+#     (1b2312c6, 65edc193, 62e0b2b2). Safe for ApexRift because the Windows
+#     arshcli builds' 29 extern fns (via KernRift's std/win32.kr) all return
+#     u64 or nothing.
+#   - PE: LoadLibraryA and GetProcAddress join the kernel32 import table
+#     (4e31bfe5; 90 loads shift slot), so every Windows PE changes bytes: 914
+#     differ in the x86_64 arshcli.exe (same size), and the arm64 one differs
+#     from this as well as from #356. The arm64 PE is build-only in ApexRift
+#     (Wine runs only the x86_64 exe).
+#   - new back ends ApexRift does not use: --emit=so, --emit=apk (AXML, v2
+#     signing, DEX media service, std/android.kr), macOS Apple Silicon code
+#     signature and chained fixups, --minimal-imports for PE, Android
+#     DT_NEEDED pruning.
+#   - the bootstrap seed v2.9.0 -> v2.11.0 (ci/bootstrap-krc.sh fetches it;
+#     the self-compile reaches a fixed point, krc3 == krc4).
+# Byte identity, measured: a krc wrapper logged the md5 of every -o output of
+# a full test.sh under 23ee9d8 and under this pin over the same tree (135
+# compiles, 110 distinct invocations). 105 invocations are byte-identical,
+# including the x86_64 multiboot and UEFI kernels, every arm64 test kernel,
+# the begonia image (begonia_image.bin 44a45475..., 1797304 B), kr.arx,
+# batload, begoniapack, krgzip, mkbootimg. The 5 that differ are all
+# explained: the four Windows PEs above (arshcli x86_64, arshcli arm64, the
+# arshcli mutant, KernRift's own tests/fixtures/w32_hold.kr) and
+# uefi_krc_arx.kr, which is built FROM KernRift's own build/krc.kr and so
+# must change when the pin does. The vendored std/ copies are unchanged: the
+# four that differ from KernRift's (alloc, gzip, net, time) differ identically
+# under both pins, and KernRift's std/ gained only android.kr. The phone's
+# baked krc_begonia.arx and self_begonia.kr change because they ARE the
+# compiler: the begonia boot image grows 2859008 -> 2926592 B and its stack
+# headroom falls 2073301 -> 1911256 B (budget 1048576).
+# Moved to 50d7eedb (KernRift main, PUSHED; 41 commits on 6440165a); the seed
+# stays v2.11.0 (KernRift's workflows still download it). A PREFERENCE for main
+# as of this commit (main builds and passes under 6440165a as under this), but
+# NOT for the branches behind it: d0-netcon needs wbinvd and ud2 and, under
+# 6440165a, can only write them as raw hex (0F 09, 0F 0B), which reopens G18.
+# At its merge they become the R7a mnemonics (byte-identical output, measured:
+# 4191ac53 both ways), and from then on this pin is a HARD DEPENDENCY: under
+# 6440165a the tree stops building (`unrecognized asm instruction 'wbinvd'`).
+# So krc-repin3 merges before d0-netcon, and no later pin may go below
+# 50d7eedb. What the range holds:
+#   - R7a: x86_64 inline asm gains wbinvd (0F09), invd (0F08), ud2 (0F0B) and
+#     clflush with any base register and a displacement. ApexRift uses
+#     `clflush [rax]` (x86 rec_persist, arch/x86_64/x86_cache.kr); that form
+#     predates R7a and its bytes are unchanged (kernel byte-identical).
+#     wbinvd, invd, ud2 and clflush with any other base or a displacement are
+#     unused on main.
+#   - std/font.kr: font_init is split into eight parts so its frame is not
+#     14 KiB. ApexRift's std/font.kr is re-synced to the pinned bytes (md5
+#     f0346dcb4366392f76d05b41b0288ab2); the vendored-std row goes red on the
+#     pin otherwise (verified: under the old compiler on this tree it names
+#     font.kr). sp1-plan-b's fork of that file has the same code and glyph
+#     statements; only a 5-line comment differs (its md5 is cde08471, not
+#     f0346dcb). At sp1b's merge take the pinned bytes and drop font.kr from
+#     VS_FORKS in test.sh.
+#   - S2 small fixes (#394, #399, #400, #401, #403, #406, #409, #428).
+#     #406 CHANGES WHAT CODE MEANS: `>>` is arithmetic iff its LEFT operand is
+#     signed (before: either operand), and an unsigned-by-signed shift now
+#     prints a new warning. ApexRift has none: 0 hits across all 301 tracked
+#     .kr files and the kernel, begonia and PE builds, and a probe shows the
+#     warning does fire. #399: an extern fn's int8/int16/int32 result is
+#     sign-extended after the call; int8/16/32 statics, fields and elements
+#     are sign-extended when read; and signedness follows the declared type
+#     through calls, methods, ternaries and matches, which changes `/`, `%`,
+#     `>>` and the ordered compares. It cannot reach this tree: ApexRift
+#     declares no int8/int16/int32 anywhere, its only signed values are the
+#     i64 locals and arrays of crypto/ed25519.kr ed_modl (shifted with signed
+#     left operands, so arithmetic under both rules), and the only extern fns
+#     it reaches are the 29 in KernRift's std/win32.kr (Windows arshcli
+#     builds), all `-> u64`. #401: zero-initialised statics go to .bss in
+#     ELF/COFF/Mach-O objects; ApexRift emits no object files. #409: a negated
+#     float zero in a static keeps its sign. #400: the C-divergence warning
+#     names both operators and now also fires inside parentheses; ApexRift's
+#     one hit (begonia.kr:17633) only changes wording. #394/#403: make and
+#     README numbers.
+# PHONE (2026-12-07/08): swaps of the first krc-repin3 image (71fce0e) failed
+# 3 of 3 on begonia. It was NOT the KernRift change and NOT the font split: it
+# is a layout-sensitive post-kexec USB TX wedge in ApexRift (the split moves
+# everything after std/font.kr by +892..896 B; the same txpkts-0 wedge hit an
+# unsplit-font kernel on 2026-12-07 15:07 and in 2026-09). Controls: P1 = the
+# old font padded to the split layout failed 3/3, V1 (new compiler payload,
+# old font layout) was clean, and E2 = main d5b7a3a (which carries the TX
+# recovery) + this pin + the split font swapped clean 3/3. Evidence:
+# .superpowers/sdd/2026-12-07-krc-repin3/font-split-hw.md sections 5-7. This
+# branch therefore merges main d5b7a3a before it merges into main.
+# Byte identity, measured as before: a krc wrapper logged the md5 of every -o
+# output of a full test.sh under 6440165a and under this pin over the SAME tree
+# (the branch, std/font.kr already re-synced, so the font split is not a
+# variable): 135 compiles, 110 distinct invocations, 109 byte-identical --
+# every kernel (x86_64 multiboot and UEFI, every arm64 test kernel, the
+# begonia image 3462ddf7...), every Windows PE, kr.arx, batload and the host
+# tools. The one that differs is uefi_krc_arx.kr, built FROM KernRift's own
+# build/krc.kr, so it must change with the pin. The phone's baked
+# krc_begonia.arx and self_begonia.kr change for the same reason (the
+# compiler itself): the boot image grows 2924544 -> 2940928 B and the stack
+# headroom falls 1911256 -> 1873791 B (budget 1048576). Vendored std/: the
+# four forks alloc, gzip, net, time differ identically under both pins; no
+# other drift.
+# TEMPORARY FORKS (2026-12-14, SP1 B8 the lost click): ApexRift's std/mouse.kr and std/ps2.kr are not the pin's
+# but those of KernRift commit c0571fe2 (after 2a27812d, f333ba97, f941d245, 180e1792 and 19773206, from main 967f47fd) on
+# its unpushed branch mouse-edge-poll (worktree .worktrees/mouse-edge-poll), byte for byte, with hosted tests there.
+#   - std/mouse.kr: mouse_poll_edge hands over one button change or wheel notch at a time, takes the packets that
+#     arrived before an overflow and then answers 3 (lost: cancel, do not release); mouse_forget consumes what is
+#     pending and holds back a button until it has been let go. After a loss the mouse is asked which buttons are
+#     down (mouse_ask, 0xEB), so the next click works though the mouse did not move. A mouse that refuses or ignores
+#     "reporting on" after a resync is told again, and again later (mouse_due). mouse_poll otherwise keeps its behaviour.
+#   - std/ps2.kr: the overflow flag is the mouse ring's alone, ps2_wait_aux waits for the mouse's answer without
+#     taking keyboard bytes, ps2_discard consumes pending keys, and keyboard bytes lost in a full ring let go of
+#     Shift, Ctrl and Alt where they are missing. Its waits for the mouse and for the controller end by the TSC too.
+#   - both: ps2.kr numbers what arrives, and mouse_poll_edge_until(limit) stops where a key was pressed, so keys and
+#     the mouse can be read in the order they were made.
+# The vendored-std row lists both in VS_FORKS; its expiry rows turn RED when the pinned mouse.kr defines
+# mouse_edge_step or the pinned ps2.kr ps2_wait_aux: re-sync them then and drop them from VS_FORKS and VS_TEMP.
+# Moved to 6f15ae27 (2026-12-22, ArFS integrity stage 1, Task 2H) for the CRC32C instructions:
+# x86_64 `crc32 r64, r8` / `crc32 r64, r64` (F2 REX.W 0F 38 F0/F1 /r) and arm64 `crc32cb` /
+# `crc32cx`. A HARD dependency of crypto/crc32c_x86.kr's SSE4.2 path: the assembler had `cpuid`
+# and no `crc32`, and raw hex is not an option (fix-at-source). Every form is byte-compared
+# against llvm-mc in KernRift's suite (rows x86_crc32_encoding_llvm, a64_crc32c_encoding_llvm).
+# PINNED TO A LOCAL, UNPUSHED COMMIT, as with 7d23940: 6f15ae27 is on KernRift branch x86-crc32
+# (worktree .worktrees/x86-crc32), two commits on 50d7eed (e360a6bf the encoders, 6f15ae27 a README
+# number), NOT pushed. KERNRIFT_REPO still names the
+# public URL, so CI cannot resolve this pin until the branch is pushed; the local cache fetches it
+# from the KernRift checkout the cache was cloned from. Nothing under std/ changed in the move.
+KERNRIFT_REF=6f15ae270408b0210dcee670131780295a9303a0
+SEED_RELEASE=v2.11.0
 SEED_ASSET=krc-linux-x86_64

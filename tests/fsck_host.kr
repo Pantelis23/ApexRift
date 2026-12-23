@@ -1,0 +1,3161 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tests/fsck_host.kr -- core/fsck.kr in CHECK and FIX mode, on whole volumes, on the host.
+//
+// The filesystem is the real one: fs_mkfs formats, fs_create / fs_mkdir / fs_write fill, fs_mount
+// mounts, and fsck_run judges. Only the device is ours, in place of boards/begonia/blockdev_ufs.kr:
+// it counts every write attempt in dv_tries (a refused one too), fails reads of one chosen block,
+// and starts filled with 0xA5 so that a blank block is never an assumption.
+//
+// Every scenario builds the same small volume (3 files, 2 directories), damages it by editing
+// device memory, and runs fsck_run(FSCK_MODE_CHECK). Each damaged image also gets the DRY-RUN row:
+// the device is byte-identical afterwards, and not one write was even asked for.
+//
+// FIX rows (fixrun) open the latch, log every device write as (op, block) and every flush in
+// order, capture what was printed, then judge with a CHECK re-run. The log tells a bitmap bit SET
+// from a CLEAR by comparing the block written with the one on the device.
+//
+// Run by tools/check_fsck.sh. Prints one PASS or FAIL per row; exit 0 only when all pass.
+
+import "../std/cstr.kr"
+import "../ci/.krc/kernrift/std/args.kr"
+import "../core/blockdev.kr"
+import "../core/blockdev_ram.kr"
+import "../core/blockdev_novirtio.kr"
+import "../core/errno.kr"
+import "../core/arfs.kr"
+import "../core/fsjournal.kr"
+import "../core/fsck.kr"
+
+static uint64 fs_ready = 0
+static uint64 tick_count = 7
+static uint64 ar_heap_base = 0
+static uint64 ar_heap_len  = 16777216
+
+// what fsck prints during a fixrun, so a row can see that a line carries its code number
+static uint64 cap_buf = 0
+static uint64 cap_n   = 0
+static uint64 cap_on  = 0
+static uint64 t_quiet = 0      // 1: what fsck prints goes nowhere (the crash rows run it hundreds of times)
+const uint64 CAP_MAX  = 4194304
+fn puts(uint64 p) {
+    uint64 l = cstr_len(p)
+    if t_quiet == 0 { write(1, p, l) }
+    if cap_on != 0 && cap_n + l < CAP_MAX { memcpy(cap_buf + cap_n, p, l)  cap_n = cap_n + l  store8(cap_buf + cap_n, 0) }
+}
+// print, as the builtin does it (decimal to fd 1, never captured), but silent under t_quiet: fsck prints
+// its numbers with print, and the crash rows run fsck hundreds of times
+@builtin_override
+fn print(uint64 v) -> uint64 {
+    if t_quiet != 0 { return 0 }
+    u8[24] db
+    uint64 dp = db
+    uint64 dl = cstr_u64_dec(dp, 24, v)
+    write(1, dp, dl)
+    return 0
+}
+fn nl() { puts("\n") }
+fn putsn(uint64 p) { puts(p)  nl() }
+
+// --- the device ------------------------------------------------------------------
+static uint64 dv_mem    = 0
+static uint64 dv_n      = 0
+static uint64 dv_rw     = 0
+static uint64 dv_tries  = 0                     // writes asked for, refused ones too
+static uint64 dv_bad    = 0xFFFFFFFFFFFFFFFF    // this block fails every read
+static uint64 dv_bad1   = 0xFFFFFFFFFFFFFFFF    // this block fails its next read only (a transient error)
+static uint64 dv_run    = 0                     // reads since the last tick, and the longest such run
+static uint64 dv_gap    = 0
+static uint64 dv_ticks  = 0
+fn t_tick() { dv_run = 0  dv_ticks = dv_ticks + 1 }
+fn bdufs_init() -> uint64      { return dv_n }
+fn bdufs_blocks() -> uint64    { return dv_n }
+fn bdufs_present() -> uint64   { return 1 }
+fn bdufs_writable() -> uint64  { return dv_rw }
+fn bdufs_first_lba() -> uint64 { return 1910784 }
+// the read numbered dv_rfailn (0-based, counted by dv_rn) fails once, with code 5
+static uint64 dv_rn     = 0
+static uint64 dv_rfailn = 0xFFFFFFFFFFFFFFFF
+fn bdufs_read(uint64 n, uint64 buf) -> uint64 {
+    memset(buf, 0, BLOCK_SIZE)
+    uint64 rn = dv_rn
+    dv_rn = dv_rn + 1
+    if rn == dv_rfailn { dv_rfailn = 0xFFFFFFFFFFFFFFFF  return ar_set_err(E_BD_IO_READ) }
+    dv_run = dv_run + 1
+    if dv_run > dv_gap { dv_gap = dv_run }
+    if n >= dv_n { return ar_set_err(E_BD_RANGE) }
+    if n == dv_bad { return ar_set_err(E_BD_IO_READ) }
+    if n == dv_bad1 { dv_bad1 = 0xFFFFFFFFFFFFFFFF  return ar_set_err(E_BD_IO_READ) }
+    memcpy(buf, dv_mem + n * BLOCK_SIZE, BLOCK_SIZE)
+    return 1
+}
+// The log: ops 1 a write that is not the bitmap, 2 a flush, 3 a bitmap write that only sets bits,
+// 4 one that only clears bits, 5 one that does both, 6 a bitmap write that changes nothing.
+const uint64 LOG_MAX = 65536
+static uint64 dv_logon = 0
+static uint64 dv_nlog  = 0
+static uint64 dv_lop   = 0              // u8 per entry
+static uint64 dv_lblk  = 0              // u32 per entry
+static uint64 dv_lstp  = 0              // u8 per entry: fsck's write step (fk_step) at the time
+fn dv_log(uint64 op, uint64 n) {
+    if dv_logon == 0 { return }
+    if dv_nlog < LOG_MAX { store8(dv_lop + dv_nlog, op)  store32(dv_lblk + dv_nlog * 4, n)  store8(dv_lstp + dv_nlog, fk_step) }
+    dv_nlog = dv_nlog + 1
+}
+static uint64 dv_wfail = 0              // the next write fails, once (code 253), and later ones succeed
+static uint64 dv_badw  = 0xFFFFFFFFFFFFFFFF    // at the first write, this block becomes dv_bad
+// a write (or zero) of block dv_failb fails (code 253) once dv_failskip of them have gone through; it
+// fires once, and dv_failb reads NONE afterwards, so a row can see that it did fire
+static uint64 dv_failb    = 0xFFFFFFFFFFFFFFFF
+static uint64 dv_failskip = 0
+// POWER LOSS. Once dv_crash_after writes (zeros included) have landed, every later write reports
+// success and lands nothing: the device keeps exactly a prefix of the writes, with no flush ordering
+// beyond that. dv_landed counts the writes that landed; dv_landed12 the ones fsck's steps 1-2 made.
+static uint64 dv_crash_after = 0xFFFFFFFFFFFFFFFF
+static uint64 dv_landed      = 0
+static uint64 dv_landed12    = 0
+// the write (or zero) numbered dv_failn (0-based, counted by dv_wn) fails once, with code 253
+static uint64 dv_wn    = 0
+static uint64 dv_failn = 0xFFFFFFFFFFFFFFFF
+// 1: the write goes ahead; 0: it fails (ar_errno set); 2: power is gone, so it reports success unlanded
+fn dv_gate(uint64 n) -> uint64 {
+    uint64 wn = dv_wn
+    dv_wn = dv_wn + 1
+    if wn == dv_failn { dv_failn = 0xFFFFFFFFFFFFFFFF  return ar_set_err(253) }
+    if n == dv_failb {
+        if dv_failskip == 0 { dv_failb = 0xFFFFFFFFFFFFFFFF  return ar_set_err(253) }
+        dv_failskip = dv_failskip - 1
+    }
+    if dv_landed >= dv_crash_after { return 2 }
+    dv_landed = dv_landed + 1
+    if fk_step == 1 || fk_step == 2 { dv_landed12 = dv_landed12 + 1 }
+    return 1
+}
+fn bdufs_write(uint64 n, uint64 buf) -> uint64 {
+    dv_tries = dv_tries + 1
+    if dv_rw == 0 { return ar_set_err(254) }
+    if dv_badw != 0xFFFFFFFFFFFFFFFF { dv_bad = dv_badw  dv_badw = 0xFFFFFFFFFFFFFFFF }
+    if dv_wfail != 0 { dv_wfail = 0  return ar_set_err(253) }
+    if n >= dv_n { return ar_set_err(E_BD_RANGE) }
+    uint64 gw = dv_gate(n)
+    if gw == 0 { return 0 }
+    if gw == 2 { return 1 }
+    uint64 op = 1
+    if n >= sb_bitmap_blk && n < sb_bitmap_blk + sb_bitmap_blks {
+        uint64 st = 0
+        uint64 cl = 0
+        uint64 i = 0
+        while i < BLOCK_SIZE {
+            uint64 o = load8(dv_mem + n * BLOCK_SIZE + i)
+            uint64 w = load8(buf + i)
+            if (w & (0xFF ^ o)) != 0 { st = 1 }
+            if (o & (0xFF ^ w)) != 0 { cl = 1 }
+            i = i + 1
+        }
+        op = 6
+        if st != 0 && cl == 0 { op = 3 }
+        if st == 0 && cl != 0 { op = 4 }
+        if st != 0 && cl != 0 { op = 5 }
+    }
+    dv_log(op, n)
+    if n == 0 && load32(buf) == FS_MAGIC { dv_sbfn = dv_fn }
+    memcpy(dv_mem + n * BLOCK_SIZE, buf, BLOCK_SIZE)
+    return 1
+}
+fn bdufs_zero(uint64 n) -> uint64 {
+    dv_tries = dv_tries + 1
+    if dv_rw == 0 { return ar_set_err(254) }
+    if n >= dv_n { return ar_set_err(E_BD_RANGE) }
+    uint64 gz = dv_gate(n)
+    if gz == 0 { return 0 }
+    if gz == 2 { return 1 }
+    memset(dv_mem + n * BLOCK_SIZE, 0, BLOCK_SIZE)
+    return 1
+}
+// the flush numbered dv_ffailn (0-based, counted by dv_fn) fails once, with E_BD_FLUSH; dv_sbfn is
+// dv_fn at the moment a superblock (FS_MAGIC at offset 0) is written to block 0
+static uint64 dv_fn     = 0
+static uint64 dv_ffailn = 0xFFFFFFFFFFFFFFFF
+static uint64 dv_sbfn   = 0xFFFFFFFFFFFFFFFF
+fn bdufs_flush() -> uint64 {
+    uint64 fnum = dv_fn
+    dv_fn = dv_fn + 1
+    if fnum == dv_ffailn { dv_ffailn = 0xFFFFFFFFFFFFFFFF  return ar_set_err(E_BD_FLUSH) }
+    dv_log(2, 0)
+    return 1
+}
+
+// --- rows ------------------------------------------------------------------------
+static uint64 t_bad  = 0
+static uint64 t_good = 0
+static uint64 t_vol  = 0      // the scenario's name, printed in front of each row
+fn row(uint64 cond, uint64 what) {
+    if cond != 0 { puts("  PASS: ")  t_good = t_good + 1 } else { puts("  FAIL: ")  t_bad = t_bad + 1 }
+    puts(t_vol)  puts(": ")  putsn(what)
+    // without its volume every later row is noise, or a wild pointer
+    if cond == 0 && cstr_eq(t_vol, "setup") != 0 { putsn("=== fsck: setup failed ===")  exit(1) }
+}
+
+const uint64 SMALL = 8192                // blocks in the usual volume
+const uint64 SNAPB = 40000               // blocks compared by the dry-run row, at most
+const uint64 BIGB  = 262144              // blocks in the 1 GiB volume
+static uint64 snapc = 0                  // the clean volume, to start each scenario from
+static uint64 snapd = 0                  // the damaged image, before the run
+static uint64 wbuf  = 0
+
+// --- helpers ---------------------------------------------------------------------
+fn blk(uint64 n) -> uint64 { return dv_mem + n * BLOCK_SIZE }
+fn inode(uint64 n) -> uint64 { return blk(sb_inode_tbl) + n * 128 }
+fn setbit(uint64 n, uint64 v) {
+    uint64 a = blk(sb_bitmap_blk) + n / 8
+    uint64 m = 1 << (n & 7)
+    if v != 0 { store8(a, load8(a) | m) } else { store8(a, load8(a) & (0xFF ^ m)) }
+}
+fn ino_of(uint64 path) -> uint64 { return fs_resolve(1, path) }
+fn dir_blk(uint64 d, uint64 i) -> uint64 { return blk(in_direct(inode(d), i)) }
+// the 64-byte entry of `d` named `name`, in device memory; 0 if none
+fn dslot(uint64 d, uint64 name) -> uint64 {
+    uint64 b = 0
+    while b < 12 {
+        uint64 p = in_direct(inode(d), b)
+        if p != 0 {
+            uint64 s = 0
+            while s < 64 {
+                uint64 e = blk(p) + s * 64
+                if load32(e) != 0 && cstr_eq(e + 4, name) != 0 { return e }
+                s = s + 1
+            }
+        }
+        b = b + 1
+    }
+    return 0
+}
+fn mkfile(uint64 path, uint64 bytes) -> uint64 {
+    uint64 f = fs_create(1, path)
+    if f == 0 { return 0 }
+    if bytes != 0 {
+        uint64 off = 0
+        while off < bytes {
+            uint64 n = 65536
+            if bytes - off < n { n = bytes - off }
+            memset(wbuf, 0x5A + (off / 65536), n)
+            if fs_write(f, off, wbuf, n) != n { return 0 }
+            off = off + n
+        }
+    }
+    return f
+}
+
+// A volume of `blocks`, mounted, with the lights on and the latch open.
+fn fresh(uint64 blocks) -> uint64 {
+    dv_n = blocks
+    dv_rw = 1
+    dv_bad = 0xFFFFFFFFFFFFFFFF
+    dv_failb = 0xFFFFFFFFFFFFFFFF
+    dv_crash_after = 0xFFFFFFFFFFFFFFFF
+    memset(dv_mem, 0xA5, blocks * BLOCK_SIZE)
+    fs_mkfs_confirm = 1
+    if fs_mkfs() == 0 { return 0 }
+    if fs_mount() == 0 { return 0 }
+    return 1
+}
+
+// A volume as every mkfs before 2026-12-22 left it: no /lost+found. mkfs makes one now (Task 6), and
+// fsck fix's step 4 must still make it on a volume that has none, so the usual volume removes it again.
+// The removal gives back inode 2 and the block after the root's, so every inode and block below is the
+// one an old mkfs would have handed out.
+fn no_lf() -> uint64 {
+    uint64 l = fs_resolve(1, "/lost+found")
+    if l == 0 { return 1 }
+    if load32(inode(l)) != 2 { return fs_unlink(1, "/lost+found") }
+    return fs_rmdir(1, "/lost+found", 1)
+}
+
+// the usual volume, as an old mkfs made it: three files, two directories, no /lost+found
+fn usual() -> uint64 {
+    if fresh(SMALL) == 0 { return 0 }
+    if no_lf() == 0 { return 0 }
+    if mkfile("/f1", 4096) == 0 { return 0 }
+    if mkfile("/f2", 8192) == 0 { return 0 }
+    if mkfile("/f3", 100) == 0 { return 0 }
+    if fs_mkdir(1, "/d") == 0 { return 0 }
+    if fs_mkdir(1, "/d/e") == 0 { return 0 }
+    return fs_verify()
+}
+
+// /z: a directory of 12 blocks, a size of 13 and an indirect block: what dir_add can never make
+fn mk13() -> uint64 {
+    uint64 z = fs_mkdir(1, "/z")
+    uint64 zk = 1
+    while zk < 12 {
+        uint64 zb = blk_alloc()
+        memset(blk(zb), 0, BLOCK_SIZE)
+        store32(inode(z) + 32 + zk * 4, zb)
+        zk = zk + 1
+    }
+    uint64 zind = blk_alloc()
+    memset(blk(zind), 0, BLOCK_SIZE)
+    store32(inode(z) + 80, zind)
+    store64(inode(z) + 8, 13 * BLOCK_SIZE)
+    return z
+}
+
+// Start a scenario from the clean volume: its bytes back, mounted, nothing damaged.
+fn scn(uint64 name) {
+    t_vol = name
+    dv_rw = 1
+    dv_n = SMALL
+    dv_bad = 0xFFFFFFFFFFFFFFFF
+    dv_badw = 0xFFFFFFFFFFFFFFFF
+    memcpy(dv_mem, snapc, SMALL * BLOCK_SIZE)
+    row(fs_mount() == 1, "the clean volume mounts")
+}
+fn scn_v1(uint64 name) {
+    t_vol = name
+    dv_rw = 1
+    dv_n = SMALL
+    dv_bad = 0xFFFFFFFFFFFFFFFF
+    dv_badw = 0xFFFFFFFFFFFFFFFF
+    memcpy(dv_mem, snapc, SMALL * BLOCK_SIZE)
+    store32(dv_mem + 4, 1)                          // never stamped 2: what every mkfs before 2026-09-15 wrote
+    row(fs_mount() == 1 && sb_version == 1, "the version-1 volume mounts")
+}
+
+static uint64 tries0 = 0
+static uint64 last_ret = 0
+// Run the check on the damaged image, with the latch shut, and keep what is needed to prove it dry.
+fn run() -> uint64 {
+    uint64 nb = dv_n
+    if nb > SNAPB { nb = SNAPB }
+    memcpy(snapd, dv_mem, nb * BLOCK_SIZE)
+    dv_rw = 0
+    tries0 = dv_tries
+    dv_run = 0
+    dv_gap = 0
+    dv_ticks = 0
+    last_ret = fsck_run(FSCK_MODE_CHECK)
+    return last_ret
+}
+// the device is what it was when run() or fixrun() took its snapshot
+fn same_as_snap() -> uint64 {
+    uint64 nb = dv_n
+    if nb > SNAPB { nb = SNAPB }
+    uint64 i = 0
+    while i < nb * BLOCK_SIZE {
+        if load64(dv_mem + i) != load64(snapd + i) { return 0 }
+        i = i + 8
+    }
+    return 1
+}
+// the dry-run row, for the image run() just judged
+fn dry() {
+    row(same_as_snap() == 1 && dv_tries == tries0, "dry run: the device is byte-identical and no write was asked for")
+}
+
+// FIX on the damaged image: the latch open, the device log and the capture on.
+fn fixrun() -> uint64 {
+    uint64 nb = dv_n
+    if nb > SNAPB { nb = SNAPB }
+    memcpy(snapd, dv_mem, nb * BLOCK_SIZE)
+    dv_rw = 1
+    tries0 = dv_tries
+    dv_nlog = 0
+    dv_logon = 1
+    cap_n = 0
+    store8(cap_buf, 0)
+    cap_on = 1
+    last_ret = fsck_run(FSCK_MODE_FIX)
+    cap_on = 0
+    dv_logon = 0
+    dv_rw = 1
+    return last_ret
+}
+// FIX with the device's latch SHUT (dv_rw = 0), as on a phone whose `ufs mount rw` was never typed and
+// whose journal does not hold the latch open. The code is primed with 5 so a stale one cannot pass.
+fn shutrun() -> uint64 {
+    uint64 nb = dv_n
+    if nb > SNAPB { nb = SNAPB }
+    memcpy(snapd, dv_mem, nb * BLOCK_SIZE)
+    dv_rw = 0
+    tries0 = dv_tries
+    ar_set_err(5)
+    last_ret = fsck_run(FSCK_MODE_FIX)
+    dv_rw = 1
+    return last_ret
+}
+// the row for a refused or failed fix: not a write asked for, not a byte changed
+fn untouched(uint64 what) {
+    row(same_as_snap() == 1 && dv_tries == tries0, what)
+}
+// did the fixrun print `FSCKFIX: <code> `? The number comes from the code's name, never from text.
+fn cap_has_code(uint64 code) -> uint64 {
+    u8[48] nd
+    uint64 np = nd
+    cstr_copy(np, "FSCKFIX: ", 48)
+    uint64 l = cstr_u64_dec(np + 9, 24, code)
+    store8(np + 9 + l, 32)
+    store8(np + 10 + l, 0)
+    uint64 nl0 = cstr_len(np)
+    uint64 i = 0
+    while i + nl0 <= cap_n {
+        uint64 k = 0
+        while k < nl0 && load8(cap_buf + i + k) == load8(np + k) { k = k + 1 }
+        if k == nl0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+// did the capture print `needle`?
+fn cap_has_text(uint64 needle) -> uint64 {
+    uint64 nl0 = cstr_len(needle)
+    uint64 i = 0
+    while i + nl0 <= cap_n {
+        uint64 k = 0
+        while k < nl0 && load8(cap_buf + i + k) == load8(needle + k) { k = k + 1 }
+        if k == nl0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+// fsck_fix_report(r), captured: 1 = the `nothing was repaired` line, 2 = `could confirm`, 4 = `did NOT`,
+// as a bit mask of which lines it printed; the code it names is in rep_code
+static uint64 rep_code = 0
+fn rep_lines(uint64 r) -> uint64 {
+    cap_n = 0
+    store8(cap_buf, 0)
+    cap_on = 1
+    rep_code = fsck_fix_report(r)
+    cap_on = 0
+    uint64 m = 0
+    if cap_has_text("nothing was repaired") != 0 { m = m | 1 }
+    if cap_has_text("could confirm a clean volume") != 0 { m = m | 2 }
+    if cap_has_text("did NOT produce a clean volume") != 0 { m = m | 4 }
+    return m
+}
+fn bit(uint64 n) -> uint64 { return (load8(blk(sb_bitmap_blk) + n / 8) >> (n & 7)) & 1 }
+// FNV-1a over a file's bytes, read through the filesystem
+fn fsum(uint64 ino) -> uint64 {
+    u8[128] ib
+    uint64 ip = ib
+    if inode_read(ino, ip) == 0 { return 0 }
+    uint64 sz = in_size(ip)
+    uint64 h = 14695981039346656037
+    uint64 off = 0
+    while off < sz {
+        uint64 n = 65536
+        if sz - off < n { n = sz - off }
+        if fs_read(ino, off, wbuf, n) != n { return 1 }
+        uint64 i = 0
+        while i < n { h = (h ^ load8(wbuf + i)) * 1099511628211  i = i + 1 }
+        off = off + n
+    }
+    return h
+}
+// DID_HOLE is one per planned hole repair: a truncate (DIR_HOLE, or DIR_SIZE at block 12) and a
+// zeroed pointer (PTR_RANGE)
+fn holes_match() -> uint64 {
+    return fsck_count(E_FSCK_DID_HOLE) == fsck_would(E_FSCK_DIR_HOLE) + fsck_would(E_FSCK_PTR_RANGE) + fsck_would(E_FSCK_DIR_SIZE)
+}
+// did the fixrun print `s` anywhere (a path built from inode numbers, never message text)?
+fn cap_has(uint64 s) -> uint64 {
+    uint64 nl0 = cstr_len(s)
+    uint64 i = 0
+    while i + nl0 <= cap_n {
+        uint64 k = 0
+        while k < nl0 && load8(cap_buf + i + k) == load8(s + k) { k = k + 1 }
+        if k == nl0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+// the inode /lost+found names, 0 if none
+fn lfi() -> uint64 { return fs_resolve(1, "/lost+found") }
+// `<dir>/#<n>` (k == 0) or `<dir>/#<n>.<k>` into out (64 bytes), resolved
+fn hpath(uint64 out, uint64 dir, uint64 n, uint64 k) -> uint64 {
+    cstr_copy(out, dir, 64)
+    uint64 l = cstr_len(out)
+    store8(out + l, 47)  store8(out + l + 1, 35)
+    l = l + 2 + cstr_u64_dec(out + l + 2, 24, n)
+    store8(out + l, 0)
+    if k != 0 { store8(out + l, 46)  cstr_u64_dec(out + l + 1, 12, k) }
+    return fs_resolve(1, out)
+}
+// the 128 bytes of an inode, the same as `copy`
+fn ino_same(uint64 n, uint64 copy) -> uint64 {
+    uint64 i = 0
+    while i < 128 { if load8(inode(n) + i) != load8(copy + i) { return 0 }  i = i + 1 }
+    return 1
+}
+fn blk_same(uint64 b, uint64 copy) -> uint64 {
+    uint64 i = 0
+    while i < BLOCK_SIZE { if load8(blk(b) + i) != load8(copy + i) { return 0 }  i = i + 1 }
+    return 1
+}
+// did the fixrun print `FSCKFIX: <code> <dir>/#<n>` (the code's number from its name, the path from
+// inode numbers)?
+fn cap_has_line(uint64 code, uint64 dir, uint64 n) -> uint64 {
+    u8[96] lb
+    uint64 lp = lb
+    cstr_copy(lp, "FSCKFIX: ", 96)
+    uint64 l = 9 + cstr_u64_dec(lp + 9, 24, code)
+    store8(lp + l, 32)
+    cstr_copy(lp + l + 1, dir, 48)
+    l = cstr_len(lp)
+    store8(lp + l, 47)  store8(lp + l + 1, 35)
+    l = l + 2 + cstr_u64_dec(lp + l + 2, 24, n)
+    store8(lp + l, 0)
+    return cap_has(lp)
+}
+// write a new file `path` until the volume has no free block; 1 when it is full
+fn fill_blocks(uint64 path) -> uint64 {
+    uint64 ff = fs_create(1, path)
+    if ff == 0 { return 0 }
+    uint64 off = 0
+    uint64 go = 1
+    memset(wbuf, 0x33, 65536)
+    while go == 1 {
+        if fs_write(ff, off, wbuf, 65536) != 65536 { go = 0 } else { off = off + 65536 }
+    }
+    if blk_alloc() != 0 { return 0 }
+    return ar_errno() == E_NO_SPACE
+}
+fn nlink_of(uint64 n) -> uint64 { return load32(inode(n) + 24) }
+// the inode the entry `name` of directory d names; 0xFFFFFFFF when d is 0 or has no such entry
+fn dval(uint64 d, uint64 name) -> uint64 {
+    if d == 0 || d >= sb_inode_count { return 0xFFFFFFFF }
+    uint64 e = dslot(d, name)
+    if e == 0 { return 0xFFFFFFFF }
+    return load32(e)
+}
+
+fn cnt(uint64 code, uint64 want, uint64 what) {
+    row(fsck_count(code) == want, what)
+}
+// every code but these two has count 0
+fn others_zero(uint64 a, uint64 b, uint64 what) {
+    uint64 c = E_FSCK_DOT
+    uint64 bad = 0
+    while c <= E_FSCK_DIR_SIZE {
+        if c != a && c != b && fsck_count(c) != 0 { bad = c }
+        c = c + 1
+    }
+    if bad != 0 { puts("    first stray code ")  print(bad)  puts(" x")  print(fsck_count(bad))  nl() }
+    row(bad == 0, what)
+}
+
+// ---- Task 6: what mkfs makes, and fix crashed at every write ------------------------------------
+
+// the mkfs-has-lostfound rows, on the volume mounted now (spec stage-1 row "mkfs pre-creates /lost+found")
+fn lf_rows() {
+    uint64 l = fs_lookup(1, "lost+found")
+    row(l == 2, "fs_lookup of lost+found in the root is inode 2")
+    row(load32(inode(2)) == 2 && in_size(inode(2)) == BLOCK_SIZE, "a directory of one block (64 entries)")
+    row(in_direct(inode(2), 0) == sb_data_start + 1 && in_direct(inode(2), 1) == 0 && in_indirect(inode(2)) == 0, "its one block is the data block after the root's, and it has no other")
+    row(dval(2, ".") == 2 && dval(2, "..") == 1, "its `.` names itself and its `..` the root")
+    row(nlink_of(2) == 2, "its nlink is 2")
+    row(nlink_of(1) == 3, "the root's nlink is 3")
+    row(free_block_count() == fs_alloc_top() - sb_data_start - 2, "two data blocks are in use: the root's and its")
+    row(run() == 0, "fsck_run(CHECK) is 0")
+    dry()
+}
+
+// The snapshot fix-crash-every-write-v2 restores for every k, and the blocks some pointer on the
+// device names, read from the device bytes alone (never through fsck's plan).
+static uint64 snapx = 0
+static uint64 refm  = 0
+fn ref_mark(uint64 p) -> uint64 {
+    if p < sb_data_start || p >= fs_alloc_top() { return 0 }
+    store8(refm + p, 1)
+    return 1
+}
+fn ref_mark_ind(uint64 p, uint64 depth) {
+    if ref_mark(p) == 0 { return }
+    uint64 i = 0
+    while i < 1024 {
+        uint64 q = load32(blk(p) + i * 4)
+        if depth == 2 { ref_mark_ind(q, 1) } else { ref_mark(q) }
+        i = i + 1
+    }
+}
+// THE SAFETY PROPERTY ITSELF, independent of fsck: how many blocks does SOME on-disk inode still point
+// at (any type, garbage and past-size pointers included), whose bit the run cleared? A later allocation
+// would hand each one out a second time. fsck's own unmarked count cannot see this: a garbage inode's
+// pointers and the blocks past a size own nothing in its plan.
+fn ref_freed() -> uint64 {
+    memset(refm, 0, SMALL)
+    uint64 n = 1
+    while n < sb_inode_count {
+        uint64 ip = inode(n)
+        uint64 i = 0
+        while i < 12 { ref_mark(in_direct(ip, i))  i = i + 1 }
+        ref_mark_ind(in_indirect(ip), 1)
+        ref_mark_ind(in_dindirect(ip), 2)
+        n = n + 1
+    }
+    uint64 bad = 0
+    uint64 b = sb_data_start
+    uint64 sbm = snapx + sb_bitmap_blk * BLOCK_SIZE
+    while b < fs_alloc_top() {
+        uint64 was = (load8(sbm + b / 8) >> (b & 7)) & 1
+        if load8(refm + b) != 0 && bit(b) == 0 && was == 1 { bad = bad + 1 }
+        b = b + 1
+    }
+    return bad
+}
+
+// One damaged image with every kind of repair fix makes (steps 1-5), on a fresh version-2 volume.
+// Three modes, because three placements of step 4 cannot share one volume:
+//   1  mkfs's /lost+found, holding a file named `#<o>`, so /o is reconnected as `#<o>.1`;
+//   0  no /lost+found (a volume an old mkfs made), so step 4 makes it;
+//   2  a FILE named /lost+found, so step 4 makes /lost+found.1 (E_FSCK_LF_ALT).
+// Everything else is in all three.
+// The image's counts, measured and then accounted for by hand:
+//   DT 3    = the entries naming an inode that is not live: /u2's (a free inode), /g's and /gi's
+//             (garbage inodes)
+//   LEAK 22 = /g 2 + /gi 14 and its index 1 + lkb + hb1 + /big's old block 3 + /ind's old block 15
+//             + /dbl's old block 1037
+//   PAST 4  = psb (inode), hb2 (the hole's tail), cx_psi (indirect), cx_psd (leaf)
+//   UNATT 8 = /o, /od, /em, /h/x (past the hole), /u2, /n1, /n2, /n3 (their only entries dropped)
+//   NLINK 3 = /d (7), /f3 (3), and the root's (/od's entry is gone)
+const uint64 CX_DT    = 3
+const uint64 CX_LEAK  = 22
+const uint64 CX_PAST  = 4
+const uint64 CX_UNATT = 8
+const uint64 CX_NLINK = 3
+static uint64 cx_o   = 0          // the orphan file
+static uint64 cx_psi = 0          // a past-size block named from /ind's indirect block
+static uint64 cx_psd = 0          // a past-size block named from a leaf of /dbl's double-indirect block
+static uint64 cx_gix = 0          // the indirect block of /gi, a garbage inode
+fn crash_image(uint64 mode) -> uint64 {
+    if fresh(SMALL) == 0 { return 0 }
+    if mode != 1 { if no_lf() == 0 { return 0 } }
+    if mode == 2 { if mkfile("/lost+found", 100) == 0 { return 0 } }
+    if mkfile("/f1", 4096) == 0 { return 0 }
+    if mkfile("/f2", 8192) == 0 { return 0 }
+    if mkfile("/f3", 100) == 0 { return 0 }
+    uint64 dd = fs_mkdir(1, "/d")
+    uint64 de = fs_mkdir(1, "/d/e")
+    uint64 g  = mkfile("/g", 8192)
+    uint64 bg = mkfile("/big", 5 * 4096)
+    uint64 h  = fs_mkdir(1, "/h")
+    uint64 hx = mkfile("/h/x", 100)
+    uint64 o  = mkfile("/o", 100)
+    uint64 od = fs_mkdir(1, "/od")
+    uint64 ods = fs_mkdir(1, "/od/sd")
+    uint64 odb = mkfile("/od/b", 5000)
+    uint64 em = fs_create(1, "/em")
+    uint64 u2 = mkfile("/u2", 100)
+    uint64 ind = mkfile("/ind", 20 * 4096)          // 12 direct + 8 in its indirect block
+    uint64 gi  = mkfile("/gi", 14 * 4096)           // a garbage inode that owns an indirect block
+    uint64 dbl = mkfile("/dbl", 1040 * 4096)        // 4 blocks in a leaf of its double-indirect block
+    uint64 n1 = mkfile("/n1", 100)
+    uint64 n2 = mkfile("/n2", 100)
+    uint64 n3 = mkfile("/n3", 100)
+    uint64 pa = fs_mkdir(1, "/pa")
+    uint64 pb = fs_mkdir(1, "/pb")
+    uint64 ps = fs_mkdir(1, "/pa/s")
+    uint64 tn = mkfile("/tn", 100)
+    if dd == 0 || de == 0 || g == 0 || bg == 0 || h == 0 || hx == 0 || o == 0 || od == 0 || ods == 0 || odb == 0 || em == 0 || u2 == 0 { return 0 }
+    if ind == 0 || gi == 0 || dbl == 0 || n1 == 0 || n2 == 0 || n3 == 0 || pa == 0 || pb == 0 || ps == 0 || tn == 0 { return 0 }
+    cx_o = o
+    if mode == 1 {
+        // the name step 4 would give /o is taken: `#<o>` already exists in /lost+found
+        u8[40] cn
+        uint64 cnp = cn
+        cstr_copy(cnp, "/lost+found/#", 40)
+        uint64 cl = 13 + cstr_u64_dec(cnp + 13, 24, o)
+        store8(cnp + cl, 0)
+        if mkfile(cnp, 100) == 0 { return 0 }
+    }
+    if fs_verify() == 0 { return 0 }
+    uint64 hb1 = blk_alloc()
+    uint64 hb2 = blk_alloc()
+    uint64 psb = blk_alloc()
+    uint64 lkb = blk_alloc()
+    cx_psi = blk_alloc()
+    cx_psd = blk_alloc()
+    if hb1 == 0 || hb2 == 0 || psb == 0 || lkb == 0 || cx_psi == 0 || cx_psd == 0 { return 0 }
+    uint64 f1 = ino_of("/f1")
+    uint64 f2 = ino_of("/f2")
+    uint64 f3 = ino_of("/f3")
+    // step 1: two garbage inodes (one owns an indirect block; all their blocks are freed in step 3),
+    // `.` and `..` wrong, out-of-range pointers in an inode, an indirect block and a double-indirect
+    // leaf, a directory hole (block 2 past the truncation, its entry reconnected), blocks past a size
+    // named from an inode, an indirect block and a double-indirect leaf
+    store32(inode(g), 7)
+    cx_gix = in_indirect(inode(gi))
+    store32(inode(gi), 7)
+    store32(dslot(dd, "."), 1)
+    store32(dslot(de, ".."), 1)
+    store32(inode(bg) + 32 + 3 * 4, sb_total + 9)
+    uint64 indb = blk(in_indirect(inode(ind)))
+    store32(indb + 3 * 4, sb_total + 9)             // block 15, inside the size
+    store32(indb + 10 * 4, cx_psi)                  // block 22, past the size of 20
+    uint64 leaf = blk(load32(blk(in_dindirect(inode(dbl)))))
+    store32(leaf + 1 * 4, sb_total + 9)             // block 1037, inside the size
+    store32(leaf + 10 * 4, cx_psd)                  // block 1046, past the size of 1040
+    memset(blk(hb1), 0, BLOCK_SIZE)  memset(blk(hb2), 0, BLOCK_SIZE)
+    uint64 hxs = dslot(h, "x")
+    memcpy(blk(hb2), hxs, 64)
+    memset(hxs, 0, 64)
+    store32(inode(h) + 32 + 8, hb2)
+    store64(inode(h) + 8, 3 * BLOCK_SIZE)           // pointer 1 is a hole
+    store32(inode(f1) + 32 + 5 * 4, psb)
+    // step 1's entry drops: a free inode (524), an empty name (525), a slash (526), a duplicate of
+    // f1 (527), a directory named twice (528), a file named twice (529). The files whose only
+    // entry is dropped are reconnected in step 4.
+    store32(dslot(1, "u2"), sb_inode_count - 1)
+    store8(dslot(1, "n1") + 4, 0)
+    cstr_copy(dslot(1, "n2") + 4, "a/b", 60)
+    cstr_copy(dslot(1, "n3") + 4, "f1", 60)
+    if dir_add(pb, "s", ps) == 0 { return 0 }
+    if dir_add(pb, "tn2", tn) == 0 { return 0 }
+    // step 2: an owned block marked free
+    setbit(in_direct(inode(f2), 0), 0)
+    // step 3: a leak (lkb, set and owned by nobody); hb1 is one too, once nothing points at it
+    // step 4: an orphan file, an orphan directory with a subtree, an empty orphan (cleared)
+    memset(dslot(1, "o"), 0, 64)
+    memset(dslot(1, "od"), 0, 64)
+    memset(dslot(1, "em"), 0, 64)
+    // step 5: link counts wrong on a directory and a file (the root's is wrong too, /od gone)
+    store32(inode(dd) + 24, 7)
+    store32(inode(f3) + 24, 3)
+    bmp_resident = BMP_NONE
+    return fs_mount()
+}
+
+// spec row "fsck fix crash order on v2" (R4-11): a crash at every write of a fix leaves no in-use
+// block marked free, and a second fix completes.
+fn crash_rows(uint64 mode) {
+    row(crash_image(mode) == 1, "the damaged image is built and mounts")
+    uint64 lf = lfi()
+    uint64 lfok = 0
+    if mode == 1 && lf == 2 { lfok = 1 }
+    if mode == 0 && lf == 0 { lfok = 1 }
+    if mode == 2 && lf != 0 && load32(inode(lf)) == 1 { lfok = 1 }
+    row(sb_version == 2 && lfok == 1, "version 2, with /lost+found as the mode says: mkfs's, none, or a file")
+    memcpy(snapx, dv_mem, SMALL * BLOCK_SIZE)
+    ref_freed()
+    row(load8(refm + cx_psi) == 1 && load8(refm + cx_psd) == 1 && load8(refm + cx_gix) == 1, "the oracle reaches pointers in an indirect block, a double-indirect leaf, and a garbage inode's index")
+    run()
+    uint64 unm0 = fsck_count(E_FSCK_UNMARKED)
+    uint64 crs0 = fsck_count(E_FSCK_CROSS)
+    row(fsck_count(E_FSCK_INODE_GARBAGE) == 2 && fsck_count(E_FSCK_DOT) == 1 && fsck_count(E_FSCK_DOTDOT) == 1 && fsck_count(E_FSCK_PTR_RANGE) == 3 && fsck_count(E_FSCK_DIR_HOLE) == 1, "it carries step 1's rewrites: 2 garbage inodes, `.`, `..`, 3 pointers out of range (inode, indirect, leaf), a hole")
+    row(fsck_count(E_FSCK_DIRENT_TARGET) == CX_DT && fsck_count(E_FSCK_NAME_EMPTY) == 1 && fsck_count(E_FSCK_NAME_BAD) == 1 && fsck_count(E_FSCK_NAME_DUP) == 1 && fsck_count(E_FSCK_DIR_PARENTS) == 1 && fsck_count(E_FSCK_FILE_NAMES) == 1, "and its entry drops: a free inode, an empty name, a slash, a duplicate, a directory and a file named twice")
+    row(unm0 == 1 && fsck_count(E_FSCK_RES_LEAK) == CX_LEAK && fsck_count(E_FSCK_RES_PAST_SIZE) == CX_PAST, "step 2's (an unmarked block) and step 3's (leaks; blocks past a size in an inode, an indirect block, a leaf)")
+    row(fsck_count(E_FSCK_RES_UNATTACHED) == CX_UNATT && fsck_count(E_FSCK_RES_NLINK) == CX_NLINK && crs0 == 0, "and steps 4 and 5's: unattached inodes and link counts; no cross-link")
+    // the counting run: no crash; W is what it lands, W12 what steps 1-2 of it land
+    memcpy(dv_mem, snapx, SMALL * BLOCK_SIZE)
+    fs_mount()
+    dv_rw = 1
+    dv_landed = 0
+    dv_landed12 = 0
+    t_quiet = 1
+    uint64 rc0 = fsck_run(FSCK_MODE_FIX)
+    t_quiet = 0
+    uint64 w = dv_landed
+    uint64 w12 = dv_landed12
+    uint64 rcn = fsck_count(E_FSCK_DID_RECONNECT)
+    uint64 alt = fsck_count(E_FSCK_LF_ALT)
+    puts("    W = ")  print(w)  puts(" writes, ")  print(w12)  puts(" of them in steps 1-2, ")  print(rcn)  putsn(" reconnected")
+    row(rc0 == 0 && w >= 12 && w12 >= 3 && w12 < w && rcn >= 7, "the uncrashed fix returns 0, reconnects, and lands W writes, steps 1-2 a proper prefix of them")
+    u8[64] pq
+    uint64 pqp = pq
+    uint64 place = 0
+    if mode == 1 && alt == 0 && hpath(pqp, "/lost+found", cx_o, 1) == cx_o { place = 1 }
+    if mode == 0 && alt == 0 && lfi() != 0 && load32(inode(lfi())) == 2 && hpath(pqp, "/lost+found", cx_o, 0) == cx_o { place = 1 }
+    if mode == 2 && alt == 1 && hpath(pqp, "/lost+found.1", cx_o, 0) == cx_o { place = 1 }
+    row(place == 1, "step 4 placed /o as the mode says: #N.1 past a taken #N, a /lost+found it made, or /lost+found.1 (E_FSCK_LF_ALT)")
+    uint64 k = 0
+    uint64 mnt = 1
+    uint64 unm = 1
+    uint64 crs = 1
+    uint64 rfr = 1
+    uint64 fx2 = 1
+    uint64 nil0 = 0
+    uint64 firstbad = 0xFFFFFFFF
+    while k <= w {
+        memcpy(dv_mem, snapx, SMALL * BLOCK_SIZE)
+        dv_rw = 1
+        uint64 ok = fs_mount()
+        dv_landed = 0
+        dv_crash_after = k
+        t_quiet = 1
+        fsck_run(FSCK_MODE_FIX)
+        t_quiet = 0
+        dv_crash_after = 0xFFFFFFFFFFFFFFFF
+        if k == 0 {
+            nil0 = 1
+            uint64 i = 0
+            while i < SMALL * BLOCK_SIZE { if load64(dv_mem + i) != load64(snapx + i) { nil0 = 0 }  i = i + 8 }
+        }
+        uint64 kb = 0
+        if ok == 0 || fs_mount() == 0 { mnt = 0  kb = 1 }
+        else {
+            if ref_freed() != 0 { rfr = 0  kb = 1 }
+            t_quiet = 1
+            fsck_run(FSCK_MODE_CHECK)
+            t_quiet = 0
+            uint64 u = fsck_count(E_FSCK_UNMARKED)
+            if u > unm0 || (k >= w12 && u != 0) { unm = 0  kb = 1 }
+            if fsck_count(E_FSCK_CROSS) > crs0 { crs = 0  kb = 1 }
+            t_quiet = 1
+            uint64 r2 = fsck_run(FSCK_MODE_FIX)
+            t_quiet = 0
+            if r2 != 0 { fx2 = 0  kb = 1 }
+        }
+        if kb != 0 && firstbad == 0xFFFFFFFF { firstbad = k }
+        k = k + 1
+    }
+    if firstbad != 0xFFFFFFFF { puts("    first bad k = ")  print(firstbad)  nl() }
+    row(nil0 == 1, "the injector is real: a crash at k = 0 lands nothing, the device is the snapshot")
+    row(mnt == 1, "at every k in 0..W the crashed volume mounts again")
+    row(rfr == 1, "no block an on-disk pointer still names was cleared in the bitmap")
+    row(unm == 1, "fsck's unmarked count never rises, and is 0 from the end of step 2 on")
+    row(crs == 1, "the cross-link count never rises")
+    row(fx2 == 1, "and a second fix returns 0")
+}
+
+// ---- --emit-image <path> [stuck|root]: a volume for the QEMU rows, written raw ---------------------
+// Made by fs_mkfs (so it carries /lost+found at inode 2), then one file; the file's only name is dropped
+// (kinds none and stuck), or the root is damaged instead (kind root).
+//   (none)  exactly one finding: one inode no name reaches (E_FSCK_RES_UNATTACHED).
+//   stuck   /lost+found and /lost+found.1 ... .99 are files, so no directory can take the orphan, and one
+//           block is leaked (E_FSCK_RES_LEAK, a LOWER code that fix repairs): the fix ends with the
+//           orphan only, and the command must name that and not the leak.
+//   root    inode 1 is type 0: exactly E_FSCK_ROOT_DAMAGED, which fix refuses to touch.
+// The rows judge the image BEFORE it is written (CHECK, latch shut). The last lines are the codes'
+// numbers, for tools/check_fsck.sh to export.
+fn emit_other(uint64 skip1, uint64 skip2) -> uint64 {
+    uint64 ec = E_FSCK_DOT
+    uint64 eother = 0
+    while ec <= E_FSCK_DIR_SIZE {
+        if fk_is_finding(ec) != 0 && ec != skip1 && ec != skip2 && fsck_count(ec) != 0 { eother = eother + 1 }
+        ec = ec + 1
+    }
+    return eother
+}
+fn emit_image(uint64 path, uint64 kind) -> uint64 {
+    t_vol = "emit-image"
+    row(fresh(SMALL) == 1 && sb_version == 2, "a fresh version-2 volume")
+    uint64 eo = mkfile("/orphan", 3 * 4096)
+    row(eo != 0, "with one file")
+    if kind == 2 {
+        store32(inode(1), 0)
+        row(load32(inode(1)) == 0, "and a root of type 0")
+    } else { memset(dslot(1, "orphan"), 0, 64) }
+    if kind == 1 {
+        row(no_lf() == 1, "and no /lost+found directory")
+        u8[24] en
+        uint64 enp = en
+        uint64 ek = 0
+        uint64 eok = 1
+        while ek < 100 {
+            cstr_copy(enp, "/lost+found", 24)
+            if ek != 0 { store8(enp + 11, 46)  cstr_u64_dec(enp + 12, 12, ek) }
+            if mkfile(enp, 10) == 0 { eok = 0 }
+            ek = ek + 1
+        }
+        row(eok == 1, "/lost+found, /lost+found.1 ... /lost+found.99 are all files")
+        row(blk_alloc() != 0, "and one block is leaked")
+    }
+    dv_rw = 0
+    uint64 et = fsck_run(FSCK_MODE_CHECK)
+    if kind == 0 {
+        row(et == 1 && fsck_count(E_FSCK_RES_UNATTACHED) == 1 && emit_other(E_FSCK_RES_UNATTACHED, 0) == 0, "exactly one finding: one unattached inode")
+    }
+    if kind == 1 {
+        row(et == 2 && fsck_count(E_FSCK_RES_UNATTACHED) == 1 && fsck_count(E_FSCK_RES_LEAK) == 1 && emit_other(E_FSCK_RES_UNATTACHED, E_FSCK_RES_LEAK) == 0, "exactly two findings: one unattached inode and one leaked block")
+    }
+    if kind == 2 {
+        row(et == 1 && fsck_count(E_FSCK_ROOT_DAMAGED) == 1 && emit_other(E_FSCK_ROOT_DAMAGED, 0) == 0, "exactly one finding: the root is damaged")
+    }
+    if t_bad != 0 { return 1 }
+    uint64 fd = file_open(path, 1)
+    uint64 off = 0
+    uint64 total = SMALL * BLOCK_SIZE
+    while off < total {
+        file_write(fd, dv_mem + off, 1048576)
+        off = off + 1048576
+    }
+    file_close(fd)
+    puts("E_FSCK_RES_UNATTACHED=")  print(E_FSCK_RES_UNATTACHED)  nl()
+    puts("E_FSCK_RES_LEAK=")  print(E_FSCK_RES_LEAK)  nl()
+    puts("E_FSCK_ROOT_DAMAGED=")  print(E_FSCK_ROOT_DAMAGED)  nl()
+    puts("E_FSCK_FOUND=")  print(E_FSCK_FOUND)  nl()
+    return 0
+}
+
+fn main() -> uint64 {
+    dv_mem = alloc(BIGB * BLOCK_SIZE)
+    snapx  = alloc(SMALL * BLOCK_SIZE)
+    refm   = alloc(SMALL)
+    snapc  = alloc(SMALL * BLOCK_SIZE)
+    snapd  = alloc(SNAPB * BLOCK_SIZE)
+    cap_buf = alloc(CAP_MAX + 1)
+    dv_lop  = alloc(LOG_MAX)
+    dv_lblk = alloc(LOG_MAX * 4)
+    dv_lstp = alloc(LOG_MAX)
+    wbuf   = alloc(131072)
+    fsck_tick_fn = fn_addr("t_tick")
+    ar_heap_base = 1
+    ar_heap_len  = 0
+    dv_n = SMALL
+    bd_use_ufs()
+    fs_max_depth = 64
+    if sys_argc() >= 3 && cstr_eq(sys_arg(1), "--emit-image") != 0 {
+        uint64 ekind = 0
+        if sys_argc() >= 4 && cstr_eq(sys_arg(3), "stuck") != 0 { ekind = 1 }
+        if sys_argc() >= 4 && cstr_eq(sys_arg(3), "root") != 0 { ekind = 2 }
+        return emit_image(sys_arg(2), ekind)
+    }
+
+    // ================= Task 6: mkfs makes /lost+found ===============================================
+    // First, before the setup: a setup that fails exits, and these rows are what must see an mkfs fault.
+    t_vol = "mkfs-has-lostfound-v2"
+    row(fresh(SMALL) == 1 && sb_version == 2 && sb_journal_blks == 0, "a fresh version-2 volume")
+    lf_rows()
+    t_vol = "mkfs-has-lostfound-v1"
+    store32(dv_mem + 4, 1)                          // stamped 1, as every mkfs before 2026-09-15 wrote
+    row(fs_mount() == 1 && sb_version == 1, "the same volume as version 1 mounts")
+    lf_rows()
+    t_vol = "mkfs-has-lostfound-journalled"
+    jfs_want_journal = 1
+    row(fresh(SMALL) == 1 && sb_journal_blks != 0, "a journalled volume")
+    jfs_want_journal = 0
+    lf_rows()
+
+    // The /lost+found step fails: 0, with 548 over the device's own code, nothing mounted, and block 0
+    // still blank (the superblock is the format's last write), so the device mounts as nothing (245).
+    // Three points: before anything is linked (its block's zeroing), at the link itself (the root
+    // block's 3rd write, dir_add's), and after the link (the 6th write of inode-table block 2: the
+    // root's nlink bump), where a volume with the superblock already written would mount linked
+    // with the root's nlink one short.
+    uint64 fv = 0
+    while fv < 3 {
+        if fv == 0 { t_vol = "mkfs-lostfound-fail" }
+        if fv == 1 { t_vol = "mkfs-lostfound-fail-link" }
+        if fv == 2 { t_vol = "mkfs-lostfound-fail-nlink" }
+        row(fresh(SMALL) == 1, "a fresh volume, to learn the layout")
+        dv_failb = sb_data_start + 1                // /lost+found's block: its zeroing fails
+        dv_failskip = 0
+        if fv == 1 { dv_failb = sb_data_start  dv_failskip = 2 }   // the root's block: its 3rd write, dir_add's
+        if fv == 2 { dv_failb = sb_inode_tbl  dv_failskip = 5 }    // block 2: zero, inode 0, root, alloc, lf, nlink
+        memset(dv_mem, 0xA5, SMALL * BLOCK_SIZE)
+        fs_mkfs_confirm = 1
+        uint64 mr = fs_mkfs()
+        uint64 me = ar_errno()
+        row(dv_failb == 0xFFFFFFFFFFFFFFFF, "the injected failure fired")
+        row(mr == 0 && me == E_MKFS_LOSTFOUND, "fs_mkfs returns 0 with E_MKFS_LOSTFOUND")
+        row(fs_mkfs_cause() == 253, "and keeps the device's code under it (fs_mkfs_cause)")
+        row(fs_ready == 0, "and leaves no volume mounted")
+        // was the link already on the device? only at the third point
+        uint64 linked = 0
+        uint64 rs = 0
+        while rs < 64 {
+            uint64 re = blk(sb_data_start) + rs * 64
+            if load32(re) != 0 && cstr_eq(re + 4, "lost+found") != 0 { linked = 1 }
+            rs = rs + 1
+        }
+        uint64 wantl = 0
+        if fv == 2 { wantl = 1 }
+        row(linked == wantl, "the root block names lost+found only when the failure came after dir_add")
+        uint64 mm = fs_mount()
+        row(mm == 0 && ar_errno() == E_FS_NOT_ARFS && load64(dv_mem) == 0, "block 0 is blank and fs_mount refuses the device: E_FS_NOT_ARFS")
+        fv = fv + 1
+    }
+
+    // M1: the too-small guard counts both data blocks. One block short is 21 before any write; the
+    // exact size formats, with its /lost+found, and checks clean. Unjournalled and journalled.
+    uint64 tj = 0
+    while tj < 2 {
+        if tj == 0 { t_vol = "mkfs-too-small" } else { t_vol = "mkfs-too-small-journalled" }
+        jfs_want_journal = tj
+        u8[48] tl
+        uint64 tlp = tl
+        fs_layout(1000, tlp)
+        uint64 tmin = load64(tlp + 24) + 2 + load64(tlp + 40)    // the smallest device that formats
+        fs_layout(tmin - 1, tlp)
+        uint64 tsame = 0
+        if load64(tlp + 24) + 1 + load64(tlp + 40) == tmin - 1 { tsame = 1 }
+        row(tsame == 1, "the layout of the boundary devices is the layout the size was computed from")
+        dv_n = tmin - 1
+        dv_rw = 1
+        dv_failb = 0xFFFFFFFFFFFFFFFF
+        memset(dv_mem, 0xA5, tmin * BLOCK_SIZE)
+        uint64 tw0 = dv_tries
+        fs_mkfs_confirm = 1
+        uint64 tr = fs_mkfs()
+        row(tr == 0 && ar_errno() == E_FMT_DEV_TOO_SMALL && dv_tries == tw0, "data_start + 1 (+ the tail) blocks: E_FMT_DEV_TOO_SMALL, and not one write asked for")
+        row(fs_mkfs_wrote == 0, "and fs_mkfs_wrote is 0, so `fs format` / `ufs mkfs` do not print E_MKFS_UNFINISHED")
+        row(fs_mkfs_committed == 0 && fs_mkfs_fail_code() == 0, "and fs_mkfs_committed is 0: fs_mkfs_fail_code names nothing for the prompts to print")
+        row(fs_mkfs_cause() == 0, "and fs_mkfs_cause is 0: the 548 cause of an earlier format is not printed again")
+        dv_n = tmin
+        memset(dv_mem, 0xA5, tmin * BLOCK_SIZE)
+        fs_mkfs_confirm = 1
+        tr = fs_mkfs()
+        jfs_want_journal = 0
+        row(tr == 1 && fs_mount() == 1 && lfi() == 2 && free_block_count() == 0, "one block more formats, every data block in use: the root's and /lost+found's")
+        row(run() == 0, "and fsck_run(CHECK) is 0")
+        tj = tj + 1
+    }
+    dv_n = SMALL
+
+    t_vol = "setup"
+    row(usual() == 1, "a volume with 3 files and 2 directories is consistent by fs_verify")
+    memcpy(snapc, dv_mem, SMALL * BLOCK_SIZE)
+    uint64 f1 = ino_of("/f1")
+    uint64 f2 = ino_of("/f2")
+    uint64 f3 = ino_of("/f3")
+    uint64 dd = ino_of("/d")
+    uint64 de = ino_of("/d/e")
+
+    // ================= Task 6 round 1 (M2): block 0 is the format's commit point ==================
+    // Over an OLD volume (the usual one, with its files), so "nothing mounts" means the old superblock
+    // is gone too, not merely that a 0xA5 device was never ArFS. For every write of a format: fail it
+    // (fs_mkfs 0, nothing mounted, and the device refuses to mount, except when the failure is the
+    // very first write, block 0's zeroing, which leaves the old volume whole); and lose power after it
+    // (only k = 0 mounts the old volume, only k = M mounts the new one, fsck-clean with /lost+found).
+    // For every read: fail it (either the format succeeds and checks clean, or it fails and the device
+    // refuses to mount). Unjournalled and journalled.
+    uint64 mj = 0
+    while mj < 2 {
+        jfs_want_journal = mj
+        // the counting run: M writes, R reads
+        memcpy(dv_mem, snapc, SMALL * BLOCK_SIZE)
+        dv_n = SMALL
+        dv_rw = 1
+        uint64 w0 = dv_wn
+        uint64 r0 = dv_rn
+        fs_mkfs_confirm = 1
+        uint64 mk0 = fs_mkfs()
+        uint64 mw = dv_wn - w0
+        uint64 mrd = dv_rn - r0
+        if mj == 0 { t_vol = "mkfs-fail-every-write" } else { t_vol = "mkfs-fail-every-write-journalled" }
+        puts("    M = ")  print(mw)  puts(" writes, R = ")  print(mrd)  putsn(" reads")
+        row(mk0 == 1 && mw >= 20 && mrd >= 3, "the counting format succeeds, with M writes and R reads")
+        uint64 j = 0
+        uint64 fired = 1
+        uint64 ret0 = 1
+        uint64 refused = 1
+        uint64 oldok = 0
+        uint64 wrote = 1
+        while j < mw {
+            memcpy(dv_mem, snapc, SMALL * BLOCK_SIZE)
+            dv_rw = 1
+            dv_failn = dv_wn + j
+            fs_mkfs_confirm = 1
+            uint64 r = fs_mkfs()
+            if dv_failn != 0xFFFFFFFFFFFFFFFF { fired = 0 }
+            dv_failn = 0xFFFFFFFFFFFFFFFF
+            if r != 0 || fs_ready != 0 { ret0 = 0 }
+            if j == 0 { if fs_mkfs_wrote != 0 { wrote = 0 } } else { if fs_mkfs_wrote != 1 { wrote = 0 } }
+            if fs_mkfs_committed != 0 { wrote = 0 }
+            if j == 0 { if fs_mkfs_fail_code() != 0 { wrote = 0 } } else { if fs_mkfs_fail_code() != E_MKFS_UNFINISHED { wrote = 0 } }
+            uint64 m = fs_mount()
+            if j == 0 {
+                if m == 1 && ino_of("/f1") == f1 && fs_verify() == 1 { oldok = 1 }
+            } else {
+                if m != 0 || ar_errno() != E_FS_NOT_ARFS { refused = 0 }
+            }
+            j = j + 1
+        }
+        row(fired == 1, "each of the M injected write failures fired")
+        row(ret0 == 1, "fs_mkfs returned 0 at every one, and left nothing mounted")
+        row(oldok == 1, "the first write (block 0's zeroing) failing leaves the old volume whole")
+        row(refused == 1, "every later one leaves a device fs_mount refuses: E_FS_NOT_ARFS")
+        row(wrote == 1, "fs_mkfs_wrote is 0 when the first write failed and 1 after every later one (E_MKFS_UNFINISHED's trigger), and fs_mkfs_committed is 0 at every one, the superblock write's own failure included")
+
+        // THE COMMIT POINT'S TWO FLUSHES (round 2, I-A). The counting run finds the format's F flushes
+        // and which one the superblock write follows; the superblock must sit between the last two.
+        if mj == 0 { t_vol = "mkfs-flush-fails-before-commit" } else { t_vol = "mkfs-flush-fails-before-commit-journalled" }
+        memcpy(dv_mem, snapc, SMALL * BLOCK_SIZE)
+        dv_rw = 1
+        uint64 fl0 = dv_fn
+        dv_sbfn = 0xFFFFFFFFFFFFFFFF
+        fs_mkfs_confirm = 1
+        uint64 fmk = fs_mkfs()
+        uint64 nfl = dv_fn - fl0
+        uint64 sbf = dv_sbfn - fl0
+        row(fmk == 1 && nfl >= 2 && sbf == nfl - 1, "the counting format succeeds and writes its superblock between its last two flushes")
+        memcpy(dv_mem, snapc, SMALL * BLOCK_SIZE)
+        dv_rw = 1
+        dv_ffailn = dv_fn + nfl - 2
+        fs_mkfs_confirm = 1
+        uint64 fr = fs_mkfs()
+        uint64 fe = ar_errno()
+        uint64 ffired = 0
+        if dv_ffailn == 0xFFFFFFFFFFFFFFFF { ffired = 1 }
+        dv_ffailn = 0xFFFFFFFFFFFFFFFF
+        row(ffired == 1 && fr == 0 && fe == E_BD_FLUSH && fs_ready == 0 && fs_mkfs_wrote == 1, "the flush before the superblock fails: fs_mkfs returns 0 with E_BD_FLUSH, nothing mounted")
+        row(fs_mkfs_committed == 0 && fs_mkfs_fail_code() == E_MKFS_UNFINISHED, "fs_mkfs_committed is 0, so the prompts print E_MKFS_UNFINISHED (not mountable now)")
+        uint64 b0z = 1
+        uint64 bi = 0
+        while bi < BLOCK_SIZE { if load8(dv_mem + bi) != 0 { b0z = 0 }  bi = bi + 1 }
+        uint64 fm = fs_mount()
+        row(b0z == 1 && fm == 0 && ar_errno() == E_FS_NOT_ARFS, "block 0 is still blank and fs_mount refuses the device: E_FS_NOT_ARFS")
+        if mj == 0 { t_vol = "mkfs-flush-fails-after-commit" } else { t_vol = "mkfs-flush-fails-after-commit-journalled" }
+        memcpy(dv_mem, snapc, SMALL * BLOCK_SIZE)
+        dv_rw = 1
+        dv_ffailn = dv_fn + nfl - 1
+        fs_mkfs_confirm = 1
+        fr = fs_mkfs()
+        fe = ar_errno()
+        ffired = 0
+        if dv_ffailn == 0xFFFFFFFFFFFFFFFF { ffired = 1 }
+        dv_ffailn = 0xFFFFFFFFFFFFFFFF
+        row(ffired == 1 && fr == 0 && fe == E_BD_FLUSH && fs_ready == 0, "the flush after the superblock fails: fs_mkfs returns 0 with E_BD_FLUSH, nothing mounted")
+        uint64 fwr = fs_mkfs_wrote
+        uint64 fcm = fs_mkfs_committed
+        uint64 fcc = fs_mkfs_fail_code()
+        row(fwr == 1 && fcm == 1 && fcc == E_MKFS_UNFLUSHED, "fs_mkfs_wrote and fs_mkfs_committed are both 1, so the prompts print E_MKFS_UNFLUSHED, not E_MKFS_UNFINISHED")
+        row(fs_mount() == 1 && lfi() == 2, "the new volume mounts, with /lost+found at inode 2")
+
+        if mj == 0 { t_vol = "mkfs-fail-every-read" } else { t_vol = "mkfs-fail-every-read-journalled" }
+        j = 0
+        uint64 rfired = 1
+        uint64 rok = 1
+        uint64 nfail = 0
+        while j < mrd {
+            memcpy(dv_mem, snapc, SMALL * BLOCK_SIZE)
+            dv_rw = 1                               // run() below shuts the latch
+            dv_rfailn = dv_rn + j
+            fs_mkfs_confirm = 1
+            uint64 r = fs_mkfs()
+            if dv_rfailn != 0xFFFFFFFFFFFFFFFF { rfired = 0 }
+            dv_rfailn = 0xFFFFFFFFFFFFFFFF
+            uint64 m = fs_mount()
+            if r == 1 {
+                if m != 1 || lfi() != 2 || run() != 0 { rok = 0 }
+            } else {
+                nfail = nfail + 1
+                if fs_ready != 0 { rok = 0 }
+                if fs_mount() != 0 || ar_errno() != E_FS_NOT_ARFS { rok = 0 }
+            }
+            j = j + 1
+        }
+        row(rfired == 1 && nfail >= 1, "each of the R injected read failures fired, and at least one failed the format")
+        row(rok == 1, "each left either a formatted volume that checks clean or a device fs_mount refuses")
+
+        if mj == 0 { t_vol = "mkfs-crash-every-write" } else { t_vol = "mkfs-crash-every-write-journalled" }
+        uint64 k = 0
+        uint64 cok = 1
+        while k <= mw {
+            memcpy(dv_mem, snapc, SMALL * BLOCK_SIZE)
+            dv_rw = 1
+            dv_landed = 0
+            dv_crash_after = k
+            fs_mkfs_confirm = 1
+            fs_mkfs()
+            dv_crash_after = 0xFFFFFFFFFFFFFFFF
+            uint64 m = fs_mount()
+            if k == 0 {
+                if m != 1 || ino_of("/f1") != f1 { cok = 0 }
+            } else {
+                if k < mw {
+                    if m != 0 || ar_errno() != E_FS_NOT_ARFS { cok = 0 }
+                } else {
+                    if m != 1 || lfi() != 2 || ino_of("/f1") != 0 || run() != 0 { cok = 0 }
+                }
+            }
+            k = k + 1
+        }
+        row(cok == 1, "power lost after each write k in 0..M: k = 0 is the old volume, 0 < k < M mounts nothing (245), k = M is the new volume, fsck-clean")
+        mj = mj + 1
+    }
+    jfs_want_journal = 0
+    dv_n = SMALL
+
+    // ---- clean ----
+    scn("clean-volume-zero")
+    row(run() == 0, "a clean volume returns 0")
+    others_zero(0, 0, "every count is 0")
+    uint64 wz = 0
+    uint64 wc = E_FSCK_DOT
+    while wc <= E_FSCK_DIR_SIZE { if fsck_would(wc) != 0 { wz = 1 }  wc = wc + 1 }
+    row(wz == 0, "and nothing is planned")
+    row(dv_ticks >= 9 * (sb_inode_count - 1), "every one of the five passes, the cross pre-pass, the named-directory marking, the cycle walks and the crossed-name sweep tick once per inode")
+    dry()
+
+    // ---- no volume, an unknown mode ----
+    scn("refusals")
+    fs_ready = 0
+    row(fsck_run(FSCK_MODE_CHECK) == FSCK_ERR, "no volume mounted is FSCK_ERR")
+    row(fsck_run(FSCK_MODE_FIX) == FSCK_ERR, "and FIX with no volume mounted is FSCK_ERR")
+    fs_ready = 1
+    row(fsck_run(7) == FSCK_ERR, "an unknown mode is FSCK_ERR")
+
+    scn("fix-clean")
+    row(fixrun() == 0, "FIX on a clean volume returns 0")
+    untouched("and writes nothing")
+
+    // ---- . and .. ----
+    scn("dot-wrong")
+    store32(dslot(dd, "."), 1)
+    row(run() == 1, "one finding remains")
+    cnt(E_FSCK_DOT, 1, "`.` of /d naming inode 1 is E_FSCK_DOT")
+    row(fsck_would(E_FSCK_DOT) == 1, "and the plan rewrites it")
+    others_zero(E_FSCK_DOT, 0, "and nothing else is found")
+    dry()
+
+    scn("dotdot-wrong")
+    store32(dslot(de, ".."), 1)
+    run()
+    cnt(E_FSCK_DOTDOT, 1, "`..` of /d/e naming / is E_FSCK_DOTDOT")
+    row(fsck_would(E_FSCK_DOTDOT) == 1, "and the plan rewrites it")
+    others_zero(E_FSCK_DOTDOT, 0, "and nothing else is found")
+    dry()
+
+    scn("root-dotdot-wrong")
+    store32(dslot(1, ".."), 2)
+    row(run() == 1, "one finding remains")
+    cnt(E_FSCK_DOTDOT, 1, "the root's `..` naming inode 2 is E_FSCK_DOTDOT")
+    row(fsck_would(E_FSCK_DOTDOT) == 1, "and the plan rewrites it")
+    others_zero(E_FSCK_DOTDOT, 0, "and nothing else is found")
+    dry()
+
+    // ---- entries ----
+    scn("dirent-unallocated")
+    store32(dslot(1, "f3"), sb_inode_count - 1)
+    run()
+    cnt(E_FSCK_DIRENT_TARGET, 1, "an entry naming a free inode is E_FSCK_DIRENT_TARGET")
+    row(fsck_would(E_FSCK_DIRENT_TARGET) == 1, "and the plan drops it")
+    cnt(E_FSCK_RES_UNATTACHED, 1, "so the file it used to name is unattached")
+    dry()
+
+    scn("dirent-out-of-range")
+    store32(dslot(1, "f3"), sb_inode_count + 5)
+    run()
+    cnt(E_FSCK_DIRENT_TARGET, 1, "an entry naming an inode past the table is E_FSCK_DIRENT_TARGET")
+    dry()
+
+    scn("name-empty")
+    store8(dslot(1, "f2") + 4, 0)
+    run()
+    cnt(E_FSCK_NAME_EMPTY, 1, "a nonzero inode with name byte 0 = 0 is E_FSCK_NAME_EMPTY")
+    row(fsck_would(E_FSCK_NAME_EMPTY) == 1, "and the plan drops it")
+    cnt(E_FSCK_NAME_BAD, 0, "which is not E_FSCK_NAME_BAD")
+    dry()
+
+    scn("name-unterminated")
+    uint64 e60 = dslot(1, "f2")
+    memset(e60 + 4, 0x41, 60)
+    run()
+    cnt(E_FSCK_NAME_BAD, 1, "60 bytes with no NUL is E_FSCK_NAME_BAD")
+    row(fsck_would(E_FSCK_NAME_BAD) == 1, "and the plan drops it")
+    dry()
+
+    scn("name-slash")
+    cstr_copy(dslot(1, "f2") + 4, "a/b", 60)
+    run()
+    cnt(E_FSCK_NAME_BAD, 1, "a name containing a slash is E_FSCK_NAME_BAD")
+    dry()
+
+    scn("name-dup")
+    cstr_copy(dslot(1, "f2") + 4, "f1", 60)
+    run()
+    cnt(E_FSCK_NAME_DUP, 1, "two entries `f1` naming different files is E_FSCK_NAME_DUP")
+    row(fsck_would(E_FSCK_NAME_DUP) == 1, "and the plan drops the second")
+    cnt(E_FSCK_RES_UNATTACHED, 1, "so the second file is unattached")
+    row(fsck_would(E_FSCK_RES_UNATTACHED) == 1, "and planned for reconnection")
+    dry()
+
+    // names of the longest length differing in the last character are two names, and equal ones are one
+    scn("name-dup-59")
+    u8[64] long_a
+    u8[64] long_b
+    uint64 la = long_a
+    uint64 lb = long_b
+    memset(la, 0x61, 59)  store8(la + 59, 0)
+    memset(lb, 0x61, 58)  store8(lb + 58, 0x62)  store8(lb + 59, 0)
+    cstr_copy(dslot(1, "f1") + 4, la, 60)
+    cstr_copy(dslot(1, "f2") + 4, lb, 60)
+    cstr_copy(dslot(1, "f3") + 4, la, 60)
+    run()
+    cnt(E_FSCK_NAME_DUP, 1, "of three 59-character names only the one equal to the first is a duplicate")
+    others_zero(E_FSCK_NAME_DUP, E_FSCK_RES_UNATTACHED, "and nothing else is found but the file it unattaches")
+    dry()
+
+    // ---- parents and names ----
+    scn("dir-two-parents")
+    // /b first, so it has the lower inode; /a second; then the two entries swap so /a comes first
+    uint64 db = fs_mkdir(1, "/b")
+    uint64 da = fs_mkdir(1, "/a")
+    uint64 ds = fs_mkdir(1, "/a/s")
+    row(db != 0 && da != 0 && ds != 0 && db < da, "/b has a lower inode than /a")
+    uint64 sa = dslot(1, "a")
+    uint64 sb2 = dslot(1, "b")
+    u8[64] tmp64
+    uint64 tm = tmp64
+    memcpy(tm, sa, 64)  memcpy(sa, sb2, 64)  memcpy(sb2, tm, 64)
+    row(dslot(1, "a") < dslot(1, "b") && load32(dslot(1, "a")) == da, "/a is first in the root and has the higher inode")
+    row(dir_add(db, "s", ds) == 1, "/b names /a/s as well")
+    fk_keep = 1
+    run()
+    cnt(E_FSCK_DIR_PARENTS, 1, "a directory named twice is E_FSCK_DIR_PARENTS")
+    row(fsck_would(E_FSCK_DIR_PARENTS) == 1, "and the plan drops the second name")
+    u8[560] pbuf
+    uint64 pbp = pbuf
+    fk_path(ds, pbp, 512)
+    row(cstr_eq(pbp, "/a/s") != 0, "the breadth-first first, /a, keeps it")
+    fk_release()
+    fk_keep = 0
+    dry()
+
+    scn("file-two-names")
+    row(dir_add(dd, "again", f1) == 1, "/d names /f1 too")
+    run()
+    cnt(E_FSCK_FILE_NAMES, 1, "a file named twice is E_FSCK_FILE_NAMES")
+    row(fsck_would(E_FSCK_FILE_NAMES) == 1, "and the plan drops the second name")
+    cnt(E_FSCK_RES_UNATTACHED, 0, "the file is not unattached")
+    dry()
+
+    scn("dir-hole")
+    uint64 dh = fs_mkdir(1, "/h")
+    uint64 xf = fs_create(1, "/h/x")
+    uint64 hb1 = blk_alloc()
+    uint64 hb2 = blk_alloc()
+    row(dh != 0 && xf != 0 && hb1 != 0 && hb2 != 0, "/h gets two more blocks")
+    memset(blk(hb1), 0, BLOCK_SIZE)  memset(blk(hb2), 0, BLOCK_SIZE)
+    // the entry for /h/x moves from block 0 to block 2
+    uint64 xs = dslot(dh, "x")
+    memcpy(blk(hb2), xs, 64)
+    memset(xs, 0, 64)
+    store32(inode(dh) + 32 + 4, hb1)
+    store32(inode(dh) + 32 + 8, hb2)
+    store64(inode(dh) + 8, 3 * BLOCK_SIZE)
+    row(fs_verify() == 1, "a 3-block directory with its file in block 2 is consistent")
+    store32(inode(dh) + 32 + 4, 0)                  // pointer 1 zeroed
+    run()
+    cnt(E_FSCK_DIR_HOLE, 1, "a zero pointer inside a directory's size is E_FSCK_DIR_HOLE")
+    row(fsck_would(E_FSCK_DIR_HOLE) == 1, "and the plan truncates at it")
+    cnt(E_FSCK_RES_UNATTACHED, 1, "the entries in block 2 are planned unattached")
+    cnt(E_FSCK_RES_PAST_SIZE, 1, "and block 2, past the planned truncation, is planned freed in the same run")
+    dry()
+
+    scn("dir-pointer-out-of-range")
+    uint64 dq = fs_mkdir(1, "/q")
+    uint64 qb1 = blk_alloc()
+    memset(blk(qb1), 0, BLOCK_SIZE)
+    store32(inode(dq) + 32 + 4, sb_total + 9)
+    store64(inode(dq) + 8, 2 * BLOCK_SIZE)
+    row(dq != 0 && qb1 != 0, "/q has a second block pointer past the volume")
+    run()
+    cnt(E_FSCK_DIR_HOLE, 1, "an out-of-range directory pointer is E_FSCK_DIR_HOLE as well")
+    cnt(E_FSCK_PTR_RANGE, 1, "and E_FSCK_PTR_RANGE")
+    row(fsck_would(E_FSCK_DIR_HOLE) == 1 && fsck_would(E_FSCK_PTR_RANGE) == 1, "each with its repair")
+    dry()
+
+    scn("dir-over-12-blocks")
+    uint64 dz = mk13()
+    run()
+    cnt(E_FSCK_RES_PAST_SIZE, 1, "a directory of 13 blocks with an indirect block: the block past the 12 is E_FSCK_RES_PAST_SIZE")
+    row(fsck_would(E_FSCK_RES_PAST_SIZE) == 1, "and the plan frees it")
+    cnt(E_FSCK_DIR_SIZE, 1, "its size past the 12 blocks is E_FSCK_DIR_SIZE, the rule fsrescue's RSC_DIR_BLKS applies")
+    row(fsck_would(E_FSCK_DIR_SIZE) == 1 && fsck_count(E_FSCK_DIR_HOLE) == 0, "and the plan truncates it at block 12; it is not a hole")
+    others_zero(E_FSCK_RES_PAST_SIZE, E_FSCK_DIR_SIZE, "and nothing else is found")
+    dry()
+
+    // the size alone past 12 blocks: twelve real blocks, no indirect, a size one byte past them. No
+    // hole and no past-size block, so only the size test can see it
+    scn("dir-size-over-12-blocks")
+    uint64 dzs = fs_mkdir(1, "/zs")
+    uint64 zsk = 1
+    while zsk < 12 {
+        uint64 zsb = blk_alloc()
+        memset(blk(zsb), 0, BLOCK_SIZE)
+        store32(inode(dzs) + 32 + zsk * 4, zsb)
+        zsk = zsk + 1
+    }
+    store64(inode(dzs) + 8, 12 * BLOCK_SIZE + 1)
+    uint64 dsr = run()
+    cnt(E_FSCK_DIR_SIZE, 1, "a directory whose size is one byte past 12 blocks is E_FSCK_DIR_SIZE")
+    others_zero(E_FSCK_DIR_SIZE, 0, "and nothing else is found")
+    row(dsr == 1, "and it is a finding: the check returns 1, not FSVERIFY OK")
+    // a closing re-check left holding only 553 is named 553 by fsck_left_code (the code past 540)
+    memset(fk_rck_store, 0, 256)
+    store64(fk_rck_store + (E_FSCK_DIR_SIZE - E_FSCK_DOT) * 8, 1)
+    row(fsck_left_code(1) == E_FSCK_DIR_SIZE, "fsck_left_code names E_FSCK_DIR_SIZE when the re-check holds only it")
+    memset(fk_rck_store, 0, 256)
+    dry()
+
+    // the same, when the directory is not parsed (its first block will not read), so no planned size exists
+    scn("dir-over-12-unreadable")
+    dz = mk13()
+    dv_bad = in_direct(inode(dz), 0)
+    run()
+    cnt(E_FSCK_UNREADABLE, 1, "its unreadable first block is E_FSCK_UNREADABLE")
+    cnt(E_FSCK_RES_PAST_SIZE, 1, "and the block past 12 is still E_FSCK_RES_PAST_SIZE: the walk caps a directory itself")
+    dry()
+    dv_bad = 0xFFFFFFFFFFFFFFFF
+
+    // ---- garbage ----
+    scn("garbage-type")
+    store32(inode(f2), 7)
+    uint64 gr = run()
+    cnt(E_FSCK_INODE_GARBAGE, 1, "type 7 is E_FSCK_INODE_GARBAGE")
+    row(fsck_would(E_FSCK_INODE_GARBAGE) == 1, "and the plan clears it")
+    cnt(E_FSCK_DIRENT_TARGET, 1, "the entry that names it is E_FSCK_DIRENT_TARGET too: one drop per entry, one clear per inode")
+    row(fsck_would(E_FSCK_DIRENT_TARGET) == 1, "and the plan drops the entry")
+    cnt(E_FSCK_RES_LEAK, 2, "its two blocks now read as leaked")
+    row(gr == 4, "four findings remain")
+    dry()
+
+    scn("garbage-type-3")
+    store32(inode(de), 3)                           // a directory in every other respect
+    run()
+    cnt(E_FSCK_INODE_GARBAGE, 1, "type 3 is E_FSCK_INODE_GARBAGE")
+    dry()
+
+    scn("garbage-size")
+    store64(inode(f1) + 8, (1036 + 1048576) * 4096 + 1)
+    run()
+    cnt(E_FSCK_INODE_GARBAGE, 1, "a size one byte past the largest file is E_FSCK_INODE_GARBAGE")
+    dry()
+
+    scn("size-largest-ok")
+    store64(inode(f1) + 8, (1036 + 1048576) * 4096)
+    run()
+    cnt(E_FSCK_INODE_GARBAGE, 0, "the largest size a file can have is not garbage")
+    dry()
+
+    scn("garbage-free-with-pointer")
+    store32(inode(f3), 0)                           // type 0, pointers still there
+    run()
+    cnt(E_FSCK_INODE_GARBAGE, 1, "a type-0 inode with direct[0] set is E_FSCK_INODE_GARBAGE")
+    dry()
+
+    scn("garbage-dir-shape")
+    cstr_copy(dir_blk(de, 0) + 4, "q", 60)         // /d/e's `.` is called q
+    run()
+    cnt(E_FSCK_INODE_GARBAGE, 1, "a directory whose first block does not name . and .. is E_FSCK_INODE_GARBAGE (P5)")
+    cnt(E_FSCK_DOT, 0, "not a broken `.`")
+    cnt(E_FSCK_DIRENT_TARGET, 1, "/d's entry `e` is E_FSCK_DIRENT_TARGET too")
+    row(fsck_would(E_FSCK_DIRENT_TARGET) == 1 && fsck_would(E_FSCK_INODE_GARBAGE) == 1, "each with its repair")
+    cnt(E_FSCK_RES_LEAK, 1, "its block reads as leaked")
+    cnt(E_FSCK_RES_NLINK, 1, "and /d's link count is one too high")
+    row(last_ret == 4, "four findings remain")
+    dry()
+
+    // ---- pointers and blocks ----
+    scn("ptr-range")
+    uint64 big5 = mkfile("/big", 5 * 4096)
+    row(big5 != 0, "a 5-block file")
+    store32(inode(big5) + 32 + 3 * 4, sb_total + 9)
+    run()
+    cnt(E_FSCK_PTR_RANGE, 1, "direct[3] past the volume is E_FSCK_PTR_RANGE")
+    row(fsck_would(E_FSCK_PTR_RANGE) == 1, "and the plan zeroes the pointer")
+    cnt(E_FSCK_INODE_GARBAGE, 0, "the file is not garbage")
+    dry()
+
+    scn("ptr-below-data")
+    store32(inode(f1) + 32, 1)                      // the bitmap block
+    run()
+    cnt(E_FSCK_PTR_RANGE, 1, "a pointer into the metadata is E_FSCK_PTR_RANGE")
+    dry()
+
+    scn("cross")
+    store32(inode(f2) + 32, in_direct(inode(f1), 0))
+    run()
+    cnt(E_FSCK_CROSS, 1, "two good files claiming one block is E_FSCK_CROSS")
+    row(fsck_would(E_FSCK_CROSS) == 0, "and no repair is planned")
+    dry()
+
+    scn("unmarked")
+    setbit(in_direct(inode(f1), 0), 0)
+    run()
+    cnt(E_FSCK_UNMARKED, 1, "a claimed block free in the bitmap is E_FSCK_UNMARKED")
+    row(fsck_would(E_FSCK_UNMARKED) == 1, "and the plan marks it")
+    dry()
+
+    scn("unmarked-metadata")
+    setbit(5, 0)                                    // an inode-table block
+    run()
+    cnt(E_FSCK_UNMARKED, 1, "an inode-table block free in the bitmap is E_FSCK_UNMARKED")
+    dry()
+
+    scn("unreadable")
+    dv_bad = in_direct(inode(dd), 0)
+    run()
+    cnt(E_FSCK_UNREADABLE, 1, "a directory block that will not read is E_FSCK_UNREADABLE, once")
+    dry()
+    dv_bad = 0xFFFFFFFFFFFFFFFF
+
+    scn("unreadable-inode-table")
+    dv_bad = sb_inode_tbl
+    run()
+    cnt(E_FSCK_UNREADABLE, 1, "an inode-table block that will not read is E_FSCK_UNREADABLE, once for the block")
+    dry()
+    dv_bad = 0xFFFFFFFFFFFFFFFF
+
+    // ---- residue, on version 2 and on version 1 ----
+    uint64 ver = 2
+    while ver >= 1 {
+        if ver == 2 { scn("residue-nlink-v2") } else { scn_v1("residue-nlink-v1") }
+        store32(inode(dd) + 24, 4)                  // /d has one subdirectory: 3
+        run()
+        cnt(E_FSCK_RES_NLINK, 1, "a parent's link count off by one is E_FSCK_RES_NLINK")
+        row(fsck_would(E_FSCK_RES_NLINK) == 1, "and the plan sets it")
+        others_zero(E_FSCK_RES_NLINK, 0, "and nothing else is found")
+        dry()
+
+        if ver == 2 { scn("residue-past-size-v2") } else { scn_v1("residue-past-size-v1") }
+        uint64 spare = blk_alloc()
+        store32(inode(f1) + 32 + 5 * 4, spare)      // f1 is one block
+        run()
+        cnt(E_FSCK_RES_PAST_SIZE, 1, "a block past the size is E_FSCK_RES_PAST_SIZE")
+        row(fsck_would(E_FSCK_RES_PAST_SIZE) == 1, "and the plan frees it")
+        others_zero(E_FSCK_RES_PAST_SIZE, 0, "and nothing else is found")
+        dry()
+
+        if ver == 2 { scn("residue-leak-v2") } else { scn_v1("residue-leak-v1") }
+        row(blk_alloc() != 0, "a block allocated and given to nobody")
+        run()
+        cnt(E_FSCK_RES_LEAK, 1, "a leaked block is E_FSCK_RES_LEAK")
+        row(fsck_would(E_FSCK_RES_LEAK) == 1, "and the plan reclaims it")
+        others_zero(E_FSCK_RES_LEAK, 0, "and nothing else is found")
+        dry()
+
+        if ver == 2 { scn("residue-unattached-v2") } else { scn_v1("residue-unattached-v1") }
+        memset(dslot(1, "f3"), 0, 64)
+        run()
+        cnt(E_FSCK_RES_UNATTACHED, 1, "a file no entry names is E_FSCK_RES_UNATTACHED")
+        row(fsck_would(E_FSCK_RES_UNATTACHED) == 1, "and the plan reconnects it")
+        others_zero(E_FSCK_RES_UNATTACHED, 0, "and nothing else is found")
+        dry()
+        ver = ver - 1
+    }
+
+    scn("unattached-empty")
+    uint64 ef = fs_create(1, "/empty")
+    memset(dslot(1, "empty"), 0, 64)
+    run()
+    cnt(E_FSCK_RES_UNATTACHED, 1, "an empty file no entry names is unattached too")
+    row(fsck_would(E_FSCK_RES_UNATTACHED) == 1, "and the plan clears it")
+    dry()
+
+    // ---- the bad-block list is bounded ----
+    scn("paths-capped")
+    uint64 pa = mkfile("/pa", 300 * 4096)
+    uint64 pb2 = mkfile("/pb", 300 * 4096)
+    row(pa != 0 && pb2 != 0, "two 300-block files")
+    // /pb takes over /pa's blocks, through an indirect block of its own that lists the same ones
+    uint64 pbind = in_indirect(inode(pb2))
+    uint64 painda = in_indirect(inode(pa))
+    uint64 ipx = 0
+    while ipx < 12 { store32(inode(pb2) + 32 + ipx * 4, in_direct(inode(pa), ipx))  ipx = ipx + 1 }
+    memcpy(blk(pbind), blk(painda), BLOCK_SIZE)
+    run()
+    cnt(E_FSCK_CROSS, 300, "300 blocks claimed twice are 300 E_FSCK_CROSS")
+    row(fsck_listed() == 256, "256 of them are named with a path")
+    row(fsck_overflow() == 44, "44 are not")
+    cnt(E_FSCK_PATHS_CAPPED, 1, "and E_FSCK_PATHS_CAPPED is raised once")
+    dry()
+
+    // ---- the root ----
+    scn("root-garbage")
+    store32(inode(1), 9)
+    run()
+    cnt(E_FSCK_ROOT_DAMAGED, 1, "a root of type 9 is E_FSCK_ROOT_DAMAGED")
+    others_zero(E_FSCK_ROOT_DAMAGED, 0, "and every other count is 0")
+    row(fsck_would(E_FSCK_ROOT_DAMAGED) == 0, "and no repair is planned")
+    dry()
+
+    scn("root-first-block-not-a-directory")
+    cstr_copy(dir_blk(1, 0) + 4, "q", 60)
+    run()
+    cnt(E_FSCK_ROOT_DAMAGED, 1, "a root whose first block does not name . and .. is E_FSCK_ROOT_DAMAGED")
+    dry()
+
+    scn("root-dot-wrong")
+    store32(dslot(1, "."), 2)
+    run()
+    cnt(E_FSCK_DOT, 1, "a root `.` naming inode 2 is E_FSCK_DOT")
+    cnt(E_FSCK_ROOT_DAMAGED, 0, "and the root is not damaged")
+    dry()
+
+    // ---- a path that does not fit ----
+    scn("deep-path")
+    uint64 parent = 1
+    uint64 level = 0
+    uint64 leaf_parent = 1
+    uint64 leaf = 0
+    u8[64] nmb
+    uint64 nmp = nmb
+    while level < 40 {
+        memset(nmp, 0x78, 57)
+        store8(nmp + 57, 48 + level / 10)
+        store8(nmp + 58, 48 + level % 10)
+        store8(nmp + 59, 0)
+        leaf_parent = parent
+        parent = fs_mkdir_raw(parent, nmp)
+        if parent == 0 { level = 99 } else { level = level + 1 }
+    }
+    row(level == 40, "a chain of 40 directories with 59-byte names")
+    leaf = parent
+    uint64 deepf = fs_create(leaf, "bottom")
+    row(deepf != 0, "and a file at the bottom")
+    fk_keep = 1
+    run()
+    row(last_ret == 0, "the chain is consistent")
+    u8[600] dbuf
+    uint64 dbp = dbuf
+    memset(dbp, 0x7E, 600)                          // the guard word is 0x7E7E7E7E7E7E7E7E
+    uint64 plen = fk_path(deepf, dbp, FK_PATH_BUF)
+    row(plen <= 511 && load8(dbp + 511) == 0 && plen == cstr_len(dbp), "fk_path returns at most 511 and ends in a NUL at 511")
+    // the end is `...#<ino>`: three bytes of ellipsis, a hash, the digits
+    u8[24] want
+    uint64 wp = want
+    uint64 wl = cstr_u64_dec(wp, 24, deepf)
+    uint64 tail_ok = 1
+    uint64 k = 0
+    while k < wl { if load8(dbp + plen - wl + k) != load8(wp + k) { tail_ok = 0 }  k = k + 1 }
+    row(tail_ok == 1 && load8(dbp + plen - wl - 1) == 35 && load8(dbp + plen - wl - 4) == 0xE2 && load8(dbp + plen - wl - 3) == 0x80 && load8(dbp + plen - wl - 2) == 0xA6, "a path that does not fit ends in the ellipsis and #<inode>")
+    row(load8(dbp) == 47 && load8(dbp + 1) == 0x78, "and begins at the root")
+    uint64 guard_ok = 1
+    k = 512
+    while k < 600 { if load8(dbp + k) != 0x7E { guard_ok = 0 }  k = k + 1 }
+    row(guard_ok == 1, "and the guard after the buffer is unchanged")
+    memset(dbp, 0x7E, 600)
+    uint64 plen2 = fk_path(leaf, dbp, 64)
+    row(plen2 <= 63 && load8(dbp + 63) == 0 && load8(dbp + 64) == 0x7E, "a 64-byte buffer is as safe")
+    uint64 plen3 = fk_path(1, dbp, 512)
+    row(plen3 == 1 && load8(dbp) == 47 && load8(dbp + 1) == 0, "the root is /")
+    fk_release()
+    fk_keep = 0
+    dry()
+
+    scn("deep-path-unattached")
+    // rebuilt over the same volume: the leaf directory's own entry is dropped
+    parent = 1
+    level = 0
+    while level < 40 {
+        memset(nmp, 0x78, 57)
+        store8(nmp + 57, 48 + level / 10)
+        store8(nmp + 58, 48 + level % 10)
+        store8(nmp + 59, 0)
+        leaf_parent = parent
+        parent = fs_mkdir_raw(parent, nmp)
+        if parent == 0 { level = 99 } else { level = level + 1 }
+    }
+    leaf = parent
+    uint64 deepg = fs_create(leaf, "bottom")
+    memset(dslot(leaf_parent, nmp), 0, 64)
+    fk_keep = 1
+    run()
+    cnt(E_FSCK_RES_UNATTACHED, 1, "the leaf directory is unattached")
+    uint64 ulen = fk_path(deepg, dbp, 512)
+    u8[40] want2
+    uint64 w2 = want2
+    cstr_copy(w2, "inode #", 40)
+    cstr_u64_dec(w2 + 7, 24, deepg)
+    row(deepg != 0 && cstr_eq(dbp, w2) != 0 && ulen == cstr_len(w2), "and a file under it has no path: `inode #N`")
+    fk_release()
+    fk_keep = 0
+    dry()
+
+    scn("name-escape")
+    uint64 es = dslot(1, "f2")
+    store8(es + 4, 0x61)  store8(es + 5, 0x1B)  store8(es + 6, 0x62)  store8(es + 7, 0)
+    fk_keep = 1
+    run()
+    u8[80] ebuf
+    uint64 ebp = ebuf
+    fk_path(f2, ebp, 80)
+    uint64 ctl = 0
+    k = 0
+    while k < 80 && load8(ebp + k) != 0 { if load8(ebp + k) < 32 { ctl = 1 }  k = k + 1 }
+    row(cstr_eq(ebp, "/a?b") != 0 && ctl == 0, "an escape byte in a name is `?` in its path")
+    fk_release()
+    fk_keep = 0
+    dry()
+
+    // ================= FIX: steps 1-3 =================
+    // Each scenario: damage, fixrun(), the outcome rows, then a CHECK re-run judges what remains.
+
+    // spec stage-1 row "a garbage inode is cleared and listed": a type that is no type, then a size
+    // no file can have
+    uint64 gv = 0
+    while gv < 2 {
+        uint64 gino = f2
+        if gv == 0 { scn("fix-garbage-cleared") } else { scn("fix-garbage-cleared-size")  gino = f1 }
+        uint64 gb0 = in_direct(inode(gino), 0)
+        uint64 gb1 = in_direct(inode(gino), 1)
+        if gv == 0 { store32(inode(gino), 7) } else { store64(inode(gino) + 8, (1036 + 1048576) * 4096 + 1) }
+        uint64 gr2 = fixrun()
+        row(gr2 == 0 && fsck_count(E_FSCK_INODE_GARBAGE) == 1 && fsck_count(E_FSCK_DIRENT_TARGET) == 1, "fix returns the closing re-check's count, 0, and keeps the plan's counts")
+        u8[128] gib
+        uint64 gip = gib
+        row(inode_read(gino, gip) == 0 && ar_errno() == E_INODE_UNALLOCATED, "the inode reads as unallocated")
+        cnt(E_FSCK_DID_CLEAR, 1, "E_FSCK_DID_CLEAR is 1")
+        row(cap_has_code(E_FSCK_DID_CLEAR) == 1, "and a FSCKFIX line carries its code")
+        cnt(E_FSCK_DID_DROP, 1, "the entry that named it is dropped")
+        row(bit(gb0) == 0 && (gv == 1 || bit(gb1) == 0), "its blocks are clear in the bitmap")
+        row(run() == 0, "the re-check is clean")
+        cnt(E_FSCK_INODE_GARBAGE, 0, "and holds no E_FSCK_INODE_GARBAGE")
+        dry()
+        gv = gv + 1
+    }
+
+    // spec row "salvage keeps the good entries": 10 entries in one block, 3 broken
+    scn("fix-salvage-keeps-good")
+    uint64 sd = fs_mkdir(1, "/s")
+    u8[80] sino_b
+    u8[80] ssum_b
+    uint64 sino = sino_b
+    uint64 ssum = ssum_b
+    u8[8] snm
+    uint64 snp = snm
+    uint64 si = 0
+    uint64 sok = 1
+    while si < 10 {
+        store8(snp, 115)  store8(snp + 1, 48 + si)  store8(snp + 2, 0)
+        u8[16] spath
+        uint64 spp = spath
+        cstr_copy(spp, "/s/", 16)  cstr_copy(spp + 3, snp, 8)
+        uint64 sf = mkfile(spp, 300 * (si + 1))
+        if sf == 0 { sok = 0 }
+        store64(sino + si * 8, sf)
+        store64(ssum + si * 8, fsum(sf))
+        si = si + 1
+    }
+    row(sd != 0 && sok == 1 && in_size(inode(sd)) == BLOCK_SIZE, "/s holds 10 files in its one block")
+    uint64 e7 = dslot(sd, "s7")
+    uint64 e8 = dslot(sd, "s8")
+    uint64 e9 = dslot(sd, "s9")
+    store32(e7, sb_inode_count + 5)                 // an inode past the table
+    memset(e8 + 4, 0x41, 60)                        // a name with no NUL
+    cstr_copy(e9 + 4, "s0", 60)                     // a duplicate
+    fixrun()
+    cnt(E_FSCK_DID_DROP, 3, "E_FSCK_DID_DROP is 3")
+    uint64 zs = 1
+    uint64 zk = 0
+    while zk < 64 { if load8(e7 + zk) != 0 || load8(e8 + zk) != 0 || load8(e9 + zk) != 0 { zs = 0 }  zk = zk + 1 }
+    row(zs == 1, "the three dropped slots read as zero")
+    uint64 sgood = 1
+    si = 0
+    while si < 7 {
+        store8(snp, 115)  store8(snp + 1, 48 + si)  store8(snp + 2, 0)
+        uint64 lf = fs_lookup(sd, snp)
+        if lf != load64(sino + si * 8) || fsum(lf) != load64(ssum + si * 8) { sgood = 0 }
+        si = si + 1
+    }
+    row(sgood == 1, "the 7 good names look up to the same inodes, with the same contents")
+    cnt(E_FSCK_DID_RECONNECT, 3, "the three files they named are reconnected")
+    uint64 sri = 7
+    uint64 srok = 1
+    while sri < 10 {
+        u8[64] srb
+        uint64 srp = srb
+        if hpath(srp, "/lost+found", load64(sino + sri * 8), 0) != load64(sino + sri * 8) || fsum(load64(sino + sri * 8)) != load64(ssum + sri * 8) { srok = 0 }
+        sri = sri + 1
+    }
+    row(srok == 1, "each as /lost+found/#N, with the same contents")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    // one file named twice in ONE directory: the plan kept a slot, not a (directory, inode) pair
+    scn("fix-file-two-names-one-dir")
+    row(dir_add(1, "again", f1) == 1, "the root names /f1 twice")
+    fixrun()
+    cnt(E_FSCK_DID_DROP, 1, "E_FSCK_DID_DROP is 1")
+    row(fs_lookup(1, "f1") == f1 && dslot(1, "again") == 0, "the first name stays and the second is gone")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    scn("fix-dot-dotdot-rewritten")
+    store32(dslot(dd, "."), 1)
+    store32(dslot(de, ".."), 1)
+    fixrun()
+    row(fsck_fixed(E_FSCK_DOT) == 1 && fsck_fixed(E_FSCK_DOTDOT) == 1, "one `.` and one `..` are fixed")
+    row(load32(dslot(dd, ".")) == dd && load32(dslot(de, "..")) == dd, "`.` names itself and `..` its parent")
+    row(run() == 0, "the re-check is clean")
+    row(fsck_count(E_FSCK_DOT) == 0 && fsck_count(E_FSCK_DOTDOT) == 0, "and holds neither code")
+    dry()
+
+    scn("fix-ptr-holed")
+    uint64 hp = mkfile("/big", 5 * 4096)
+    uint64 hk = 0
+    while hk < 5 { memset(blk(in_direct(inode(hp), hk)), 0x30 + hk, BLOCK_SIZE)  hk = hk + 1 }
+    uint64 hp3 = in_direct(inode(hp), 3)
+    store32(inode(hp) + 32 + 3 * 4, sb_total + 9)
+    u8[32] hptrs
+    uint64 hpp = hptrs
+    memcpy(hpp, inode(hp) + 32, 20)
+    fixrun()
+    cnt(E_FSCK_DID_HOLE, 1, "E_FSCK_DID_HOLE is 1")
+    row(holes_match() == 1, "one DID_HOLE per planned hole repair")
+    row(in_direct(inode(hp), 3) == 0, "the out-of-range pointer is 0")
+    uint64 hsame = 1
+    hk = 0
+    while hk < 5 {
+        if hk != 3 {
+            if in_direct(inode(hp), hk) != load32(hpp + hk * 4) { hsame = 0 }
+            uint64 hq = 0
+            while hq < BLOCK_SIZE { if load8(blk(in_direct(inode(hp), hk)) + hq) != 0x30 + hk { hsame = 0 }  hq = hq + 1 }
+        }
+        hk = hk + 1
+    }
+    row(hsame == 1, "the file's other blocks are where they were, byte for byte")
+    row(bit(hp3) == 0, "the block it used to own is reclaimed")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    // the pair: one out-of-range directory pointer is a truncate and a zeroed pointer, two DID_HOLE
+    scn("fix-dir-pointer-out-of-range")
+    uint64 fq = fs_mkdir(1, "/q")
+    store32(inode(fq) + 32 + 4, sb_total + 9)
+    store64(inode(fq) + 8, 2 * BLOCK_SIZE)
+    fixrun()
+    cnt(E_FSCK_DID_HOLE, 2, "E_FSCK_DID_HOLE is 2")
+    row(holes_match() == 1 && fsck_would(E_FSCK_DIR_HOLE) == 1 && fsck_would(E_FSCK_PTR_RANGE) == 1, "== would(DIR_HOLE) + would(PTR_RANGE), not merged")
+    row(in_direct(inode(fq), 1) == 0 && in_size(inode(fq)) == BLOCK_SIZE, "the pointer is 0 and the size ends at the hole")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    // P8: truncate at a hole; the block after it is freed in the same fix
+    scn("fix-dir-hole")
+    uint64 fh = fs_mkdir(1, "/h")
+    uint64 fx = mkfile("/h/x", 100)
+    uint64 fb1 = blk_alloc()
+    uint64 fb2 = blk_alloc()
+    memset(blk(fb1), 0, BLOCK_SIZE)  memset(blk(fb2), 0, BLOCK_SIZE)
+    uint64 fxs = dslot(fh, "x")
+    memcpy(blk(fb2), fxs, 64)
+    memset(fxs, 0, 64)
+    store32(inode(fh) + 32 + 8, fb2)
+    store64(inode(fh) + 8, 3 * BLOCK_SIZE)          // pointer 1 is a hole
+    row(fh != 0 && fx != 0 && fb1 != 0 && fb2 != 0, "/h has a hole at block 1 and its file in block 2")
+    fixrun()
+    cnt(E_FSCK_DID_HOLE, 1, "E_FSCK_DID_HOLE is 1 (the truncate)")
+    row(holes_match() == 1, "one DID_HOLE per planned hole repair")
+    row(fsck_fixed(E_FSCK_RES_PAST_SIZE) == 1 && in_direct(inode(fh), 2) == 0 && bit(fb2) == 0, "block 2, now past the size, is freed")
+    row(in_size(inode(fh)) == BLOCK_SIZE, "the size ends at the hole")
+    u8[64] fhb
+    uint64 fhp = fhb
+    row(hpath(fhp, "/lost+found", fx, 0) == fx && fsck_count(E_FSCK_DID_RECONNECT) == 1, "/h/x, past the hole, is reconnected as /lost+found/#N")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    // a directory of 13 blocks with an indirect block: the block past the 12 is freed
+    scn("fix-dir-over-12-blocks")
+    uint64 fz = mk13()
+    uint64 fzind = in_indirect(inode(fz))
+    fixrun()
+    row(in_indirect(inode(fz)) == 0 && bit(fzind) == 0 && fsck_fixed(E_FSCK_RES_PAST_SIZE) == 1, "its indirect pointer is zeroed and the block reclaimed")
+    row(in_size(inode(fz)) == 12 * BLOCK_SIZE, "its size is cut to the 12 blocks a directory has (fsrescue's rule)")
+    row(fsck_count(E_FSCK_DID_HOLE) == 1 && holes_match() == 1, "one DID_HOLE, the truncate the plan named")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    scn("fix-past-size-freed")
+    uint64 psb = blk_alloc()
+    store32(inode(f1) + 32 + 5 * 4, psb)
+    uint64 pfree = free_block_count()
+    fixrun()
+    row(bit(psb) == 0 && in_direct(inode(f1), 5) == 0, "the block past the size is unlinked and clear in the bitmap")
+    row(free_block_count() == pfree + 1, "free_block_count rises by exactly 1")
+    row(fsck_fixed(E_FSCK_RES_PAST_SIZE) == 1, "one past-size block fixed")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    scn("fix-leak-reclaimed")
+    uint64 lkb = blk_alloc()
+    uint64 lkb2 = blk_alloc()
+    uint64 lfree = free_block_count()
+    fixrun()
+    row(lkb != 0 && bit(lkb) == 0 && bit(lkb2) == 0, "the two leaked blocks are clear")
+    row(free_block_count() == lfree + 2, "free_block_count rises by exactly 2")
+    row(fsck_fixed(E_FSCK_RES_LEAK) == 2, "two leaks fixed")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    scn("fix-unmarked-set")
+    uint64 ub = in_direct(inode(f1), 0)
+    setbit(ub, 0)
+    fixrun()
+    row(bit(ub) == 1 && fsck_fixed(E_FSCK_UNMARKED) == 1, "the bit is set again")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    // the metadata region is owned by nobody's pointer: step 3 must not reclaim it, and step 2 marks it
+    scn("fix-metadata-bits-kept")
+    setbit(5, 0)
+    uint64 mlk = blk_alloc()
+    fixrun()
+    uint64 mall = 1
+    uint64 mb = 0
+    while mb < sb_data_start { if bit(mb) == 0 { mall = 0 }  mb = mb + 1 }
+    row(mall == 1, "every block below sb_data_start is still set, and the cleared one is set again")
+    row(bit(mlk) == 0, "while the leaked data block is reclaimed")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    // P3: an unreadable inode-table block hides 32 inodes; reclaiming their blocks would destroy them
+    scn("fix-refuses-unreadable")
+    uint64 rk = 0
+    uint64 rlast = 0
+    u8[16] rnm
+    uint64 rnp = rnm
+    while rk < 60 && rlast < 40 {
+        cstr_copy(rnp, "/n", 16)
+        cstr_u64_dec(rnp + 2, 12, rk)
+        rlast = mkfile(rnp, 100)
+        if rlast == 0 { rk = 99 } else { rk = rk + 1 }
+    }
+    row(rlast >= 40 && sb_inode_count > 40, "files with inodes in the second inode-table block")
+    dv_bad = sb_inode_tbl + 1
+    uint64 rr = fixrun()
+    row(fsck_count(E_FSCK_UNREADABLE) == 1 && rr != FSCK_ERR && rr >= 1, "fix sees E_FSCK_UNREADABLE and returns the findings")
+    untouched("and writes nothing: not a write asked for, not a byte changed")
+    dv_bad = 0xFFFFFFFFFFFFFFFF
+
+    scn("fix-refuses-unreadable-dir")
+    dv_bad = in_direct(inode(dd), 0)
+    rr = fixrun()
+    row(fsck_count(E_FSCK_UNREADABLE) == 1 && rr != FSCK_ERR, "a directory block that will not read: fix refuses")
+    untouched("and writes nothing")
+    dv_bad = 0xFFFFFFFFFFFFFFFF
+
+    // P4, Review Focus 2
+    scn("fix-refuses-root")
+    store32(inode(1), 9)
+    rr = fixrun()
+    row(rr == 1 && fsck_count(E_FSCK_ROOT_DAMAGED) == 1, "a garbage root: fix returns its one finding")
+    untouched("and writes nothing")
+
+    scn("fix-cross-unrepaired")
+    store32(inode(f2) + 32, in_direct(inode(f1), 0))
+    uint64 cs1 = fsum(f1)
+    uint64 cs2 = fsum(f2)
+    uint64 cp1 = in_direct(inode(f1), 0)
+    fixrun()
+    row(in_direct(inode(f1), 0) == cp1 && in_direct(inode(f2), 0) == cp1, "both pointers stay")
+    row(fsum(f1) == cs1 && fsum(f2) == cs2, "both files are byte-identical")
+    run()
+    cnt(E_FSCK_CROSS, 1, "the cross-link is still a finding")
+    others_zero(E_FSCK_CROSS, 0, "and the only one")
+    dry()
+
+    // ---- cross-links under the writer (fix round 1) ----
+    // C1: a directory block that another inode claims too is never salvaged, in either claim order
+    uint64 xv = 0
+    while xv < 2 {
+        uint64 xf = f1
+        uint64 xd = dd
+        if xv == 0 { scn("fix-cross-dir-file-file-lower") } else {
+            scn("fix-cross-dir-file-dir-lower")
+            xd = fs_mkdir(1, "/xd")
+            xf = mkfile("/xl", 4096)
+        }
+        row(xd < xf || xv == 0, "the claim order of the scenario")
+        uint64 xb = in_direct(inode(xf), 0)
+        store32(inode(xd) + 32 + 4, xb)
+        store64(inode(xd) + 8, 2 * BLOCK_SIZE)
+        uint64 xsum = fsum(xf)
+        u8[4096] xcopy
+        uint64 xcp = xcopy
+        memcpy(xcp, blk(xb), BLOCK_SIZE)
+        fixrun()
+        uint64 xw = fsck_would(E_FSCK_DIRENT_TARGET) + fsck_would(E_FSCK_NAME_EMPTY) + fsck_would(E_FSCK_NAME_BAD) + fsck_would(E_FSCK_NAME_DUP) + fsck_would(E_FSCK_FILE_NAMES) + fsck_would(E_FSCK_DIR_PARENTS) + fsck_would(E_FSCK_DOT) + fsck_would(E_FSCK_DOTDOT)
+        row(xw == 0 && fsck_count(E_FSCK_DID_DROP) == 0, "no drop or rewrite is planned or done in the cross-linked block")
+        uint64 xsame = 1
+        uint64 xq = 0
+        while xq < BLOCK_SIZE { if load8(blk(xb) + xq) != load8(xcp + xq) { xsame = 0 }  xq = xq + 1 }
+        row(xsame == 1 && fsum(xf) == xsum, "the file's block is byte-identical")
+        run()
+        cnt(E_FSCK_CROSS, 1, "the cross-link is still a finding")
+        others_zero(E_FSCK_CROSS, 0, "and the only one")
+        dry()
+        xv = xv + 1
+    }
+
+    // the names in a crossed directory block are invisible to the plan: /d/e and /d/g, named only in
+    // /d's block 0 (which /d/e claims as its block 1), read unattached, and /d's link count high. Steps
+    // 4 and 5 leave them: no second name in /lost+found, no link count written from a guess.
+    scn("fix-cross-dir-dir")
+    uint64 yg = fs_create(dd, "g")                  // a file named only in the block about to cross
+    row(yg != 0 && yg > de, "/d/g, a file, sits in /d's block 0 beside e")
+    store32(inode(yg) + 24, 3)                      // and its link count is wrong
+    uint64 yb = in_direct(inode(dd), 0)
+    store32(inode(de) + 32 + 4, yb)                 // /d/e's block 1 is /d's block 0
+    store64(inode(de) + 8, 2 * BLOCK_SIZE)
+    u8[4096] ycopy
+    uint64 ycp = ycopy
+    memcpy(ycp, blk(yb), BLOCK_SIZE)
+    uint64 ydn = nlink_of(dd)
+    fixrun()
+    row(blk_same(yb, ycp) == 1, "/d's block is byte-identical")
+    row(ino_of("/d") == dd && ino_of("/d/e") == de && ino_of("/d/g") == yg, "/d, /d/e and /d/g all still resolve")
+    row(fsck_count(E_FSCK_DID_RECONNECT) == 0 && lfi() == 0, "nothing is reconnected: /d/e and /d/g have no name in /lost+found, which is not even made")
+    row(nlink_of(dd) == ydn, "/d's link count is unchanged: it owns the crossed block")
+    row(nlink_of(yg) == 3, "/d/g's link count is unchanged: the crossed block names it")
+    row(cap_has_code(E_FSCK_RES_UNATTACHED) == 1 && cap_has_code(E_FSCK_RES_NLINK) == 1, "fix prints a left line for each, under its finding's code")
+    run()
+    cnt(E_FSCK_CROSS, 1, "the re-check: the cross-link is still a finding")
+    cnt(E_FSCK_RES_UNATTACHED, 2, "/d/e and /d/g, named only from the crossed block, still read unattached")
+    cnt(E_FSCK_RES_NLINK, 2, "and /d's and /d/g's link counts still read wrong")
+    row(fsck_would(E_FSCK_RES_UNATTACHED) == 0 && fsck_would(E_FSCK_RES_NLINK) == 0, "and the plan says it would leave all four, not repair them")
+    dry()
+
+    // C2: the blocks under a cross-claimed index block stay owned: the plan does not call them
+    // leaked, step 3 does not clear them, and nothing allocated later lands on them
+    scn("fix-cross-indirect")
+    uint64 cbig = mkfile("/big", 16 * 4096)
+    uint64 cind = in_indirect(inode(cbig))
+    u8[32] ckid
+    uint64 ckp = ckid
+    uint64 ck = 0
+    while ck < 4 { store32(ckp + ck * 4, load32(blk(cind) + ck * 4))  ck = ck + 1 }
+    uint64 cold = in_direct(inode(f1), 0)
+    store32(inode(f1) + 32, cind)                   // /f1 (lower) claims /big's indirect first, as data
+    uint64 csum = fsum(cbig)
+    fixrun()
+    cnt(E_FSCK_RES_LEAK, 1, "the plan's only leak is /f1's old block, not the four under the indirect")
+    uint64 ckeep = 1
+    ck = 0
+    while ck < 4 { if bit(load32(ckp + ck * 4)) == 0 { ckeep = 0 }  ck = ck + 1 }
+    row(ckeep == 1 && bit(cold) == 0, "the four blocks keep their bits, /f1's old block is reclaimed")
+    row(fsum(cbig) == csum, "/big is byte-identical")
+    run()
+    cnt(E_FSCK_CROSS, 1, "the re-check: the cross-link is still a finding")
+    others_zero(E_FSCK_CROSS, 0, "and the only one")
+    dry()
+    uint64 chit = 0
+    ck = 0
+    while ck < 8 {
+        uint64 na = blk_alloc()
+        uint64 cj = 0
+        while cj < 4 { if na == load32(ckp + cj * 4) { chit = 1 }  cj = cj + 1 }
+        ck = ck + 1
+    }
+    row(chit == 0, "and no later allocation lands on them")
+
+    // N1: a block kept under a crossed indirect that is free in the bitmap is planned as unmarked,
+    // so the dry run lists every bit step 2 sets
+    scn("fix-cross-indirect-unmarked")
+    uint64 ubig = mkfile("/big", 16 * 4096)
+    uint64 uind = in_indirect(inode(ubig))
+    uint64 uk0 = load32(blk(uind))
+    store32(inode(f1) + 32, uind)                   // /f1 (lower) claims /big's indirect first
+    setbit(uk0, 0)
+    fixrun()
+    row(fsck_would(E_FSCK_UNMARKED) == 1 && fsck_fixed(E_FSCK_UNMARKED) == 1, "the plan lists the clear child, and fix sets exactly what it listed")
+    row(bit(uk0) == 1, "the child's bit is set")
+    run()
+    cnt(E_FSCK_CROSS, 1, "the re-check: the cross-link is still a finding")
+    others_zero(E_FSCK_CROSS, 0, "and the only one")
+    dry()
+
+    // N2: a block under a crossed indirect that another inode claims too is a CROSS in either order
+    uint64 nv = 0
+    while nv < 2 {
+        uint64 ndir = dd
+        if nv == 0 { scn("cross-under-crossed-index-owner-lower") } else { scn("cross-under-crossed-index-owner-higher") }
+        uint64 nbig = mkfile("/big", 16 * 4096)
+        if nv == 1 { ndir = fs_mkdir(1, "/late") }
+        row((nv == 0 && ndir < nbig) || (nv == 1 && ndir > nbig), "the directory's inode is on the side of /big the scenario names")
+        uint64 nind = in_indirect(inode(nbig))
+        store32(inode(f1) + 32, nind)               // /big's indirect is crossed (/f1 claims it first)
+        store32(blk(nind), in_direct(inode(ndir), 0)) // and its first entry is the directory's block 0
+        run()
+        cnt(E_FSCK_CROSS, 2, "two crosses: the indirect, and the directory block under it")
+        dry()
+        nv = nv + 1
+    }
+
+    // one indirect block shared by two files: ONE cross (the indirect), not one more per block under
+    // it -- those were claimed once, through the one pointer each
+    scn("cross-shared-indirect")
+    uint64 sa1 = mkfile("/sa", 16 * 4096)
+    uint64 sa2 = mkfile("/sb", 16 * 4096)
+    row(sa1 != 0 && sa2 != 0, "two 16-block files")
+    store32(inode(sa2) + 80, in_indirect(inode(sa1)))
+    run()
+    cnt(E_FSCK_CROSS, 1, "one cross: the shared indirect block")
+    cnt(E_FSCK_RES_LEAK, 5, "and /sb's own indirect and its 4 blocks are leaked")
+    dry()
+
+    // one double-indirect block shared by two files: ONE cross, not one more per leaf under it
+    scn("cross-shared-dindirect")
+    uint64 sh1 = mkfile("/h1", 1040 * 4096)
+    uint64 sh2 = mkfile("/h2", 1040 * 4096)
+    row(sh1 != 0 && sh2 != 0, "two 1040-block files")
+    store32(inode(sh2) + 84, in_dindirect(inode(sh1)))
+    run()
+    cnt(E_FSCK_CROSS, 1, "one cross: the shared double-indirect block")
+    dry()
+
+    // one block reached at two tiers: /rbig (lower) walks /rhuge's dind block as its INDIRECT first;
+    // /rhuge's own walk of it as a DIND must still descend, so the plan judges and keeps the blocks
+    // under its leaf, and plan and fix agree on what is reclaimed
+    scn("cross-index-two-tiers")
+    uint64 rbig = mkfile("/rbig", 16 * 4096)
+    uint64 rhuge = mkfile("/rhuge", 1040 * 4096)
+    uint64 rdind = in_dindirect(inode(rhuge))
+    row(rbig != 0 && rhuge != 0 && rbig < rhuge && rdind != 0, "/rbig has the lower inode, /rhuge a double-indirect block")
+    uint64 rleaf = load32(blk(rdind))
+    uint64 rg0 = load32(blk(rleaf))
+    uint64 rg3 = load32(blk(rleaf) + 12)
+    store32(inode(rbig) + 80, rdind)
+    uint64 rsum = fsum(rhuge)
+    fixrun()
+    cnt(E_FSCK_CROSS, 2, "two crosses: the dind block, and its leaf seen from the dind tier")
+    row(fsck_would(E_FSCK_RES_LEAK) == fsck_fixed(E_FSCK_RES_LEAK) && fsck_fixed(E_FSCK_RES_LEAK) == 5, "the plan reclaims what fix reclaims: /rbig's old indirect and its 4 blocks")
+    row(bit(rleaf) == 1 && bit(rg0) == 1 && bit(rg3) == 1, "the leaf and the blocks under it keep their bits")
+    row(fsum(rhuge) == rsum, "/rhuge is byte-identical")
+    run()
+    cnt(E_FSCK_CROSS, 2, "the re-check: both crosses stand")
+    others_zero(E_FSCK_CROSS, 0, "and nothing else")
+    dry()
+
+    // the same one tier down: a cross-claimed double-indirect block
+    scn("fix-cross-dindirect")
+    uint64 chuge = mkfile("/huge", 1040 * 4096)
+    uint64 cdind = in_dindirect(inode(chuge))
+    row(chuge != 0 && cdind != 0, "a file of 1040 blocks has a double-indirect block")
+    uint64 cleaf = load32(blk(cdind))
+    uint64 cl0 = load32(blk(cleaf))
+    uint64 cl3 = load32(blk(cleaf) + 12)
+    uint64 cold2 = in_direct(inode(f1), 0)
+    store32(inode(f1) + 32, cdind)
+    uint64 hsum = fsum(chuge)
+    fixrun()
+    cnt(E_FSCK_RES_LEAK, 1, "the plan's only leak is /f1's old block")
+    row(bit(cleaf) == 1 && bit(cl0) == 1 && bit(cl3) == 1 && bit(cold2) == 0, "the leaf and its blocks keep their bits")
+    row(fsum(chuge) == hsum, "/huge is byte-identical")
+    run()
+    cnt(E_FSCK_CROSS, 1, "the re-check: the cross-link is still a finding")
+    others_zero(E_FSCK_CROSS, 0, "and the only one")
+    dry()
+
+    // O1: a cross-claimed index block that will not read. /f1 claims it as data and never reads it,
+    // so /big's keep walk is the only reader: the plan must call it unreadable (P3 refuses), and the
+    // writer must stop on it, or step 3 reclaims blocks the index may still name.
+    scn("fix-refuses-unreadable-crossed-indirect")
+    uint64 ubb = mkfile("/big", 16 * 4096)
+    uint64 ubi = in_indirect(inode(ubb))
+    uint64 ub0 = load32(blk(ubi))
+    uint64 ub3 = load32(blk(ubi) + 12)
+    store32(inode(f1) + 32, ubi)
+    dv_bad = ubi
+    rr = fixrun()
+    row(fsck_count(E_FSCK_UNREADABLE) == 1 && rr != FSCK_ERR && rr >= 1, "fix sees E_FSCK_UNREADABLE for the crossed indirect and returns the findings")
+    untouched("and writes nothing: not a write asked for, not a byte changed")
+    row(bit(ub0) == 1 && bit(ub3) == 1 && bit(ubi) == 1, "the indirect and the blocks under it keep their bits")
+    run()
+    cnt(E_FSCK_UNREADABLE, 1, "the check reports it too")
+    dry()
+    dv_bad = 0xFFFFFFFFFFFFFFFF
+
+    scn("fix-refuses-unreadable-crossed-dindirect")
+    uint64 uhh = mkfile("/huge", 1040 * 4096)
+    uint64 uhd = in_dindirect(inode(uhh))
+    uint64 uhl = load32(blk(uhd))
+    store32(inode(f1) + 32, uhd)
+    dv_bad = uhd
+    rr = fixrun()
+    row(fsck_count(E_FSCK_UNREADABLE) == 1 && rr != FSCK_ERR && rr >= 1, "fix sees E_FSCK_UNREADABLE for the crossed dind and returns the findings")
+    untouched("and writes nothing")
+    row(bit(uhd) == 1 && bit(uhl) == 1, "the dind and its leaf keep their bits")
+    dv_bad = 0xFFFFFFFFFFFFFFFF
+
+    // the plan read it, the writer cannot (it went bad between): the run stops in step 1 with the
+    // device's code, and step 3 never reclaims what lies under it
+    scn("fix-stops-unreadable-crossed-indirect")
+    uint64 wbb = mkfile("/big", 16 * 4096)
+    uint64 wbi = in_indirect(inode(wbb))
+    uint64 wb0 = load32(blk(wbi))
+    uint64 wb3 = load32(blk(wbi) + 12)
+    uint64 wold = in_direct(inode(f1), 0)
+    row(f2 < wbb, "/f2 has the lower inode, so its clear is written before /big is walked")
+    store32(inode(f1) + 32, wbi)
+    store32(inode(f2), 7)                           // step 1 writes its clear first; that arms dv_bad
+    dv_badw = wbi
+    rr = fixrun()
+    dv_badw = 0xFFFFFFFFFFFFFFFF
+    dv_bad = 0xFFFFFFFFFFFFFFFF
+    row(rr == FSCK_ERR && ar_errno() == E_BD_IO_READ, "fix returns FSCK_ERR with the read error in ar_errno")
+    row(bit(wb0) == 1 && bit(wb3) == 1 && bit(wold) == 1, "no bit is cleared: step 3 never ran")
+
+    // the same one tier down, the writer's three dind paths: v0 the crossed dind will not read; v1 a
+    // leaf under a crossed dind will not read; v2 a crossed leaf under a dind /huge owns will not read
+    uint64 wv = 0
+    while wv < 3 {
+        if wv == 0 { scn("fix-stops-unreadable-crossed-dindirect") }
+        if wv == 1 { scn("fix-stops-unreadable-leaf-under-crossed-dindirect") }
+        if wv == 2 { scn("fix-stops-unreadable-crossed-leaf") }
+        uint64 whh = mkfile("/huge", 1040 * 4096)
+        uint64 whd = in_dindirect(inode(whh))
+        uint64 whl = load32(blk(whd))
+        uint64 wl0 = load32(blk(whl))
+        uint64 wl3 = load32(blk(whl) + 12)
+        uint64 wold2 = in_direct(inode(f1), 0)
+        row(f2 < whh && whd != 0, "/f2 has the lower inode, and /huge a double-indirect block")
+        if wv == 2 { store32(inode(f1) + 32, whl) } else { store32(inode(f1) + 32, whd) }
+        store32(inode(f2), 7)                       // step 1 writes its clear first; that arms dv_bad
+        if wv == 0 { dv_badw = whd } else { dv_badw = whl }
+        rr = fixrun()
+        dv_badw = 0xFFFFFFFFFFFFFFFF
+        dv_bad = 0xFFFFFFFFFFFFFFFF
+        row(rr == FSCK_ERR && ar_errno() == E_BD_IO_READ, "fix returns FSCK_ERR with the read error in ar_errno")
+        row(bit(wl0) == 1 && bit(wl3) == 1 && bit(wold2) == 1, "no bit is cleared: step 3 never ran")
+        wv = wv + 1
+    }
+
+    // the write order: step 1 (inodes, directories), flush, step 2 (sets), flush, step 3 (clears), flush
+    scn("fix-order-1-2-3")
+    store32(inode(f3), 7)                           // a clear (inode write), a drop (directory write), a leak
+    uint64 ob = in_direct(inode(f1), 0)
+    setbit(ob, 0)                                   // a set
+    fixrun()
+    uint64 lastm = 0xFFFFFFFF
+    uint64 firstb = 0xFFFFFFFF
+    uint64 lasts = 0xFFFFFFFF
+    uint64 firsts = 0xFFFFFFFF
+    uint64 firstc = 0xFFFFFFFF
+    uint64 lastc = 0xFFFFFFFF
+    uint64 nm = 0
+    uint64 odd = 0
+    uint64 li = 0
+    while li < dv_nlog && li < LOG_MAX {
+        uint64 op = load8(dv_lop + li)
+        if op == 1 { lastm = li  nm = nm + 1 }
+        if op >= 3 && firstb == 0xFFFFFFFF { firstb = li }
+        if op == 3 { lasts = li  if firsts == 0xFFFFFFFF { firsts = li } }
+        if op == 4 { lastc = li  if firstc == 0xFFFFFFFF { firstc = li } }
+        if op == 5 || op == 6 { odd = 1 }
+        li = li + 1
+    }
+    row(nm >= 2 && lasts != 0xFFFFFFFF && firstc != 0xFFFFFFFF && odd == 0, "the log holds inode/directory writes, bit sets and bit clears, each write one or the other")
+    row(lastm < firstb, "every inode and directory write precedes the first bitmap write")
+    row(lasts < firstc, "every bit set precedes every bit clear")
+    uint64 f12 = 0
+    uint64 f23 = 0
+    uint64 f3e = 0
+    li = 0
+    while li < dv_nlog {
+        if load8(dv_lop + li) == 2 {
+            if li > lastm && li < firsts { f12 = 1 }
+            if li > lasts && li < firstc { f23 = 1 }
+            if li > lastc { f3e = 1 }
+        }
+        li = li + 1
+    }
+    row(f12 == 1 && f23 == 1 && f3e == 1, "a flush separates the three groups, and one ends the run")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    // the device fails the first write only: the run stops there, with the device's code, and the
+    // writes that would have followed (reclaiming the blocks of an inode not yet cleared) never happen
+    scn("fix-device-fails")
+    store32(inode(f2), 7)
+    dv_wfail = 1
+    rr = fixrun()
+    dv_wfail = 0
+    row(rr == FSCK_ERR && ar_errno() == 253, "fix returns FSCK_ERR with the device's code in ar_errno")
+    row(same_as_snap() == 1 && dv_tries == tries0 + 1, "and stops at the failed write: one asked for, the device byte-identical")
+
+
+    // ================= FIX: steps 4-5 =================
+
+    // spec row "an orphan lands in /lost+found with its bytes intact"
+    scn("fix-orphan-file-to-lf")
+    uint64 of = mkfile("/of", 3 * 4096)
+    uint64 ok3 = 0
+    while ok3 < 3 { memset(blk(in_direct(inode(of), ok3)), 0x41 + ok3, BLOCK_SIZE)  ok3 = ok3 + 1 }
+    uint64 osum = fsum(of)
+    memset(dslot(1, "of"), 0, 64)
+    u8[64] hqb
+    uint64 hq = hqb
+    rr = fixrun()
+    row(rr == 0, "fix returns the closing re-check's count: 0")
+    row(fsck_would(E_FSCK_RES_UNATTACHED) == 1, "the plan said it would reconnect it")
+    cnt(E_FSCK_DID_RECONNECT, 1, "E_FSCK_DID_RECONNECT is 1")
+    row(cap_has_code(E_FSCK_DID_RECONNECT) == 1, "and a FSCKFIX line carries its code")
+    row(hpath(hq, "/lost+found", of, 0) == of && fsum(of) == osum, "/lost+found/#N resolves to the same inode, with the same bytes")
+    cnt(E_FSCK_LF_ALT, 0, "/lost+found itself was used")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    scn("fix-orphan-dir-subtree")
+    uint64 od = fs_mkdir(1, "/od")
+    uint64 oa = mkfile("/od/a", 5000)
+    uint64 obf = mkfile("/od/b", 9000)
+    uint64 osd = fs_mkdir(1, "/od/sd")
+    uint64 osx = mkfile("/od/sd/x", 300)
+    row(od != 0 && oa != 0 && obf != 0 && osd != 0 && osx != 0, "/od holds two files and a subdirectory, which holds a file")
+    uint64 oas = fsum(oa)
+    uint64 obs = fsum(obf)
+    memset(dslot(1, "od"), 0, 64)
+    store32(inode(osd) + 24, 7)                     // and /od/sd's link count is wrong: step 5 prints its path
+    rr = fixrun()
+    row(rr == 0, "fix returns 0")
+    cnt(E_FSCK_DID_RECONNECT, 1, "one reconnection: the directory, not each thing under it")
+    row(fsck_carried() == 4, "its three children and its grandchild came along with it")
+    row(cap_has_line(E_FSCK_DID_RECONNECT, "/lost+found", od) == 1, "the reconnection line names its new path")
+    u8[64] osb
+    uint64 osp = osb
+    hpath(osp, "/lost+found", od, 0)  cstr_copy(osp + cstr_len(osp), "/sd ", 8)
+    row(cap_has(osp) == 1 && nlink_of(osd) == 2, "and step 5 names the subdirectory by its path under /lost+found")
+    uint64 odl = hpath(hq, "/lost+found", od, 0)
+    cstr_copy(hq + cstr_len(hq), "/a", 8)
+    uint64 oal = fs_resolve(1, hq)
+    hpath(hq, "/lost+found", od, 0)  cstr_copy(hq + cstr_len(hq), "/b", 8)
+    uint64 obl = fs_resolve(1, hq)
+    hpath(hq, "/lost+found", od, 0)  cstr_copy(hq + cstr_len(hq), "/sd", 8)
+    uint64 osl = fs_resolve(1, hq)
+    row(odl == od && oal == oa && obl == obf && osl == osd, "/lost+found/#N holds the whole subtree")
+    row(fsum(oa) == oas && fsum(obf) == obs, "with identical contents")
+    row(dval(od, "..") == lfi() && lfi() != 0, "and its `..` names /lost+found")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    // a volume an old mkfs made has no /lost+found (mkfs makes one since Task 6): fix makes it at the root
+    scn("fix-lf-missing-created")
+    row(sb_version == 2 && lfi() == 0, "a version-2 volume with no /lost+found")
+    memset(dslot(1, "f3"), 0, 64)
+    rr = fixrun()
+    uint64 lfm = lfi()
+    row(rr == 0 && lfm != 0 && load32(inode(lfm)) == 2, "fix made /lost+found, a directory")
+    row(dval(lfm, "..") == 1 && nlink_of(lfm) == 2, "at the root, with link count 2")
+    row(hpath(hq, "/lost+found", f3, 0) == f3, "and the orphan is in it")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    // R4-8: /lost+found is a file: it is never touched, /lost+found.1 is made
+    scn("fix-lf-is-a-file")
+    uint64 lff = mkfile("/lost+found", 5000)
+    uint64 lfs = fsum(lff)
+    u8[128] lfib
+    uint64 lfip = lfib
+    memcpy(lfip, inode(lff), 128)
+    u8[4096] lfbb
+    uint64 lfbp = lfbb
+    memcpy(lfbp, blk(in_direct(inode(lff), 0)), BLOCK_SIZE)
+    memset(dslot(1, "f3"), 0, 64)
+    rr = fixrun()
+    row(rr == 0, "fix returns 0")
+    row(lfi() == lff && ino_same(lff, lfip) == 1 && blk_same(in_direct(inode(lff), 0), lfbp) == 1 && fsum(lff) == lfs, "the file /lost+found is byte-identical, record and contents")
+    uint64 lf1 = fs_resolve(1, "/lost+found.1")
+    row(lf1 != 0 && load32(inode(lf1)) == 2 && hpath(hq, "/lost+found.1", f3, 0) == f3, "/lost+found.1 is a directory holding #N")
+    cnt(E_FSCK_LF_ALT, 1, "E_FSCK_LF_ALT is 1")
+    row(run() == 0, "the re-check is clean")
+    dry()
+    // R4-8, Review Focus 3: a second orphan, a second fix: the existing /lost+found.1 is used
+    t_vol = "fix-lf-reused"
+    memset(dslot(1, "f2"), 0, 64)
+    rr = fixrun()
+    row(rr == 0 && hpath(hq, "/lost+found.1", f2, 0) == f2, "#M lands in the existing /lost+found.1")
+    row(fs_resolve(1, "/lost+found.2") == 0, "and /lost+found.2 does not exist")
+    cnt(E_FSCK_LF_ALT, 1, "E_FSCK_LF_ALT is 1: /lost+found.1 was used, as /lost+found is not a directory")
+    // Review Focus 3: a third fix, on the repaired volume, issues no write at all
+    t_vol = "fix-twice-no-writes"
+    rr = fixrun()
+    row(rr == 0, "a fix after a successful fix returns 0")
+    untouched("and asks for no write")
+
+    scn("fix-name-collision")
+    memset(dslot(1, "f3"), 0, 64)
+    row(fs_mkdir(1, "/lost+found") != 0, "/lost+found exists")
+    hpath(hq, "/lost+found", f3, 0)
+    uint64 ncx = fs_create(1, hq)
+    row(ncx != 0, "and already names something #N")
+    rr = fixrun()
+    row(rr == 0 && hpath(hq, "/lost+found", f3, 0) == ncx, "#N is left naming what it named")
+    row(hpath(hq, "/lost+found", f3, 1) == f3, "and the orphan is #N.1")
+    cnt(E_FSCK_LF_ALT, 0, "in /lost+found itself, which existed")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    // the bounds: #N .. #N.99 all taken, then /lost+found .. /lost+found.99 all taken
+    scn("fix-name-all-taken")
+    memset(dslot(1, "f3"), 0, 64)
+    fs_mkdir(1, "/lost+found")
+    uint64 nk = 0
+    uint64 nok = 1
+    while nk < 100 {
+        hpath(hq, "/lost+found", f3, nk)
+        if fs_create(1, hq) == 0 { nok = 0 }
+        nk = nk + 1
+    }
+    row(nok == 1, "#N, #N.1 ... #N.99 all exist")
+    u8[128] nab
+    uint64 nap = nab
+    memcpy(nap, inode(f3), 128)
+    rr = fixrun()
+    row(fsck_count(E_FSCK_NO_RECONNECT) == 1 && fsck_count(E_FSCK_DID_RECONNECT) == 0, "E_FSCK_NO_RECONNECT is 1, and nothing is reconnected")
+    row(hpath(hq, "/lost+found", f3, 100) == 0 && ino_same(f3, nap) == 1, "no #N.100 is made, and the inode is byte-identical")
+    row(rr == 1 && fsck_recheck(E_FSCK_RES_UNATTACHED) == 1, "the re-check still finds it unattached")
+
+    scn("fix-lf-all-taken")
+    memset(dslot(1, "f3"), 0, 64)
+    u8[24] lnb
+    uint64 lnp = lnb
+    nk = 0
+    nok = 1
+    while nk < 100 {
+        cstr_copy(lnp, "/lost+found", 24)
+        if nk != 0 { store8(lnp + 11, 46)  cstr_u64_dec(lnp + 12, 12, nk) }
+        if mkfile(lnp, 10) == 0 { nok = 0 }
+        nk = nk + 1
+    }
+    row(nok == 1, "/lost+found, /lost+found.1 ... /lost+found.99 are all files")
+    rr = fixrun()
+    row(fsck_count(E_FSCK_NO_RECONNECT) == 1 && fs_resolve(1, "/lost+found.100") == 0, "E_FSCK_NO_RECONNECT is 1, and no /lost+found.100 is made")
+    row(rr == 1 && fsck_recheck(E_FSCK_RES_UNATTACHED) == 1, "the re-check still finds it unattached")
+
+    // no free inode and no free block: the orphan stays as it was, and the closing re-check says so
+    scn("fix-cannot-reconnect")
+    memset(dslot(1, "f3"), 0, 64)
+    u8[16] cfb
+    uint64 cfp = cfb
+    nk = 0
+    while nk < 400 {
+        cstr_copy(cfp, "/c", 16)
+        cstr_u64_dec(cfp + 2, 12, nk)
+        if fs_create(1, cfp) == 0 { nk = 9999 } else { nk = nk + 1 }
+    }
+    row(ar_errno() == E_NO_INODES, "every inode is in use")
+    uint64 cfull = fs_resolve(1, "/c0")
+    uint64 coff = 0
+    uint64 cw = 1
+    memset(wbuf, 0x33, 65536)
+    while cw == 1 {
+        if fs_write(cfull, coff, wbuf, 65536) != 65536 { cw = 0 } else { coff = coff + 65536 }
+    }
+    // the last write may have stopped part-way: whatever it got is the file's
+    row(blk_alloc() == 0 && ar_errno() == E_NO_SPACE, "and every block")
+    u8[128] cnb
+    uint64 cnp = cnb
+    memcpy(cnp, inode(f3), 128)
+    rr = fixrun()
+    cnt(E_FSCK_NO_RECONNECT, 1, "E_FSCK_NO_RECONNECT is 1")
+    row(ino_same(f3, cnp) == 1 && lfi() == 0, "the inode is byte-identical, and no /lost+found was made")
+    row(rr == 1 && fsck_recheck(E_FSCK_RES_UNATTACHED) == 1, "fix returns the closing re-check's count: the orphan, still unattached")
+    run()
+    cnt(E_FSCK_RES_UNATTACHED, 1, "and a check agrees")
+    dry()
+
+    scn("fix-empty-unattached-cleared")
+    uint64 emf = fs_create(1, "/empty")
+    memset(dslot(1, "empty"), 0, 64)
+    rr = fixrun()
+    u8[128] emb
+    uint64 emp = emb
+    row(rr == 0 && inode_read(emf, emp) == 0 && ar_errno() == E_INODE_UNALLOCATED, "the empty orphan is cleared")
+    row(fsck_count(E_FSCK_DID_CLEAR) == 1 && fsck_count(E_FSCK_DID_RECONNECT) == 0 && lfi() == 0, "E_FSCK_DID_CLEAR, not a reconnection: no /lost+found is made")
+    row(run() == 0, "the re-check is clean")
+    dry()
+
+    // spec row "nlink is right afterwards"
+    scn("fix-nlink-right-after")
+    uint64 np = fs_mkdir(1, "/p")
+    uint64 nt = fs_mkdir(1, "/p/t")
+    uint64 nu = fs_mkdir(1, "/p/t/u")
+    row(np != 0 && nt != 0 && nu != 0, "/p/t/u")
+    memset(dslot(np, "t"), 0, 64)                   // /p/t's entry gone: /p still counts it
+    rr = fixrun()
+    uint64 nlf = lfi()
+    row(rr == 0 && hpath(hq, "/lost+found", nt, 0) == nt, "/p/t is reconnected")
+    row(nlink_of(nlf) == 3, "/lost+found has 2 plus its one subdirectory")
+    row(nlink_of(nt) == 3, "the reconnected directory keeps 2 plus its own")
+    row(nlink_of(np) == 2, "its old parent no longer counts it")
+    row(nlink_of(1) == 5, "and the root counts /d, /p and /lost+found")
+    row(fsck_run(FSCK_MODE_CHECK) == 0, "a second fsck_run(CHECK) returns 0")
+
+    // Review Focus 1: A <-> B, neither reachable: one reconnection, the lower inode
+    scn("fix-cycle")
+    uint64 ca = fs_mkdir(1, "/A")
+    uint64 cb = fs_mkdir(1, "/A/B")
+    row(ca != 0 && cb != 0 && ca < cb && dir_add(cb, "A", ca) == 1, "A names B, B names A")
+    memset(dslot(1, "A"), 0, 64)
+    rr = fixrun()
+    cnt(E_FSCK_DID_RECONNECT, 1, "fix terminates with exactly one reconnection")
+    row(hpath(hq, "/lost+found", ca, 0) == ca, "the lower inode, A")
+    cstr_copy(hq + cstr_len(hq), "/B", 8)
+    row(fs_resolve(1, hq) == cb && fsck_carried() == 1, "B is under it")
+    row(dslot(cb, "A") == 0, "and B's entry naming A is dropped")
+    row(rr == 0 && run() == 0, "the re-check is 0")
+    dry()
+
+    // the device log: every step-4 write precedes every step-5 write, a flush between, one after step 3
+    scn("fix-order-4-5")
+    uint64 rp = fs_mkdir(1, "/p")
+    uint64 rt = fs_mkdir(1, "/p/t")
+    row(rp != 0 && rt != 0 && blk_alloc() != 0, "/p/t, and a leak for step 3")
+    memset(dslot(rp, "t"), 0, 64)
+    rr = fixrun()
+    uint64 l3 = 0xFFFFFFFF
+    uint64 f4 = 0xFFFFFFFF
+    uint64 l4 = 0xFFFFFFFF
+    uint64 f5 = 0xFFFFFFFF
+    uint64 l5 = 0xFFFFFFFF
+    li = 0
+    while li < dv_nlog && li < LOG_MAX {
+        uint64 lop = load8(dv_lop + li)
+        uint64 lst = load8(dv_lstp + li)
+        if lop != 2 {
+            if lst == 3 { l3 = li }
+            if lst == 4 { l4 = li  if f4 == 0xFFFFFFFF { f4 = li } }
+            if lst == 5 { l5 = li  if f5 == 0xFFFFFFFF { f5 = li } }
+        }
+        li = li + 1
+    }
+    row(rr == 0 && l3 != 0xFFFFFFFF && f4 != 0xFFFFFFFF && f5 != 0xFFFFFFFF, "the log holds step-3, step-4 and step-5 writes")
+    row(l4 < f5, "every reconnection write precedes the first link-count write")
+    uint64 g34 = 0
+    uint64 g45 = 0
+    uint64 g5e = 0
+    li = 0
+    while li < dv_nlog {
+        if load8(dv_lop + li) == 2 {
+            if li > l3 && li < f4 { g34 = 1 }
+            if li > l4 && li < f5 { g45 = 1 }
+            if li > l5 { g5e = 1 }
+        }
+        li = li + 1
+    }
+    row(g34 == 1 && g45 == 1 && g5e == 1, "a flush follows step 3, one separates steps 4 and 5, and one ends step 5")
+
+    // /lost+found owns a cross-linked block: dir_add would write into it, so it is not used
+    scn("fix-lf-crossed")
+    uint64 lx = fs_mkdir(1, "/lost+found")
+    uint64 lxb = in_direct(inode(lx), 0)
+    store32(inode(f1) + 32, lxb)                    // /f1 (lower) claims its block as data
+    u8[4096] lxc
+    uint64 lxcp = lxc
+    memcpy(lxcp, blk(lxb), BLOCK_SIZE)
+    memset(dslot(1, "f3"), 0, 64)
+    rr = fixrun()
+    row(blk_same(lxb, lxcp) == 1, "the cross-linked block of /lost+found is byte-identical")
+    row(hpath(hq, "/lost+found.1", f3, 0) == f3 && fsck_count(E_FSCK_LF_ALT) == 1, "the orphan went to /lost+found.1")
+    row(rr == 1 && fsck_recheck(E_FSCK_CROSS) == 1, "the re-check: the cross-link, and only that")
+
+    // the root owns a cross-linked block: no entry is added to it, so no /lost+found is made, and a
+    // /lost+found named only in that block (unattached in the plan) is not used either
+    scn("fix-root-crossed")
+    uint64 rlf = fs_mkdir(1, "/lost+found")
+    uint64 rb0 = in_direct(inode(1), 0)
+    store32(inode(f1) + 32, rb0)                    // /f1 claims the root's block as data
+    memset(dslot(dd, "e"), 0, 64)                   // /d/e: named nowhere
+    u8[4096] rbc
+    uint64 rbcp = rbc
+    memcpy(rbcp, blk(rb0), BLOCK_SIZE)
+    u8[4096] rlc
+    uint64 rlcp = rlc
+    memcpy(rlcp, blk(in_direct(inode(rlf), 0)), BLOCK_SIZE)
+    rr = fixrun()
+    row(fsck_count(E_FSCK_NO_RECONNECT) == 1 && fsck_count(E_FSCK_DID_RECONNECT) == 0, "/d/e is not reconnected: E_FSCK_NO_RECONNECT")
+    row(blk_same(rb0, rbcp) == 1 && blk_same(in_direct(inode(rlf), 0), rlcp) == 1, "the root's block and /lost+found's are byte-identical")
+    row(fsck_recheck(E_FSCK_RES_UNATTACHED) != 0 && fsck_recheck(E_FSCK_CROSS) == 1, "the re-check still finds the cross-link and the unattached")
+
+    // a /lost+found the plan kept at the root, but which an entry in a cross-linked block names too:
+    // step 5 would leave its link count, so it takes no reconnection
+    scn("fix-lf-xnamed")
+    uint64 lxn = fs_mkdir(1, "/lost+found")
+    row(lxn != 0 && dir_add(dd, "lfx", lxn) == 1, "/lost+found, and /d names it too, in /d's block 0")
+    store32(inode(de) + 32 + 4, in_direct(inode(dd), 0))   // /d's block 0 is /d/e's block 1
+    store64(inode(de) + 8, 2 * BLOCK_SIZE)
+    memset(dslot(1, "f3"), 0, 64)
+    rr = fixrun()
+    row(hpath(hq, "/lost+found.1", f3, 0) == f3 && fsck_count(E_FSCK_LF_ALT) == 1, "the orphan went to /lost+found.1")
+    row(hpath(hq, "/lost+found", f3, 0) == 0, "and not into /lost+found")
+
+    // an orphan directory whose first block is cross-linked: its `..` would be rewritten in a block
+    // another inode claims, so it is left
+    scn("fix-dir-first-block-crossed")
+    uint64 xt = fs_mkdir(1, "/T")
+    uint64 xtb = in_direct(inode(xt), 0)
+    store32(inode(f1) + 32, xtb)                    // /f1 (lower) claims it as data
+    memset(dslot(1, "T"), 0, 64)
+    u8[4096] xtc
+    uint64 xtcp = xtc
+    memcpy(xtcp, blk(xtb), BLOCK_SIZE)
+    rr = fixrun()
+    row(fsck_count(E_FSCK_DID_RECONNECT) == 0 && lfi() == 0 && blk_same(xtb, xtcp) == 1, "it is not reconnected and its block is byte-identical")
+    row(fsck_would(E_FSCK_RES_UNATTACHED) == 0 && cap_has_code(E_FSCK_RES_UNATTACHED) == 1, "the plan said it would leave it, and fix printed that it did")
+    row(fsck_recheck(E_FSCK_RES_UNATTACHED) == 1, "the re-check still finds it unattached")
+
+    // a cross-linked directory block that will not read hides what it names: P3 refuses the fix
+    scn("fix-refuses-unreadable-crossed-dir-block")
+    uint64 ub1 = in_direct(inode(f1), 0)
+    store32(inode(dd) + 32 + 4, ub1)                // /d's block 1 is /f1's block
+    store64(inode(dd) + 8, 2 * BLOCK_SIZE)
+    row(blk_alloc() != 0, "and a leak, which a fix would reclaim")
+    dv_bad = ub1
+    rr = fixrun()
+    row(fsck_count(E_FSCK_UNREADABLE) == 1 && rr != FSCK_ERR && rr >= 1, "fix sees E_FSCK_UNREADABLE and returns the findings")
+    untouched("and writes nothing")
+    dv_bad = 0xFFFFFFFFFFFFFFFF
+
+
+    // C1 (review): an orphan directory /X names Y, whose inode is LOWER (inode reuse makes that
+    // ordinary). The top of the subtree is X, the one nobody names: Y rides along under its name.
+    scn("fix-orphan-lower-child")
+    uint64 lcy = fs_mkdir(1, "/Y")
+    uint64 lcx = fs_mkdir(1, "/X")
+    row(lcy != 0 && lcx != 0 && lcy < lcx && dir_add(lcx, "Y", lcy) == 1, "/X names Y, and Y has the lower inode")
+    store32(dslot(lcy, ".."), lcx)
+    memset(dslot(1, "Y"), 0, 64)
+    memset(dslot(1, "X"), 0, 64)
+    rr = fixrun()
+    cnt(E_FSCK_DID_RECONNECT, 1, "one reconnection")
+    row(fsck_count(E_FSCK_DIR_PARENTS) == 0 && dval(lcx, "Y") == lcy, "X's entry for Y is kept: no E_FSCK_DIR_PARENTS")
+    row(hpath(hq, "/lost+found", lcx, 0) == lcx, "X is /lost+found/#X")
+    cstr_copy(hq + cstr_len(hq), "/Y", 8)
+    row(fs_resolve(1, hq) == lcy && hpath(hq, "/lost+found", lcy, 0) == 0, "and Y is under it by its name, with no #Y of its own")
+    row(rr == 0 && run() == 0, "the re-check is 0")
+    dry()
+
+
+    // C1, round 2: a cycle A <-> B with a tail C, and C has the LOWEST inode. The walk starts at the
+    // cycle's lowest member (A), never at the tail: one reconnection, C under B by its name. The one
+    // drop is the cycle's back edge (B's entry naming A), as in fix-cycle.
+    scn("fix-cycle-low-tail")
+    uint64 tc = fs_mkdir(1, "/C")
+    uint64 ta = fs_mkdir(1, "/A")
+    uint64 tb = fs_mkdir(1, "/A/B")
+    row(tc != 0 && ta != 0 && tb != 0 && tc < ta && ta < tb, "C < A < B")
+    row(dir_add(tb, "A", ta) == 1 && dir_add(tb, "C", tc) == 1, "B names A (the cycle) and C (the tail)")
+    store32(dslot(tc, ".."), tb)
+    memset(dslot(1, "A"), 0, 64)
+    memset(dslot(1, "C"), 0, 64)
+    rr = fixrun()
+    cnt(E_FSCK_DID_RECONNECT, 1, "one reconnection")
+    row(fsck_count(E_FSCK_DIR_PARENTS) == 1 && dval(tb, "A") == 0xFFFFFFFF, "the one drop is B's entry naming A, the cycle's back edge")
+    row(dval(tb, "C") == tc && hpath(hq, "/lost+found", ta, 0) == ta && hpath(hq, "/lost+found", tc, 0) == 0, "A is /lost+found/#A, and C stays under B by its name")
+    row(rr == 0 && run() == 0, "the re-check is 0")
+    dry()
+
+    // round 3: a 3-cycle A -> B -> C -> A (each names the next) and nothing else unvisited. The top is
+    // the cycle's LOWEST member, A. (Written for the old fixed fk_n-step walk, hence the fk_n mod 3 row;
+    // the tortoise-and-hare walk started at A meets on A itself, so fix-cycle-tail-three below is what
+    // proves the lowest member is searched for.)
+    scn("fix-cycle-three")
+    uint64 y3a = fs_mkdir(1, "/A")
+    uint64 y3b = fs_mkdir(1, "/A/B")
+    uint64 y3c = fs_mkdir(1, "/A/B/C")
+    row(y3a != 0 && y3b != 0 && y3c != 0 && y3a < y3b && y3b < y3c, "A < B < C, A names B, B names C")
+    row(sb_inode_count % 3 != 0, "and the walk from A does not stop on A by accident (fk_n mod 3 != 0)")
+    row(dir_add(y3c, "A", y3a) == 1, "C names A: the cycle")
+    store32(dslot(y3a, ".."), y3c)
+    memset(dslot(1, "A"), 0, 64)
+    rr = fixrun()
+    cnt(E_FSCK_DID_RECONNECT, 1, "one reconnection")
+    row(hpath(hq, "/lost+found", y3a, 0) == y3a, "it is A, the lowest member: /lost+found/#A")
+    row(dval(y3a, "B") == y3b && dval(y3b, "C") == y3c, "B stays under A and C under B, by their names")
+    row(fsck_count(E_FSCK_DIR_PARENTS) == 1 && dval(y3c, "A") == 0xFFFFFFFF, "the one drop is C's entry naming A, the back edge")
+    row(rr == 0 && run() == 0, "the re-check is 0")
+    dry()
+
+    // M-2 (final review): a tail T into a 3-cycle P -> Q -> R, by namer links: T is named by P, P by
+    // Q, Q by R, R by P. T has the lowest inode, so the walk starts at T, and the tortoise and hare
+    // meet on R, not on P, the cycle's lowest member. The top must still be P.
+    scn("fix-cycle-tail-three")
+    uint64 ytt = fs_mkdir(1, "/T")
+    uint64 ytp = fs_mkdir(1, "/P")
+    uint64 ytq = fs_mkdir(1, "/Q")
+    uint64 ytr = fs_mkdir(1, "/R")
+    row(ytt != 0 && ytt < ytp && ytp < ytq && ytq < ytr, "T < P < Q < R")
+    row(dir_add(ytp, "T", ytt) == 1 && dir_add(ytp, "R", ytr) == 1 && dir_add(ytq, "P", ytp) == 1 && dir_add(ytr, "Q", ytq) == 1, "P names T and R, Q names P, R names Q")
+    store32(dslot(ytt, ".."), ytp)
+    store32(dslot(ytr, ".."), ytp)
+    store32(dslot(ytp, ".."), ytq)
+    store32(dslot(ytq, ".."), ytr)
+    memset(dslot(1, "T"), 0, 64)
+    memset(dslot(1, "P"), 0, 64)
+    memset(dslot(1, "Q"), 0, 64)
+    memset(dslot(1, "R"), 0, 64)
+    rr = fixrun()
+    cnt(E_FSCK_DID_RECONNECT, 1, "one reconnection")
+    row(hpath(hq, "/lost+found", ytp, 0) == ytp && hpath(hq, "/lost+found", ytr, 0) == 0, "it is P, the cycle's lowest member, not R, where the walk met")
+    row(dval(ytp, "T") == ytt && dval(ytp, "R") == ytr && dval(ytr, "Q") == ytq, "T and R stay under P, Q under R, by their names")
+    row(fsck_count(E_FSCK_DIR_PARENTS) == 1 && dval(ytq, "P") == 0xFFFFFFFF, "the one drop is Q's entry naming P, the back edge")
+    row(rr == 0 && run() == 0, "the re-check is 0")
+    dry()
+
+    // M-2: a namer chain that ENDS, not in a cycle. N, an orphan nobody names, names X only in a
+    // second entry that repeats a name (NAME_DUP drops it); X names I, and I has the lower inode. The
+    // walk from I stops on X (its namer N was visited by then): X is the top and I rides under it.
+    scn("fix-chain-end")
+    uint64 yci = fs_mkdir(1, "/I")
+    uint64 ycx = fs_mkdir(1, "/X")
+    uint64 ycn = fs_mkdir(1, "/N")
+    uint64 ycf = mkfile("/N/d", 100)
+    row(yci != 0 && yci < ycx && ycn != 0 && ycf != 0, "I < X, and /N holds a file d")
+    row(dir_add(ycn, "e", ycx) == 1 && dir_add(ycx, "I", yci) == 1, "N names X (as e), X names I")
+    cstr_copy(dslot(ycn, "e") + 4, "d", 60)          // N's entry for X now repeats the name d: dropped
+    store32(dslot(ycx, ".."), ycn)
+    store32(dslot(yci, ".."), ycx)
+    memset(dslot(1, "I"), 0, 64)
+    memset(dslot(1, "X"), 0, 64)
+    memset(dslot(1, "N"), 0, 64)
+    rr = fixrun()
+    cnt(E_FSCK_DID_RECONNECT, 2, "two reconnections: N, and X")
+    row(hpath(hq, "/lost+found", ycx, 0) == ycx && hpath(hq, "/lost+found", yci, 0) == 0 && dval(ycx, "I") == yci, "X is /lost+found/#X and I stays under it by its name")
+    row(rr == 0 && run() == 0, "the re-check is 0")
+    dry()
+
+    // the marking parses what pass 2 parses, so its namer links are ones pass 2 follows:
+    // (1) not a cross-linked block. /X names Y only inside a crossed block; Y names X. Y is the top
+    // (nobody pass 2 can see names it), X rides under Y by its name, and Y is left (xnamed).
+    scn("mark-skips-crossed-block")
+    uint64 mx = fs_mkdir(1, "/X")
+    uint64 my = fs_mkdir(1, "/Y")
+    uint64 mxb = blk_alloc()
+    row(mx != 0 && my != 0 && mx < my && mxb != 0 && f1 < mx && dir_add(my, "X", mx) == 1, "X < Y, and Y names X")
+    memset(blk(mxb), 0, BLOCK_SIZE)
+    store32(blk(mxb), my)
+    cstr_copy(blk(mxb) + 4, "Y", 60)
+    store32(inode(mx) + 32 + 4, mxb)                 // X's block 1 names Y
+    store64(inode(mx) + 8, 2 * BLOCK_SIZE)
+    store32(inode(f1) + 32, mxb)                     // and /f1 (lower) claims it as data: crossed
+    store32(dslot(mx, ".."), my)
+    memset(dslot(1, "X"), 0, 64)
+    memset(dslot(1, "Y"), 0, 64)
+    rr = fixrun()
+    row(fsck_count(E_FSCK_DIR_PARENTS) == 0 && dval(my, "X") == mx, "Y's entry for X is kept: no E_FSCK_DIR_PARENTS")
+    row(fsck_count(E_FSCK_DID_RECONNECT) == 0, "nothing is reconnected: Y is left (a crossed block names it), X stays under it")
+
+    // (2) not a directory whose first block would not read in pass 1 (here it reads again later: a
+    // transient error). D names T in that block, T names D. Pass 2 cannot see D's name for T, so T is
+    // the top and D rides under it: no E_FSCK_DIR_PARENTS
+    scn("mark-skips-unreadable-first-block")
+    uint64 ud = fs_mkdir(1, "/D")
+    uint64 ut = fs_mkdir(1, "/D/T")
+    row(ud != 0 && ut != 0 && ud < ut && dir_add(ut, "D", ud) == 1, "D < T, D names T, T names D")
+    memset(dslot(1, "D"), 0, 64)
+    dv_bad1 = in_direct(inode(ud), 0)
+    run()
+    dv_bad1 = 0xFFFFFFFFFFFFFFFF
+    cnt(E_FSCK_UNREADABLE, 1, "D's first block would not read in pass 1")
+    cnt(E_FSCK_DIR_PARENTS, 0, "and T is the top, D under it: no E_FSCK_DIR_PARENTS")
+    dry()
+
+    // (3) not a directory naming itself: a self-entry does not make D a cycle, so D is still a top in
+    // inode order, ahead of the later top T: W, named by both, is first found under D
+    scn("mark-skips-self")
+    uint64 sD = fs_mkdir(1, "/D")
+    uint64 sT = fs_mkdir(1, "/T")
+    uint64 sW = fs_mkdir(1, "/D/W")
+    row(sD != 0 && sT != 0 && sW != 0 && sD < sT && dir_add(sD, "me", sD) == 1 && dir_add(sT, "W2", sW) == 1, "D names itself and W; T names W too")
+    memset(dslot(1, "D"), 0, 64)
+    memset(dslot(1, "T"), 0, 64)
+    rr = fixrun()
+    row(dval(sD, "W") == sW && dval(sT, "W2") == 0xFFFFFFFF, "W stays under D, and T's second name for it is dropped")
+    row(rr == 0, "the re-check is 0")
+
+    // I2 (review): no room, with a free inode. /lost+found exists and its one block is full, and the
+    // volume has no free block: dir_add cannot grow it
+    scn("fix-lf-block-full")
+    memset(dslot(1, "f3"), 0, 64)
+    uint64 bfl = fs_mkdir(1, "/lost+found")
+    u8[32] bfn
+    uint64 bfp = bfn
+    nk = 0
+    nok = 1
+    while nk < 62 {
+        cstr_copy(bfp, "/lost+found/k", 32)
+        cstr_u64_dec(bfp + 13, 12, nk)
+        if fs_create(1, bfp) == 0 { nok = 0 }
+        nk = nk + 1
+    }
+    row(bfl != 0 && nok == 1 && in_size(inode(bfl)) == BLOCK_SIZE, "/lost+found holds 64 entries in its one block")
+    row(fill_blocks("/fill") == 1, "and the volume has no free block, though it has free inodes")
+    u8[128] bfb
+    uint64 bfc = bfb
+    memcpy(bfc, inode(f3), 128)
+    rr = fixrun()
+    cnt(E_FSCK_NO_RECONNECT, 1, "E_FSCK_NO_RECONNECT is 1")
+    row(ino_same(f3, bfc) == 1 && hpath(hq, "/lost+found", f3, 0) == 0, "the inode is byte-identical, and has no name in /lost+found")
+    row(rr == 1 && fsck_recheck(E_FSCK_RES_UNATTACHED) == 1, "the run went on to the re-check, which still finds it unattached")
+
+    // I2: a free inode and no free block, no /lost+found: making it fails, and is rolled back
+    scn("fix-lf-no-block")
+    memset(dslot(1, "f3"), 0, 64)
+    row(fill_blocks("/fill") == 1, "the volume has no free block, though it has free inodes")
+    uint64 nbi = free_inode_count()
+    u8[128] nbb
+    uint64 nbc = nbb
+    memcpy(nbc, inode(f3), 128)
+    rr = fixrun()
+    cnt(E_FSCK_NO_RECONNECT, 1, "E_FSCK_NO_RECONNECT is 1")
+    row(lfi() == 0 && free_inode_count() == nbi && ino_same(f3, nbc) == 1, "no /lost+found, the inode it took is free again, and the orphan is byte-identical")
+    row(rr == 1 && fsck_recheck(E_FSCK_RES_UNATTACHED) == 1, "the re-check still finds it unattached")
+
+    // M4 (review): one unreadable block, cross-linked between two directories: one E_FSCK_UNREADABLE
+    scn("fix-unreadable-crossed-dir-block-two-owners")
+    uint64 uq = fs_mkdir(1, "/q")
+    uint64 ush = blk_alloc()
+    memset(blk(ush), 0, BLOCK_SIZE)
+    store32(inode(dd) + 32 + 4, ush)
+    store64(inode(dd) + 8, 2 * BLOCK_SIZE)
+    store32(inode(uq) + 32 + 4, ush)
+    store64(inode(uq) + 8, 2 * BLOCK_SIZE)
+    row(uq != 0 && ush != 0, "/d's and /q's block 1 are one block")
+    dv_bad = ush
+    rr = fixrun()
+    row(fsck_count(E_FSCK_UNREADABLE) == 1 && rr != FSCK_ERR && rr >= 1, "it is E_FSCK_UNREADABLE once, not once per owner")
+    untouched("and fix writes nothing")
+    dv_bad = 0xFFFFFFFFFFFFFFFF
+
+    // the device fails in step 4, then in step 5: the run stops there with the device's code
+    scn("fix-stops-in-step-4")
+    memset(dslot(1, "f3"), 0, 64)
+    dv_wfail = 1
+    rr = fixrun()
+    dv_wfail = 0
+    row(rr == FSCK_ERR && ar_errno() == 253, "fix returns FSCK_ERR with the device's code in ar_errno")
+    row(same_as_snap() == 1 && dv_tries == tries0 + 1, "one write asked for (making /lost+found), the device byte-identical")
+
+    scn("fix-stops-in-step-5")
+    store32(inode(dd) + 24, 4)                      // only a link count to set
+    dv_wfail = 1
+    rr = fixrun()
+    dv_wfail = 0
+    row(rr == FSCK_ERR && ar_errno() == 253, "fix returns FSCK_ERR with the device's code in ar_errno")
+    row(same_as_snap() == 1 && dv_tries == tries0 + 1, "one write asked for, the device byte-identical")
+
+    // ---- the journal tail is not data ----
+    t_vol = "journal-tail"
+    jfs_want_journal = 1
+    row(fresh(SMALL) == 1 && sb_journal_blks != 0, "a journalled volume")
+    jfs_want_journal = 0
+    uint64 jf = mkfile("/j", 5 * 4096)
+    uint64 jd = fs_mkdir(1, "/jd")
+    row(jf != 0 && jd != 0 && fs_verify() == 1, "with a file and a directory, consistent")
+    uint64 jtail = sb_journal_start
+    uint64 jd0 = in_direct(inode(jd), 0)
+    uint64 jold = in_direct(inode(jf), 3)
+    store32(inode(jf) + 32 + 3 * 4, jtail)
+    run()
+    cnt(E_FSCK_PTR_RANGE, 1, "a file pointer into the journal tail is E_FSCK_PTR_RANGE")
+    cnt(E_FSCK_CROSS, 0, "and not a cross-link")
+    row(fsck_would(E_FSCK_PTR_RANGE) == 1, "and the plan zeroes it")
+    dry()
+    store32(inode(jf) + 32 + 3 * 4, jold)
+    store32(inode(jd) + 32, jtail)
+    run()
+    cnt(E_FSCK_INODE_GARBAGE, 1, "a directory whose first block is in the journal tail is E_FSCK_INODE_GARBAGE")
+    dry()
+    store32(inode(jd) + 32, 0)
+    // FIX on the journalled volume: the tail pointer is zeroed, and step 3 never reclaims the tail
+    t_vol = "fix-journal-tail"
+    store32(inode(jd) + 32, jd0)                    // /jd whole again
+    store32(inode(jf) + 32 + 3 * 4, jtail)
+    fixrun()
+    cnt(E_FSCK_DID_HOLE, 1, "the pointer into the tail is zeroed")
+    uint64 jall = 1
+    uint64 jb = sb_journal_start
+    while jb < sb_total { if bit(jb) == 0 { jall = 0 }  jb = jb + 1 }
+    row(jall == 1 && in_direct(inode(jf), 3) == 0, "and every journal block is still set in the bitmap")
+    row(run() == 0, "the re-check is clean")
+
+    // ---- 1 GiB: eight bitmap blocks ----
+    t_vol = "big-volume"
+    row(fresh(BIGB) == 1, "a 262144-block volume formats and mounts")
+    row(sb_bitmap_blks == 8 && sb_inode_count == 2048, "with eight bitmap blocks and 2048 inodes")
+    uint64 bi = sb_data_start + 1
+    while bi < 33000 { setbit(bi, 1)  bi = bi + 1 }
+    bmp_resident = BMP_NONE                         // the bits above were set under the cache's feet
+    uint64 uf = mkfile("/u", 4096)
+    row(uf != 0 && in_direct(inode(uf), 0) > 32768, "a file whose block lies in the second bitmap block")
+    memset(dslot(1, "u"), 0, 64)
+    run()
+    cnt(E_FSCK_RES_UNATTACHED, 1, "its being unattached is found")
+    row(fsck_count(E_FSCK_RES_LEAK) > 32000 && fsck_count(E_FSCK_RES_LEAK) < 33000, "and the 32000 marked blocks nobody owns are counted")
+    row(dv_ticks >= 9 * (sb_inode_count - 1), "every pass, the cross pre-pass, the named-directory marking, the cycle walks and the crossed-name sweep ticked once per inode")
+    row(dv_gap < 1100, "and no more than 1100 reads pass between ticks")
+    dry()
+
+    // FIX across bitmap blocks: 32926 leaks in bitmap blocks 0 and 1 are reclaimed with one write
+    // per bitmap block changed, not one per bit, and the file in block 1 keeps its bit
+    t_vol = "fix-big-volume"
+    uint64 ufb = in_direct(inode(uf), 0)
+    uint64 ufsum = fsum(uf)
+    fixrun()
+    uint64 ufrc = fsck_count(E_FSCK_DID_RECONNECT)
+    row(fsck_fixed(E_FSCK_RES_LEAK) == fsck_count(E_FSCK_RES_LEAK) && bit(ufb) == 1, "every leak is reclaimed and the unattached file keeps its block")
+    uint64 bw = 0
+    uint64 bl = 0
+    while bl < dv_nlog { if load8(dv_lop + bl) >= 3 && load8(dv_lstp + bl) <= 3 { bw = bw + 1 }  bl = bl + 1 }
+    row(bw == 2, "steps 2 and 3 make two bitmap writes: one per bitmap block that changed")
+    run()
+    cnt(E_FSCK_RES_LEAK, 0, "the re-check finds no leak")
+    row(last_ret == 0, "and nothing else")
+    dry()
+    // Review Focus 5: the orphan whose block lies in the 2nd bitmap block comes back whole
+    t_vol = "fix-big-volume-reconnect"
+    u8[64] ubp
+    uint64 ubpp = ubp
+    row(hpath(ubpp, "/lost+found", uf, 0) == uf && ufrc == 1, "the fix reconnected it: it is /lost+found/#N")
+    row(fsum(uf) == ufsum && in_direct(inode(uf), 0) == ufb, "with its bytes, and its block, intact")
+
+    // a chain deeper than fk_path can walk (512 levels), on the same volume
+    t_vol = "path-too-deep"
+    dv_rw = 1
+    fs_max_depth = 1000
+    parent = 1
+    level = 0
+    u8[24] dn
+    uint64 dnp = dn
+    while level < 520 {
+        store8(dnp, 100)
+        cstr_u64_dec(dnp + 1, 20, level)
+        parent = fs_mkdir_raw(parent, dnp)
+        if parent == 0 { level = 9999 } else { level = level + 1 }
+    }
+    row(level == 520, "a chain of 520 directories")
+    fk_keep = 1
+    run()
+    u8[600] xbuf
+    uint64 xbp = xbuf
+    memset(xbp, 0xA5, 600)
+    uint64 xlen = fk_path(parent, xbp, 512)
+    uint64 junk = 0
+    k = 0
+    while k < xlen { if load8(xbp + k) == 0xA5 { junk = 1 }  k = k + 1 }
+    u8[24] xw
+    uint64 xwp = xw
+    uint64 xwl = cstr_u64_dec(xwp, 24, parent)
+    uint64 xtail = 1
+    k = 0
+    while k < xwl { if load8(xbp + xlen - xwl + k) != load8(xwp + k) { xtail = 0 }  k = k + 1 }
+    row(xlen == cstr_len(xbp) && xlen == xwl + 4 && junk == 0 && load8(xbp) == 0xE2 && xtail == 1 && load8(xbp + xlen - xwl - 1) == 35, "its path is `…#<ino>` from byte 0, with no byte of the buffer left as it was")
+    uint64 xsm = fk_path(parent, xbp, 3)
+    row(xsm <= 2 && load8(xbp + xsm) == 0, "a buffer too small for `…#N` gets no more than it holds")
+    fk_release()
+    fk_keep = 0
+
+
+    // I2: /lost+found holds 768 entries in 12 blocks: no directory can take another block
+    // M-2 (final review round 2): THE COST, as deterministic step counts on a volume of 2048 inodes,
+    // where the quadratic forms cost multiples of fk_n. fk_carry_steps counts one step per child
+    // fk_carry visits; fk_cycle_steps one per walk iteration and per cycle member scanned.
+    //  - an orphan subtree /cs of 12 (four directories of two files each) and the cycle below carry
+    //    exactly fsck_carried() steps; a scan of every inode per directory popped would cost 7 * 2046;
+    //  - a tail T into a 3-cycle P -> Q -> R (namer links, as in fix-cycle-tail-three) costs at most
+    //    2 * (1 + 3) walk steps; a fixed walk of fk_n steps would cost 2048.
+    t_vol = "steps-linear"
+    row(fresh(BIGB) == 1 && sb_inode_count == 2048, "a 2048-inode volume")
+    uint64 csd = fs_mkdir(1, "/cs")
+    uint64 csk = 0
+    uint64 csok = 1
+    u8[32] csp
+    uint64 cspp = csp
+    while csk < 4 {
+        cstr_copy(cspp, "/cs/d0", 32)
+        store8(cspp + 5, 48 + csk)
+        if fs_mkdir(1, cspp) == 0 { csok = 0 }
+        cstr_copy(cspp + 6, "/a", 8)
+        if mkfile(cspp, 100) == 0 { csok = 0 }
+        store8(cspp + 7, 98)
+        if mkfile(cspp, 100) == 0 { csok = 0 }
+        csk = csk + 1
+    }
+    uint64 stt = fs_mkdir(1, "/T")
+    uint64 stp = fs_mkdir(1, "/P")
+    uint64 stq = fs_mkdir(1, "/Q")
+    uint64 str = fs_mkdir(1, "/R")
+    row(csd != 0 && csok == 1 && stt < stp && stp < stq && stq < str, "/cs holds four directories of two files each, and T < P < Q < R")
+    row(dir_add(stp, "T", stt) == 1 && dir_add(stp, "R", str) == 1 && dir_add(stq, "P", stp) == 1 && dir_add(str, "Q", stq) == 1, "P names T and R, Q names P, R names Q")
+    store32(dslot(stt, ".."), stp)
+    store32(dslot(str, ".."), stp)
+    store32(dslot(stp, ".."), stq)
+    store32(dslot(stq, ".."), str)
+    memset(dslot(1, "cs"), 0, 64)
+    memset(dslot(1, "T"), 0, 64)
+    memset(dslot(1, "P"), 0, 64)
+    memset(dslot(1, "Q"), 0, 64)
+    memset(dslot(1, "R"), 0, 64)
+    fk_cycle_steps = 0
+    run()
+    row(fk_cycle_steps >= 1 && fk_cycle_steps <= 2 * (1 + 3), "fk_cycle_top costs at most 2 * (tail + cycle) steps, not fk_n")
+    dry()
+    fk_carry_steps = 0
+    rr = fixrun()
+    row(fsck_count(E_FSCK_DID_RECONNECT) == 2 && fsck_carried() == 15, "two reconnections, /cs and P, carrying 12 + 3")
+    row(fk_carry_steps == fsck_carried(), "fk_carry took exactly one step per member carried, not a scan of every inode")
+    row(rr == 0 && run() == 0, "the re-check is 0")
+
+    t_vol = "fix-lf-dir-full"
+    dv_rw = 1
+    fs_max_depth = 64
+    row(fresh(131072) == 1 && sb_inode_count >= 800, "a volume with enough inodes for 766 names")
+    uint64 dfl = lfi()                              // the one mkfs made
+    u8[32] dfn
+    uint64 dfp = dfn
+    k = 0
+    uint64 dfok = 1
+    while k < 766 {
+        cstr_copy(dfp, "/lost+found/k", 32)
+        cstr_u64_dec(dfp + 13, 12, k)
+        if fs_create(1, dfp) == 0 { dfok = 0 }
+        k = k + 1
+    }
+    row(dfl != 0 && dfok == 1 && in_size(inode(dfl)) == 12 * BLOCK_SIZE, "/lost+found is full: 12 blocks, 768 entries")
+    uint64 dfo = mkfile("/o", 100)
+    memset(dslot(1, "o"), 0, 64)
+    u8[128] dfb
+    uint64 dfc = dfb
+    memcpy(dfc, inode(dfo), 128)
+    rr = fixrun()
+    cnt(E_FSCK_NO_RECONNECT, 1, "E_FSCK_NO_RECONNECT is 1")
+    u8[64] dfh
+    uint64 dfhp = dfh
+    row(ino_same(dfo, dfc) == 1 && hpath(dfhp, "/lost+found", dfo, 0) == 0, "the orphan is byte-identical, with no name in /lost+found")
+    row(rr == 1 && fsck_recheck(E_FSCK_RES_UNATTACHED) == 1, "the run went on to the re-check, which still finds it unattached")
+
+
+    // ================= Task 7 fix round 1: fsck_left_code, and E_FSCK_NOMEM ===========================
+    // I-2: a fix that reclaims a leak (539) and cannot reconnect the orphan (540) is left with 540, and
+    // that is the code the command names: the closing re-check's, not the plan's lowest (539).
+    scn("left-code-recheck")
+    memset(dslot(1, "f3"), 0, 64)
+    u8[24] lcb
+    uint64 lcp = lcb
+    nk = 0
+    nok = 1
+    while nk < 100 {
+        cstr_copy(lcp, "/lost+found", 24)
+        if nk != 0 { store8(lcp + 11, 46)  cstr_u64_dec(lcp + 12, 12, nk) }
+        if mkfile(lcp, 10) == 0 { nok = 0 }
+        nk = nk + 1
+    }
+    row(nok == 1 && blk_alloc() != 0, "/lost+found ... .99 are files, and one block is leaked")
+    rr = fixrun()
+    row(fsck_count(E_FSCK_RES_LEAK) == 1 && fsck_count(E_FSCK_RES_UNATTACHED) == 1, "the plan holds the leak (lower code) and the orphan")
+    row(rr == 1 && fsck_recheck(E_FSCK_RES_LEAK) == 0 && fsck_recheck(E_FSCK_RES_UNATTACHED) == 1, "the fix reclaimed the leak; the re-check holds only the orphan")
+    row(fsck_left_code(rr) == E_FSCK_RES_UNATTACHED, "fsck_left_code names E_FSCK_RES_UNATTACHED, not the repaired E_FSCK_RES_LEAK")
+
+    // M-1: a refusal holding both E_FSCK_UNREADABLE and E_FSCK_ROOT_DAMAGED is named as fsck_run's own
+    // `refused` line names it: E_FSCK_UNREADABLE. The root alone is E_FSCK_ROOT_DAMAGED.
+    scn("left-code-refusal-both")
+    dv_bad = sb_inode_tbl
+    rr = fixrun()
+    dv_bad = 0xFFFFFFFFFFFFFFFF
+    row(fsck_count(E_FSCK_UNREADABLE) != 0 && fsck_count(E_FSCK_ROOT_DAMAGED) != 0 && rr != FSCK_ERR && rr != 0, "an unreadable inode-table block holding the root: both are counted")
+    row(fsck_left_code(rr) == E_FSCK_UNREADABLE, "fsck_left_code names E_FSCK_UNREADABLE, the code fsck_run's refusal carries")
+    row(cap_has_code(E_FSCK_UNREADABLE) == 1, "and the FSCKFIX refusal line carries that same code")
+    untouched("and fix writes nothing")
+    scn("left-code-refusal-root")
+    store32(inode(1), 0)
+    rr = fixrun()
+    row(fsck_count(E_FSCK_ROOT_DAMAGED) == 1 && fsck_count(E_FSCK_UNREADABLE) == 0 && rr != FSCK_ERR && rr != 0, "a root of type 0: E_FSCK_ROOT_DAMAGED alone")
+    row(fsck_left_code(rr) == E_FSCK_ROOT_DAMAGED, "fsck_left_code names E_FSCK_ROOT_DAMAGED")
+    untouched("and fix writes nothing")
+
+    // M-4: every allocation fsck makes can fail, and each says E_FSCK_NOMEM over a stale code, and
+    // writes nothing. fk_alloc_failn is the injector (core/fsck.kr).
+    scn("nomem-check")
+    fk_alloc_n = 0
+    run()
+    uint64 nal = fk_alloc_n
+    row(nal == 23, "a check makes 23 allocations")
+    uint64 nmi = 0
+    uint64 nmok = 1
+    uint64 nmfired = 0
+    t_quiet = 1
+    while nmi < nal {
+        fk_alloc_n = 0
+        fk_alloc_failn = nmi
+        ar_set_err(5)
+        uint64 nmr = run()
+        if nmr != FSCK_ERR || ar_errno() != E_FSCK_NOMEM { nmok = 0 }
+        if fk_alloc_n > nmi { nmfired = nmfired + 1 }
+        dry()
+        nmi = nmi + 1
+    }
+    t_quiet = 0
+    fk_alloc_failn = 0xFFFFFFFFFFFFFFFF
+    row(nmok == 1 && nmfired == nal, "each of the 23 failing allocations: FSCK_ERR with E_FSCK_NOMEM over the stale code")
+    row(run() == 0 && fk_alloc_n > 0, "and a check with no failure injected is clean")
+    scn("nomem-fix")
+    memset(dslot(1, "f3"), 0, 64)
+    fk_alloc_n = 0
+    fk_alloc_failn = 3
+    ar_set_err(5)
+    rr = fixrun()
+    fk_alloc_failn = 0xFFFFFFFFFFFFFFFF
+    row(rr == FSCK_ERR && ar_errno() == E_FSCK_NOMEM && fsck_left_code(rr) == E_FSCK_NOMEM, "a fix whose plan cannot allocate: FSCK_ERR, E_FSCK_NOMEM")
+    untouched("and writes nothing")
+    scn("nomem-recheck")
+    memset(dslot(1, "f3"), 0, 64)
+    fk_alloc_n = 0
+    rr = fixrun()
+    uint64 nft = fk_alloc_n
+    row(rr == 0 && nft == 46, "a fix and its closing re-check make 46 allocations (23 and 23)")
+    scn("nomem-recheck")
+    memset(dslot(1, "f3"), 0, 64)
+    fk_alloc_n = 0
+    fk_alloc_failn = 23
+    ar_set_err(5)
+    rr = fixrun()
+    fk_alloc_failn = 0xFFFFFFFFFFFFFFFF
+    row(rr == FSCK_ERR && ar_errno() == E_FSCK_NOMEM && fsck_left_code(rr) == E_FSCK_NOMEM, "a closing re-check that cannot allocate: E_FSCK_NOMEM, not a stale code")
+    row(hpath(hq, "/lost+found", f3, 0) == f3, "although the fix itself had already reconnected the orphan")
+
+
+    // N-1: what the command tells the user, by what fsck_run did. Mask: 1 `nothing was repaired`,
+    // 2 `stopped before it could confirm`, 4 `did NOT produce a clean volume`.
+    scn("report-plan-nomem")
+    memset(dslot(1, "f3"), 0, 64)
+    fk_alloc_n = 0
+    fk_alloc_failn = 3
+    rr = fixrun()
+    fk_alloc_failn = 0xFFFFFFFFFFFFFFFF
+    row(rr == FSCK_ERR && rep_lines(rr) == 1 && rep_code == E_FSCK_NOMEM, "a fix whose plan cannot allocate: only `nothing was repaired`, with E_FSCK_NOMEM")
+    scn("report-recheck-nomem")
+    memset(dslot(1, "f3"), 0, 64)
+    fk_alloc_n = 0
+    fk_alloc_failn = 23
+    rr = fixrun()
+    fk_alloc_failn = 0xFFFFFFFFFFFFFFFF
+    row(rr == FSCK_ERR && rep_lines(rr) == 2 && rep_code == E_FSCK_NOMEM, "a fix whose closing re-check cannot allocate: only `stopped before it could confirm`, with E_FSCK_NOMEM")
+    scn("report-device-fails")
+    memset(dslot(1, "f3"), 0, 64)
+    dv_wfail = 1
+    rr = fixrun()
+    dv_wfail = 0
+    row(rr == FSCK_ERR && rep_lines(rr) == 2 && rep_code == 253, "a fix whose device fails in a step: only `stopped before it could confirm`, with the device's code")
+    scn("report-left")
+    memset(dslot(1, "f3"), 0, 64)
+    nk = 0
+    while nk < 100 {
+        cstr_copy(lcp, "/lost+found", 24)
+        if nk != 0 { store8(lcp + 11, 46)  cstr_u64_dec(lcp + 12, 12, nk) }
+        mkfile(lcp, 10)
+        nk = nk + 1
+    }
+    rr = fixrun()
+    row(rr == 1 && rep_lines(rr) == 4 && rep_code == E_FSCK_RES_UNATTACHED, "a re-check that ran and found the orphan: only `did NOT produce a clean volume`, with E_FSCK_RES_UNATTACHED")
+    scn("report-refusal")
+    store32(inode(1), 0)
+    rr = fixrun()
+    row(rr != FSCK_ERR && rr != 0 && rep_lines(rr) == 0 && rep_code == E_FSCK_ROOT_DAMAGED, "a refusal: none of the three lines (fsck_run said `refused`), and the refusal's code")
+
+    // ================= Task 8: the latch under the phone's gate =====================================
+    // The phone's `fsck fix` is refused by beg_ufs_hand_rw_ok (338) before fsck_run; that is checked
+    // from source (check_begonia_journal.py, fsck-fix-needs-hand-rw). This is the layer under it: with
+    // the device's latch shut a fix on a damaged image stops at its FIRST write with the device's 254,
+    // and the image is byte-identical. The orphan makes the plan non-empty, so a write was due.
+    scn("fsck-fix-refused-latch-shut")
+    memset(dslot(1, "f3"), 0, 64)
+    rr = shutrun()
+    row(fsck_count(E_FSCK_RES_UNATTACHED) == 1, "the plan holds the orphan, so the fix had a write to make")
+    row(rr == FSCK_ERR && ar_errno() == 254, "fsck_run(FIX) returns FSCK_ERR with the device's 254")
+    row(dv_tries == tries0 + 1, "at the first write: exactly one write was asked for, and it was refused")
+    row(same_as_snap() == 1, "the image is byte-identical")
+
+    // ================= Task 6: fix survives a crash at every write ===================================
+    t_vol = "fix-crash-every-write-v2"
+    crash_rows(1)
+    t_vol = "fix-crash-every-write-v2-old"
+    crash_rows(0)
+    t_vol = "fix-crash-every-write-v2-lfalt"
+    crash_rows(2)
+
+    puts("=== fsck: ")  print(t_good)  puts(" passed, ")  print(t_bad)  putsn(" failed ===")
+    if t_bad != 0 { return 1 }
+    return 0
+}

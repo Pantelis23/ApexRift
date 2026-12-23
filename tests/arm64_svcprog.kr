@@ -154,6 +154,17 @@ fn main() -> uint64 {
     uint64 mk = fs_mkfs()
     row("mkfs", mk != 0)
     if mk != 0 { fs_ready = 1 }
+    // Every mkfs makes /lost+found (ArFS integrity stage 1, Task 6), on arm64 too: inode 2, a
+    // directory, nlink 2, and the root's nlink 3. The host harness (tests/fsck_host.kr) holds the
+    // full rows; this is the arch half of the spec row.
+    u8[128] lfib
+    uint64 lfip = lfib
+    u8[128] rtib
+    uint64 rtip = rtib
+    uint64 lfn = fs_lookup(1, "lost+found")
+    uint64 lfr = inode_read(2, lfip)
+    uint64 rtr = inode_read(1, rtip)
+    row("mkfs-lostfound", mk != 0 && lfn == 2 && lfr != 0 && in_type(lfip) == 2 && in_nlink(lfip) == 2 && rtr != 0 && in_nlink(rtip) == 3)
 
     // The input the program will read back out through the services.
     uint64 SVCIN = "the quick brown fox jumps over the lazy dog 0123456789"

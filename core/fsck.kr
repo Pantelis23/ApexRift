@@ -1,0 +1,2344 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/fsck.kr -- the e2fsck-style planner: check a mounted ArFS volume in memory and name every
+// finding by path. CHECK mode reads, plans, prints, and never writes. FIX mode makes the same plan
+// and then applies it, in the spec's write order (see THE WRITER below).
+//
+// THE PLAN COMES FIRST (plan decision P2). Every pass fills in-memory arrays; plain `fsck` prints the
+// plan as `would ...` lines, and a later `fix` applies the same plan. That is what makes a dry run
+// byte-identical by construction: nothing the planner runs calls a write primitive. The writer
+// (md_write, inode_write, bd_write_block, dir_add, fs_mkdir_raw) lives in this file too, below, and
+// only FIX mode reaches it, behind the latch.
+//
+// THE FIVE PASSES (spec §6.7), each calling fsck_tick() once per inode (and so does the cross
+// pre-pass between passes 1 and 2, which plans nothing: see fk_xprepass):
+//   1  classify every inode: free, file, directory, or garbage (P4/P5). A directory's first block
+//      is read to see that it names `.` and `..`. The ROOT is never classed garbage and never
+//      cleared (P4): damage to it is E_FSCK_ROOT_DAMAGED and the run stops there, with no other
+//      finding and no write.
+//   2  parse every directory, breadth-first from the root and then, in inode order, each
+//      directory nobody names (P7). Every "first" in the plan is deterministic: the first name
+//      of a file, the first parent of a directory (P6), the entry kept of two with one name.
+//   3  ownership. Every block each live inode points at is claimed in `fsck_seen` (core/arfs.kr)
+//      through fsck_ref, then the bitmap is compared with the claims.
+//   4  reachability: an inode no kept name reaches is unattached; the plan names the
+//      /lost+found/#N it would be reconnected as, and creates nothing.
+//   5  link counts: a file has 1, a directory 2 plus its kept subdirectories.
+// Between 3 and 4 the CROSSED-BLOCK NAME SWEEP (fk_xsweep) reads, and only reads, the directory
+// blocks pass 2 left unparsed because two inodes claim them. What they name goes in fk_xnamed and
+// nowhere else: steps 4 and 5 leave those inodes (and a directory owning such a block) as they are.
+//
+// WHY THE WALK OF A FILE'S POINTERS IS HERE AND NOT fsck_walk_inode. That one counts, and a
+// count cannot say WHICH block was claimed twice or by whom. This walk calls the same fsck_ref
+// on the same fsck_seen (so cross-links, out-of-range pointers and the bitmap agree with
+// fs_verify bit for bit) but notes each bad block with its owner, so every line can name a path.
+//
+// ARRAYS (alloc'd per run, memset, freed on every return -- fk_keep = 1 is a test hook that
+// leaves them standing for fk_path until fk_release(); after a FIX run they hold the closing
+// re-check's plan, not the FIX run's, because that re-check is a fresh run):
+//   fk_state   u8   per inode: 0 free, 1 file, 2 directory, 3 garbage
+//   fk_parent  u32  the first parent directory, breadth-first (P7); 0 for an unattached root
+//   fk_names   u16  how many KEPT entries name it
+//   fk_subdirs u16  how many kept subdirectories a directory has
+//   fk_reach   u8   0 undiscovered, 1 reachable from the root, 2 under a directory nobody names
+//   fk_dsize   u8   a directory's planned size in blocks after a planned hole (255 = unplanned)
+//   fk_slotk   u16  the slot (block * 64 + slot) of the one entry kept for it, in fk_parent's
+//                   directory (0xFFFF = none): the writer keeps exactly that entry and drops the rest
+//   fk_flag    u8   bit 0: this directory's first block would not read (counted once, in pass 1);
+//                   bit 1: it owns a cross-linked block; bit 2: that block is its first (fk_xsweep);
+//                   bit 3: a directory no kept name reaches names it (fk_mark_named, pass 2)
+//   fk_namer   u32  per inode: the first such directory (fk_mark_named), for fk_cycle_top
+//   fk_xnamed  u8   per inode: an entry in a cross-linked directory block names it (fk_xsweep, uncapped)
+//   fk_fchild, fk_nsib  u32 per inode: the child index over fk_parent, built when step 4 starts
+//                   (fk_kids_build), so fk_carry walks a subtree without scanning every inode
+//   fk_xblk    bit  per block: claimed by two or more pointers (an UNCAPPED set, made by a claim
+//                   pre-pass before pass 2, so the plan and the writer see the same crossed blocks)
+//   the bad-block list: FK_PATH_CAP entries (block u32, owner u32, kind u8); the counts are
+//   never capped, only the lines.
+//
+// OUTPUT, one line per finding: `FSVERIFY: <code> <path-or-region> <detail>`. Each planned repair
+// is `FSVERIFY: <code> would <what>`. The last line is `FSVERIFY OK` or `FSVERIFY: PROBLEMS FOUND`.
+
+static uint64 E_FSCK_DOT            = 522
+static uint64 E_FSCK_DOTDOT         = 523
+static uint64 E_FSCK_DIRENT_TARGET  = 524
+static uint64 E_FSCK_NAME_EMPTY     = 525
+static uint64 E_FSCK_NAME_BAD       = 526
+static uint64 E_FSCK_NAME_DUP       = 527
+static uint64 E_FSCK_DIR_PARENTS    = 528
+static uint64 E_FSCK_FILE_NAMES     = 529
+static uint64 E_FSCK_DIR_HOLE       = 530
+static uint64 E_FSCK_INODE_GARBAGE  = 531
+static uint64 E_FSCK_PTR_RANGE      = 532
+static uint64 E_FSCK_CROSS          = 533
+static uint64 E_FSCK_UNMARKED       = 534
+static uint64 E_FSCK_UNREADABLE     = 535
+static uint64 E_FSCK_ROOT_DAMAGED   = 536
+static uint64 E_FSCK_RES_NLINK      = 537
+static uint64 E_FSCK_RES_PAST_SIZE  = 538
+static uint64 E_FSCK_RES_LEAK       = 539
+static uint64 E_FSCK_RES_UNATTACHED = 540
+static uint64 E_FSCK_DID_CLEAR      = 541
+static uint64 E_FSCK_DID_DROP       = 542
+static uint64 E_FSCK_DID_HOLE       = 543
+static uint64 E_FSCK_DID_RECONNECT  = 544
+static uint64 E_FSCK_LF_ALT         = 545
+static uint64 E_FSCK_NO_RECONNECT   = 546
+static uint64 E_FSCK_PATHS_CAPPED   = 547
+// 548 (E_MKFS_LOSTFOUND), 549 and 550 (the mkfs prompts') are declared in core/arfs.kr, beside the mkfs.
+static uint64 E_FSCK_NOMEM          = 551
+// A plain check that found problems: the commands print it after `FSVERIFY: PROBLEMS FOUND` so the
+// next step is named (`fsck fix`, after `ufs mount rw` on the phone). Not a finding, never counted.
+static uint64 E_FSCK_FOUND          = 552
+// A directory whose size runs past the 12 direct blocks a directory has: the size field is corrupt
+// (no pointer is involved, so it is not E_FSCK_DIR_HOLE). Planned as a truncate at block 12, done as
+// E_FSCK_DID_HOLE (a directory's size truncated), the rule fsrescue's RSC_DIR_BLKS applies.
+static uint64 E_FSCK_DIR_SIZE       = 553
+
+static uint64 FSCK_MODE_CHECK = 0
+static uint64 FSCK_MODE_FIX   = 1
+static uint64 FSCK_ERR        = 0xFFFFFFFFFFFFFFFF
+
+static uint64 FK_PATH_CAP = 256     // bad-block lines printed; the rest are counted and summed
+static uint64 FK_PATH_BUF = 512     // a caller's buffer for fk_path
+
+// Codes E_FSCK_DOT .. E_FSCK_DIR_SIZE (522..553) are keyed by `code - E_FSCK_DOT`: 32 slots of 8
+// bytes, exactly what each 256-byte store holds. 548-550 (fs_mkfs's, core/arfs.kr), 551 (no memory)
+// and 552 (a check found problems) are never counted, so their slots stay 0. The FINDINGS are
+// 522..540 and 553 (fk_is_finding); 541..547 are outcomes and warnings.
+static u8[256] fk_cnt_store
+static u8[256] fk_wld_store
+static u8[256] fk_fix_store     // FIX: how many of each finding were `fixed` (bitmap, `.`/`..`, past size)
+
+static uint64 fk_ready   = 0
+static uint64 fk_keep    = 0     // test hook: leave the arrays standing after a run (fk_release frees)
+static uint64 fk_n       = 0
+static uint64 fk_state   = 0
+static uint64 fk_parent  = 0
+static uint64 fk_names   = 0
+static uint64 fk_subdirs = 0
+static uint64 fk_reach   = 0
+static uint64 fk_flag    = 0
+static uint64 fk_dsize   = 0     // a directory's planned size in blocks (255 = not planned)
+static uint64 fk_slotk   = 0     // the slot of the kept entry naming it (0xFFFF = none)
+static uint64 fk_xnamed  = 0     // named by an entry in a cross-linked directory block (fk_xsweep)
+static uint64 fk_namer   = 0     // u32 per inode: one unreachable directory naming it (fk_mark_named)
+// Test hooks, never read by the kernel, so the harness can prove both walks linear. Not reset by a
+// run; the harness zeroes them.
+//   fk_carry_steps: one per iteration of the loop that LOOKS FOR children -- today the child-list
+//     walk, so one per child. A scan that reintroduces a search must count every inode it EXAMINES
+//     here, matched or not; counting only the matches would make `steps == carried` true by
+//     construction and hide the quadratic path (final review, fix wave round 2).
+//   fk_cycle_steps: one per walk step and per cycle member scanned in fk_cycle_top.
+static uint64 fk_carry_steps = 0
+static uint64 fk_cycle_steps = 0
+static uint64 fk_fchild  = 0     // u32 per inode: its first child in fk_parent (fk_kids_build, step 4)
+static uint64 fk_nsib    = 0     // u32 per inode: the next child of the same parent
+static uint64 fk_queue   = 0
+static uint64 fk_dbuf    = 0     // one directory: up to 12 blocks
+static uint64 fk_itbuf   = 0     // one inode-table block
+static uint64 fk_pbuf    = 0     // fk_path's directory scan; never the one fk_dbuf holds
+static uint64 fk_kept    = 0     // per slot of the directory being parsed: 1 = entry kept
+static uint64 fk_badb    = 0
+static uint64 fk_bado    = 0
+static uint64 fk_badk    = 0
+static uint64 fk_qh      = 0
+static uint64 fk_qt      = 0
+static uint64 fk_nbad    = 0     // every bad block found, listed or not
+static uint64 fk_seen_own = 0
+static uint64 fk_xblk    = 0     // the crossed-block bitmap (fk_xprepass)
+static uint64 fk_wmode   = 0     // 0 pass 3 (claim and report), 1 the cross pre-pass, 2 the writer
+static uint64 fk_ixblk   = 0     // two bitmaps: walked as an indirect/leaf (lv 1), as a dind (lv 2)
+static uint64 fk_itbad   = 0     // the last inode-table block that would not read (counted once each)
+static uint64 fk_bmp_bad = 0     // a bitmap block would not read (counted once)
+
+// the path emitter: a bounded writer that keeps counting past the end, so a truncated path
+// knows how long the whole of it was
+static uint64 fk_e_out = 0
+static uint64 fk_e_cap = 0
+static uint64 fk_e_len = 0
+
+// Test hook: the allocation numbered fk_alloc_failn (0-based, counted by fk_alloc_n since the host
+// harness last reset it) fails, as an exhausted heap does. Never set outside tests/fsck_host.kr.
+static uint64 fk_alloc_n     = 0
+static uint64 fk_alloc_failn = 0xFFFFFFFFFFFFFFFF
+fn fk_zalloc(uint64 n) -> uint64 {
+    uint64 an = fk_alloc_n
+    fk_alloc_n = fk_alloc_n + 1
+    if an == fk_alloc_failn { return 0 }
+    uint64 p = alloc(n)
+    if p == 0 { return 0 }
+    memset(p, 0, n)
+    return p
+}
+
+fn fk_free_all() {
+    if fk_state != 0   { dealloc(fk_state) }
+    if fk_parent != 0  { dealloc(fk_parent) }
+    if fk_names != 0   { dealloc(fk_names) }
+    if fk_subdirs != 0 { dealloc(fk_subdirs) }
+    if fk_reach != 0   { dealloc(fk_reach) }
+    if fk_flag != 0    { dealloc(fk_flag) }
+    if fk_dsize != 0   { dealloc(fk_dsize) }
+    if fk_slotk != 0   { dealloc(fk_slotk) }
+    if fk_xnamed != 0  { dealloc(fk_xnamed) }
+    if fk_namer != 0   { dealloc(fk_namer) }
+    if fk_fchild != 0  { dealloc(fk_fchild) }
+    if fk_nsib != 0    { dealloc(fk_nsib) }
+    if fk_queue != 0   { dealloc(fk_queue) }
+    if fk_dbuf != 0    { dealloc(fk_dbuf) }
+    if fk_itbuf != 0   { dealloc(fk_itbuf) }
+    if fk_pbuf != 0    { dealloc(fk_pbuf) }
+    if fk_kept != 0    { dealloc(fk_kept) }
+    if fk_badb != 0    { dealloc(fk_badb) }
+    if fk_bado != 0    { dealloc(fk_bado) }
+    if fk_badk != 0    { dealloc(fk_badk) }
+    // fsck_seen is core/arfs.kr's, and fs_verify_ex frees it without zeroing it: only a block this
+    // file allocated is freed here
+    if fk_seen_own != 0 { dealloc(fk_seen_own) }
+    if fk_xblk != 0 { dealloc(fk_xblk) }
+    if fk_ixblk != 0 { dealloc(fk_ixblk) }
+    fk_xblk = 0
+    fk_ixblk = 0
+    fk_wmode = 0
+    fk_step = 0
+    fk_seen_own = 0
+    fsck_seen = 0
+    fk_state = 0  fk_parent = 0  fk_names = 0  fk_subdirs = 0  fk_reach = 0  fk_flag = 0  fk_dsize = 0  fk_slotk = 0  fk_xnamed = 0  fk_namer = 0  fk_fchild = 0  fk_nsib = 0
+    fk_queue = 0  fk_dbuf = 0  fk_itbuf = 0  fk_pbuf = 0  fk_kept = 0
+    fk_badb = 0  fk_bado = 0  fk_badk = 0
+    fk_ready = 0
+}
+
+// Free what a fk_keep run left standing.
+fn fk_release() { fk_free_all() }
+
+fn fk_alloc_all(uint64 n) -> uint64 {
+    fk_state   = fk_zalloc(n)
+    fk_parent  = fk_zalloc(n * 4)
+    fk_names   = fk_zalloc(n * 2)
+    fk_subdirs = fk_zalloc(n * 2)
+    fk_reach   = fk_zalloc(n)
+    fk_flag    = fk_zalloc(n)
+    fk_dsize   = fk_zalloc(n)
+    if fk_dsize != 0 { memset(fk_dsize, 255, n) }
+    fk_slotk   = fk_zalloc(n * 2)
+    if fk_slotk != 0 { memset(fk_slotk, 255, n * 2) }
+    fk_xnamed  = fk_zalloc(n)
+    fk_namer   = fk_zalloc(n * 4)
+    fk_fchild  = fk_zalloc(n * 4)
+    fk_nsib    = fk_zalloc(n * 4)
+    fk_queue   = fk_zalloc(n * 4)
+    fk_dbuf    = fk_zalloc(12 * 4096)
+    fk_itbuf   = fk_zalloc(4096)
+    fk_pbuf    = fk_zalloc(4096)
+    fk_kept    = fk_zalloc(768)
+    fk_badb    = fk_zalloc(FK_PATH_CAP * 4)
+    fk_bado    = fk_zalloc(FK_PATH_CAP * 4)
+    fk_badk    = fk_zalloc(FK_PATH_CAP)
+    if fk_state == 0 || fk_parent == 0 || fk_names == 0 || fk_subdirs == 0 || fk_reach == 0 { return 0 }
+    if fk_flag == 0 || fk_dsize == 0 || fk_queue == 0 || fk_dbuf == 0 || fk_itbuf == 0 || fk_pbuf == 0 { return 0 }
+    if fk_kept == 0 || fk_badb == 0 || fk_bado == 0 || fk_badk == 0 || fk_slotk == 0 { return 0 }
+    if fk_xnamed == 0 || fk_namer == 0 || fk_fchild == 0 || fk_nsib == 0 { return 0 }
+    return 1
+}
+
+// ---- the counters ---------------------------------------------------------------------------
+
+fn fk_slot(uint64 code) -> uint64 {
+    if code < E_FSCK_DOT { return 0xFFFFFFFF }
+    if code > E_FSCK_DIR_SIZE { return 0xFFFFFFFF }                     // 32 slots: 522..553
+    return code - E_FSCK_DOT
+}
+fn fk_bump(uint64 code) {
+    uint64 s = fk_slot(code)
+    if s != 0xFFFFFFFF { store64(fk_cnt_store + s * 8, load64(fk_cnt_store + s * 8) + 1) }
+}
+fn fk_wbump(uint64 code) {
+    uint64 s = fk_slot(code)
+    if s != 0xFFFFFFFF { store64(fk_wld_store + s * 8, load64(fk_wld_store + s * 8) + 1) }
+}
+// How many findings or outcomes of `code` the last run produced.
+fn fsck_count(uint64 code) -> uint64 {
+    uint64 s = fk_slot(code)
+    if s == 0xFFFFFFFF { return 0 }
+    return load64(fk_cnt_store + s * 8)
+}
+// How many `would` actions of `code` the last CHECK run planned.
+fn fsck_would(uint64 code) -> uint64 {
+    uint64 s = fk_slot(code)
+    if s == 0xFFFFFFFF { return 0 }
+    return load64(fk_wld_store + s * 8)
+}
+// How many findings of `code` the last FIX run repaired and printed as `fixed` (the bitmap
+// repairs, `.`/`..` rewrites, blocks past the size freed). The other repairs are outcome codes,
+// read with fsck_count: E_FSCK_DID_CLEAR, E_FSCK_DID_DROP, E_FSCK_DID_HOLE.
+fn fsck_fixed(uint64 code) -> uint64 {
+    uint64 s = fk_slot(code)
+    if s == 0xFFFFFFFF { return 0 }
+    return load64(fk_fix_store + s * 8)
+}
+fn fk_fbump(uint64 code, uint64 n) {
+    uint64 s = fk_slot(code)
+    if s != 0xFFFFFFFF { store64(fk_fix_store + s * 8, load64(fk_fix_store + s * 8) + n) }
+}
+// Findings that remain: the fifteen finding codes and the four residue codes.
+// A finding (counted in fk_total and the tally, named by fsck_left_code), not an outcome or warning.
+fn fk_is_finding(uint64 c) -> uint64 {
+    if c >= E_FSCK_DOT && c <= E_FSCK_RES_UNATTACHED { return 1 }
+    if c == E_FSCK_DIR_SIZE { return 1 }                                 // MFIND
+    return 0
+}
+fn fk_total() -> uint64 {
+    uint64 t = 0
+    uint64 c = E_FSCK_DOT
+    while c <= E_FSCK_DIR_SIZE {
+        if fk_is_finding(c) != 0 { t = t + fsck_count(c) }
+        c = c + 1
+    }
+    return t
+}
+fn fsck_listed() -> uint64 {
+    if fk_nbad > FK_PATH_CAP { return FK_PATH_CAP }
+    return fk_nbad
+}
+fn fsck_overflow() -> uint64 {
+    if fk_nbad > FK_PATH_CAP { return fk_nbad - FK_PATH_CAP }
+    return 0
+}
+
+// ---- paths ----------------------------------------------------------------------------------
+
+fn fk_emit(uint64 c) {
+    if fk_e_len < fk_e_cap - 1 { store8(fk_e_out + fk_e_len, c) }     // M9
+    fk_e_len = fk_e_len + 1
+}
+fn fk_emit_str(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 { fk_emit(load8(s + i))  i = i + 1 }
+}
+fn fk_emit_u64(uint64 v) {
+    u8[24] dg
+    uint64 d = dg
+    uint64 k = 0
+    if v == 0 { fk_emit(48)  return }
+    while v != 0 {
+        store8(d + k, 48 + v % 10)
+        v = v / 10
+        k = k + 1
+    }
+    while k != 0 {
+        k = k - 1
+        fk_emit(load8(d + k))
+    }
+}
+fn fk_digits(uint64 v) -> uint64 {
+    uint64 k = 1
+    while v >= 10 { v = v / 10  k = k + 1 }
+    return k
+}
+
+// 0 for a name that parses, 1 for an empty one, 2 for a bad one (P9): byte 0 is nonzero, a NUL
+// appears within the 60 bytes, and no `/`. A lone `.` or `..` is no name in a slot after the
+// first two: lookup would find the real one first.
+fn fk_name_class(uint64 nm) -> uint64 {
+    if load8(nm) == 0 { return 1 }
+    uint64 i = 0
+    uint64 term = 0
+    while i < 60 {
+        uint64 c = load8(nm + i)
+        if c == 0 { term = 1  break }
+        if c == 47 { return 2 }                                          // M7
+        i = i + 1
+    }
+    if term == 0 { return 2 }
+    if load8(nm) == 46 {
+        if load8(nm + 1) == 0 { return 2 }
+        if load8(nm + 1) == 46 && load8(nm + 2) == 0 { return 2 }
+    }
+    return 0
+}
+
+// Two parsed names are one name when they agree up to the NUL: the 59 characters a name can have.
+fn fk_name_eq(uint64 a, uint64 b) -> uint64 {
+    uint64 i = 0
+    while i < 59 {                                                       // M5
+        uint64 ca = load8(a + i)
+        uint64 cb = load8(b + i)
+        if ca != cb { return 0 }
+        if ca == 0 { return 1 }
+        i = i + 1
+    }
+    return 1
+}
+
+// Emit the name `child` has in directory `parent`: the first slot that names it with a name that
+// parses. `#N` when there is none (the entry was dropped, or a block would not read).
+// A name into the path, printable bytes only (a damaged directory can hold anything, and a path
+// goes to the console): everything else is `?`, as fk_putname prints it.
+fn fk_emit_clean(uint64 nm) {
+    uint64 i = 0
+    while i < 60 {
+        uint64 c = load8(nm + i)
+        if c == 0 { break }
+        if c < 32 || c > 126 { c = 63 }                                  // M21
+        fk_emit(c)
+        i = i + 1
+    }
+}
+
+fn fk_emit_name_of(uint64 parent, uint64 child) {
+    u8[128] pib
+    uint64 pi = pib
+    if inode_read(parent, pi) != 0 {
+        uint64 nb = (in_size(pi) + 4095) / 4096
+        if nb > 12 { nb = 12 }
+        uint64 b = 0
+        while b < nb {
+            uint64 p = in_direct(pi, b)
+            if fk_ptr_in_range(p) == 0 { break }
+            if bd_read_block(p, fk_pbuf) != 0 {
+                uint64 s = 0
+                while s < 64 {
+                    uint64 e = fk_pbuf + s * 64
+                    if load32(e) == child && (b != 0 || s > 1) {
+                        if fk_name_class(e + 4) == 0 { fk_emit_clean(e + 4)  return }
+                    }
+                    s = s + 1
+                }
+            }
+            b = b + 1
+        }
+    }
+    fk_emit(35)
+    fk_emit_u64(child)
+}
+
+// `/a/b/c`; `/` for the root; `inode #N` when nothing reaches it. Never more than `cap` bytes
+// including the NUL. When the path does not fit it ends in `…#N` (the ellipsis is three UTF-8
+// bytes). Returns the length, NUL not counted. Valid while a run's arrays stand. The `…#N` form
+// needs cap >= 5 + digits(N); a smaller buffer gets the plain prefix, and no `…#N`.
+fn fk_path(uint64 ino, uint64 out, uint64 cap) -> uint64 {
+    if cap == 0 { return 0 }
+    fk_e_out = out
+    fk_e_cap = cap
+    fk_e_len = 0
+    uint64 deep = 0
+    if fk_ready != 0 && ino < fk_n && load8(fk_reach + ino) == 1 {
+        u8[2048] chain
+        uint64 ch = chain
+        uint64 k = 0
+        uint64 cur = ino
+        while cur != 1 && k < 512 {
+            store32(ch + k * 4, cur)
+            k = k + 1
+            cur = load32(fk_parent + cur * 4)
+        }
+        if cur != 1 { deep = 1 }
+        if deep == 0 {
+            if k == 0 { fk_emit(47) }
+            while k != 0 {
+                k = k - 1
+                uint64 c = load32(ch + k * 4)
+                fk_emit(47)
+                fk_emit_name_of(load32(fk_parent + c * 4), c)
+            }
+        }
+    } else {
+        fk_emit_str("inode #")
+        fk_emit_u64(ino)
+    }
+    if deep == 0 && fk_e_len <= cap - 1 {
+        store8(out + fk_e_len, 0)
+        return fk_e_len
+    }
+    // does not fit: end in `…#N`
+    uint64 sl = 4 + fk_digits(ino)
+    if cap - 1 < sl {
+        // too small for `…#N` (it needs 4 + digits + 1 bytes): the prefix alone, or nothing when
+        // nothing was emitted (a chain too deep to walk)
+        uint64 kp = fk_e_len
+        if kp > cap - 1 { kp = cap - 1 }
+        store8(out + kp, 0)
+        return kp
+    }
+    uint64 tpos = cap - 1 - sl
+    if deep != 0 { tpos = 0 }                                            // M17: nothing was emitted
+    store8(out + tpos, 0xE2)
+    store8(out + tpos + 1, 0x80)
+    store8(out + tpos + 2, 0xA6)
+    store8(out + tpos + 3, 35)
+    uint64 q = tpos + sl
+    uint64 dd = ino
+    while q > tpos + 4 {
+        q = q - 1
+        store8(out + q, 48 + dd % 10)
+        dd = dd / 10
+    }
+    uint64 tend = tpos + sl
+    store8(out + tend, 0)                                                // M9b
+    return tend
+}
+
+// ---- printing -------------------------------------------------------------------------------
+
+// A name from a directory entry, printable bytes only, at most 60.
+fn fk_putname(uint64 nm) {
+    uint64 i = 0
+    while i < 60 {
+        uint64 c = load8(nm + i)
+        if c == 0 { break }
+        if c < 32 || c > 126 { puts("?") } else {
+            u8[2] one
+            store8(one, c)
+            store8(one + 1, 0)
+            puts(one)
+        }
+        i = i + 1
+    }
+}
+
+// `FSVERIFY: <code> <path> ` -- the caller prints the detail and the newline.
+fn fk_find(uint64 code, uint64 ino) {
+    fk_bump(code)
+    u8[512] pb
+    uint64 pp = pb
+    fk_path(ino, pp, 512)
+    puts("FSVERIFY: ")  print(code)  puts(" ")  puts(pp)  puts(" ")
+}
+fn fk_find_s(uint64 code, uint64 region) {
+    fk_bump(code)
+    puts("FSVERIFY: ")  print(code)  puts(" ")  puts(region)  puts(" ")
+}
+fn fk_wl(uint64 code, uint64 what) {
+    fk_wbump(code)
+    puts("FSVERIFY: ")  print(code)  puts(" would ")  putsn(what)
+}
+// a `would` line whose count was taken when the block was found
+fn fk_wl_p(uint64 code, uint64 what) {
+    puts("FSVERIFY: ")  print(code)  puts(" would ")  putsn(what)
+}
+fn fk_wl_n(uint64 code, uint64 what, uint64 n) {
+    fk_wbump(code)
+    puts("FSVERIFY: ")  print(code)  puts(" would ")  puts(what)  print(n)  nl()
+}
+
+// A finding that names a directory entry: its directory's path, then which entry.
+fn fk_entry_find(uint64 code, uint64 dir, uint64 bi, uint64 s, uint64 nm) {
+    fk_find(code, dir)
+    puts("slot ")  print(bi * 64 + s)  puts(" ")
+}
+
+fn fk_unread(uint64 ino, uint64 what, uint64 blk) {
+    fk_find(E_FSCK_UNREADABLE, ino)
+    puts(what)  puts(" ")  print(blk)  putsn(" would not read")
+}
+
+// ---- the bad-block list -----------------------------------------------------------------------
+// kinds: 0 cross-linked, 1 pointer out of range, 2 in use but free in the bitmap, 3 past the size
+fn fk_bad_add(uint64 kind, uint64 blk, uint64 owner) {
+    if fk_nbad < FK_PATH_CAP {                                            // M8
+        store32(fk_badb + fk_nbad * 4, blk)
+        store32(fk_bado + fk_nbad * 4, owner)
+        store8(fk_badk + fk_nbad, kind)
+    }
+    fk_nbad = fk_nbad + 1
+}
+
+fn fk_bad_flush() {
+    uint64 n = fk_nbad
+    if n > FK_PATH_CAP { n = FK_PATH_CAP }
+    uint64 i = 0
+    while i < n {
+        uint64 kind = load8(fk_badk + i)
+        uint64 blk = load32(fk_badb + i * 4)
+        uint64 own = load32(fk_bado + i * 4)
+        if kind == 0 {
+            fk_hdr_only(E_FSCK_CROSS, own)
+            puts("block ")  print(blk)  putsn(" is claimed by an inode before it")
+        }
+        if kind == 1 {
+            fk_hdr_only(E_FSCK_PTR_RANGE, own)
+            puts("pointer ")  print(blk)  putsn(" is outside the data region")
+            fk_wl_p(E_FSCK_PTR_RANGE, "hole")
+        }
+        if kind == 2 {
+            fk_hdr_only(E_FSCK_UNMARKED, own)
+            puts("block ")  print(blk)  putsn(" is in use and marked free in the bitmap")
+            fk_wl_p(E_FSCK_UNMARKED, "mark in use")
+        }
+        if kind == 3 {
+            fk_hdr_only(E_FSCK_RES_PAST_SIZE, own)
+            puts("block ")  print(blk)  putsn(" lies past the size")
+            fk_wl_p(E_FSCK_RES_PAST_SIZE, "free past size")
+        }
+        i = i + 1
+    }
+    if fk_nbad > FK_PATH_CAP {
+        fk_bump(E_FSCK_PATHS_CAPPED)
+        puts("FSVERIFY: ")  print(E_FSCK_PATHS_CAPPED)  puts(" ")
+        print(fk_nbad - FK_PATH_CAP)  puts(" more bad blocks not mapped to paths (cap ")
+        print(FK_PATH_CAP)  putsn(")")
+    }
+}
+// the header of a bad-block line: the counts were taken when the block was found
+fn fk_hdr_only(uint64 code, uint64 ino) {
+    u8[512] pb
+    uint64 pp = pb
+    fk_path(ino, pp, 512)
+    puts("FSVERIFY: ")  print(code)  puts(" ")  puts(pp)  puts(" ")
+}
+
+// ---- pass 1: classify -------------------------------------------------------------------------
+
+// The data region is [data_start, fs_alloc_top()): a pointer into the journal tail is out of range
+// (spec 6.7 pass 1), and the tail is pre-marked in fsck_seen, so it would otherwise read as a
+// cross-link that nothing claimed.
+fn fk_ptr_in_range(uint64 p) -> uint64 {
+    if p < sb_data_start { return 0 }
+    if p >= fs_alloc_top() { return 0 }                                  // M16
+    return 1
+}
+
+// Is the inode at `slot` damaged beyond reading? Returns 1 for garbage and says why in fk_why.
+static uint64 fk_why = 0
+fn fk_garbage(uint64 slot, uint64 t) -> uint64 {
+    if t == 0 {
+        uint64 i = 0
+        while i < 12 {
+            if in_direct(slot, i) != 0 { fk_why = "a free inode holds block pointers"  return 1 }
+            i = i + 1
+        }
+        if in_indirect(slot) != 0 || in_dindirect(slot) != 0 { fk_why = "a free inode holds block pointers"  return 1 }
+        return 0
+    }
+    if t > 2 { fk_why = "its type is not file or directory"  return 1 }                  // M1
+    if in_size(slot) > FILE_MAX_BYTES { fk_why = "its size is past the largest file"  return 1 }  // M2
+    if t == 2 {
+        uint64 p0 = in_direct(slot, 0)
+        if in_size(slot) == 0 || p0 == 0 { fk_why = "a directory with no first block"  return 1 }
+        if fk_ptr_in_range(p0) == 0 { fk_why = "a directory whose first block is outside the data region"  return 1 }
+    }
+    return 0
+}
+
+// Reads a directory's first block into fk_dbuf and says whether it names `.` and `..`.
+// 1 = yes, 0 = no, 2 = the block would not read.
+fn fk_dir_shape(uint64 slot) -> uint64 {
+    uint64 p0 = in_direct(slot, 0)
+    if bd_read_block(p0, fk_dbuf) == 0 { return 2 }
+    if cstr_eq(fk_dbuf + 4, ".") == 0 { return 0 }
+    if cstr_eq(fk_dbuf + 68, "..") == 0 { return 0 }
+    return 1
+}
+
+// Returns 1 when the root is damaged (the run stops), else 0.
+fn fk_pass1() -> uint64 {
+    uint64 n = 0
+    uint64 itok = 0
+    while n < fk_n {
+        if n % 32 == 0 {
+            itok = 1
+            uint64 tb = sb_inode_tbl + n / 32
+            if md_read(tb, fk_itbuf) == 0 {
+                itok = 0
+                if fk_itbad != tb + 1 {
+                    fk_itbad = tb + 1
+                    fk_find_s(E_FSCK_UNREADABLE, "inode table")
+                    puts("block ")  print(tb)  putsn(" would not read")
+                }
+            }
+        }
+        if n != 0 {                                                      // M3
+            uint64 slot = fk_itbuf + (n % 32) * 128
+            uint64 t = 0
+            if itok != 0 { t = in_type(slot) }
+            uint64 garb = 0
+            uint64 st = 0
+            if itok != 0 {
+                garb = fk_garbage(slot, t)
+                if garb == 0 && t == 2 {
+                    uint64 sh = fk_dir_shape(slot)
+                    if sh == 2 {
+                        store8(fk_flag + n, 1)
+                        fk_unread(n, "the first block of directory", in_direct(slot, 0))
+                    }
+                    if sh == 0 { garb = 1  fk_why = "a directory whose first block does not hold . and .." }
+                }
+                if garb != 0 { st = 3 } else {
+                    if t == 1 { st = 1 }
+                    if t == 2 { st = 2 }
+                }
+            }
+            store8(fk_state + n, st)
+            // THE ROOT IS NEVER CLEARED (P4): damage to it is its own finding, and the run stops.
+            if n == 1 {
+                uint64 bad = 0
+                if st != 2 { bad = 1 }
+                if bad != 0 || load8(fk_flag + 1) != 0 {
+                    fk_find_s(E_FSCK_ROOT_DAMAGED, "/")
+                    putsn("the root directory is damaged; fsck neither clears nor rebuilds it")
+                    return 1
+                }
+            }
+            if st == 3 {
+                fk_find(E_FSCK_INODE_GARBAGE, n)
+                putsn(fk_why)
+                fk_wl(E_FSCK_INODE_GARBAGE, "clear")
+            }
+            fsck_tick()                                                  // tick pass 1
+        }
+        n = n + 1
+    }
+    return 0
+}
+
+// ---- pass 2: directories ----------------------------------------------------------------------
+
+fn fk_push(uint64 d) {
+    store32(fk_queue + fk_qt * 4, d)
+    fk_qt = fk_qt + 1
+}
+
+// The next directory to parse, first in first out: breadth-first from the root (P7).
+fn fk_pop() -> uint64 {
+    uint64 d = load32(fk_queue + fk_qh * 4)
+    fk_qh = fk_qh + 1
+    return d
+}
+
+// One entry of directory `d`, slot `s` of block `bi`, that is neither `.` nor `..`.
+fn fk_entry(uint64 d, uint64 bi, uint64 s, uint64 e, uint64 kidx) {
+    uint64 ino = load32(e)
+    uint64 nm = e + 4
+    uint64 nc = fk_name_class(nm)
+    if nc == 1 {
+        fk_entry_find(E_FSCK_NAME_EMPTY, d, bi, s, nm)
+        putsn("has an inode and no name")
+        fk_wl(E_FSCK_NAME_EMPTY, "drop")
+        return
+    }
+    if nc == 2 {
+        fk_entry_find(E_FSCK_NAME_BAD, d, bi, s, nm)
+        puts("has a name that does not parse: ")  fk_putname(nm)  nl()
+        fk_wl(E_FSCK_NAME_BAD, "drop")
+        return
+    }
+    uint64 k = 0
+    while k < kidx {
+        if load8(fk_kept + k) != 0 {
+            uint64 other = fk_dbuf + (k / 64) * 4096 + (k % 64) * 64
+            if fk_name_eq(nm, other + 4) != 0 {
+                fk_entry_find(E_FSCK_NAME_DUP, d, bi, s, nm)
+                puts("repeats the name ")  fk_putname(nm)  puts(" of slot ")  print(k)  nl()
+                fk_wl(E_FSCK_NAME_DUP, "drop")
+                return
+            }
+        }
+        k = k + 1
+    }
+    uint64 why = 0
+    if ino >= fk_n { why = "names an inode past the table" } else {
+        uint64 st = load8(fk_state + ino)
+        if st == 0 { why = "names an inode that is not allocated" }
+        if st == 3 { why = "names an inode that is garbage" }
+    }
+    if why != 0 {
+        fk_entry_find(E_FSCK_DIRENT_TARGET, d, bi, s, nm)
+        fk_putname(nm)  puts(" ")  puts(why)  puts(" (")  print(ino)  putsn(")")
+        fk_wl(E_FSCK_DIRENT_TARGET, "drop")
+        return
+    }
+    if load8(fk_state + ino) == 2 {
+        if load8(fk_reach + ino) != 0 {
+            fk_entry_find(E_FSCK_DIR_PARENTS, d, bi, s, nm)
+            fk_putname(nm)  puts(" names directory ")  print(ino)  putsn(", which already has a parent")
+            fk_wl(E_FSCK_DIR_PARENTS, "drop")
+            return
+        }
+        store32(fk_parent + ino * 4, d)
+        store8(fk_reach + ino, load8(fk_reach + d))
+        store16(fk_names + ino * 2, 1)
+        store16(fk_subdirs + d * 2, load16(fk_subdirs + d * 2) + 1)
+        fk_push(ino)
+    } else {
+        if load16(fk_names + ino * 2) != 0 {
+            fk_entry_find(E_FSCK_FILE_NAMES, d, bi, s, nm)
+            fk_putname(nm)  puts(" names file ")  print(ino)  putsn(", which has a name already")
+            fk_wl(E_FSCK_FILE_NAMES, "drop")
+            return
+        }
+        store32(fk_parent + ino * 4, d)
+        store8(fk_reach + ino, load8(fk_reach + d))
+        store16(fk_names + ino * 2, 1)
+    }
+    store8(fk_kept + kidx, 1)
+    store16(fk_slotk + ino * 2, kidx)
+}
+
+fn fk_visit_dir(uint64 d) {
+    if (load8(fk_flag + d) & 1) != 0 { return }
+    u8[128] dib
+    uint64 di = dib
+    if inode_read(d, di) == 0 {
+        fk_find(E_FSCK_UNREADABLE, d)
+        putsn("its inode would not read")
+        return
+    }
+    uint64 nb = (in_size(di) + 4095) / 4096
+    if nb > 12 { nb = 12 }
+    uint64 lim = nb
+    uint64 skipm = 0                                 // bit b: block b is cross-linked, left unparsed
+    uint64 b = 0
+    while b < nb {
+        uint64 p = in_direct(di, b)
+        if p == 0 {
+            fk_find(E_FSCK_DIR_HOLE, d)
+            puts("block ")  print(b)  putsn(" has no pointer; the entries after it are ignored")
+            fk_wl_n(E_FSCK_DIR_HOLE, "truncate at block ", b)
+            lim = b
+            break
+        }
+        if fk_ptr_in_range(p) == 0 {
+            // an out-of-range directory pointer is planned as a hole (the repair zeroes it, and a
+            // zero inside the size is a hole), so one fix settles both
+            fk_find(E_FSCK_DIR_HOLE, d)
+            puts("block ")  print(b)  puts(" points outside the data region (")  print(p)  putsn("); the entries after it are ignored")
+            fk_wl_n(E_FSCK_DIR_HOLE, "truncate at block ", b)
+            lim = b                                                      // M19
+            break
+        }
+        if fk_x_test(p) != 0 {                                           // MC1p
+            // another inode claims this block too: which owner is right fsck cannot know, so the
+            // block is neither parsed nor salvaged (no drop, no `.`/`..` rewrite planned in it)
+            skipm = skipm | (1 << b)
+            memset(fk_dbuf + b * 4096, 0, 4096)
+            fk_hdr_only(E_FSCK_CROSS, d)
+            puts("block ")  print(b)  puts(" (")  print(p)  putsn(") is cross-linked; would leave it as it is")
+        } else {
+            if bd_read_block(p, fk_dbuf + b * 4096) == 0 {
+                memset(fk_dbuf + b * 4096, 0, 4096)
+                if b != 0 { fk_unread(d, "block", p) }
+            }
+        }
+        b = b + 1
+    }
+    if lim == 12 && in_size(di) > 12 * 4096 {                         // MBIG
+        // a directory has 12 direct blocks and nothing else (dir_add), so a size past them is a
+        // corrupt size field (553, not a hole), planned as the same truncate a hole is: one rule with fsrescue, which calls the size
+        // damage (RSC_DIR_BLKS); the blocks past 12 are already past-size residue (fk_walk)
+        fk_find(E_FSCK_DIR_SIZE, d)
+        putsn("its size is past the 12 blocks a directory has")
+        fk_wl_n(E_FSCK_DIR_SIZE, "truncate at block ", 12)
+    }
+    store8(fk_dsize + d, lim)
+    memset(fk_kept, 0, 768)
+    uint64 bi = 0
+    while bi < lim {
+        uint64 s = 0
+        if ((skipm >> bi) & 1) != 0 { s = 64 }
+        while s < 64 {
+            uint64 e = fk_dbuf + bi * 4096 + s * 64
+            uint64 kidx = bi * 64 + s
+            if bi == 0 && s == 0 {
+                if load32(e) != d {
+                    fk_entry_find(E_FSCK_DOT, d, bi, s, e + 4)
+                    puts(". names inode ")  print(load32(e))  puts(", not itself")  nl()
+                    fk_wl_n(E_FSCK_DOT, "set . to inode ", d)
+                }
+            }
+            if bi == 0 && s == 1 {
+                // the parent `..` must name: the root names itself; an unattached directory's is
+                // rewritten by the reconnection, so there is nothing to compare it with yet
+                uint64 want = load32(fk_parent + d * 4)
+                if want != 0 {                                           // M4
+                    if load32(e) != want {
+                        fk_entry_find(E_FSCK_DOTDOT, d, bi, s, e + 4)
+                        puts(".. names inode ")  print(load32(e))  puts(", its parent is ")  print(want)  nl()
+                        fk_wl_n(E_FSCK_DOTDOT, "set .. to inode ", want)
+                    }
+                }
+            }
+            if (bi != 0 || s > 1) && load32(e) != 0 { fk_entry(d, bi, s, e, kidx) }
+            s = s + 1
+        }
+        bi = bi + 1
+    }
+}
+
+fn fk_drain() {
+    while fk_qh < fk_qt {
+        uint64 d = fk_pop()
+        fk_visit_dir(d)
+        fsck_tick()                                                      // tick pass 2
+    }
+}
+
+fn fk_pass2() {
+    fk_qh = 0
+    fk_qt = 0
+    store8(fk_reach + 1, 1)
+    store32(fk_parent + 1 * 4, 1)
+    store16(fk_names + 1 * 2, 1)
+    fk_push(1)
+    fk_drain()
+    // What the root does not reach is visited from the TOPS of the unattached subtrees: directories
+    // nobody names (ERRORS 540), in inode order. A directory another unreachable directory names is
+    // not a top, whatever its inode number (inode reuse makes a child with a lower number ordinary):
+    // it is reached from its namer, by its name. What is left after the tops is reached from cycles:
+    // each walk starts at the lowest-numbered member of a cycle (Review Focus 1), never at a tail
+    // hanging off one, which may have a lower number still (fk_cycle_top).
+    fk_mark_named()                                                      // MC3
+    uint64 i = 1
+    while i < fk_n {
+        if load8(fk_state + i) == 2 && load8(fk_reach + i) == 0 && (load8(fk_flag + i) & 8) == 0 {
+            store8(fk_reach + i, 2)
+            fk_push(i)
+            fk_drain()
+        }
+        fsck_tick()                                                      // tick pass 2
+        i = i + 1
+    }
+    i = 1
+    while i < fk_n {
+        if load8(fk_state + i) == 2 && load8(fk_reach + i) == 0 {
+            uint64 top = fk_cycle_top(i)                                 // MC5
+            store8(fk_reach + top, 2)
+            fk_push(top)
+            fk_drain()
+        } else {
+            i = i + 1                    // i is visited (or not a directory): each pass visits one more
+        }
+        fsck_tick()                                                      // tick the cycle walks
+    }
+}
+
+// Where the walk that reaches unvisited directory i starts. Follow namer links (fk_namer) from i
+// while the namer is an unvisited directory. When the chain stops at x, nothing unvisited names x
+// any more (its namer was visited, and pass 2 dropped or never parsed that name): x is the top. When
+// it does not stop it has entered a cycle, and the top is that cycle's lowest-numbered member.
+// TORTOISE AND HARE (Floyd), so one call costs the chain's tail plus its cycle, not fk_n steps: a
+// fixed fk_n-step walk made many small cycles cost O(n) each, O(n^2) in all. The drain from the top
+// then visits every directory the call walked (each namer link is a name pass 2 follows), so the
+// calls of one pass cost O(n) together.
+fn fk_cycle_next(uint64 x) -> uint64 {
+    uint64 nx = load32(fk_namer + x * 4)
+    if nx == 0 || load8(fk_reach + nx) != 0 || load8(fk_state + nx) != 2 { return 0 }
+    return nx
+}
+fn fk_cycle_top(uint64 i) -> uint64 {
+    uint64 slow = i
+    uint64 fast = i
+    while 1 == 1 {
+        fk_cycle_steps = fk_cycle_steps + 1
+        uint64 f1 = fk_cycle_next(fast)
+        if f1 == 0 { return fast }
+        uint64 f2 = fk_cycle_next(f1)
+        if f2 == 0 { return f1 }
+        fast = f2
+        slow = fk_cycle_next(slow)
+        if slow == fast { break }
+    }
+    uint64 low = slow
+    uint64 y = load32(fk_namer + slow * 4)
+    while y != slow {
+        fk_cycle_steps = fk_cycle_steps + 1
+        if y < low { low = y }                                           // MC9
+        y = load32(fk_namer + y * 4)
+    }
+    return low
+}
+
+// Mark (fk_flag bit 3) every live directory that a directory the root does not reach names, and keep
+// the first such namer (fk_namer). It parses what pass 2 parses, so every namer link is one pass 2
+// follows: an entry whose name parses, in a block up to the first hole or out-of-range pointer, never
+// a cross-linked block (MC6), never in a directory whose first block would not read in pass 1 (MC7:
+// pass 2 skips it whole), and never a directory naming itself (MC8: that is no namer, so it does not
+// demote a top). Skipping slots 0 and 1 of block 0 is redundant with the name test (fk_name_class
+// rejects `.` and `..`), and mirrors fk_visit_dir. Read-only; a block that will not read marks nothing.
+fn fk_mark_named() {
+    u8[128] mib
+    uint64 mi = mib
+    uint64 d = 1
+    while d < fk_n {
+        if load8(fk_state + d) == 2 && load8(fk_reach + d) == 0 && (load8(fk_flag + d) & 1) == 0 {      // MC7
+            if inode_read(d, mi) != 0 {
+                uint64 nb = (in_size(mi) + 4095) / 4096
+                if nb > 12 { nb = 12 }
+                uint64 b = 0
+                while b < nb {
+                    uint64 p = in_direct(mi, b)
+                    if p == 0 || fk_ptr_in_range(p) == 0 { break }
+                    if fk_x_test(p) == 0 && bd_read_block(p, fk_pbuf) != 0 {                     // MC6
+                        uint64 s = 0
+                        if b == 0 { s = 2 }
+                        while s < 64 {
+                            uint64 e = fk_pbuf + s * 64
+                            uint64 t = load32(e)
+                            if t != 0 && t < fk_n && t != d && fk_name_class(e + 4) == 0 {               // MC8
+                                if load8(fk_state + t) == 2 {
+                                    store8(fk_flag + t, load8(fk_flag + t) | 8)
+                                    if load32(fk_namer + t * 4) == 0 { store32(fk_namer + t * 4, d) }
+                                }
+                            }
+                            s = s + 1
+                        }
+                    }
+                    b = b + 1
+                }
+            }
+        }
+        fsck_tick()                                                      // tick the marking
+        d = d + 1
+    }
+}
+
+// ---- the cross pre-pass -----------------------------------------------------------------------
+// Before pass 2 parses a directory, every live inode's pointers are walked once (pass 3's tiers,
+// fk_wmode = 1) to learn which blocks two pointers claim. Pass 2 then plans nothing inside a crossed
+// directory block, and the writer leaves it alone, so CHECK and FIX agree.
+fn fk_xprepass() {
+    memset(fsck_seen, 0, fk_seen_n)
+    memset(fk_xblk, 0, fk_seen_n)
+    memset(fk_ixblk, 0, 2 * fk_seen_n)
+    fk_wmode = 1
+    u8[128] xib
+    uint64 xi = xib
+    uint64 i = 1
+    while i < fk_n {
+        uint64 st = load8(fk_state + i)
+        if st == 1 || st == 2 {
+            if inode_read(i, xi) != 0 { fk_walk(i, xi) }
+        }
+        fsck_tick()                                                      // tick the pre-pass
+        i = i + 1
+    }
+    fk_wmode = 0
+    memset(fsck_seen, 0, fk_seen_n)
+}
+
+// ---- pass 3: ownership ------------------------------------------------------------------------
+
+// Claim block `p` for inode `ino`. 1 when it is newly claimed and in range. `past` = the
+// block lies beyond what the inode's size needs.
+fn fk_claim(uint64 ino, uint64 p, uint64 past) -> uint64 {
+    uint64 o0 = fsck_oor
+    if fk_ptr_in_range(p) == 0 {
+        fk_bump(E_FSCK_PTR_RANGE)
+        fk_wbump(E_FSCK_PTR_RANGE)
+        fk_bad_add(1, p, ino)
+        return 0
+    }
+    if fsck_ref(p) == 0 {
+        if fsck_oor != o0 {
+            fk_bump(E_FSCK_PTR_RANGE)
+            fk_wbump(E_FSCK_PTR_RANGE)
+            fk_bad_add(1, p, ino)
+        } else {
+            fk_bump(E_FSCK_CROSS)
+            // M10: no repair is planned for a cross-link
+            fk_bad_add(0, p, ino)
+        }
+        return 0
+    }
+    if fk_bmp_bad == 0 {
+        if bmp_load_for(p) == 0 {
+            fk_bmp_bad = 1
+            fk_find_s(E_FSCK_UNREADABLE, "bitmap")
+            puts("block ")  print(sb_bitmap_blk + p / bmp_bits_per_blk())  putsn(" would not read")
+        } else {
+            if bmp_test(p) == 0 {
+                fk_bump(E_FSCK_UNMARKED)
+                fk_wbump(E_FSCK_UNMARKED)
+                fk_bad_add(2, p, ino)
+            }
+        }
+    }
+    if past != 0 {
+        fk_bump(E_FSCK_RES_PAST_SIZE)                                    // M14a
+        fk_wbump(E_FSCK_RES_PAST_SIZE)
+        fk_bad_add(3, p, ino)
+    }
+    return 1
+}
+
+fn fk_seen_test(uint64 b) -> uint64 { return (load8(fsck_seen + b / 8) >> (b & 7)) & 1 }
+fn fk_seen_set(uint64 b) { store8(fsck_seen + b / 8, load8(fsck_seen + b / 8) | (1 << (b & 7))) }
+fn fk_x_test(uint64 b) -> uint64 {
+    if fk_xblk == 0 { return 0 }
+    if b >= sb_total { return 0 }
+    return (load8(fk_xblk + b / 8) >> (b & 7)) & 1
+}
+fn fk_x_set(uint64 b) { store8(fk_xblk + b / 8, load8(fk_xblk + b / 8) | (1 << (b & 7))) }
+
+// The pre-pass claim: the same rule as fsck_ref, but a second claim marks the BLOCK crossed (every
+// claimant sees it), and nothing is counted or printed.
+fn fk_xref(uint64 p) -> uint64 {
+    if fk_ptr_in_range(p) == 0 { return 0 }
+    if fk_seen_test(p) != 0 { fk_x_set(p)  return 0 }
+    fk_seen_set(p)
+    return 1
+}
+fn fk_claim_w(uint64 ino, uint64 p, uint64 past) -> uint64 {
+    if fk_wmode == 1 { return fk_xref(p) }
+    return fk_claim(ino, p, past)
+}
+
+// UNDER A CROSSED INDEX BLOCK. Neither claim of a cross-linked indirect, double-indirect or leaf
+// block can be called wrong, so what it points at stays owned: marked in fsck_seen (the plan's and
+// the writer's ownership set), never claimed or zeroed. At worst that keeps a leak; it never frees a
+// block a pointer still names. lv 1: an indirect or leaf block; lv 2: a dind block.
+// The plan (fk_wmode 0) still judges each such block as fk_claim would: one another inode already
+// claimed is a CROSS (so the count does not depend on which owner has the lower inode), and one the
+// bitmap calls free is UNMARKED with its repair planned (so the dry run lists every bit step 2 sets).
+// An index block already walked in this pass (fk_ixblk) is not walked again AT THE SAME TIER OR
+// BELOW IT: its blocks were judged the first time. The guard is keyed by tier, because one block can
+// be named at two: walked as an indirect (lv 1), its entries are data; walked as a dind (lv 2), they
+// are leaves with blocks under them. So an lv-1 visit is skipped after an lv-1 or an lv-2 walk (a
+// dind walk claimed each entry already), and an lv-2 visit only after an lv-2 walk.
+// the first time, and a second pass over the same pointers is not a second claim.
+fn fk_ix_test(uint64 b, uint64 lv) -> uint64 {
+    uint64 m = fk_ixblk + (lv - 1) * fk_seen_n                       // MN4: one bitmap per tier
+    return (load8(m + b / 8) >> (b & 7)) & 1
+}
+fn fk_ix_set(uint64 b, uint64 lv) {
+    uint64 m = fk_ixblk + (lv - 1) * fk_seen_n
+    store8(m + b / 8, load8(m + b / 8) | (1 << (b & 7)))
+}
+fn fk_keep_mark(uint64 ino, uint64 p) {
+    if fk_ptr_in_range(p) == 0 { return }
+    if fk_seen_test(p) != 0 {
+        if fk_wmode == 1 { fk_x_set(p) }
+        if fk_wmode == 0 {
+            fk_bump(E_FSCK_CROSS)                                        // MN2
+            fk_bad_add(0, p, ino)
+        }
+        return
+    }
+    fk_seen_set(p)
+    if fk_wmode == 0 && fk_bmp_bad == 0 {
+        if bmp_load_for(p) == 0 {
+            fk_bmp_bad = 1
+            fk_find_s(E_FSCK_UNREADABLE, "bitmap")
+            puts("block ")  print(sb_bitmap_blk + p / bmp_bits_per_blk())  putsn(" would not read")
+        } else {
+            if bmp_test(p) == 0 {
+                fk_bump(E_FSCK_UNMARKED)                                 // MN1
+                fk_wbump(E_FSCK_UNMARKED)
+                fk_bad_add(2, p, ino)
+            }
+        }
+    }
+}
+fn fk_keep_tree(uint64 ino, uint64 b, uint64 lv) -> uint64 {
+    if fk_wmode != 2 {
+        if fk_ix_test(b, 2) != 0 { return 1 }                            // MN3
+        if lv == 1 && fk_ix_test(b, 1) != 0 { return 1 }                 // MN5
+        fk_ix_set(b, lv)
+    }
+    // A kept index block that will not read hides blocks the other owner may still name: the plan
+    // reports it (P3 then refuses the fix), and the writer stops on it before step 3 can reclaim them.
+    if lv == 1 {
+        if bd_read_block(b, IND_BUF) == 0 {
+            if fk_wmode == 0 { fk_unread(ino, "indirect block", b) }     // MU1
+            return 0                                                     // MU2
+        }
+        uint64 j = 0
+        while j < FILE_IND_ENTS {
+            uint64 e = load32(IND_BUF + j * 4)
+            if e != 0 { fk_keep_mark(ino, e) }
+            j = j + 1
+        }
+        return 1
+    }
+    if bd_read_block(b, DIND_BUF) == 0 {
+        if fk_wmode == 0 { fk_unread(ino, "double-indirect block", b) }
+        return 0
+    }
+    uint64 ok = 1
+    uint64 k = 0
+    while k < FILE_IND_ENTS {
+        uint64 leaf = load32(DIND_BUF + k * 4)
+        if leaf != 0 && fk_ptr_in_range(leaf) != 0 {
+            fk_keep_mark(ino, leaf)
+            if fk_keep_tree(ino, leaf, 1) == 0 {                         // MC2d
+                if fk_wmode == 2 { return 0 }                            // MU3
+                ok = 0
+            }
+        }
+        k = k + 1
+    }
+    return ok
+}
+
+// Every block one inode points at, claimed in fsck_seen. Same tiers and buffer discipline as
+// fsck_walk_inode (core/arfs.kr): IND_BUF holds the leaf being read while DIND_BUF holds the
+// leaf pointers.
+fn fk_walk(uint64 ino, uint64 pino) {
+    uint64 nblk = (in_size(pino) + 4095) / 4096
+    if load8(fk_state + ino) == 2 {
+        // a directory has 12 direct blocks and nothing else (dir_add), so what lies past them is
+        // past the size; and past a planned hole the blocks go too (P2: one fix settles it)
+        if nblk > 12 { nblk = 12 }                                       // M20
+        uint64 dsz = load8(fk_dsize + ino)
+        if dsz != 255 && dsz < nblk { nblk = dsz }                       // M18
+    }
+    uint64 i = 0
+    while i < FILE_DIRECT {
+        uint64 d = in_direct(pino, i)
+        if d != 0 {
+            uint64 pd = 0
+            if i >= nblk { pd = 1 }
+            fk_claim_w(ino, d, pd)
+        }
+        i = i + 1
+    }
+    uint64 ind = in_indirect(pino)
+    if ind != 0 {
+        uint64 pi = 0
+        if nblk <= FILE_DIRECT { pi = 1 }
+        uint64 ci = fk_claim_w(ino, ind, pi)
+        if ci == 0 && fk_ptr_in_range(ind) != 0 { fk_keep_tree(ino, ind, 1) }            // MC2w
+        if ci == 1 {
+            fk_ix_set(ind, 1)
+            if bd_read_block(ind, IND_BUF) == 0 { if fk_wmode == 0 { fk_unread(ino, "indirect block", ind) } } else {
+                uint64 j = 0
+                while j < FILE_IND_ENTS {
+                    uint64 e = load32(IND_BUF + j * 4)
+                    if e != 0 {
+                        uint64 pe = 0
+                        if FILE_DIRECT + j >= nblk { pe = 1 }
+                        fk_claim_w(ino, e, pe)
+                    }
+                    j = j + 1
+                }
+            }
+        }
+    }
+    uint64 dind = in_dindirect(pino)
+    if dind != 0 {
+        uint64 pdd = 0
+        if nblk <= FILE_DIND_FIRST { pdd = 1 }
+        uint64 cd = fk_claim_w(ino, dind, pdd)
+        if cd == 0 && fk_ptr_in_range(dind) != 0 { fk_keep_tree(ino, dind, 2) }
+        if cd == 1 {
+            fk_ix_set(dind, 2)
+            if bd_read_block(dind, DIND_BUF) == 0 { if fk_wmode == 0 { fk_unread(ino, "double-indirect block", dind) } } else {
+                uint64 k = 0
+                while k < FILE_IND_ENTS {
+                    uint64 leaf = load32(DIND_BUF + k * 4)
+                    if leaf != 0 {
+                        uint64 pl = 0
+                        if nblk <= FILE_DIND_FIRST + k * FILE_IND_ENTS { pl = 1 }
+                        uint64 cl = fk_claim_w(ino, leaf, pl)
+                        if cl == 0 && fk_ptr_in_range(leaf) != 0 { fk_keep_tree(ino, leaf, 1) }
+                        if cl == 1 {
+                            fk_ix_set(leaf, 1)
+                            if bd_read_block(leaf, IND_BUF) == 0 { if fk_wmode == 0 { fk_unread(ino, "indirect block", leaf) } } else {
+                                uint64 j2 = 0
+                                while j2 < FILE_IND_ENTS {
+                                    uint64 e2 = load32(IND_BUF + j2 * 4)
+                                    if e2 != 0 {
+                                        uint64 pe2 = 0
+                                        if FILE_DIND_FIRST + k * FILE_IND_ENTS + j2 >= nblk { pe2 = 1 }
+                                        fk_claim_w(ino, e2, pe2)
+                                    }
+                                    j2 = j2 + 1
+                                }
+                            }
+                        }
+                    }
+                    k = k + 1
+                }
+            }
+        }
+    }
+}
+
+fn fk_leak_range(uint64 lo, uint64 n) {
+    puts("FSVERIFY: ")  print(E_FSCK_RES_LEAK)  puts(" blocks ")      // the count was taken block by block
+    print(lo)  puts("-")  print(lo + n - 1)  puts(" are marked in use and nobody owns ")  print(n)  nl()
+    uint64 wq = 0
+    while wq < n { fk_wbump(E_FSCK_RES_LEAK)  wq = wq + 1 }
+    puts("FSVERIFY: ")  print(E_FSCK_RES_LEAK)  puts(" would reclaim leak: ")  print(n)  putsn(" blocks")
+}
+
+fn fk_pass3() {
+    memset(fk_ixblk, 0, 2 * fk_seen_n)
+    fsck_cross = 0
+    fsck_oor = 0
+    uint64 m = 0
+    while m < sb_data_start {
+        store8(fsck_seen + m / 8, load8(fsck_seen + m / 8) | (1 << (m & 7)))
+        m = m + 1
+    }
+    if sb_journal_blks != 0 {
+        m = sb_journal_start
+        while m < sb_total {
+            store8(fsck_seen + m / 8, load8(fsck_seen + m / 8) | (1 << (m & 7)))
+            m = m + 1
+        }
+    }
+    bmp_resident = BMP_NONE
+    u8[128] wib
+    uint64 wi = wib
+    uint64 i = 1
+    while i < fk_n {
+        uint64 st = load8(fk_state + i)
+        if st == 1 || st == 2 {
+            if inode_read(i, wi) != 0 { fk_walk(i, wi) } else {
+                fk_find(E_FSCK_UNREADABLE, i)
+                putsn("its inode would not read")
+            }
+        }
+        fsck_tick()                                                      // tick pass 3
+        i = i + 1
+    }
+    // the bitmap against the claims. A data block an inode claims and the bitmap calls free was
+    // found, with its owner, as the claim was made; what is left is the metadata and journal
+    // blocks (nobody owns those) and the blocks marked used that nothing claims.
+    bmp_resident = BMP_NONE
+    uint64 runlo = 0
+    uint64 runn = 0
+    uint64 b = 0
+    while b < sb_total {
+        if bmp_load_for(b) == 0 {
+            if fk_bmp_bad == 0 {
+                fk_bmp_bad = 1
+                fk_find_s(E_FSCK_UNREADABLE, "bitmap")
+                puts("block ")  print(sb_bitmap_blk + b / bmp_bits_per_blk())  putsn(" would not read")
+            }
+            b = b + bmp_bits_per_blk() - (b % bmp_bits_per_blk())
+        } else {
+            uint64 inbmp = bmp_test(b)
+            uint64 seen = (load8(fsck_seen + b / 8) >> (b & 7)) & 1
+            uint64 own = 0
+            if b < sb_data_start { own = 1 }
+            if sb_journal_blks != 0 && b >= sb_journal_start { own = 1 }
+            if seen == 1 && inbmp == 0 && own != 0 {
+                fk_find_s(E_FSCK_UNMARKED, "metadata")
+                puts("block ")  print(b)  putsn(" is in use and marked free in the bitmap")
+                fk_wl(E_FSCK_UNMARKED, "mark in use")
+            }
+            if seen == 0 && inbmp == 1 {
+                fk_bump(E_FSCK_RES_LEAK)                                 // M14b
+                if runn == 0 { runlo = b }
+                runn = runn + 1
+            } else {
+                if runn != 0 { fk_leak_range(runlo, runn)  runn = 0 }
+            }
+            b = b + 1
+        }
+    }
+    if runn != 0 { fk_leak_range(runlo, runn) }
+    fk_bad_flush()
+}
+
+// ---- the crossed-block name sweep ----------------------------------------------------------------
+// Pass 2 leaves a cross-linked directory block unparsed: which owner is right fsck cannot know. So a
+// name in it is invisible to the plan, and what it names reads unattached, its directory's link count
+// high. Reconnecting that inode would give it a second name; setting that count would write a guess.
+// This sweep runs after the plan is made, reads each such block, and records ONLY the inodes its
+// entries name, in fk_xnamed. It never touches fk_parent, fk_slotk, fk_reach or fk_names: letting it
+// do so would steer the first-found names, and so the drops and `..` rewrites, in blocks nobody shares.
+// A bad entry in such a block is neither counted nor dropped (the CROSS finding covers the block).
+// Every slot counts, whatever its name says, except an entry named `.` or `..`: that is a link to the
+// directory itself or its parent (the same block can be block 0 to one owner and block 1 to the
+// other), not a name. A block that will not read hides what it names, so it is E_FSCK_UNREADABLE and
+// P3 refuses the fix.
+fn fk_dotname(uint64 nm) -> uint64 {
+    if load8(nm) != 46 { return 0 }
+    if load8(nm + 1) == 0 { return 1 }
+    if load8(nm + 1) == 46 && load8(nm + 2) == 0 { return 1 }
+    return 0
+}
+
+fn fk_xsweep() {
+    u8[128] sib
+    uint64 si = sib
+    memset(fk_ixblk, 0, fk_seen_n)                   // here: a crossed block already read (or reported)
+    uint64 d = 1
+    while d < fk_n {
+        if load8(fk_state + d) == 2 && (load8(fk_flag + d) & 1) == 0 {
+            if inode_read(d, si) != 0 {
+                uint64 nb = (in_size(si) + 4095) / 4096
+                if nb > 12 { nb = 12 }
+                uint64 b = 0
+                while b < nb {
+                    uint64 p = in_direct(si, b)
+                    if p != 0 && fk_x_test(p) != 0 {
+                        uint64 fl = load8(fk_flag + d) | 2                       // MX2
+                        if b == 0 { fl = fl | 4 }                                // MX3
+                        store8(fk_flag + d, fl)
+                        if fk_ix_test(p, 1) != 0 {
+                            // another owner read it already: what it names is marked, or it was
+                            // reported unreadable once (by the lowest-numbered directory owning it)
+                        } else {
+                            fk_ix_set(p, 1)                                          // MX9
+                            if bd_read_block(p, fk_pbuf) == 0 {
+                                fk_unread(d, "cross-linked directory block", p)      // MX1
+                            } else {
+                            uint64 s = 0
+                            while s < 64 {
+                                uint64 e = fk_pbuf + s * 64
+                                uint64 t = load32(e)
+                                if t != 0 && t < fk_n && fk_dotname(e + 4) == 0 {
+                                    uint64 tst = load8(fk_state + t)
+                                    if tst == 1 || tst == 2 { store8(fk_xnamed + t, 1) }
+                                }
+                                s = s + 1
+                            }
+                            }
+                        }
+                    }
+                    b = b + 1
+                }
+            }
+        }
+        fsck_tick()                                                      // tick the sweep
+        d = d + 1
+    }
+}
+
+// ---- passes 4 and 5: reachability and link counts ---------------------------------------------
+
+// What pass 4 plans for inode i, and what step 4 does (one predicate, so CHECK and FIX agree):
+// 0 attached (or not live); 1 clear it (an empty file); 2 reconnect it; 3 leave it, an entry in a
+// cross-linked block names it; 4 leave it, a directory whose first block is cross-linked (its `..`
+// would be rewritten in a block another inode claims). `slot` holds its record when rd != 0.
+fn fk_unatt(uint64 i, uint64 slot, uint64 rd) -> uint64 {
+    uint64 st = load8(fk_state + i)
+    uint64 un = 0
+    if st == 1 && load16(fk_names + i * 2) == 0 { un = 1 }
+    if st == 2 && load8(fk_reach + i) == 2 && load32(fk_parent + i * 4) == 0 { un = 1 }
+    if un == 0 { return 0 }
+    if load8(fk_xnamed + i) != 0 { return 3 }                                       // MX4
+    if st == 2 && (load8(fk_flag + i) & 4) != 0 { return 4 }                        // MX5
+    if rd != 0 && st == 1 && in_size(slot) == 0 && fk_empty(slot) != 0 { return 1 } // MX6
+    return 2
+}
+
+// Is inode i's link count left alone (pass 5 and step 5)? An entry in a cross-linked block names it,
+// or it is a directory owning such a block: its names, or its subdirectories, are not all known.
+fn fk_nlink_left(uint64 i) -> uint64 {
+    if load8(fk_xnamed + i) != 0 { return 1 }                                       // MX7
+    if load8(fk_state + i) == 2 && (load8(fk_flag + i) & 2) != 0 { return 1 }       // MX8
+    return 0
+}
+
+fn fk_pass4() {
+    u8[128] uib
+    uint64 ui = uib
+    uint64 i = 1
+    while i < fk_n {
+        uint64 rd = 0
+        uint64 kind = 0
+        uint64 st = load8(fk_state + i)
+        if st == 1 || st == 2 {
+            rd = inode_read(i, ui)
+            kind = fk_unatt(i, ui, rd)
+        }
+        if kind != 0 {
+            fk_find(E_FSCK_RES_UNATTACHED, i)
+            if rd != 0 { print(in_size(ui))  putsn(" bytes, no directory names it") } else { putsn("no directory names it") }
+            if kind == 1 { fk_wl(E_FSCK_RES_UNATTACHED, "clear") }
+            if kind == 2 { fk_wl_n(E_FSCK_RES_UNATTACHED, "reconnect as /lost+found/#", i) }
+            if kind == 3 { fk_wl_p(E_FSCK_RES_UNATTACHED, "leave it: an entry in a cross-linked block names it") }
+            if kind == 4 { fk_wl_p(E_FSCK_RES_UNATTACHED, "leave it: its first block is cross-linked") }
+        }
+        fsck_tick()                                                      // tick pass 4
+        i = i + 1
+    }
+}
+
+// An inode with no block pointer at all.
+fn fk_empty(uint64 slot) -> uint64 {
+    uint64 i = 0
+    while i < FILE_DIRECT {
+        if in_direct(slot, i) != 0 { return 0 }
+        i = i + 1
+    }
+    if in_indirect(slot) != 0 || in_dindirect(slot) != 0 { return 0 }
+    return 1
+}
+
+fn fk_pass5() {
+    u8[128] nib
+    uint64 ni = nib
+    uint64 i = 1
+    while i < fk_n {
+        uint64 st = load8(fk_state + i)
+        if st == 1 || st == 2 {
+            if inode_read(i, ni) != 0 {
+                uint64 want = 1
+                if st == 2 { want = 2 + load16(fk_subdirs + i * 2) }
+                if in_nlink(ni) != want {
+                    fk_find(E_FSCK_RES_NLINK, i)
+                    puts("has link count ")  print(in_nlink(ni))  puts(", should be ")  print(want)  nl()
+                    if fk_nlink_left(i) != 0 {
+                        fk_wl_p(E_FSCK_RES_NLINK, "leave it: it is named in, or owns, a cross-linked block")
+                    } else {
+                        fk_wl_n(E_FSCK_RES_NLINK, "set nlink ", want)
+                    }
+                }
+            }
+        }
+        fsck_tick()                                                      // tick pass 5
+        i = i + 1
+    }
+}
+
+// ---- THE WRITER: `fsck fix`, steps 1-3 -----------------------------------------------------------
+// Applies the plan the five passes made, and nothing else, in the spec's write order:
+//   1  inode writes and directory salvage: garbage inodes cleared, pointers outside the data region
+//      zeroed (a hole), blocks past the size freed (pointer zeroed), directory entries the plan did
+//      not keep zeroed in their slots, `.`/`..` rewritten, a directory truncated at its first hole
+//      (P8); then bd_flush;
+//   2  every block owned (metadata, journal, claimed by a live inode after step 1, or under a crossed
+//      index block) and free in the bitmap is set; then bd_flush;
+//   3  every data block set in the bitmap and owned by nobody is cleared -- never below
+//      sb_data_start and never in the journal tail; then bd_flush;
+//   4  reconnection into /lost+found, then bd_flush; 5 link counts, then bd_flush (steps 4-5 below);
+// and then a closing CHECK run, whose count FIX returns.
+// Every bit set precedes every bit clear, so no crash between them can leave an owned block free.
+// A cross-link is NOT repaired (E_FSCK_CROSS): both pointers stay, and so does the block.
+// Each step returns 0 on a device failure; the run stops there with the device's code in ar_errno.
+// Lines: `FSCKFIX: <outcome-code> <path> <what>` for a clear, a drop, a hole; `FSCKFIX: <finding-code>
+// fixed <path-or-region> <what>` for the rest. Pointer repairs are summed per inode, one line each
+// kind, printed after that inode's writes reached the device (a dind tier can hold a million).
+
+static uint64 fk_seen_n = 0      // bytes in fsck_seen
+static uint64 fk_nhole  = 0      // per inode: pointers zeroed because they were out of range
+static uint64 fk_npast  = 0      // per inode: blocks past the size freed
+static uint64 fk_ichg   = 0      // per inode: the 128-byte record was changed
+
+// `FSCKFIX: <code> `, the code through puts like the rest of the line (one sink: the host harness
+// reads the line back and looks for the number)
+fn fk_fxhead(uint64 code) {
+    u8[24] db
+    uint64 dp = db
+    cstr_u64_dec(dp, 24, code)
+    puts("FSCKFIX: ")  puts(dp)  puts(" ")
+}
+fn fk_fx(uint64 code, uint64 ino) {
+    u8[512] pb
+    uint64 pp = pb
+    fk_path(ino, pp, 512)
+    fk_fxhead(code)  puts(pp)  puts(" ")
+}
+fn fk_fxf(uint64 code, uint64 ino) {
+    u8[512] pb
+    uint64 pp = pb
+    fk_path(ino, pp, 512)
+    fk_fxhead(code)  puts("fixed ")  puts(pp)  puts(" ")
+}
+
+fn fk_own_test(uint64 b) -> uint64 { return (load8(fsck_seen + b / 8) >> (b & 7)) & 1 }
+
+// One pointer, in the order fk_walk claimed it. 0 = leave it and do not descend (a cross-link: the
+// plan repairs none), 1 = it is this inode's (descend into it), 2 = zero it.
+fn fk_fix_ptr(uint64 p, uint64 past) -> uint64 {
+    if fk_ptr_in_range(p) == 0 {
+        fk_bump(E_FSCK_DID_HOLE)
+        fk_nhole = fk_nhole + 1
+        return 2
+    }
+    if fk_own_test(p) != 0 { return 0 }                                  // M9: a cross is left alone
+    if past != 0 {
+        fk_npast = fk_npast + 1
+        return 2
+    }
+    store8(fsck_seen + p / 8, load8(fsck_seen + p / 8) | (1 << (p & 7)))
+    return 1
+}
+
+// The planned block count of the inode in `pino`, as fk_walk computes it. fk_dsize is not read
+// here: a directory's record already holds the truncated size when this runs (fk_apply_meta).
+fn fk_nblk(uint64 ino, uint64 pino) -> uint64 {
+    uint64 nblk = (in_size(pino) + 4095) / 4096
+    if load8(fk_state + ino) == 2 {
+        // defence only since the final review's M-1: every planned directory's size is already cut
+        // to 12 blocks (fk_apply_meta), and FIX runs only when every live directory is planned
+        if nblk > 12 { nblk = 12 }                                       // MF18
+    }
+    return nblk
+}
+
+// Every pointer of one live inode, the tiers and past-size thresholds of fk_walk. Zeroes what the
+// plan zeroes, in the record (fk_ichg) or in its index block (written back here). Under a crossed
+// index block it zeroes nothing and keeps the children owned (fk_keep_tree). 0 = device failure.
+fn fk_fix_walk(uint64 ino, uint64 pino) -> uint64 {
+    uint64 nblk = fk_nblk(ino, pino)
+    uint64 i = 0
+    while i < FILE_DIRECT {
+        uint64 d = in_direct(pino, i)
+        if d != 0 {
+            uint64 pd = 0
+            if i >= nblk { pd = 1 }
+            if fk_fix_ptr(d, pd) == 2 { in_set_direct(pino, i, 0)  fk_ichg = 1 }          // M10
+        }
+        i = i + 1
+    }
+    uint64 ind = in_indirect(pino)
+    if ind != 0 {
+        uint64 pi = 0
+        if nblk <= FILE_DIRECT { pi = 1 }
+        uint64 r = fk_fix_ptr(ind, pi)
+        if r == 2 { in_set_indirect(pino, 0)  fk_ichg = 1 }
+        if r == 0 { if fk_keep_tree(ino, ind, 1) == 0 { return 0 } }      // MC2f
+        if r == 1 {
+            if bd_read_block(ind, IND_BUF) == 0 { return 0 }
+            uint64 ch = 0
+            uint64 j = 0
+            while j < FILE_IND_ENTS {
+                uint64 e = load32(IND_BUF + j * 4)
+                if e != 0 {
+                    uint64 pe = 0
+                    if FILE_DIRECT + j >= nblk { pe = 1 }
+                    if fk_fix_ptr(e, pe) == 2 { store32(IND_BUF + j * 4, 0)  ch = 1 }
+                }
+                j = j + 1
+            }
+            if ch != 0 { if bd_write_block(ind, IND_BUF) == 0 { return 0 } }
+        }
+    }
+    uint64 dind = in_dindirect(pino)
+    if dind != 0 {
+        uint64 pdd = 0
+        if nblk <= FILE_DIND_FIRST { pdd = 1 }
+        uint64 rd = fk_fix_ptr(dind, pdd)
+        if rd == 2 { in_set_dindirect(pino, 0)  fk_ichg = 1 }
+        if rd == 0 { if fk_keep_tree(ino, dind, 2) == 0 { return 0 } }
+        if rd == 1 {
+            if bd_read_block(dind, DIND_BUF) == 0 { return 0 }
+            uint64 dch = 0
+            uint64 k = 0
+            while k < FILE_IND_ENTS {
+                uint64 leaf = load32(DIND_BUF + k * 4)
+                if leaf != 0 {
+                    uint64 pl = 0
+                    if nblk <= FILE_DIND_FIRST + k * FILE_IND_ENTS { pl = 1 }
+                    uint64 rl = fk_fix_ptr(leaf, pl)
+                    if rl == 2 { store32(DIND_BUF + k * 4, 0)  dch = 1 }
+                    if rl == 0 { if fk_keep_tree(ino, leaf, 1) == 0 { return 0 } }
+                    if rl == 1 {
+                        if bd_read_block(leaf, IND_BUF) == 0 { return 0 }
+                        uint64 lch = 0
+                        uint64 j2 = 0
+                        while j2 < FILE_IND_ENTS {
+                            uint64 e2 = load32(IND_BUF + j2 * 4)
+                            if e2 != 0 {
+                                uint64 pe2 = 0
+                                if FILE_DIND_FIRST + k * FILE_IND_ENTS + j2 >= nblk { pe2 = 1 }
+                                if fk_fix_ptr(e2, pe2) == 2 { store32(IND_BUF + j2 * 4, 0)  lch = 1 }
+                            }
+                            j2 = j2 + 1
+                        }
+                        if lch != 0 { if bd_write_block(leaf, IND_BUF) == 0 { return 0 } }
+                    }
+                }
+                k = k + 1
+            }
+            if dch != 0 { if bd_write_block(dind, DIND_BUF) == 0 { return 0 } }
+        }
+    }
+    return 1
+}
+
+// Is the entry in slot `kidx` of directory `d`, naming `ino`, the one the plan kept?
+fn fk_kept_at(uint64 d, uint64 kidx, uint64 ino) -> uint64 {
+    if ino >= fk_n { return 0 }
+    uint64 st = load8(fk_state + ino)
+    if st != 1 && st != 2 { return 0 }
+    if load32(fk_parent + ino * 4) != d { return 0 }
+    if load16(fk_slotk + ino * 2) != kidx { return 0 }
+    return 1
+}
+
+// Salvage the parsed blocks of directory `d` (record in `di`): kept entries stay in their slots,
+// dropped ones are zeroed, `.` and `..` rewritten. Each changed block is written, then its repairs
+// are printed (fk_kept holds what was done to each slot of the block). 0 = device failure.
+fn fk_fix_dir(uint64 d, uint64 di, uint64 lim) -> uint64 {
+    uint64 bi = 0
+    while bi < lim {
+        uint64 p = in_direct(di, bi)
+        uint64 buf = fk_dbuf
+        uint64 ch = 0
+        uint64 s = 0
+        if fk_x_test(p) != 0 {
+            // a cross-linked block: another inode claims it too, so it is left exactly as it is
+            fk_fx(E_FSCK_CROSS, d)  puts("block ")  print(bi)  puts(" (")  print(p)  putsn(") left: cross-linked")
+            s = 64                                                       // MC1f
+        } else {
+            if bd_read_block(p, buf) == 0 { return 0 }
+        }
+        memset(fk_kept, 0, 64)
+        while s < 64 {
+            uint64 e = buf + s * 64
+            uint64 kidx = bi * 64 + s
+            if bi == 0 && s == 0 {
+                if load32(e) != d { store32(e, d)  store8(fk_kept + s, 1)  ch = 1 }        // M4
+            } else {
+                if bi == 0 && s == 1 {
+                    uint64 pwant = load32(fk_parent + d * 4)
+                    // an unattached directory's `..` is the reconnection's to write (step 4)
+                    if pwant != 0 && load32(e) != pwant { store32(e, pwant)  store8(fk_kept + s, 2)  ch = 1 }
+                } else {
+                    if load32(e) != 0 && fk_kept_at(d, kidx, load32(e)) == 0 {
+                        memset(e, 0, 64)                                 // M3: this slot only
+                        store8(fk_kept + s, 3)
+                        ch = 1
+                    }
+                }
+            }
+            s = s + 1
+        }
+        if ch != 0 {
+            if md_write(p, buf) == 0 { return 0 }
+            s = 0
+            while s < 64 {
+                uint64 kd = load8(fk_kept + s)
+                if kd == 1 {
+                    fk_fbump(E_FSCK_DOT, 1)
+                    fk_fxf(E_FSCK_DOT, d)  puts(". set to inode ")  print(d)  nl()
+                }
+                if kd == 2 {
+                    fk_fbump(E_FSCK_DOTDOT, 1)
+                    fk_fxf(E_FSCK_DOTDOT, d)  puts(".. set to inode ")  print(load32(fk_parent + d * 4))  nl()
+                }
+                if kd == 3 {
+                    fk_bump(E_FSCK_DID_DROP)
+                    fk_fx(E_FSCK_DID_DROP, d)  puts("slot ")  print(bi * 64 + s)  putsn(" dropped")
+                }
+                s = s + 1
+            }
+        }
+        bi = bi + 1
+    }
+    return 1
+}
+
+// Step 1. 0 = device failure.
+fn fk_apply_meta() -> uint64 {
+    u8[128] zb
+    uint64 z = zb
+    memset(z, 0, 128)
+    u8[128] wib
+    uint64 wi = wib
+    fk_step = 1
+    memset(fsck_seen, 0, fk_seen_n)
+    fk_wmode = 2                                     // fk_keep_tree marks, and judges nothing
+    uint64 n = 2                                     // the root (1) is never cleared (P4)
+    while n < fk_n {
+        if load8(fk_state + n) == 3 {
+            if inode_write(n, z) == 0 { return 0 }
+            fk_bump(E_FSCK_DID_CLEAR)
+            fk_fx(E_FSCK_DID_CLEAR, n)  putsn("cleared")
+        }
+        n = n + 1
+    }
+    n = 1
+    while n < fk_n {
+        uint64 st = load8(fk_state + n)
+        if st == 1 || st == 2 {
+            if inode_read(n, wi) == 0 { return 0 }
+            fk_ichg = 0
+            fk_nhole = 0
+            fk_npast = 0
+            uint64 trunc = 0xFFFFFFFF
+            if st == 2 {
+                uint64 nb = (in_size(wi) + 4095) / 4096
+                uint64 nbig = nb                     // the size's own count, past 12 too
+                if nb > 12 { nb = 12 }
+                uint64 lim = load8(fk_dsize + n)
+                uint64 planned = 1
+                if lim == 255 { lim = nb  planned = 0 }
+                if fk_fix_dir(n, wi, lim) == 0 { return 0 }
+                // `planned != 0` is defence only, like MF18's cap: in FIX every live directory is
+                // planned (fk_visit_dir stores fk_dsize for each one it parses, and the ones it cannot
+                // parse are 535, which refuses the fix), so no row can see the guard removed.
+                if planned != 0 && lim < nbig {                          // MBIGF
+                    // P8: the size ends at the hole, or at block 12 (fk_visit_dir's MBIG); what
+                    // lay after it is past the size now
+                    in_set_size(wi, lim * 4096)
+                    fk_ichg = 1
+                    trunc = lim
+                    fk_bump(E_FSCK_DID_HOLE)
+                }
+            }
+            if fk_fix_walk(n, wi) == 0 { return 0 }
+            if fk_ichg != 0 { if inode_write(n, wi) == 0 { return 0 } }
+            if trunc != 0xFFFFFFFF {
+                fk_fx(E_FSCK_DID_HOLE, n)  puts("truncated at block ")  print(trunc)  nl()
+            }
+            if fk_nhole != 0 {
+                fk_fx(E_FSCK_DID_HOLE, n)  print(fk_nhole)  putsn(" pointers outside the data region zeroed")
+            }
+            if fk_npast != 0 {
+                fk_fbump(E_FSCK_RES_PAST_SIZE, fk_npast)
+                fk_fxf(E_FSCK_RES_PAST_SIZE, n)  print(fk_npast)  putsn(" blocks past the size freed")
+            }
+        }
+        fsck_tick()
+        n = n + 1
+    }
+    return 1
+}
+
+fn fk_bmp_line(uint64 code, uint64 lo, uint64 cnt, uint64 what) {
+    fk_fbump(code, cnt)
+    fk_fxhead(code)  puts("fixed blocks ")  print(lo)  puts("-")  print(lo + cnt - 1)  puts(" ")  putsn(what)
+}
+
+// BATCHED BITMAP WRITES. Steps 2 and 3 flip bits in the resident BMP_BUF and write each bitmap block
+// back once, when the walk moves to the next bitmap block and at the end of the step -- not one
+// 4 KiB write per bit. Step 2's writes all precede step 3's, with a flush between, as before.
+static uint64 fk_bdirty = 0
+fn fk_bmp_wb() -> uint64 {
+    if fk_bdirty == 0 { return 1 }
+    fk_bdirty = 0
+    return md_write(sb_bitmap_blk + bmp_resident, BMP_BUF)
+}
+// make bit b's bitmap block resident, writing back the one being left if it changed
+fn fk_bmp_at(uint64 b) -> uint64 {
+    if fk_bdirty != 0 && b / bmp_bits_per_blk() != bmp_resident {
+        if fk_bmp_wb() == 0 { return 0 }                                 // MB2
+    }
+    return bmp_load_for(b)
+}
+fn fk_bmp_flip(uint64 b, uint64 on) {
+    uint64 l = b % bmp_bits_per_blk()
+    uint64 a = BMP_BUF + l / 8
+    if on != 0 { store8(a, load8(a) | (1 << (l & 7))) } else { store8(a, load8(a) & (0xFF ^ (1 << (l & 7)))) }
+    fk_bdirty = 1
+}
+
+// Step 2: set every owned block the bitmap calls free. 0 = device failure.
+fn fk_apply_set() -> uint64 {
+    fk_step = 2
+    bmp_resident = BMP_NONE
+    fk_bdirty = 0
+    uint64 runlo = 0
+    uint64 runn = 0
+    uint64 b = 0
+    while b < sb_total {
+        uint64 own = fk_own_test(b)
+        if b < sb_data_start { own = 1 }
+        if sb_journal_blks != 0 && b >= sb_journal_start { own = 1 }
+        if fk_bmp_at(b) == 0 { return 0 }
+        if own != 0 && bmp_test(b) == 0 {
+            fk_bmp_flip(b, 1)
+            if runn == 0 { runlo = b }
+            runn = runn + 1
+        } else {
+            if runn != 0 { fk_bmp_line(E_FSCK_UNMARKED, runlo, runn, "marked in use")  runn = 0 }
+        }
+        if b % 4096 == 0 { fsck_tick() }
+        b = b + 1
+    }
+    if fk_bmp_wb() == 0 { return 0 }                                    // MB3
+    if runn != 0 { fk_bmp_line(E_FSCK_UNMARKED, runlo, runn, "marked in use") }
+    return 1
+}
+
+// Step 3: clear every data block set in the bitmap that nobody owns. 0 = device failure.
+fn fk_apply_clear() -> uint64 {
+    fk_step = 3
+    bmp_resident = BMP_NONE
+    fk_bdirty = 0
+    uint64 runlo = 0
+    uint64 runn = 0
+    uint64 top = fs_alloc_top()                      // the journal tail is never reclaimed
+    uint64 b = sb_data_start                         // M6: nor anything below the data region
+    while b < top {
+        if fk_bmp_at(b) == 0 { return 0 }
+        if fk_own_test(b) == 0 && bmp_test(b) != 0 {
+            fk_bmp_flip(b, 0)
+            if runn == 0 { runlo = b }
+            runn = runn + 1
+        } else {
+            if runn != 0 { fk_bmp_line(E_FSCK_RES_LEAK, runlo, runn, "reclaimed")  runn = 0 }
+        }
+        if b % 4096 == 0 { fsck_tick() }
+        b = b + 1
+    }
+    if fk_bmp_wb() == 0 { return 0 }
+    if runn != 0 { fk_bmp_line(E_FSCK_RES_LEAK, runlo, runn, "reclaimed") }
+    return 1
+}
+
+// ---- THE WRITER, steps 4-5 ---------------------------------------------------------------------
+//   4  reconnection: each unattached inode, in inode order (P7), is linked into the target as `#N`
+//      (`#N.1` ... `#N.99` when the name is taken) through dir_add, the normal create path, which sets
+//      each block's bit before it is used. A directory's `..` is then rewritten to the target, and the
+//      subtree under it is reachable from then on (fk_carry): it comes along, and none of it is
+//      reconnected on its own. An empty file (size 0, no blocks) is cleared instead. The target is
+//      made only when the first inode needs it: every mkfs makes /lost+found (fs_mkfs's last step), so
+//      this is for a volume an older mkfs made, and a clean one of those still gets none. Then bd_flush;
+//   5  link counts, from the final tree: a file 1, a directory 2 plus its subdirectories, the ones
+//      step 4 added included. Then bd_flush.
+// Neither step acts on what a cross-linked directory block names (fk_xnamed), nor on the link count
+// of a directory owning one: each such inode gets a `left` line, as the plan said `would leave`.
+
+static uint64 FK_LF_NONE = 0xFFFFFFFE  // step 4 looked for a target and has none
+static uint64 fk_wrote   = 0           // 1 once a FIX run has reached its first write (reset by each FIX)
+static uint64 fk_step    = 0           // the write step being applied (1..5), 0 outside them
+static uint64 fk_lf_why  = 0           // why there is no target: 1 every name taken, 2 the root holds a
+                                       // cross-linked block, 3 no inode or block for it, 6 the root is full
+static uint64 fk_carried = 0           // inodes that came along under reconnected directories
+
+// How many inodes the last FIX brought into /lost+found under a reconnected directory (not counted
+// in E_FSCK_DID_RECONNECT, which counts the inodes linked there by name).
+fn fsck_carried() -> uint64 { return fk_carried }
+
+// a failure that means "no room", not a device fault: the inode is left, and the run goes on
+fn fk_no_room(uint64 e) -> uint64 {
+    if e == E_NO_INODES || e == E_NO_SPACE || e == E_DIR_FULL { return 1 }
+    return 0
+}
+
+// `lost+found`, or `lost+found.k`
+fn fk_lf_name(uint64 out, uint64 k) {
+    cstr_copy(out, "lost+found", 24)
+    if k != 0 {
+        store8(out + 10, 46)
+        cstr_u64_dec(out + 11, 12, k)
+    }
+}
+
+// May step 4 add entries to directory c, found in the root? It is a directory; no cross-linked block
+// names it (step 5 leaves such an inode's link count, so a directory reconnected under it would leave
+// that count wrong); and it owns no cross-linked block (dir_add writes into the first free slot of any
+// of its blocks, and a shared block is never written). After step 1 an entry the root holds is either
+// one the plan kept (so c is attached at the root) or one inside a cross-linked root block (so c is in
+// fk_xnamed): the fk_xnamed test is also what refuses a directory the plan did not keep at the root.
+fn fk_lf_usable(uint64 c) -> uint64 {
+    if c >= fk_n { return 0 }
+    if load8(fk_state + c) != 2 { return 0 }                                         // ML1
+    if load8(fk_xnamed + c) != 0 { return 0 }                                        // ML5
+    if (load8(fk_flag + c) & 2) != 0 { return 0 }                                    // ML2
+    return 1
+}
+
+fn fk_lf_alt(uint64 nm) {
+    fk_bump(E_FSCK_LF_ALT)
+    fk_fxhead(E_FSCK_LF_ALT)  puts("/")  puts(nm)  putsn(" used: /lost+found is not a usable directory")
+}
+
+// The target of step 4: the first usable directory among /lost+found, /lost+found.1 ...
+// /lost+found.99. When there is none it makes one at the first of those names that is free (a name
+// taken by anything else is never touched). 0 = none (fk_lf_why says why); FSCK_ERR = device failure.
+fn fk_lf_target() -> uint64 {
+    u8[24] nb
+    uint64 nm = nb
+    uint64 free = 0xFFFFFFFF
+    uint64 k = 0
+    while k <= 99 {                                                                  // M6a
+        fk_lf_name(nm, k)
+        uint64 c = fs_lookup_i(1, nm)
+        if c != 0 {
+            if fk_lf_usable(c) != 0 {
+                if k != 0 { fk_lf_alt(nm) }                                          // ML3
+                return c
+            }
+        } else {
+            if ar_errno() != E_NOENT { return FSCK_ERR }
+            if free == 0xFFFFFFFF { free = k }
+        }
+        k = k + 1
+    }
+    if free == 0xFFFFFFFF { fk_lf_why = 1  return 0 }
+    // the new entry goes into the root's first free slot, which may lie in a block another inode claims
+    if (load8(fk_flag + 1) & 2) != 0 { fk_lf_why = 2  return 0 }                    // ML4
+    fk_lf_name(nm, free)
+    uint64 n = fs_mkdir_raw(1, nm)
+    if n == 0 {
+        if fk_no_room(ar_errno()) != 0 {
+            fk_lf_why = 3
+            if ar_errno() == E_DIR_FULL { fk_lf_why = 6 }
+            return 0
+        }
+        return FSCK_ERR
+    }
+    // the new directory joins the plan, so step 5 counts it, and paths through it print
+    store8(fk_state + n, 2)
+    store32(fk_parent + n * 4, 1)
+    store8(fk_reach + n, 1)
+    store16(fk_names + n * 2, 1)
+    store16(fk_subdirs + n * 2, 0)
+    store8(fk_flag + n, 0)
+    store8(fk_xnamed + n, 0)
+    store16(fk_subdirs + 1 * 2, load16(fk_subdirs + 1 * 2) + 1)
+    if free != 0 { fk_lf_alt(nm) }
+    return n
+}
+
+// The inode is left as it was. Always 1 (the run goes on).
+fn fk_no_rc(uint64 i, uint64 why) -> uint64 {
+    fk_bump(E_FSCK_NO_RECONNECT)
+    fk_fx(E_FSCK_NO_RECONNECT, i)  puts("not reconnected: ")
+    if why == 1 { putsn("every name /lost+found, /lost+found.1 ... /lost+found.99 is taken") }
+    if why == 2 { putsn("the root owns a cross-linked block, so no entry is added to it") }
+    if why == 3 { putsn("needs 1 inodes, 1 blocks") }
+    if why == 4 { putsn("every name #N, #N.1 ... #N.99 is taken") }
+    if why == 5 { putsn("needs 0 inodes, 1 blocks") }
+    if why == 6 { putsn("the root is full (768 entries)") }
+    if why == 7 { putsn("the target directory is full (768 entries in 12 blocks)") }
+    return 1
+}
+
+// The subtree under reconnected directory t comes along with it (P7). Nothing here decides that:
+// its members have a kept name (fk_names / fk_parent), so fk_unatt never picks one. What this does
+// is mark them reachable (fk_reach = 1), so fk_path prints them as /lost+found/#N/... in the lines
+// step 5 prints after this, and count them (fsck_carried). Every inode whose planned parent chain
+// leads to t. Breadth-first over fk_parent, which is a FOREST: pass 2 sets a directory's parent
+// once, when it is first discovered, to a directory discovered before it, and a directory named a
+// second time (the back edge of an A <-> B cycle) is a planned E_FSCK_DIR_PARENTS drop, never a
+// parent. Step 4 only adds edges from a top (parent 0) to the target. So every inode of the subtree is
+// met once, through its one parent, and the walk needs no visited set; fk_queue (fk_n entries) holds
+// it. A cycle on disk is broken in step 1, before this runs. Returns how many.
+//
+// THE CHILDREN COME FROM AN INDEX (fk_kids_build: first child, next sibling over fk_parent), built
+// once when step 4 starts, so a carry costs its subtree, not a scan of every inode per directory
+// (O(n^2) for a large orphaned tree). Step 4 changes fk_parent only for the tops it reconnects,
+// which are nobody's child (parent 0), so the index stays exact for every subtree it walks.
+fn fk_carry(uint64 t) -> uint64 {
+    uint64 c = 0
+    fk_qh = 0
+    fk_qt = 0
+    fk_push(t)
+    while fk_qh < fk_qt {
+        uint64 x = fk_pop()
+        uint64 j = load32(fk_fchild + x * 4)
+        while j != 0 {
+            fk_carry_steps = fk_carry_steps + 1
+            store8(fk_reach + j, 1)                                                  // MR3
+            c = c + 1
+            if load8(fk_state + j) == 2 { fk_push(j) }
+            j = load32(fk_nsib + j * 4)
+        }
+        fsck_tick()
+    }
+    return c
+}
+
+// The child index fk_carry walks: every inode j >= 2 whose fk_parent is p, listed from
+// fk_fchild[p] through fk_nsib. Built in inode order (descending, so each list ascends).
+fn fk_kids_build() {
+    memset(fk_fchild, 0, fk_n * 4)
+    memset(fk_nsib, 0, fk_n * 4)
+    uint64 j = fk_n
+    while j > 2 {
+        j = j - 1
+        uint64 p = load32(fk_parent + j * 4)
+        if p != 0 && p < fk_n {                                                      // MK1
+            store32(fk_nsib + j * 4, load32(fk_fchild + p * 4))
+            store32(fk_fchild + p * 4, j)
+        }
+    }
+}
+
+// Link inode i (record in `ri`, state st) into directory lf. 0 = device failure.
+fn fk_reconnect(uint64 i, uint64 ri, uint64 st, uint64 lf) -> uint64 {
+    u8[40] nb
+    uint64 nm = nb
+    store8(nm, 35)
+    uint64 base = 1 + cstr_u64_dec(nm + 1, 24, i)
+    uint64 k = 0
+    uint64 got = 0
+    while k <= 99 && got == 0 {                                                      // M6b
+        store8(nm + base, 0)
+        if k != 0 {                                                                  // M7
+            store8(nm + base, 46)
+            cstr_u64_dec(nm + base + 1, 12, k)
+        }
+        if fs_lookup_i(lf, nm) == 0 {
+            if ar_errno() != E_NOENT { return 0 }
+            got = 1
+        } else {
+            k = k + 1
+        }
+    }
+    if got == 0 { return fk_no_rc(i, 4) }
+    if dir_add(lf, nm, i) == 0 {
+        if fk_no_room(ar_errno()) != 0 {                                             // MR1
+            if ar_errno() == E_DIR_FULL { return fk_no_rc(i, 7) }
+            return fk_no_rc(i, 5)
+        }
+        return 0
+    }
+    if st == 2 {
+        // its `..` names the target now (pass 1 saw `..` in slot 1 of its first block)
+        uint64 p0 = in_direct(ri, 0)
+        if bd_read_block(p0, fk_dbuf) == 0 { return 0 }
+        if load32(fk_dbuf + 64) != lf {
+            store32(fk_dbuf + 64, lf)                                                // M3
+            if md_write(p0, fk_dbuf) == 0 { return 0 }
+        }
+        store16(fk_subdirs + lf * 2, load16(fk_subdirs + lf * 2) + 1)
+    }
+    store32(fk_parent + i * 4, lf)
+    store8(fk_reach + i, 1)                                                          // MR2: its path prints
+    uint64 c = 0
+    if st == 2 { c = fk_carry(i) }                                                   // M8
+    fk_carried = fk_carried + c
+    fk_bump(E_FSCK_DID_RECONNECT)
+    fk_fx(E_FSCK_DID_RECONNECT, i)  puts("reconnected")
+    if c != 0 { puts(", ")  print(c)  puts(" inodes under it") }
+    nl()
+    return 1
+}
+
+// Step 4. 0 = device failure.
+fn fk_apply_reconnect() -> uint64 {
+    fk_step = 4
+    fk_kids_build()
+    u8[128] z
+    uint64 zp = z
+    memset(zp, 0, 128)
+    u8[128] rib
+    uint64 ri = rib
+    uint64 lf = 0
+    uint64 i = 2                                     // the root is never unattached
+    while i < fk_n {
+        uint64 st = load8(fk_state + i)
+        if st == 1 || st == 2 {
+            if inode_read(i, ri) == 0 { return 0 }
+            uint64 kind = fk_unatt(i, ri, 1)
+            if kind == 1 {                                                           // M10
+                if inode_write(i, zp) == 0 { return 0 }
+                store8(fk_state + i, 0)
+                fk_bump(E_FSCK_DID_CLEAR)
+                fk_fx(E_FSCK_DID_CLEAR, i)  putsn("cleared: empty, and no directory names it")
+            }
+            if kind == 3 { fk_fx(E_FSCK_RES_UNATTACHED, i)  putsn("left: an entry in a cross-linked block names it") }
+            if kind == 4 { fk_fx(E_FSCK_RES_UNATTACHED, i)  putsn("left: its first block is cross-linked") }
+            if kind == 2 {
+                if lf == 0 {
+                    lf = fk_lf_target()
+                    if lf == FSCK_ERR { return 0 }
+                    if lf == 0 { lf = FK_LF_NONE }
+                }
+                uint64 r = 0
+                if lf == FK_LF_NONE { r = fk_no_rc(i, fk_lf_why) } else { r = fk_reconnect(i, ri, st, lf) }   // M2
+                if r == 0 { return 0 }
+            }
+        }
+        fsck_tick()
+        i = i + 1
+    }
+    return 1
+}
+
+// Step 5. 0 = device failure.
+fn fk_apply_nlink() -> uint64 {
+    fk_step = 5
+    u8[128] lib
+    uint64 li = lib
+    uint64 i = 1
+    while i < fk_n {
+        uint64 st = load8(fk_state + i)
+        if st == 1 || st == 2 {
+            if inode_read(i, li) == 0 { return 0 }
+            uint64 want = 1
+            if st == 2 { want = 2 + load16(fk_subdirs + i * 2) }
+            uint64 have = in_nlink(li)
+            if have != want {
+                if fk_nlink_left(i) != 0 {
+                    fk_fx(E_FSCK_RES_NLINK, i)  puts("left: link count ")  print(have)  putsn(", it is named in, or owns, a cross-linked block")
+                } else {
+                    in_set_nlink(li, want)
+                    if inode_write(i, li) == 0 { return 0 }                          // MN6
+                    fk_fbump(E_FSCK_RES_NLINK, 1)
+                    fk_fxf(E_FSCK_RES_NLINK, i)  puts("link count ")  print(have)  puts(" set to ")  print(want)  nl()
+                }
+            }
+        }
+        fsck_tick()
+        i = i + 1
+    }
+    return 1
+}
+
+// ---- the closing re-check ---------------------------------------------------------------------
+// After step 5 the volume is judged again by a CHECK run, and its count is what FIX returns. The FIX
+// run's own counts (the plan, the would-counts, what was fixed) are kept for fsck_count, fsck_would
+// and fsck_fixed; the re-check's are read with fsck_recheck.
+static u8[256] fk_rck_store
+static u8[256] fk_sv_cnt
+static u8[256] fk_sv_wld
+static u8[256] fk_sv_fix
+// How many findings of `code` the closing re-check of the last FIX found (0 after a CHECK run).
+fn fsck_recheck(uint64 code) -> uint64 {
+    uint64 s = fk_slot(code)
+    if s == 0xFFFFFFFF { return 0 }
+    return load64(fk_rck_store + s * 8)
+}
+fn fk_recheck() -> uint64 {
+    memcpy(fk_sv_cnt, fk_cnt_store, 256)
+    memcpy(fk_sv_wld, fk_wld_store, 256)
+    memcpy(fk_sv_fix, fk_fix_store, 256)
+    uint64 carried = fk_carried
+    uint64 r = fsck_run(FSCK_MODE_CHECK)
+    memcpy(fk_rck_store, fk_cnt_store, 256)
+    memcpy(fk_cnt_store, fk_sv_cnt, 256)
+    memcpy(fk_wld_store, fk_sv_wld, 256)
+    memcpy(fk_fix_store, fk_sv_fix, 256)
+    fk_carried = carried
+    if r == 0 { putsn("fsck: repair confirmed clean") }
+    return r
+}
+
+// The code that names why `fsck fix` did not end clean, given what fsck_run(FIX) returned r != 0:
+//  - FSCK_ERR: the code fsck_run left in ar_errno (the device's, or E_FSCK_NOMEM);
+//  - a refusal (nothing was written, there was no re-check): the code fsck_run's own `refused` line
+//    carries, 535 before 536, as there;
+//  - else the lowest finding the closing re-check still holds. A finding the fix repaired is not one.
+// r != 0 without FSCK_ERR is a refusal or a re-check with findings, so the loop always returns.
+fn fsck_left_code(uint64 r) -> uint64 {
+    if r == FSCK_ERR { return ar_errno() }
+    if fsck_count(E_FSCK_UNREADABLE) != 0 { return E_FSCK_UNREADABLE }
+    if fsck_count(E_FSCK_ROOT_DAMAGED) != 0 { return E_FSCK_ROOT_DAMAGED }
+    // the lowest finding the re-check holds; fk_total sums exactly these codes
+    uint64 c = E_FSCK_DOT
+    while c <= E_FSCK_DIR_SIZE {
+        if fk_is_finding(c) != 0 && fsck_recheck(c) != 0 { return c }      // MLC1
+        c = c + 1
+    }
+    return E_FSCK_RES_UNATTACHED
+}
+
+// What `fsck fix` tells the user when fsck_run(FIX) returned r != 0, and the code to name. Four cases,
+// told apart by r and fk_wrote (1 once the run reached its first write):
+//  - FSCK_ERR, nothing written (the plan could not allocate): `nothing was repaired`;
+//  - FSCK_ERR, the repair had begun (a device failure in a step, or the closing re-check could not
+//    allocate): the fix stopped before it could confirm a clean volume;
+//  - a refusal: fsck_run has said `refused: nothing written`; nothing more to say, the code only;
+//  - the re-check ran and found something: `did NOT produce a clean volume`, and what is left.
+fn fsck_fix_report(uint64 r) -> uint64 {
+    if r == FSCK_ERR {
+        if fk_wrote == 0 { putsn("fsck: nothing was repaired") } else { putsn("fsck: WARNING the fix stopped before it could confirm a clean volume") }
+        return ar_errno()
+    }
+    uint64 code = fsck_left_code(r)
+    if code != E_FSCK_UNREADABLE && code != E_FSCK_ROOT_DAMAGED { putsn("fsck: WARNING repair did NOT produce a clean volume") }
+    return code
+}
+
+// The device failed under a step: stop there, keep its code in ar_errno.
+fn fk_dev_fail(uint64 step) -> uint64 {
+    uint64 code = ar_errno()
+    fk_step = 0
+    if fk_keep == 0 { fk_free_all() }
+    puts("FSCKFIX: stopped in step ")  print(step)  puts(": device error ")  print(code)  nl()
+    ar_set_err(code)
+    return FSCK_ERR
+}
+
+// ---- the run ----------------------------------------------------------------------------------
+
+fn fk_tally() {
+    puts("FSVERIFY: ")  print(fk_total())  puts(" findings:")
+    uint64 c = E_FSCK_DOT
+    while c <= E_FSCK_DIR_SIZE {
+        if fk_is_finding(c) != 0 && fsck_count(c) != 0 { puts(" ")  print(c)  puts(" x")  print(fsck_count(c)) }
+        c = c + 1
+    }
+    nl()
+}
+
+// CHECK: plan, print, write nothing; returns the findings (0 = clean) or FSCK_ERR.
+// FIX: the same plan, then steps 1-5 (THE WRITER), then a closing CHECK run. A plan holding
+// E_FSCK_UNREADABLE (P3) or E_FSCK_ROOT_DAMAGED (P4) writes nothing and returns the plan's findings.
+// Otherwise it returns the closing check's count (0 prints `fsck: repair confirmed clean`), or
+// FSCK_ERR when the device failed, its code left in ar_errno. After a FIX, fsck_count / fsck_would /
+// fsck_fixed still read the FIX run's plan and outcomes; fsck_recheck reads the closing check's.
+fn fsck_run(uint64 mode) -> uint64 {
+    if fs_ready == 0 { putsn("FSVERIFY: no volume mounted")  return FSCK_ERR }
+    if mode != FSCK_MODE_CHECK && mode != FSCK_MODE_FIX { return FSCK_ERR }
+    if mode == FSCK_MODE_FIX { fk_wrote = 0 }
+    fk_free_all()
+    memset(fk_cnt_store, 0, 256)
+    memset(fk_wld_store, 0, 256)
+    memset(fk_fix_store, 0, 256)
+    memset(fk_rck_store, 0, 256)
+    fk_carried = 0
+    fk_lf_why = 0
+    fk_n = sb_inode_count
+    fk_nbad = 0
+    fk_itbad = 0
+    fk_bmp_bad = 0
+    fk_qh = 0
+    fk_qt = 0
+    if fk_alloc_all(fk_n) == 0 {
+        fk_free_all()
+        putsn("FSVERIFY: out of memory")
+        ar_set_err(E_FSCK_NOMEM)
+        return FSCK_ERR
+    }
+    fk_seen_n = (sb_total + 7) / 8
+    fsck_seen = fk_zalloc(fk_seen_n)
+    fk_seen_own = fsck_seen
+    if fsck_seen == 0 {
+        fk_free_all()
+        putsn("FSVERIFY: out of memory")
+        ar_set_err(E_FSCK_NOMEM)
+        return FSCK_ERR
+    }
+    fk_xblk = fk_zalloc(fk_seen_n)
+    fk_ixblk = fk_zalloc(2 * fk_seen_n)
+    if fk_xblk == 0 || fk_ixblk == 0 {
+        fk_free_all()
+        putsn("FSVERIFY: out of memory")
+        ar_set_err(E_FSCK_NOMEM)
+        return FSCK_ERR
+    }
+    fk_ready = 1
+    ar_clear_err()
+    fsck_cross = 0
+    fsck_oor = 0
+    uint64 root_bad = fk_pass1()
+    uint64 planned = 1
+    if root_bad != 0 { planned = 0 }                                     // M12
+    if planned != 0 {
+        fk_xprepass()                                                    // MC1x
+        fk_pass2()
+        fk_pass3()
+        fk_xsweep()                                                      // MX0
+        fk_pass4()
+        fk_pass5()
+    }
+    uint64 total = fk_total()
+    if total == 0 { putsn("FSVERIFY OK") } else {
+        if planned != 0 { fk_tally() }
+        putsn("FSVERIFY: PROBLEMS FOUND")
+    }
+    if mode == FSCK_MODE_FIX {
+        uint64 why = 0
+        if fsck_count(E_FSCK_ROOT_DAMAGED) != 0 { why = E_FSCK_ROOT_DAMAGED }      // M8: P4
+        if fsck_count(E_FSCK_UNREADABLE) != 0 { why = E_FSCK_UNREADABLE }          // M7: P3
+        if why != 0 {
+            if fk_keep == 0 { fk_free_all() }
+            fk_fxhead(why)  putsn("refused: nothing written")
+            return total
+        }
+        fk_wrote = 1
+        uint64 am = fk_apply_meta()
+        fk_wmode = 0
+        if am == 0 { return fk_dev_fail(1) }
+        if bd_flush() == 0 { return fk_dev_fail(1) }                     // M2: step 1 is durable first
+        if fk_apply_set() == 0 { return fk_dev_fail(2) }
+        if bd_flush() == 0 { return fk_dev_fail(2) }
+        if fk_apply_clear() == 0 { return fk_dev_fail(3) }
+        if bd_flush() == 0 { return fk_dev_fail(3) }
+        if fk_apply_reconnect() == 0 { return fk_dev_fail(4) }                       // MS4
+        if bd_flush() == 0 { return fk_dev_fail(4) }                                 // M1: reconnection is durable before nlink
+        if fk_apply_nlink() == 0 { return fk_dev_fail(5) }                           // MS5
+        if bd_flush() == 0 { return fk_dev_fail(5) }
+        if fk_keep == 0 { fk_free_all() }
+        fk_step = 0
+        return fk_recheck()                                                          // M11
+    }
+    if fk_keep == 0 { fk_free_all() }
+    if total == 0 { ar_clear_ok() }
+    return total
+}

@@ -500,7 +500,17 @@ fn fb_try_good() {
     // beg_kexec takes it from -- so the 13.5 MB read is paid once, not twice.
     uint64 dst = beg_upload_base() + 8
     if load32(dst + 0x38) != 0x644d5241 {
-        jr_event(JR_ERR, "fallback", 0, "the known-good slot has no arm64 magic -- staying in the flashed kernel")
+        ar_set_err(E_IMAGE_NOT_ARM64)
+        jr_event(JR_ERR, "fallback", E_IMAGE_NOT_ARM64, "the known-good slot has no arm64 magic -- staying in the flashed kernel")
+        return
+    }
+    // A SLOT SHORTER THAN ITS OWN HEADER SAYS IS NOT ENTERED (D3 site 6), and it
+    // is checked here, before the latch, for kstage_autoboot's reason. A slot
+    // promoted by an older kernel from a truncated image that still booted is
+    // exactly the case.
+    uint64 kc = kimg_size_check(dst, fb_good_len_v())
+    if kc != 0 {
+        beg_kimg_refuse(kc, "good: ", dst, fb_good_len_v(), JR_ERR, "fallback", " -- staying in the flashed kernel")
         return
     }
     uint64 n = fb_good_len_v()
@@ -697,9 +707,12 @@ fn fb_promote_poll(uint64 now) {
     if beg_jumped() == 0 { return }
     if beg_tgt_found == 0 { return }
     if beg_tgt_src_v != 1 { return }
-    // GOOD, AND STILL GOOD. hl_verdict() is re-read every pass rather than
-    // latched at the moment it first said GOOD, so a check that regresses
-    // during the ten minutes resets the clock instead of being outrun by it.
+    // THE CLOCK STARTS ON THE FIRST PASS THAT SEES GOOD, AND A CHECK THAT FAILS
+    // LATER DOES NOT RESTART IT. The verdict is set once per boot: hl_poll
+    // (core/health.kr) evaluates only pending checks and judges only while the
+    // verdict is "none yet". So the zeroing below runs while there is no verdict
+    // yet, or on every pass of a boot judged UNKNOWN or BAD, which never
+    // promotes; after GOOD only a new boot starts the clock again.
     if hl_verdict() != HV_GOOD {
         fb_prom_t0 = 0
         return

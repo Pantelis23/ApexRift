@@ -120,6 +120,64 @@ fn build_exiter() -> uint64 {
     return p
 }
 
+// --- the observability hooks (phone-observe Task 3; plan D1 and D2) -----------
+//
+// core/arxsvc.kr calls a flush hook at the end of every service and a liveness
+// hook from prog_tick. These two stand in for begonia's: each counts its calls
+// and records the one fact the plan's safety argument rests on.
+//
+//   * t_live reads SPSR_EL1, which inside the IRQ handler is the PSTATE of the
+//     code the tick interrupted. M[3:0] == 0 is EL0t: program code. D2 says the
+//     hook only ever runs over program code, and this is what checks it.
+//   * t_flush reads DAIF from inside a service. D2's premise 2 is that every
+//     service runs with IRQs masked, so a tick can never land in the middle of
+//     the console push the real flush does.
+static uint64 t_live_n = 0
+static uint64 t_live_notel0 = 0
+static uint64 t_flush_n = 0
+static uint64 t_flush_unmasked = 0
+static uint64 t_live_notel1 = 0
+static uint64 t_flush_outside = 0
+static u8[8] T_SPSR
+fn t_live(uint64 _now) -> uint64 {
+    t_live_n = t_live_n + 1
+    a64_st_spsr1(T_SPSR)
+    if (load64(T_SPSR) & 0xF) != 0 { t_live_notel0 = t_live_notel0 + 1 }
+    // And the handler itself runs at EL1. Under QEMU this is always true; it is
+    // here for a64emu, whose IRQ path once left the level at EL0 (Morgana_VM
+    // 1229793 fixed it, and this row keeps it fixed on this side).
+    if a64_current_el() != 1 { t_live_notel1 = t_live_notel1 + 1 }
+    return 0
+}
+fn t_flush() -> uint64 {
+    t_flush_n = t_flush_n + 1
+    if (a64_daif_get() & 0x80) == 0 { t_flush_unmasked = t_flush_unmasked + 1 }
+    // D1: the flush runs BEFORE the in-service count drops.
+    if svc_in_service_v() == 0 { t_flush_outside = t_flush_outside + 1 }
+    return 0
+}
+
+// 1000 time_ns calls, then exit 0x66: exactly 1001 services, 1000 of which
+// return through the dispatcher (exit unwinds and never does).
+//   movz x19,#1000 / movz x8,#11 / svc #0 / subs x19,x19,#1 / b.ne -12 /
+//   movz x0,#0x66 / movz x8,#9 / svc #0 / b .
+fn build_looper() -> uint64 {
+    uint64 blk = arena_alloc(64)
+    if blk == 0 { return 0 }
+    uint64 p = (blk + 3) & 0xFFFFFFFFFFFFFFFC
+    store32(p,      0xD2807D13)
+    store32(p + 4,  0xD2800168)
+    store32(p + 8,  0xD4000001)
+    store32(p + 12, 0xF1000673)
+    store32(p + 16, 0x54FFFFA1)
+    store32(p + 20, 0xD2800CC0)
+    store32(p + 24, 0xD2800128)
+    store32(p + 28, 0xD4000001)
+    store32(p + 32, 0x14000000)
+    a64_vec_sync_icache(p, 36)
+    return p
+}
+
 // --- the redistributor search, against an array built in RAM ------------------
 //
 // QEMU virt HAS ONE CORE, so no row that boots it can catch the bug this exists
@@ -179,6 +237,8 @@ fn main() -> uint64 {
     arena_heap_init()
     svc_init()
     svc_stack_init()
+    prog_live_set(fn_addr("t_live"))
+    svc_flush_set(fn_addr("t_flush"))
 
     // --- the controller, the timer, and the mask -----------------------------
     // THE DEVICE TREE FIRST, and the hardcoded pair only as the fallback. This
@@ -234,6 +294,40 @@ fn main() -> uint64 {
     puts("  exiter exit ")  put_hex(erc)  nl()
     row("still runs programs after a kill", erc == 0x55)
     row("a normal program is NOT killed", prog_overruns_v() - o0 == 1)
+
+    // --- the observability hooks (phone-observe D1, D2) ----------------------
+    // NO COUNTS ARE PRINTED HERE. a64emu replays this file against QEMU byte for
+    // byte, and its clock runs on instructions, not wall time.
+    row("live: selftest", prog_live_selftest() == 0)
+    uint64 f0 = t_flush_n
+    uint64 lrc = a64_el0_run(build_looper(), svc_stack_top(), 0)
+    row("live: service calls are counted exactly", lrc == 0x66 && prog_svcs_v() == 1001)
+    row("flush: once per returned service", t_flush_n - f0 == 1000)
+    row("flush: services run with IRQs masked", t_flush_n > 0 && t_flush_unmasked == 0)
+    row("flush: it runs inside the service", t_flush_n > 0 && t_flush_outside == 0)
+    uint64 lrc2 = a64_el0_run(build_looper(), svc_stack_top(), 0)
+    row("live: the count restarts at each launch", lrc2 == 0x66 && prog_svcs_v() == 1001)
+
+    // EXACTLY THE BUDGET: the arming tick, then budget - 1 ticks below the
+    // deadline, then the kill tick, which never calls the hook.
+    uint64 lbud = 30
+    prog_budget_set(lbud)
+    uint64 n0 = t_live_n
+    uint64 src = a64_el0_run(build_spinner(), svc_stack_top(), 0)
+    row("live: the hook runs while a program spins", src == PROG_EXIT_OVERRUN && t_live_n - n0 == lbud)
+    prog_budget_set(3000)
+    row("live: it runs only over EL0 code", t_live_n > 0 && t_live_notel0 == 0)
+    row("live: the hook itself runs at EL1", t_live_n > 0 && t_live_notel1 == 0)
+    row("live: a spinner makes no service calls", prog_svcs_v() == 0)
+
+    // No program is loaded now: every tick lands in this loop, at EL1.
+    uint64 n1 = t_live_n
+    uint64 w0 = a64_ticks_v()
+    uint64 ws = 0
+    while ws < 40000000 {
+        if a64_ticks_v() - w0 >= 6 { ws = 40000000 } else { ws = ws + 1 }
+    }
+    row("live: never with no program loaded", a64_ticks_v() - w0 >= 5 && t_live_n == n1)
 
     puts("fails: ")  a64_dec(fails)  nl()
     if fails == 0 { putsn("PREEMPT OK") }

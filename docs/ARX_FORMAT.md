@@ -252,6 +252,17 @@ call and hope. That is also why unknown flag bits are rejected (code 170).
 Every slot returns a value the caller can test: a program cannot read
 `ar_errno`, which lives in the kernel's globals.
 
+**Services 13–16 are trap-only, and the table does not grow.** The UI services
+(`surface_info` 13, `present` 14, `event_wait` 15, `clock` 16; SP1, `docs/UI.md`)
+are reached by number through `int 0x80` (x86_64) or `SVC` (arm64), never
+through this table: `count` stays **12** and `SVC_COUNT` stays 12
+(`core/arxsvc.kr`). They return **1 on success and a registry code otherwise**
+(`event_wait` returns a count, or `(1 << 63) | code`), because the code is the
+only thing that tells a program which refusal it hit. A **ring-0** caller
+(`run0`) is refused with **407** (`E_UI_PRIVILEGED`) before any other check, by
+`sys_ui` in `core/syscall.kr`: a UI app must be unprivileged. On arm64 only EL0
+reaches the SVC dispatcher, so 407 cannot arise there.
+
 **`proc_exit` (slot 72) does not return.** A slot reached from the program
 would return to it by construction — it runs on the launcher's stack, entered
 through a call — so a real exit needs the launcher's context saved and restored.

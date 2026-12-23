@@ -14,6 +14,20 @@
 //         if mouse_poll() != 0 { redraw(mouse_x(), mouse_y(), mouse_buttons()) }
 //     }
 //
+// mouse_poll() reports the buttons as they STAND after everything pending, so a
+// press and its release that arrive between two polls (a click shorter than the
+// poll interval, or a poll that stalled) leave no trace: the state is the same
+// before and after. A caller that must see every press and release, each at
+// the position where it happened, uses mouse_poll_edge() instead:
+//
+//     loop {
+//         u64 st = mouse_poll_edge()           // call it with interrupts masked
+//         if st != 0 { moved(mouse_x(), mouse_y()) }      // FIRST, with the buttons as they were
+//         if st == 2 { buttons(mouse_buttons()) }         // then the press or release
+//         if st == 3 { cancel() }              // packets were lost: forget what was held
+//         if st == 2 { continue }              // stopped at a change: more may be pending
+//     }
+//
 // Polled, like std/ps2.kr, so it needs no IDT and no PIC setup.
 //
 // THIS MODULE NEVER TOUCHES PORT 0x60. std/ps2.kr owns it and hands mouse
@@ -36,6 +50,7 @@ const u64 MOUSE_FLAG_X_OVF    = 0x40
 const u64 MOUSE_FLAG_Y_OVF    = 0x80
 
 // Device commands (sent through ps2_aux_write).
+const u64 MOUSE_CMD_READ_DATA        = 0xEB
 const u64 MOUSE_CMD_SET_SAMPLE_RATE  = 0xF3
 const u64 MOUSE_CMD_GET_ID           = 0xF2
 const u64 MOUSE_CMD_ENABLE_REPORTING  = 0xF4
@@ -43,6 +58,16 @@ const u64 MOUSE_CMD_DISABLE_REPORTING = 0xF5
 const u64 MOUSE_CMD_SET_DEFAULTS      = 0xF6
 const u64 MOUSE_CMD_RESET             = 0xFF
 const u64 MOUSE_ACK                   = 0xFA
+const u64 MOUSE_REFUSED               = 0xFE     // "send that again": the byte was damaged on the line
+
+// Between two attempts to switch the reporting on again (mouse_due), in TSC cycles: 0.4 to 1 s at 5 to 2 GHz,
+// doubled after each failure up to 32 times that.
+const u64 MOUSE_RETRY_CYCLES     = 2000000000
+const u64 MOUSE_RETRY_CYCLES_MAX = 64000000000
+
+// How many packets a late ACK may come behind when the mouse had not even answered "reporting off": it may go on
+// sending until it gets round to it. 80 ms at 100 packets a second.
+const u64 MOUSE_LATE_PACKETS = 8
 
 // --- state ------------------------------------------------------------------
 
@@ -63,6 +88,24 @@ static u64 mouse_pkt_len  = 3
 // signed arithmetic leaks into the interface.
 static u64 mouse_wheel_up_n   = 0
 static u64 mouse_wheel_down_n = 0
+// Buttons NOT REPORTED until the device says they are up: whether one of them
+// was let go and pressed again is unknown (packets were lost), or the caller
+// asked to forget it (mouse_forget). Same bits as mouse_btn; see mouse_apply.
+static u64 mouse_held_off = 0
+// After a resync a command's ACK may still be on its way: how many packets it may come behind, plus
+// one. 1 as a rule; 2 when a command to the quiet mouse was not answered at all (mouse_command): what it
+// asked for, an ordinary packet, can come late too, ahead of the next command's ACK. More when the mouse
+// may not be quiet (MOUSE_LATE_PACKETS).
+static u64 mouse_ack_late = 0
+// 1 when the reporting was switched off for a resync and could not be switched on again: the mouse is silent, so
+// no later loss would bring it back. When that was found, and how long to leave it alone.
+static u64 mouse_off      = 0
+static u64 mouse_off_at   = 0
+static u64 mouse_off_gap  = 0
+// When mouse_due first had to wait for the rest of a packet, 0 when it has not.
+static u64 mouse_half_at  = 0
+// How many times in a row the mouse was asked for its buttons and did not say (mouse_ask).
+static u64 mouse_unanswered = 0
 // Diagnostics, worth having when a mouse "does nothing".
 static u64 mouse_packets  = 0
 static u64 mouse_resyncs  = 0
@@ -146,6 +189,11 @@ fn mouse_init() -> u64 {
     mouse_wheel_down_n = 0
     mouse_phase = 0
     mouse_btn = 0
+    mouse_held_off = 0
+    mouse_ack_late = 0
+    mouse_off = 0
+    mouse_off_gap = 0
+    mouse_unanswered = 0
     mouse_packets = 0
     ps2_aux_flush()
     ps2_clear_overflow()
@@ -173,24 +221,151 @@ fn mouse_intellimouse_rate(u64 rate) {
 // So bit 3 is used as a DETECTOR only. Recovery tells the DEVICE to restart
 // its own packet index: disable reporting, discard everything buffered, enable
 // again.
+//
+// The keyboard goes on working meanwhile: its bytes are put in its own ring,
+// not mistaken for the mouse's answers (ps2_wait_aux).
+//
+// Answers 1, or 0 when the mouse did not take the last command; then the polls try again later (mouse_due).
 fn mouse_resync() -> u64 {
+    mouse_restart(0, 0)
+    if mouse_off != 0 { return 0 }
+    return 1
+}
+
+// The resync, and between its two halves, when `ask` is 1, the question which buttons are down (mouse_ask,
+// whose answer is returned; PS2_EMPTY without one). `again` is 1 for another attempt at a mouse that is already
+// silent: if it does not answer the first command either, the second is sent without waiting, so that costs one
+// wait. It must be sent: a mouse that obeys and only answers too late has just been switched off.
+fn mouse_restart(u64 ask, u64 again) -> u64 {
+    u64 ans = PS2_EMPTY
+    u64 ok = mouse_quiet()
+    if ok != 0 && ask != 0 { ans = mouse_ask() }
+    if ok == 0 && again != 0 {
+        ps2_aux_write(MOUSE_CMD_ENABLE_REPORTING)
+        mouse_still_off()
+    } else {
+        mouse_resume()
+    }
+    return ans
+}
+
+// Afterwards the mouse sends nothing of its own accord until mouse_resume. 1 when it said so.
+fn mouse_quiet() -> u64 {
     mouse_resyncs = mouse_resyncs + 1
     mouse_phase = 0
-    ps2_aux_write(MOUSE_CMD_DISABLE_REPORTING)
-    ps2_wait_read()
+    mouse_ack_late = 1
+    u64 ok = 0
+    // Until it is quiet an 0xFE is a movement byte (-2) far more often than a refusal.
+    if ps2_aux_write(MOUSE_CMD_DISABLE_REPORTING) != 0 {
+        if mouse_answer(MOUSE_ACK) == MOUSE_ACK { ok = 1 }
+    }
+    if ok == 0 { mouse_ack_late = MOUSE_LATE_PACKETS + 1 }
     ps2_drain()
     ps2_aux_flush()
     ps2_clear_overflow()
-    if ps2_aux_write(MOUSE_CMD_ENABLE_REPORTING) == 0 { return 0 }
-    ps2_wait_read()
+    return ok
+}
+
+// Reporting on again. This is the command that must not fail: without it the pointer is dead.
+fn mouse_resume() {
+    if mouse_command(MOUSE_CMD_ENABLE_REPORTING, 1) != 0 {
+        mouse_off = 0
+        mouse_off_gap = 0
+        return
+    }
+    mouse_still_off()
+}
+
+fn mouse_still_off() {
+    mouse_off = 1
+    mouse_half_at = 0
+    mouse_off_at = rdtsc()
+    if mouse_off_gap == 0 {
+        mouse_off_gap = MOUSE_RETRY_CYCLES
+    } else {
+        if mouse_off_gap < MOUSE_RETRY_CYCLES_MAX { mouse_off_gap = mouse_off_gap * 2 }
+    }
+}
+
+// The mouse is silent and it is time for another attempt. mouse_poll and mouse_poll_edge look at it when the
+// mouse ring is empty; a packet that arrives after all ends it (mouse_feed), and one that is half read is given
+// MOUSE_RETRY_CYCLES more. No longer: its other half may be lost, and then nothing else would end the wait.
+fn mouse_due() -> u64 {
+    if mouse_off == 0 { return 0 }
+    if ps2_aux_next_no() != PS2_EMPTY { return 0 }
+    u64 now = rdtsc()
+    if now - mouse_off_at < mouse_off_gap { return 0 }
+    if mouse_phase != 0 {
+        if mouse_half_at == 0 { mouse_half_at = now }
+        if now - mouse_half_at < MOUSE_RETRY_CYCLES { return 0 }
+    }
     return 1
+}
+
+// One command to a quiet mouse: 1 when it was ACKed. A refusal is answered by sending it again, up to 3 times;
+// silence too when `insist` is 1, at one wait each. A controller that takes no byte is not pressed.
+fn mouse_command(u64 cmd, u64 insist) -> u64 {
+    u64 n = 0
+    while n < 4 {
+        if ps2_aux_write(cmd) == 0 { return 0 }
+        u64 b = mouse_answer(MOUSE_REFUSED)
+        if b == MOUSE_ACK { return 1 }
+        if b == PS2_EMPTY {
+            if mouse_ack_late < 2 { mouse_ack_late = 2 }
+            if insist == 0 { return 0 }
+        }
+        n = n + 1
+    }
+    return 0
+}
+
+// WHICH BUTTONS ARE DOWN, asked of the mouse itself (READ DATA: it ACKs and sends one packet). Only
+// while it is quiet, after mouse_quiet: then no packet of its own can be taken for the answer.
+// Returns the packet's first byte, or PS2_EMPTY when no answer came. The rest is read and thrown
+// away: the motion in it belongs to the gap, and it is not a packet to count or to put in order. It never
+// passes through the ring, and keyboard bytes that come in between go to theirs (ps2_wait_aux).
+// The first wait that ends with nothing ends it all, so a mouse that does not answer costs one
+// wait (ps2_wait_aux), whether it stops before the ACK, after it or inside the packet. One that
+// failed to answer twice in a row is not asked again before the next mouse_init.
+fn mouse_ask() -> u64 {
+    if mouse_unanswered >= 2 { return PS2_EMPTY }
+    mouse_unanswered = mouse_unanswered + 1
+    if mouse_command(MOUSE_CMD_READ_DATA, 0) == 0 { return PS2_EMPTY }
+    u64 b = ps2_wait_aux()
+    if b == MOUSE_ACK { b = ps2_wait_aux() }    // that was a late one, of the command before
+    if b == PS2_EMPTY || b == MOUSE_ACK { return PS2_EMPTY }
+    if (b & MOUSE_FLAG_ALWAYS_1) == 0 { return PS2_EMPTY }
+    mouse_unanswered = 0
+    u64 n = 1
+    while n < mouse_pkt_len {
+        if ps2_wait_aux() == PS2_EMPTY { return b }
+        n = n + 1
+    }
+    return b
+}
+
+// Read the mouse up to the answer to a command: MOUSE_ACK, or `other` (MOUSE_REFUSED) if that comes first.
+// What is left of a packet that was on its way when the command was sent comes before it and is dropped.
+// PS2_EMPTY when no answer came. A movement byte can also be 0xFA, so the real ACK may still
+// follow; mouse_feed skips it (mouse_ack_late).
+fn mouse_answer(u64 other) -> u64 {
+    u64 n = 0
+    while n < 16 {
+        u64 b = ps2_wait_aux()
+        if b == MOUSE_ACK || b == other || b == PS2_EMPTY { return b }
+        n = n + 1
+    }
+    return PS2_EMPTY
 }
 
 // --- polling ----------------------------------------------------------------
 
 // Apply one decoded packet to the cursor.
 fn mouse_apply(u64 flags, u64 xb, u64 yb) {
-    mouse_btn = flags & 0x07
+    // A button being held off is reported again from the first packet that has
+    // it up; the others are reported as they are.
+    mouse_held_off = mouse_held_off & flags
+    mouse_btn = (flags & 0x07) & ~mouse_held_off
 
     // Overflow means the movement value is meaningless; keep the buttons and
     // drop the motion rather than jumping the cursor across the screen.
@@ -230,6 +405,57 @@ fn mouse_apply_wheel(u64 b) {
     }
 }
 
+// THE FRAMING: one byte from the mouse ring. Returns 0: in the middle of a
+// packet. 1: a packet was applied. 2: a packet was applied and it changed a
+// button or turned the wheel. 3: this byte cannot start a packet, the framing is
+// lost and the caller must resync.
+fn mouse_feed(u64 b) -> u64 {
+    if mouse_phase == 0 {
+        // An ACK that arrived after the resync had stopped waiting for it. It
+        // has bit 3 set, so it would pass for the first byte of a packet.
+        if mouse_ack_late != 0 {
+            if b == MOUSE_ACK { return 0 }
+            // So would a refusal. What was refused may be "reporting on" (the late ACK of "reporting off" was
+            // taken for its own): try again later, unless packets show that it is on.
+            if b == MOUSE_REFUSED {
+                if mouse_off == 0 { mouse_still_off() }
+                return 0
+            }
+            mouse_ack_late = mouse_ack_late - 1
+        }
+        // Detector, not a resync point -- see mouse_resync.
+        if (b & MOUSE_FLAG_ALWAYS_1) == 0 { return 3 }
+        mouse_b0 = b
+        mouse_phase = 1
+        return 0
+    }
+    if mouse_phase == 1 {
+        mouse_b1 = b
+        mouse_phase = 2
+        return 0
+    }
+    if mouse_phase == 2 && mouse_pkt_len == 4 {
+        mouse_b2 = b
+        mouse_phase = 3
+        return 0
+    }
+    u64 before = mouse_btn
+    u64 wheel = 0
+    if mouse_phase == 3 {
+        mouse_apply(mouse_b0, mouse_b1, mouse_b2)
+        mouse_apply_wheel(b)
+        wheel = b & 0x0F
+    } else {
+        mouse_apply(mouse_b0, mouse_b1, b)
+    }
+    mouse_phase = 0
+    mouse_off = 0
+    mouse_off_gap = 0
+    mouse_packets = mouse_packets + 1
+    if mouse_btn != before || wheel != 0 { return 2 }
+    return 1
+}
+
 // Non-blocking. Consumes whatever is pending and returns 1 if the cursor or
 // button state changed, else 0.
 fn mouse_poll() -> u64 {
@@ -243,35 +469,101 @@ fn mouse_poll() -> u64 {
     loop {
         u64 b = ps2_aux_pop()
         if b == PS2_EMPTY { break }
-
-        if mouse_phase == 0 {
-            // Detector, not a resync point -- see mouse_resync.
-            if (b & MOUSE_FLAG_ALWAYS_1) == 0 {
-                mouse_resync()
-                break
-            }
-            mouse_b0 = b
-            mouse_phase = 1
-        } else if mouse_phase == 1 {
-            mouse_b1 = b
-            mouse_phase = 2
-        } else if mouse_phase == 2 {
-            if mouse_pkt_len == 4 {
-                mouse_b2 = b
-                mouse_phase = 3
-            } else {
-                mouse_apply(mouse_b0, mouse_b1, b)
-                mouse_phase = 0
-                mouse_packets = mouse_packets + 1
-                changed = 1
-            }
-        } else {
-            mouse_apply(mouse_b0, mouse_b1, mouse_b2)
-            mouse_apply_wheel(b)
-            mouse_phase = 0
-            mouse_packets = mouse_packets + 1
-            changed = 1
-        }
+        u64 r = mouse_feed(b)
+        if r == 3 { mouse_resync()  break }
+        if r != 0 { changed = 1 }
     }
+    if mouse_due() != 0 { mouse_restart(0, 1) }
     return changed
+}
+
+// --- polling, one change at a time ------------------------------------------
+
+// THE LOST CLICK (ApexRift, 2026-12): mouse_poll() consumes every pending packet and
+// leaves only the final button state, so a press and release in one batch are
+// invisible. mouse_edge_step() consumes the ring like mouse_poll() but STOPS right
+// after a packet that changes any button or turns the wheel, leaving the rest of the
+// ring where it is. mouse_x()/mouse_y()/mouse_buttons() and the wheel counters then
+// describe the moment of that press, release or notch exactly, and the next call
+// carries on in order. Motion that came before it, or in the same packet, is already in
+// mouse_x()/mouse_y(): a caller applies the motion first and the button change after.
+//
+// Returns 0: nothing pending. 1: packets consumed and the ring is drained with no such
+// change. 2: stopped after a change; MORE MAY BE PENDING -- call again.
+// 3: the aux ring overflowed or the packet framing is lost; the caller must resync
+// (mouse_poll_edge does). An overflow is answered only when every packet that arrived
+// before it has been handed over. This half never touches a port, so a host can run it
+// over a pre-filled ps2_aux_ring. The caller holds interrupts masked across the call, as the
+// pops must be atomic against the IRQ handlers that append to the same ring (see ps2_drain).
+fn mouse_edge_step() -> u64 { return mouse_edge_step_until(PS2_EMPTY) }
+
+// The same, up to byte number `limit` of std/ps2.kr's count (ps2_key_no(): what came before
+// the oldest key waiting): it also stops, with 0 or 1, at a packet that began after it.
+fn mouse_edge_step_until(u64 limit) -> u64 {
+    if mouse_ready == 0 { return 0 }
+    u64 changed = 0
+    loop {
+        if mouse_phase == 0 && limit != PS2_EMPTY {
+            u64 no = ps2_aux_next_no()
+            if no != PS2_EMPTY && no > limit { return changed }
+        }
+        u64 b = ps2_aux_pop()
+        if b == PS2_EMPTY { break }
+        u64 r = mouse_feed(b)
+        if r >= 2 { return r }
+        if r == 1 { changed = 1 }
+    }
+    if ps2_overflowed() != 0 { return 3 }
+    return changed
+}
+
+// Packets were lost, and what the buttons did in them. `ans` is what the mouse then said (mouse_ask: a
+// packet's first byte, PS2_EMPTY when it said nothing). No button is reported down now. One that is
+// up at the answer reports its next press, though the mouse may send nothing before it: an idle mouse
+// is silent. One that is down is held off until it has been let go, since it may be the old press or a
+// new one and the place it was made is lost. With no answer that is done to the buttons that were down
+// before: any other that shows up pressed was pressed by the user, late but real.
+//
+// What is lost: what was done in the gap itself, from the first byte that found no room to the end of the
+// resync. A press made there and still held is not reported; press again. A button that was down
+// before the loss and is let go and pressed again in the gap looks held, too.
+fn mouse_lost(u64 ans) {
+    if ans == PS2_EMPTY {
+        mouse_held_off = mouse_held_off | mouse_btn
+    } else {
+        mouse_held_off = ans & 0x07
+    }
+    mouse_btn = 0
+}
+
+// mouse_edge_step() over the real device: drain the controller into the rings, step, and
+// resync when the step says so. 0, 1 and 2 as mouse_edge_step(); 3: PACKETS WERE LOST, the
+// device has been resynchronised, and no button is reported down. That is not a release: a
+// caller that had seen a press must CANCEL what it began (no click, no drop). The position
+// is the last one known. Call with interrupts masked.
+fn mouse_poll_edge() -> u64 { return mouse_poll_edge_until(PS2_EMPTY) }
+
+// mouse_poll_edge() for what the mouse did up to byte number `limit` (ps2_key_no()).
+// A caller that reads the keyboard too asks for the oldest key's number, calls this until
+// it no longer answers 2, then takes that key, and so on: both devices in one order. With no
+// key waiting the limit is ps2_last_no().
+fn mouse_poll_edge_until(u64 limit) -> u64 {
+    if mouse_ready == 0 { return 0 }
+    ps2_drain()
+    u64 st = mouse_edge_step_until(limit)
+    if st == 3 { mouse_lost(mouse_restart(1, 0)) }
+    if st == 0 && mouse_due() != 0 { mouse_lost(mouse_restart(1, 1)) }
+    return st
+}
+
+// Forget the input so far, for a caller that starts afresh (a window that has just opened
+// must not be given the clicks made before it existed). What is pending is consumed: the
+// position follows it, its button changes and wheel notches go to nobody, and a button that
+// is down now is not reported until it has been let go and pressed again. Interrupts masked.
+fn mouse_forget() {
+    while mouse_poll_edge() == 2 { }
+    mouse_wheel_up_n = 0
+    mouse_wheel_down_n = 0
+    mouse_held_off = mouse_held_off | mouse_btn
+    mouse_btn = 0
 }

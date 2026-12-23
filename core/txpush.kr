@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// txpush.kr -- the bounded, latched console push (phone-observe D1).
+//
+// WHY THIS EXISTS. A program running on begonia prints into the console ring
+// and nothing moves those bytes to the host until the run ends, because the
+// only thing that services the USB bulk endpoint is the main loop. F1 moves the
+// push to the end of every service call. A push that could wait for a host
+// that has stopped reading would hang the program, so it is BOUNDED and
+// LATCHED:
+//
+//   * at most max_calls CONSECUTIVE service calls that deliver nothing (a
+//     count, the same shape as beg_tx_drain, and the figure that keeps step
+//     with mtu3's own restart threshold -- never move one without the other).
+//     begonia passes BEG_TX_PUSH_CALLS = 200000 = MTU3_TXSTUCK_KICK * 4, the
+//     full TX restart in mtu3_bulk_service, so a give-up against a host that
+//     is not reading spans at most one mtu3_tx_restart();
+//   * a call whose mover reports a DELIVERY (svc_fn() != 0) restarts that
+//     budget. A healthy host therefore never reads as a give-up, however full
+//     the ring was (Task 4 review M5: 200000 polls is about 30 packets at one
+//     per USB frame, and a full 16 KiB ring plus the packet in flight is 33).
+//     The total stays bounded, because nothing refills the ring during a push:
+//     at most (packets pending + 1) * max_calls calls;
+//   * a give-up returns 1, the caller keeps that as its "blocked" latch, and
+//     while it is set a push makes exactly ONE service call, so a host that
+//     never reads costs one packet attempt per call instead of max_calls;
+//   * nothing pending makes no service call at all.
+//
+// COUNT WHAT IS PENDING, NOT WHAT IS QUEUED (Task 4 review C1, plan D1 amended
+// 2026-11-24). count_fn must include a packet the engine still owns. With the
+// ring depth alone, the restart at the 200,000th call re-arms in the same call
+// (then the next <= 512 bytes; since USER STOP 5 step 2 the same packet, see
+// core/txreplay.kr), the ring can read empty, and the give-up reports
+// "not blocked": every printing service then paid the full bound and a queue
+// restart, and none was counted. begonia's count is usb_cdc_tx_count() +
+// mtu3_d_txbusy_v().
+//
+// THE LATCH IS THE PUSH'S OWN (the same review). tx_push_run keeps it in a
+// state block nobody else writes. A latch shared with beg_tx_drain was cleared
+// by the drain's quarter-full rule on the next printed character, so it never
+// held. Both halves are required: the review's model shows each alone changes
+// nothing.
+//
+// The no-host skip is the caller's: beg_tx_push and beg_tx_flush_all test
+// usb_cdc_attached() first (D1, W3); this unit cannot see DTR.
+//
+// PURE ON PURPOSE. It touches no device: the ring depth and the one-packet
+// mover arrive as function pointers, so the QEMU witness can drive it with
+// fakes. Each pointer must be a function returning uint64 (call_ptr rule).
+// This file imports nothing and needs nothing from the embedder.
+//
+// Returns the NEW latch: 0 = not blocked, 1 = blocked.
+//   count_fn() -> uint64   bytes queued or in flight (0 means nothing pending)
+//   svc_fn()   -> uint64   moves at most one packet; non-zero iff a packet was
+//                          DELIVERED by this call (a restart is not a delivery)
+
+fn tx_push_step(uint64 blocked, uint64 count_fn, uint64 svc_fn, uint64 max_calls) -> uint64 {
+    if call_ptr(count_fn) == 0 { return 0 }
+    if blocked != 0 {
+        call_ptr(svc_fn)
+        if call_ptr(count_fn) == 0 { return 0 }
+        return 1
+    }
+    uint64 i = 0
+    while i < max_calls {
+        uint64 moved = call_ptr(svc_fn)
+        if call_ptr(count_fn) == 0 { return 0 }
+        if moved != 0 { i = 0 } else { i = i + 1 }
+    }
+    return 1
+}
+
+// THE STATE BLOCK, the caller's 16 bytes (zero means unlatched, none counted):
+//   +0  the latch       1 after a give-up, 0 once nothing is pending
+//   +8  give-ups        full attempts that gave up
+//
+// tx_push_run(st, ..., full):
+//   full == 0  the per-service push: honours the latch, so a latched call is
+//              ONE service call.
+//   full != 0  the once-per-run flush: ignores the latch (a fresh full attempt,
+//              so a host that came back is found at once) and overwrites it.
+// A give-up is COUNTED exactly when a full attempt gave up: always for
+// full != 0, and for full == 0 only when the latch was clear on entry. A latched
+// call that stays latched is the same give-up continuing, not a new one.
+fn tx_push_run(uint64 st, uint64 count_fn, uint64 svc_fn, uint64 max_calls, uint64 full) -> uint64 {
+    uint64 was = 0
+    if full == 0 { was = load64(st) }
+    uint64 r = tx_push_step(was, count_fn, svc_fn, max_calls)
+    if r != 0 { if was == 0 { store64(st + 8, load64(st + 8) + 1) } }
+    store64(st, r)
+    return r
+}
+fn tx_push_latched(uint64 st) -> uint64 { return load64(st) }
+fn tx_push_gaveups(uint64 st) -> uint64 { return load64(st + 8) }

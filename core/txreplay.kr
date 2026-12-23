@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/txreplay.kr -- a TX queue restart that loses nothing (phone-observe, USER STOP 5 step 2).
+//
+// WHAT WENT WRONG ON THE HANDSET. mtu3_bulk_service restarts the TX queue when a
+// packet stays hardware-owned for MTU3_TXSTUCK_KICK * 4 passes while a host is
+// attached, and the restart used to ABANDON that packet ("it costs at most one
+// packet"). That trade assumed a restart is rare. It is not, against a host that
+// holds the port open and has stopped reading: cdc_acm throttles once the tty
+// buffer is full and stops issuing IN tokens, which looks exactly like a wedge,
+// and the main loop restarts every 200,000 passes for as long as it lasts. Each
+// restart took the next 512 bytes and threw them away, so the ring -- 16 KiB, the
+// NEWEST output, a run's `exit` and `elapsed ms` lines included -- drained into
+// silent loss. Measured 2026-12-07 (`runup flood 1024`, port held open unread,
+// twice, identical): 35 restarts, txstuck +7,000,007 (35 x 200,000), stuckrun 0
+// afterwards, about 18 KB lost uncounted on top of txdrop's 43,543 overwrites.
+//
+// THE REMEDY IS TO RE-OFFER THE SAME PACKET. Only one TX packet is ever
+// outstanding and its bytes stay in QMU_TX_BUF until the next arm, so after a
+// restart the same length is armed again instead of taking new bytes from the
+// ring. A host that is only throttled then gets every byte once it reads again,
+// and the ring keeps the newest 16 KiB (its overwrites are counted in txdrop).
+//
+// NO LOSS; AT MOST ONE PACKET MAY BE DUPLICATED (tx-replay review I-1). That a
+// re-offer is delivered exactly once is NOT established for this hardware. If
+// the engine had already loaded the stuck packet into the EP2-IN FIFO (whether
+// HWO clears on the load or on the bus ACK is unmeasured), the restart does not
+// flush it and the re-offer loads a second copy; and a host that resumes in the
+// restart's own window can complete the packet just before it is re-offered.
+// Either way the host sees up to 512 B twice -- against losing the whole ring,
+// which is what the old restart did. USER STOP 5 step 2 checks it on the
+// handset (the flood's numbered lines must never repeat); if they do, the
+// restart gets an EP2-IN FIFO reset, separately reviewed.
+//
+// IT RE-OFFERS FOREVER, ON PURPOSE (review M-1). A packet-specific wedge -- one
+// the old restart escaped by moving on to new bytes -- would now recur on every
+// cycle, and to the counters it looks like a throttled host. So the consecutive
+// re-offers with no completion between them are counted (+16, the current run;
+// +24, the longest), uncapped: a cap would bring loss back against a host that
+// is legitimately throttled for minutes. A run that keeps climbing while `tp`
+// stands still on a host that IS reading is that wedge.
+//
+// PURE: the state block is the caller's (u8[32]): +0 the length to re-offer
+// (0 = none), +8 how many re-offers there have been, +16 re-offers since the
+// last completion, +24 the longest such run. The witness's restart-modelling
+// fake and mtu3.kr call the same functions.
+
+// At a restart: remember the packet in flight, if there is one. busy is
+// mtu3_d_txbusy; len is the length that packet was armed with (0 for a
+// synthetic wedge, which carries no payload of its own).
+fn txr_note_restart(uint64 st, uint64 busy, uint64 len) {
+    if busy != 0 {
+        store64(st, len)
+    } else {
+        store64(st, 0)
+    }
+}
+
+// Before taking new bytes from the ring: the length to re-arm from the buffer
+// as it stands, or 0 to take from the ring as usual. Consumed once.
+fn txr_replay_take(uint64 st) -> uint64 {
+    uint64 n = load64(st)
+    if n != 0 {
+        store64(st, 0)
+        store64(st + 8, load64(st + 8) + 1)
+        uint64 run = load64(st + 16) + 1
+        store64(st + 16, run)
+        if run > load64(st + 24) { store64(st + 24, run) }
+    }
+    return n
+}
+
+// A packet completed on the bus: the run of re-offers ends (the longest stays).
+fn txr_completed(uint64 st) { store64(st + 16, 0) }
+
+// A new configuration (re-enumeration): nothing noted before it is re-offered,
+// and the run ends -- the next packet's re-offers are a different packet's
+// (re-review M-a). The longest run stays.
+fn txr_new_session(uint64 st) {
+    store64(st, 0)
+    store64(st + 16, 0)
+}
+
+fn txr_replays(uint64 st) -> uint64 { return load64(st + 8) }
+fn txr_replay_run(uint64 st) -> uint64 { return load64(st + 16) }
+fn txr_replay_max(uint64 st) -> uint64 { return load64(st + 24) }

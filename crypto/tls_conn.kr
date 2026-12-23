@@ -441,6 +441,7 @@ fn tls_ca_load(uint64 out_tbl, uint64 cap) -> uint64 {
     if ino == 0 { return nb }
     uint64 n = fs_read(ino, 0, tls_cabuf, 65536)
     if n == 0 { return nb }
+    if n == FS_ERR { return nb }        // unreadable: the built-ins stand
     // NO SEPARATE TRUNCATION GUARD, and mutation testing is why it went.
     //
     // There was an `if n >= 65536 { return 0 }` here, on the theory that a read filling the

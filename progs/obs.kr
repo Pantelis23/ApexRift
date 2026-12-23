@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// progs/obs.kr -- the fixture that makes a program's VISIBILITY measurable on
+// the handset (phone-observe Task 6).
+//
+// WHAT IT IS FOR. F1 (console output reaches the host as it is printed) and F2
+// (the kernel's liveness line every 10 s) are claims about timing on real USB.
+// Testing them needs a program whose output cadence, silence and CPU use are
+// each controlled by an argument. Nothing here is a desktop assertion: its
+// non-vacuity is USER STOP 1, which runs the same commands on the OLD kernel and
+// shows the old behaviour.
+//
+//   obs tick S      one `obs: t=<k>` per wall second, k = 1..S (a chatty,
+//                   steady program: every line should arrive within 1-2 s)
+//   obs quiet S     calibrate 1 s, print the rate, then burn S seconds with NO
+//                   service call (a silent program: the liveness line's case)
+//   obs partial S   `obs: partial ` with no newline, a silent S-second burn,
+//                   then `done` and LF (a liveness line landing mid-line)
+//   obs spin        loop forever with no service call; only the kernel's kill
+//                   (0xE000) ends it
+//   obs flood K     K lines of exactly 64 bytes (a chatty program)
+//
+// Every mode except `partial` prints `obs: start <mode> <n>` first. `tick`, `quiet`
+// and `flood` end with `obs: done` and exit 0; `partial` prints no start line and
+// ends with `done` on its opening line (exit 0). Exit 2 = usage (anything else).
+// Exit 3 = no clock (time_ns returned 0), after an `obs: no clock` line.
+//
+// quiet/partial S MUST STAY <= 28. The burn makes no service call, so S >= ~29 (the
+// calibration second included) runs past the kernel's 30 s overrun budget and ends in
+// the kill (exit 57344, 0xE000), which is `spin`'s behaviour and not quiet's. The 3600
+// clamp below only bounds `tick`; an overrun-by-argument is left possible on purpose.
+//
+// THE BURN IS WALL-CLOCK, NOT A COUNT, for the reason progs/batload.kr gives:
+// iteration-calibrated delays broke on this board the day the caches came on.
+// `quiet` and `partial` calibrate against time_ns and then burn a number of
+// chunks, so the burn contains no service call at all, which is the point.
+import "../std/cstr.kr"
+
+// The trap, not the table: this runs at EL0 (see batload.kr).
+fn svc0(uint64 n) -> uint64 {
+    uint64 r = 0
+    asm { "svc #0" } in(n -> x8) out(x0 -> r)
+    return r
+}
+fn svc2(uint64 n, uint64 a1, uint64 a2) -> uint64 {
+    uint64 r = 0
+    asm { "svc #0" } in(n -> x8, a1 -> x0, a2 -> x1) out(x0 -> r)
+    return r
+}
+
+@builtin_override
+fn write(uint64 fd, uint64 buf, uint64 len) -> uint64 { return svc2(1, buf, len) }
+@builtin_override
+fn time_ns() -> uint64 { return svc0(11) }
+fn cmdline() -> uint64 { return svc0(10) }
+
+// One burn chunk: 2^20 iterations of batload's dependent LCG step, about 1 ms or
+// more. A chunk that short keeps the one service call per poll under 1% of the
+// calibration second (M8). The carried dependency and the stored accumulator are
+// there so the loop cannot be deleted or reordered away.
+static uint64 burn_acc = 1
+fn burn_chunk() {
+    uint64 a = burn_acc
+    uint64 i = 0
+    while i < 1048576 {
+        a = a * 6364136223846793005 + 1442695040888963407
+        a = a ^ (a >> 29)
+        i = i + 1
+    }
+    burn_acc = a
+}
+
+static u8[96] LINE
+
+fn say(uint64 s) { write(1, s, cstr_len(s)) }
+fn say_num(uint64 v) {
+    uint64 n = fmt_uint(LINE, v)
+    write(1, LINE, n)
+}
+// `obs: start <mode> <n>` LF
+fn say_start(uint64 mode, uint64 n) {
+    say("obs: start ")
+    say(mode)
+    say(" ")
+    say_num(n)
+    say("\n")
+}
+fn say_done() { say("obs: done\n") }
+
+// The argument word equals `w` and ends at a space or the end of the string.
+fn is_word(uint64 cl, uint64 w) -> uint64 {
+    if cstr_starts_with(cl, w) == 0 { return 0 }
+    uint64 c = load8(cl + cstr_len(w))
+    if c == 0 { return 1 }
+    if c == 32 { return 1 }
+    return 0
+}
+
+// The number after the mode word, 0 if none.
+fn arg_num(uint64 cl) -> uint64 {
+    uint64 p = cstr_find(cl, 32)
+    if p == CSTR_NOTFOUND { return 0 }
+    return cstr_parse_u64(cstr_skip_spaces(cl + p), 0)
+}
+
+// Chunks burned in one wall second, by counting. 0 only if there is no clock.
+fn calibrate() -> uint64 {
+    uint64 t0 = time_ns()
+    uint64 chunks = 0
+    loop {
+        burn_chunk()
+        chunks = chunks + 1
+        if time_ns() - t0 >= 1000000000 { break }
+    }
+    return chunks
+}
+
+fn mode_tick(uint64 secs) {
+    say_start("tick", secs)
+    uint64 t0 = time_ns()
+    uint64 k = 1
+    while k <= secs {
+        // One chunk between polls, so the wait is CPU work and not a service
+        // storm, and the print lands within a chunk of the second boundary.
+        while time_ns() - t0 < k * 1000000000 { burn_chunk() }
+        say("obs: t=")
+        say_num(k)
+        say("\n")
+        k = k + 1
+    }
+    say_done()
+}
+
+fn mode_quiet(uint64 secs) {
+    say_start("quiet", secs)
+    uint64 c = calibrate()
+    say("obs: calibrated ")
+    say_num(c)
+    say("/s\n")
+    uint64 left = secs * c
+    while left > 0 {
+        burn_chunk()
+        left = left - 1
+    }
+    say_done()
+}
+
+fn mode_partial(uint64 secs) {
+    say("obs: partial ")                // NO newline, on purpose
+    uint64 c = calibrate()
+    uint64 left = secs * c
+    while left > 0 {
+        burn_chunk()
+        left = left - 1
+    }
+    say("done\n")
+}
+
+fn mode_spin() {
+    say_start("spin", 0)
+    loop { burn_chunk() }
+}
+
+// K lines of exactly 64 bytes: `obs: flood <i>`, padded with `x`, then LF.
+fn mode_flood(uint64 k) {
+    say_start("flood", k)
+    uint64 i = 1
+    while i <= k {
+        uint64 j = 0
+        while j < 63 { store8(LINE + j, 120)  j = j + 1 }
+        store8(LINE + 63, 10)
+        memcpy(LINE, "obs: flood ", 11)
+        uint64 n = fmt_uint(LINE + 11, i)
+        // fmt_uint may write a NUL after the digits; put the padding back.
+        store8(LINE + 11 + n, 120)
+        store8(LINE + 63, 10)
+        write(1, LINE, 64)
+        i = i + 1
+    }
+    say_done()
+}
+
+fn usage() -> uint64 {
+    say("usage: obs tick|quiet|partial S | spin | flood K\n")
+    return 2
+}
+
+// The argument is ignored: at EL0 it is a kernel pointer.
+@export
+fn _start(uint64 _services) -> uint64 {
+    return main()
+}
+
+fn main() -> uint64 {
+    uint64 cl = cmdline()
+    if cl == 0 { return usage() }
+    // NO TIME BASE, NO BURN: time_ns 0 means no counter, and every wait here
+    // would spin forever with the watchdog off.
+    if time_ns() == 0 {
+        say("obs: no clock (time_ns returned 0)\n")
+        return 3
+    }
+    // Clamped: a typo reaches this from a shell command.
+    if is_word(cl, "tick") != 0 {
+        uint64 s = arg_num(cl)
+        if s == 0 { return usage() }
+        if s > 3600 { s = 3600 }
+        mode_tick(s)
+        return 0
+    }
+    if is_word(cl, "quiet") != 0 {
+        uint64 s = arg_num(cl)
+        if s == 0 { return usage() }
+        if s > 3600 { s = 3600 }
+        mode_quiet(s)
+        return 0
+    }
+    if is_word(cl, "partial") != 0 {
+        uint64 s = arg_num(cl)
+        if s == 0 { return usage() }
+        if s > 3600 { s = 3600 }
+        mode_partial(s)
+        return 0
+    }
+    if is_word(cl, "spin") != 0 {
+        mode_spin()
+        return 0
+    }
+    if is_word(cl, "flood") != 0 {
+        uint64 k = arg_num(cl)
+        if k == 0 { return usage() }
+        if k > 100000 { k = 100000 }
+        mode_flood(k)
+        return 0
+    }
+    return usage()
+}

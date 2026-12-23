@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// crc32c_nohw.kr -- no hardware half for crypto/crc32c.kr (see that file's header): the table
+// runs. Imported by the arm64 entries (boards/begonia/begonia.kr, tools/crc32c_check_a64.kr).
+// arm64 has crc32cb/crc32cx (KernRift e360a6bf), and the phone's crcbench reading DECIDED against
+// using them on 2026-12-23: crc_ns=35076, read_ns ~829000, ratio_pct=4 against the budget of 25,
+// WITHIN, on this table (docs/BENCHMARKS.md). The table stays.
+
+fn crc32c_hw_probe() -> uint64 {
+    return 0
+}
+
+// Never reached while crc32c_hw_probe() says 0; the table, so a direct call is still right.
+fn crc32c_hw_update(uint64 crc, uint64 buf, uint64 len) -> uint64 {
+    return crc32c_sw_update(crc, buf, len)
+}

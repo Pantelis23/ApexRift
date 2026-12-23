@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// cwd.kr -- per-session working directories over ArFS, validated by the mount
+// generation. The phone's `cd`, `pwd` and every path-taking command sit on this.
+//
+// PURE OVER ARFS: no device, no console, no shell. It holds three slots and the
+// walk that names a directory, so tests/arm64_phrun.kr can prove it under QEMU.
+//
+// IMPORT ORDER. It imports nothing and relies on the embedder having imported
+// std/cstr.kr and core/arfs.kr first (a static must be declared before use, and
+// this file uses arfs.kr's E_* codes and FS_ROOT_INODE).
+//
+// THREE SLOTS: 0 the glass, 1 the cable, 2 everything else (ARSH and the
+// machine's own command lists). A shared directory would let the person at the
+// glass type `cd /tmp` and change which file the cable's `rm x` deletes.
+//
+// A SLOT STORES (inode, mount generation). An inode number means something only
+// on the volume it was taken on, and the phone changes volumes underneath a
+// session in several places (ufs mount/umount/mkfs/rescue, kstage, fstest, errtest).
+// core/arfs.kr counts every mount/mkfs/rescue in fs_mount_gen; a slot whose generation
+// is not current is STALE:
+//   - a slot at the root is root on every volume, so it adopts the generation
+//     silently;
+//   - any other slot is reset to the root and the caller is REFUSED with 507,
+//     because resolving its path from "/" would act on a file nobody named
+//     (`rm notes.txt` typed in /work after a remount would delete /notes.txt).
+// The next command works from "/".
+
+static uint64 E_SH_CWD_STALE = 507
+static uint64 E_SH_CWD_SLOT  = 509
+static uint64 CWD_SLOTS = 3
+// cwd_path writes into a caller buffer of exactly this many bytes. 32 levels of
+// at most 59 characters, each with its '/', and the NUL, are 1921 bytes, so the
+// longest path the walk can produce always fits and no "too small" case exists.
+static uint64 CWD_PATH_MAX = 2048
+static u64[3] cwd_ino            // 0 = never set = root
+static u64[3] cwd_gen
+static u8[2048] CWD_STAGE        // 32 levels x 64 bytes, for cwd_path
+
+// The slot's directory inode, or 0 with 507 when a non-root slot went stale (the
+// slot is reset to the root). A slot number past CWD_SLOTS reads as the root.
+fn cwd_of(uint64 slot) -> uint64 {
+    if slot >= CWD_SLOTS { return FS_ROOT_INODE }
+    uint64 ino = cwd_ino[slot]
+    if ino == 0 { ino = FS_ROOT_INODE }
+    uint64 g = fs_mount_gen_v()
+    if cwd_gen[slot] == g { return ino }
+    cwd_gen[slot] = g
+    if ino == FS_ROOT_INODE { return ino }
+    cwd_ino[slot] = 0
+    return ar_set_err(E_SH_CWD_STALE)
+}
+
+// Move the slot to `path`, resolved against the slot's own directory. 1, or 0
+// with ArFS's code (a missing path) or 145 (not a directory). The slot is
+// UNCHANGED on 0.
+fn cwd_cd(uint64 slot, uint64 path) -> uint64 {
+    // A caller outside this file's contract, not a user typo: its own code (509).
+    if slot >= CWD_SLOTS { return ar_set_err(E_SH_CWD_SLOT) }
+    uint64 base = cwd_of(slot)
+    if base == 0 { return 0 }
+    uint64 target = fs_resolve(base, path)
+    if target == 0 { return 0 }
+    u8[24] st_arr
+    uint64 st = st_arr
+    // fs_stat's return is checked: a dirent naming a free inode fails with 96
+    // and zeroes the buffer, which the type test below would misread as 145.
+    if fs_stat(target, st) == 0 { return 0 }
+    if load64(st) != 2 { return ar_set_err(E_TARGET_NOT_DIR) }
+    // cwd_of above already stamped the slot with the current generation (it adopts
+    // it on the way through), so only the inode moves here.
+    cwd_ino[slot] = target
+    return 1
+}
+
+// Write the slot's absolute path into `out`, a buffer of CWD_PATH_MAX (2048)
+// bytes. 1, or 0 with 142 / 143 / 507 and `out` left an empty string. Prints
+// nothing. There is no capacity argument: the longest possible path (32 levels of
+// 59 characters, 1921 bytes) fits by construction, so a "too small" refusal could
+// only ever describe a caller that broke the contract.
+//
+// The walk is kernel.kr's rebuild_cwd_path: up through "..", naming each level by
+// scanning its PARENT's dirents for the one that holds the child. 143 when the
+// first hop fails (the path would say "/" over an inode that is not the root),
+// 142 when some levels were named but the walk did not reach the root (a real but
+// incomplete prefix): a dirent that is gone, or more than 32 levels (the staging
+// area holds 32; ArFS's own depth limit is a mutable static, and a corrupt `..`
+// cycle never ends, so the cap is what keeps the walk inside CWD_STAGE). Breaking
+// early only ever shortens the path; it never frees or unhooks anything.
+fn cwd_path(uint64 slot, uint64 out) -> uint64 {
+    store8(out, 0)
+    uint64 cur = cwd_of(slot)
+    if cur == 0 { return 0 }
+    uint64 levels = 0
+    u8[64] e_arr
+    uint64 e = e_arr
+    while cur != FS_ROOT_INODE {
+        if levels >= 32 { break }
+        uint64 parent = fs_lookup(cur, "..")
+        if parent == 0 { break }
+        uint64 idx = 0
+        uint64 found = 0
+        loop {
+            // 0 is exhaustion or a failed scan; either leaves `found` at 0, which
+            // stops the walk (fail-closed, as in kernel.kr).
+            if fs_readdir(parent, idx, e) == 0 { break }
+            if cstr_eq(e + 4, ".") == 0 {
+                if cstr_eq(e + 4, "..") == 0 {
+                    if load32(e) == cur {
+                        cstr_copy(CWD_STAGE + levels * 64, e + 4, 64)
+                        found = 1
+                        break
+                    }
+                }
+            }
+            idx = idx + 1
+        }
+        if found == 0 { break }
+        levels = levels + 1
+        cur = parent
+    }
+    if cur != FS_ROOT_INODE {
+        if levels == 0 { return ar_set_err(E_SH_CWD_DRIFT) }
+        return ar_set_err(E_SH_CWD_TRUNCATED)
+    }
+    if levels == 0 {
+        cstr_copy(out, "/", CWD_PATH_MAX)
+        return 1
+    }
+    uint64 i = levels
+    while i > 0 {
+        i = i - 1
+        cstr_append(out, "/", CWD_PATH_MAX)
+        cstr_append(out, CWD_STAGE + i * 64, CWD_PATH_MAX)
+    }
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// rmdir over three sessions' directories.
+//
+// x86_64's fs_rmdir knows ONE cwd (the caller's), so it refuses the caller's own
+// directory and its ancestors (91). The phone has three slots, and a directory
+// another session stands in, or under, must not be freed from under it either.
+// That is checked HERE, before fs_rmdir, because fs_rmdir frees on success (a check
+// after it is too late) and changing it would change a primitive x86_64 shares.
+
+static uint64 E_SH_RMDIR_IN_USE = 508
+static uint64 cwd_rmdir_holder = 0
+
+// After a 508: the slot (0 glass, 1 cable, 2 other) that holds the directory.
+fn cwd_rmdir_holder_v() -> uint64 { return cwd_rmdir_holder }
+
+// The slot's directory for a QUESTION, never an action: its inode when its
+// generation is current, the root otherwise. It neither resets the slot nor raises
+// 507. A stale slot's inode belongs to a volume that is gone, so it cannot be "in"
+// any directory of this one, and on its own next use it reads as "/".
+fn cwd_peek(uint64 slot) -> uint64 {
+    uint64 ino = 0
+    if slot < CWD_SLOTS { ino = cwd_ino[slot] }
+    if ino == 0 { return FS_ROOT_INODE }
+    if cwd_gen[slot] == fs_mount_gen_v() { return ino }
+    return FS_ROOT_INODE
+}
+
+// Remove the directory `path`, resolved against the slot's own directory. 1, or 0
+// with, in this order:
+//   507 the caller's own directory is stale;
+//   ArFS's code for a path that does not resolve (fs_rmdir's, see below);
+//   91  the root (the ancestor of every directory, the caller's included);
+//   90 / ArFS's walk code  another session's walk could not be proven harmless;
+//   508 another session's directory, or one of its ancestors (holder in
+//       cwd_rmdir_holder_v());
+//   then fs_rmdir's own: 145 not a directory, 92 not empty, 91 the caller's own
+//   directory or an ancestor of it.
+// The root test is explicit: without it the loop below would answer 508 for "/",
+// because the root is an ancestor of every slot's directory (the wrong cause).
+fn cwd_rmdir(uint64 slot, uint64 path) -> uint64 {
+    uint64 home = cwd_of(slot)
+    if home == 0 { return 0 }
+    // ArFS's own code for a path that does not resolve (60). The early return is
+    // NOT redundant with fs_rmdir's own resolve: fs_rmdir refuses a "." or ".." leaf
+    // BEFORE resolving ("nope/." would answer 87, not 60), and spec 9b names 60.
+    uint64 victim = fs_resolve(home, path)
+    if victim == 0 { return 0 }
+    if victim == FS_ROOT_INODE { return ar_set_err(E_IS_ANCESTOR) }
+    uint64 s = 0
+    while s < CWD_SLOTS {
+        if s != slot {
+            if fs_is_ancestor(cwd_peek(s), victim) != 0 {
+                // 90 (could not prove) or the walk's own code outranks "it is an ancestor".
+                if ar_errno() != 0 { return 0 }
+                cwd_rmdir_holder = s
+                return ar_set_err(E_SH_RMDIR_IN_USE)
+            }
+        }
+        s = s + 1
+    }
+    return fs_rmdir(home, path, home)
+}

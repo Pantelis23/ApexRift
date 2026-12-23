@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// crc32c_x86.kr -- the x86_64 hardware half of crypto/crc32c.kr (see that file's header).
+//
+// Pure: no imports. Imported by the x86_64 entries only (kernel.kr, tools/crc32c_check.kr);
+// arm64 entries import crypto/crc32c_nohw.kr instead.
+//
+// SSE4.2's `crc32` computes CRC32C (Castagnoli, reflected) on the RAW register -- the same
+// register crc32c_sw_update keeps, no inversion of its own -- so the two paths are
+// interchangeable mid-stream. KernRift encodes it since e360a6bf (ci/KERNRIFT_PIN):
+//   crc32 rax, rcx   F2 REX.W 0F 38 F1 /r   eight bytes (the 64-bit source form)
+//   crc32 rax, cl    F2 REX.W 0F 38 F0 /r   one byte (the tail)
+// REX.W makes the destination 64-bit: the CRC is its low 32 bits and the rest is zeroed, so
+// the result needs no mask. The 8-byte loads are unaligned, which x86_64 allows.
+
+// CPUID.1:ECX bit 20 is SSE4.2 (Intel SDM vol. 2A, CPUID, table "Feature Information Returned
+// in the ECX Register"). Bit 19, its neighbour, is SSE4.1, which has no crc32. Separate from the
+// probe so the harness can feed it exact values.
+fn crc32c_cpuid_sse42(uint64 ecx) -> uint64 {
+    return (ecx >> 20) & 1
+}
+
+// CPUID leaf 1's ECX, raw. Separate from the probe so the harness can compare more of its bits
+// (20 SSE4.2, 19 SSE4.1, 0 SSE3, 23 POPCNT) with /proc/cpuinfo: a wrong leaf, or EBX/EDX read in
+// place of ECX, would otherwise be caught only when it says 0 -- and a wrong 1 on a CPU without
+// SSE4.2 is a #UD in the kernel (leaf 1 EBX bits 16-23 are a CPU count, bit 20 easily set).
+fn crc32c_cpuid1_ecx() -> uint64 {
+    uint64 leaf = 1
+    uint64 sub = 0
+    uint64 _a = 0
+    uint64 _b = 0
+    uint64 c = 0
+    uint64 _d = 0
+    asm { "cpuid" } in(leaf -> rax, sub -> rcx) out(rax -> _a, rbx -> _b, rcx -> c, rdx -> _d)
+    return c & 0xFFFFFFFF
+}
+
+fn crc32c_hw_probe() -> uint64 {
+    return crc32c_cpuid_sse42(crc32c_cpuid1_ecx())
+}
+
+// Only when crc32c_hw_probe() said 1: on a CPU without SSE4.2 `crc32` is #UD.
+fn crc32c_hw_update(uint64 crc, uint64 buf, uint64 len) -> uint64 {
+    uint64 c = crc & 0xFFFFFFFF
+    uint64 i = 0
+    while i + 8 <= len {
+        uint64 w = load64(buf + i)
+        asm { "crc32 rax, rcx" } in(c -> rax, w -> rcx) out(rax -> c)
+        i = i + 8
+    }
+    while i < len {
+        uint64 b = load8(buf + i)
+        asm { "crc32 rax, cl" } in(c -> rax, b -> rcx) out(rax -> c)
+        i = i + 1
+    }
+    return c
+}

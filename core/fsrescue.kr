@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// core/fsrescue.kr -- rebuild a lost ArFS superblock from the volume it described.
+//
+// Block 0 holds only layout: no file data, no names, no pointers but the root's number. For a
+// device of a given size fs_layout() computes nearly all of it, and the rest can be read off
+// the volume (docs/FORMAT.md, "Rebuilding block 0"). So when block 0 alone is blank, the
+// volume is intact and only unreachable. Written for the one case that happened: a probe
+// wrote a zeroed block over it (2026-12-14, docs/PHONE.md).
+//
+// ONLY THE LAST STEP WRITES. A caller keeps its write latch shut for the others.
+//   fs_rescue_check()  proposes a superblock, then reads the whole volume through it: every
+//                      inode, every block pointer, the whole bitmap, every directory entry.
+//                      Any disagreement is a refusal.
+//   fs_rescue_meta()   lists every block that holds metadata, to be saved elsewhere first.
+//   fs_rescue_open()   mounts from memory after a check that passed: files can be read, and
+//                      compared with copies, while block 0 is still blank.
+//   fs_rescue_write()  writes block 0 and nothing else. Once per check that passed.
+//
+// THE CHECK IS THE ONLY ONE THERE WILL BE. fs_mount looks at block 0 alone, and a phone that
+// mounts at boot opens the latch and writes its log at once, into blocks the bitmap calls
+// free. A bitmap that is wrong by then costs somebody's file.
+//
+// IT TICKS ONCE PER INODE (fsck_tick, core/arfs.kr) so that a watchdog resets a phone that hangs
+// and not one that reads a damaged volume.
+//
+// IT DOES NOT REPAIR ANYTHING ELSE. Blocks marked used that nobody owns (LEAKED) are normal
+// after a power cut, cost only space, and are reported and allowed. Everything else fsck can
+// find is a refusal.
+
+static uint64 E_RESCUE_BLOCK0   = 513   // block 0 is not blank: there is something to lose
+static uint64 E_RESCUE_EVIDENCE = 514   // the volume does not match the proposed superblock
+static uint64 E_RESCUE_PENDING  = 515   // a committed journal transaction waits for its nonce
+
+// A directory has direct blocks only (dir_add, fs_readdir), so a bigger size is damage. Walking
+// it instead read the same indirect block for every block claimed, and on the phone that
+// outlasts the watchdog.
+const uint64 RSC_DIR_BLKS = 12
+
+static uint64 rsc_checked = 0   // a check passed; fs_rescue_write takes it and clears it
+static uint64 rsc_version = 0
+static uint64 rsc_orphans = 0
+static uint64 rsc_why     = 0   // the last refusal's reason, for a test to compare
+fn rsc_version_v() -> uint64 { return rsc_version }
+fn rsc_orphans_v() -> uint64 { return rsc_orphans }
+fn rsc_why_v() -> uint64 { return rsc_why }
+
+// The code goes in LAST: fs_verify and every read below set ar_errno for their own reasons.
+fn rsc_refuse(uint64 code, uint64 why) -> uint64 {
+    fs_ready = 0
+    rsc_why = why
+    puts("RESCUE REFUSED: ")
+    putsn(why)
+    return ar_set_err(code)
+}
+
+fn rsc_bit(uint64 blk) -> uint64 {
+    if bmp_load_for(blk) == 0 { return 0 }
+    return bmp_test(blk)
+}
+
+// Every entry of every directory names an allocated inode, and "." names the directory.
+// Returns 0 when it does not. Counts allocated inodes nobody names; that is not fatal.
+fn rsc_dirs_agree() -> uint64 {
+    uint64 refs = alloc(sb_inode_count)
+    memset(refs, 0, sb_inode_count)
+    u8[128] dino
+    uint64 pd = dino
+    u8[128] cino
+    uint64 pc = cino
+    rsc_version = 1
+    uint64 good = 1
+    uint64 i = 1
+    while i < sb_inode_count {
+        if inode_read(i, pd) != 0 {
+            if in_dindirect(pd) != 0 { rsc_version = 2 }
+            uint64 t = in_type(pd)
+            if t != 1 && t != 2 { good = 0 }
+            if t == 2 {
+                uint64 nblk = in_size(pd) / BLOCK_SIZE
+                if nblk == 0 || nblk > RSC_DIR_BLKS { good = 0  nblk = 0 }
+                uint64 b = 0
+                while b < nblk {
+                    uint64 dev = file_bmap(pd, b)
+                    if dev == 0 { good = 0 } else {
+                        if bd_read_block(dev, DIR_BUF) == 0 { good = 0 }
+                        uint64 e = 0
+                        while e < BLOCK_SIZE {
+                            uint64 n = load32(DIR_BUF + e)
+                            if n != 0 {
+                                if n >= sb_inode_count { good = 0 } else {
+                                    if inode_read(n, pc) == 0 { good = 0 }
+                                    if n != i { store8(refs + n, 1) }
+                                }
+                                if load8(DIR_BUF + e + 4) == 0 { good = 0 }
+                            }
+                            e = e + 64
+                        }
+                        if b == 0 {
+                            if load32(DIR_BUF) != i { good = 0 }
+                            if cstr_eq(DIR_BUF + 4, ".") == 0 { good = 0 }
+                            if cstr_eq(DIR_BUF + 68, "..") == 0 { good = 0 }
+                        }
+                    }
+                    b = b + 1
+                }
+            }
+        }
+        fsck_tick()
+        i = i + 1
+    }
+    rsc_orphans = 0
+    i = 2
+    while i < sb_inode_count {
+        if inode_read(i, pc) != 0 { if load8(refs + i) == 0 { rsc_orphans = rsc_orphans + 1 } }
+        i = i + 1
+    }
+    dealloc(refs)
+    return good
+}
+
+// The layout fs_mkfs would give a device of this size, into the sb_* caches. 0 = too small.
+fn rsc_layout() -> uint64 {
+    rsc_checked = 0
+    fs_ready = 0
+    // As fs_mount and fs_mkfs: fs_rescue_open mounts without calling either, and a session's
+    // working directory (core/cwd.kr) would keep its inode number on another volume.
+    fs_mount_gen = fs_mount_gen + 1
+    jfs_reset_txn()
+    fs_bufs_init()
+    uint64 total = bd_block_count()
+    u8[48] lay
+    uint64 pl = lay
+    fs_layout(total, pl)
+    // ONE data block, not fs_mkfs's two: rescue rebuilds block 0 of volumes that already exist, and
+    // a volume an older mkfs made (before /lost+found, ArFS integrity stage 1) holds only the root's.
+    if total < load64(pl + 24) + 1 + JFS_JOURNAL_BLKS { return ar_set_err(E_FMT_DEV_TOO_SMALL) }
+    sb_total       = total
+    sb_bitmap_blk  = 1
+    sb_bitmap_blks = load64(pl + 0)
+    sb_inode_count = load64(pl + 8)
+    sb_inode_tbl   = load64(pl + 16)
+    sb_data_start  = load64(pl + 24)
+    sb_journal_start = 0
+    sb_journal_blks  = 0
+    sb_format_nonce  = 0
+    bmp_resident   = BMP_NONE
+    return 1
+}
+
+static uint64 rsc_list = 0
+static uint64 rsc_max  = 0
+static uint64 rsc_n    = 0
+fn rsc_note(uint64 blk) -> uint64 {
+    if blk < sb_data_start || blk >= sb_total { return 0 }
+    if rsc_n < rsc_max { store32(rsc_list + rsc_n * 4, blk) }
+    rsc_n = rsc_n + 1
+    return 1
+}
+
+// READS ONLY. Every block that holds metadata, as u32s in `list`: block 0, the bitmap, the
+// inode table, the journal's header, each directory's blocks, each file's indirect blocks.
+// It works on a volume the check refuses: pointers outside the data region are left out.
+// Returns how many there are. More than `max` means the list is cut short.
+fn fs_rescue_meta(uint64 list, uint64 max) -> uint64 {
+    if rsc_layout() == 0 { return 0 }
+    rsc_list = list
+    rsc_max  = max
+    rsc_n    = 0
+    uint64 i = 0
+    while i < sb_data_start {
+        if rsc_n < rsc_max { store32(rsc_list + rsc_n * 4, i) }
+        rsc_n = rsc_n + 1
+        i = i + 1
+    }
+    rsc_note(sb_total - JFS_JOURNAL_BLKS)
+    u8[128] mino
+    uint64 pm = mino
+    i = 1
+    while i < sb_inode_count {
+        if inode_read(i, pm) != 0 {
+            if in_type(pm) == 2 {
+                uint64 nblk = in_size(pm) / BLOCK_SIZE
+                if nblk > RSC_DIR_BLKS { nblk = 0 }
+                uint64 b = 0
+                while b < nblk { rsc_note(file_bmap(pm, b))  b = b + 1 }
+            }
+            rsc_note(in_indirect(pm))
+            if rsc_note(in_dindirect(pm)) != 0 {
+                if bd_read_block(in_dindirect(pm), DATA_BUF) != 0 {
+                    uint64 k = 0
+                    while k < BLOCK_SIZE { rsc_note(load32(DATA_BUF + k))  k = k + 4 }
+                }
+            }
+        }
+        fsck_tick()
+        i = i + 1
+    }
+    return rsc_n
+}
+
+static u8[80] RSC_LINE
+fn rsc_hex(uint64 v) -> uint64 {
+    if v < 10 { return 48 + v }
+    return 87 + v
+}
+// One block as text, for tools/rescue_meta.py: `META <n>`, its 128 lines of 32 bytes in hex
+// with a line of zeros as `z`, then `SUM <n> <fnv1a>`. A block that cannot be read is
+// `META <n>` and `UNREADABLE <n>`.
+fn fs_rescue_print(uint64 blk) {
+    puts("META ")  print(blk)  nl()
+    if bd_read_block(blk, DATA_BUF) == 0 { puts("UNREADABLE ")  print(blk)  nl()  return }
+    uint64 h = 0xcbf29ce484222325
+    uint64 i = 0
+    while i < BLOCK_SIZE {
+        uint64 any = 0
+        uint64 k = 0
+        while k < 32 {
+            uint64 v = load8(DATA_BUF + i + k)
+            any = any | v
+            h = (h ^ v) * 0x100000001b3
+            store8(RSC_LINE + k * 2, rsc_hex(v >> 4))
+            store8(RSC_LINE + k * 2 + 1, rsc_hex(v & 15))
+            k = k + 1
+        }
+        store8(RSC_LINE + 64, 0)
+        if any == 0 { putsn("z") } else { putsn(RSC_LINE) }
+        i = i + 32
+    }
+    puts("SUM ")  print(blk)  puts(" ")  print(h)  nl()
+}
+
+// READS ONLY. 1 = the volume agrees with one superblock, now held in the sb_* caches.
+fn fs_rescue_check() -> uint64 {
+    if rsc_layout() == 0 { return 0 }
+    uint64 total  = sb_total
+    uint64 dstart = sb_data_start
+
+    if bd_read_block(0, SB_BUF) == 0 { return 0 }
+    uint64 i = 0
+    while i < BLOCK_SIZE {
+        if load64(SB_BUF + i) != 0 { return rsc_refuse(E_RESCUE_BLOCK0, "block 0 is not blank, so it is not a lost superblock") }
+        i = i + 8
+    }
+
+    // What fs_mkfs pins, wherever the volume has been since: inode 0's marker, and the root
+    // directory as inode 1 with its first block first in the data region.
+    if bd_read_block(sb_inode_tbl, INO_BUF) == 0 { return rsc_refuse(E_RESCUE_EVIDENCE, "the inode table cannot be read") }
+    if load32(INO_BUF) != 0xFF { return rsc_refuse(E_RESCUE_EVIDENCE, "inode 0 is not the reserved marker") }
+    u8[128] rino
+    uint64 pr = rino
+    if inode_read(FS_ROOT_INODE, pr) == 0 { return rsc_refuse(E_RESCUE_EVIDENCE, "there is no root inode") }
+    if in_type(pr) != 2 { return rsc_refuse(E_RESCUE_EVIDENCE, "inode 1 is not a directory") }
+    if in_direct(pr, 0) != dstart { return rsc_refuse(E_RESCUE_EVIDENCE, "the root directory does not start at the first data block") }
+
+    // JOURNALLED OR NOT, BY TWO WITNESSES THAT MUST AGREE: mkfs marks the 64 tail blocks used
+    // and writes a header with the journal's magic at the first of them.
+    uint64 js = total - JFS_JOURNAL_BLKS
+    uint64 used = 0
+    i = js
+    while i < total { used = used + rsc_bit(i)  i = i + 1 }
+    if bd_read_block(js, DATA_BUF) == 0 { return rsc_refuse(E_RESCUE_EVIDENCE, "the tail of the volume cannot be read") }
+    uint64 magic = 0
+    if load32(DATA_BUF + JH_MAGIC) == JFS_MAGIC { magic = 1 }
+    uint64 state = load32(DATA_BUF + JH_STATE)
+    if magic != 0 {
+        if used != JFS_JOURNAL_BLKS { return rsc_refuse(E_RESCUE_EVIDENCE, "a journal header at the tail, but its blocks are not all marked used") }
+        // The transaction's checksum covers the lost nonce, so it can be neither replayed nor
+        // proven stale, and mounting without it could lose a finished write.
+        if state != JFS_STATE_EMPTY { return rsc_refuse(E_RESCUE_PENDING, "the journal holds a transaction that needs the lost nonce") }
+        sb_journal_start = js
+        sb_journal_blks  = JFS_JOURNAL_BLKS
+    }
+
+    // fsck, through the proposed superblock. It reads only; fs_ready is lent to it because it
+    // refuses an unmounted volume. A bitmap it could not read is reported as 0 with no count.
+    fs_ready = 1
+    uint64 clean = fs_verify()
+    fs_ready = 0
+    if clean == 0 && fsck_leaked == 0 && fsck_cross + fsck_oor + fsck_unmarked + fsck_unreadable == 0 {
+        return rsc_refuse(E_RESCUE_EVIDENCE, "the bitmap cannot be read")
+    }
+    if fsck_unreadable != 0 { return rsc_refuse(E_RESCUE_EVIDENCE, "some metadata cannot be read") }
+    if fsck_oor != 0      { return rsc_refuse(E_RESCUE_EVIDENCE, "a block pointer lies outside the data region") }
+    if fsck_cross != 0    { return rsc_refuse(E_RESCUE_EVIDENCE, "a block belongs to two owners") }
+    if fsck_unmarked != 0 { return rsc_refuse(E_RESCUE_EVIDENCE, "a block in use is marked free") }
+    if magic == 0 && used == JFS_JOURNAL_BLKS && fsck_leaked >= JFS_JOURNAL_BLKS {
+        return rsc_refuse(E_RESCUE_EVIDENCE, "the tail is marked used like a journal, with no journal header")
+    }
+    if rsc_dirs_agree() == 0 { return rsc_refuse(E_RESCUE_EVIDENCE, "the directory tree does not hold together") }
+
+    puts("RESCUE: version ")  print(rsc_version)
+    puts(" total ")  print(sb_total)
+    puts(" journal ")  print(sb_journal_blks)
+    puts(" free-blocks ")  print(free_block_count())
+    puts(" free-inodes ")  print(free_inode_count())
+    puts(" leaked ")  print(fsck_leaked)
+    puts(" unnamed ")  print(rsc_orphans)
+    nl()
+    putsn("RESCUE CHECK OK: the volume agrees with this superblock. Nothing was written.")
+    rsc_checked = 1
+    ar_clear_ok()
+    return 1
+}
+
+// Mounts what the check just agreed to, from memory. Block 0 stays blank. What fs_mount leaves
+// behind, so reads work as on any volume; the caller's latch must stay shut.
+fn fs_rescue_open() -> uint64 {
+    if rsc_checked == 0 { return ar_set_err(E_RESCUE_EVIDENCE) }
+    bmp_resident = BMP_NONE
+    if bd_read_block(sb_bitmap_blk, BMP_BUF) == 0 { return 0 }
+    bmp_resident = 0
+    sb_version = rsc_version
+    fs_ready = 1
+    return 1
+}
+
+// Writes block 0, once, and reads it back. The caller mounts: fs_mount is the real test.
+//
+// VERSION: 2 when a file uses the double-indirect tier, else 1. A volume stamped 2 that never
+// used it comes back as 1, which every build reads and fs_stamp_v2 raises when needed.
+// NONCE: only a journalled volume has one, and the lost value is needed only by a pending
+// transaction, which the check refuses. Any new non-zero value serves the next one.
+fn fs_rescue_write() -> uint64 {
+    if rsc_checked == 0 { return ar_set_err(E_RESCUE_EVIDENCE) }
+    rsc_checked = 0
+    fs_ready = 0
+    if sb_journal_blks != 0 {
+        uint64 h = 0xcbf29ce484222325
+        if bd_read_block(sb_bitmap_blk, DATA_BUF) == 0 { return 0 }
+        uint64 i = 0
+        while i < BLOCK_SIZE { h = (h ^ load64(DATA_BUF + i)) * 0x100000001b3  i = i + 8 }
+        sb_format_nonce = h | 1
+    }
+    memset(SB_BUF, 0, BLOCK_SIZE)
+    store32(SB_BUF + SB_MAGIC,         FS_MAGIC)
+    store32(SB_BUF + SB_VERSION,       rsc_version)
+    store32(SB_BUF + SB_BLOCK_SIZE,    BLOCK_SIZE)
+    store32(SB_BUF + SB_TOTAL,         sb_total)
+    store32(SB_BUF + SB_BITMAP_BLK,    sb_bitmap_blk)
+    store32(SB_BUF + SB_INODE_TBL,     sb_inode_tbl)
+    store32(SB_BUF + SB_INODE_COUNT,   sb_inode_count)
+    store32(SB_BUF + SB_DATA_START,    sb_data_start)
+    store32(SB_BUF + SB_ROOT_INODE,    FS_ROOT_INODE)
+    store32(SB_BUF + SB_BITMAP_BLKS,   sb_bitmap_blks)
+    store32(SB_BUF + SB_JOURNAL_START, sb_journal_start)
+    store32(SB_BUF + SB_JOURNAL_BLKS,  sb_journal_blks)
+    store64(SB_BUF + SB_FORMAT_NONCE,  sb_format_nonce)
+    if bd_write_block(0, SB_BUF) == 0 { return 0 }
+    if bd_flush() == 0 { return 0 }
+    if bd_read_block(0, DATA_BUF) == 0 { return 0 }
+    uint64 k = 0
+    while k < BLOCK_SIZE {
+        if load64(DATA_BUF + k) != load64(SB_BUF + k) { return ar_set_err(E_BD_IO_WRITE) }
+        k = k + 8
+    }
+    return 1
+}

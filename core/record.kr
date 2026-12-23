@@ -350,17 +350,30 @@ static uint64 RE_SEQ   = 24
 //                               are journal.kr's own, where the name costs
 //                               nothing and reads better than an unexplained
 //                               11 would
-//  12  BAD-path USB witness     arg is a selector in the top byte and a live
-//                               mtu3/USB counter under it, written once, right
-//                               before boards/begonia/begonia.kr's beg_hl_bad
-//                               resets a jumped kernel that judged itself BAD:
-//                               1 mtu3_d_ready, 2 mtu3_d_txbusy, 3 txpkts,
-//                               4 txbytes, 5 txq, 6 txcpr, 7 usb_cdc_tx_count,
-//                               8 usb_cdc_tx_dropped; code is 0. It exists
+//  12  USB witness              arg is a selector in the top byte and a live
+//                               counter or register under it; code is 0. One
+//                               set per boot at most, from boards/begonia/
+//                               begonia.kr's beg_hl_usb_witness: before
+//                               beg_hl_bad resets a jumped kernel that judged
+//                               itself BAD (tag KX BADU), or when a jumped
+//                               kernel resolves UNKNOWN and stays up (KX UNKU).
+//                               1-8 are the USB transmit counters, 9-33 the
+//                               recovery and queue state, 34-36 the volume, UFS
+//                               and DMA window, 37-38 the boot seq and build,
+//                               39-40 the receive counters; that function lists
+//                               them. `rec tail` prints the selector in hex. It exists
 //                               because the mute-swap hunt on 2026-09-21 had
 //                               two candidate mechanisms -- the pump never
 //                               running at all, or a TX descriptor stuck
 //                               armed -- and no boot had ever recorded which
+//  13  UI app killed by the     arg is the program's exit code (0xE001 or
+//      compositor               0xE002); code is 405 (E_UI_APP_KILLED: the
+//                               quit grace ran out) or 406 (E_UI_APP_HUNG).
+//                               Written by core/compositor.kr's comp_end, in
+//                               the launcher, never in IRQ context: the kill
+//                               site only marks its reason (prog_kill_mark,
+//                               core/arxsvc.kr) and comp_end records it once
+//                               the program is gone (SP1 Plan B, D4, D6)
 // Kinds are added as call sites are, not up front: a table of kinds nothing
 // emits is the same lie as a registry row nothing raises.
 //
@@ -817,7 +830,7 @@ fn rec_latchtest() -> uint64 {
 // ar_strerror does NOT decode; the gate compares that list against the numbers
 // ERRORS.md does not document. Both sides derived, and the answer comes from
 // calling the function rather than reading its source.
-static uint64 REC_CODE_MAX = 476
+static uint64 REC_CODE_MAX = 554
 
 fn rec_undecoded_dump() {
     puts("RECCODES:")

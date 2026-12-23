@@ -156,6 +156,8 @@ fn main() -> uint64 {
     if a64_smp_start(1, 1) != 0xFFFFFFFC { putsn("SMP FAIL: a start with no redistributor array was accepted")  return 1 }
     a64_smp_set_gic(0x080A0000)
     if a64_smp_start(3, 0x10) != 0xFFFFFFFB { putsn("SMP FAIL: an Aff0 no SGI can name was accepted")  return 1 }
+    // THE ANSWER `kexec` ASKS FOR: is any other core running? Not after a refusal.
+    if a64_smp_on_mask() != 0 { putsn("SMP FAIL: a refused start counts as a running core")  return 1 }
     putsn("=== PSCI CPU_ON ===")
 
     puts("primary  mpidr "); hex16(a64_smp_self_mpidr())
@@ -209,6 +211,15 @@ fn main() -> uint64 {
     if a64_smp_start(1, 1) != 0xFFFFFFFE { putsn("SMP FAIL: a slot with a running core was started again")  return 1 }
     if round(3, 1000) != 0 { return 1 }
     putsn("SMP RESTART REFUSED OK")
+    if a64_smp_on_mask() != 6 { putsn("SMP FAIL: the running-core mask is not slots 1 and 2")  return 1 }
+    // Firmware refuses a core that is ALREADY ON (-4), and that answer is a running
+    // core too: it is what a kernel sees when the one before it left a core behind.
+    if (a64_smp_start(5, 2) & 0xFFFFFFFF) != 0xFFFFFFFC { putsn("SMP FAIL: a second start of core 2 was not ALREADY_ON")  return 1 }
+    if a64_smp_slot_started(5) != 0 { putsn("SMP FAIL: an ALREADY_ON core was given a slot")  return 1 }
+    if a64_smp_on_mask() != 38 { putsn("SMP FAIL: an ALREADY_ON core is not in the mask")  return 1 }
+    if a64_smp_start(6, 9) == 0 { putsn("SMP FAIL: a core this machine lacks was started")  return 1 }
+    if a64_smp_on_mask() != 38 { putsn("SMP FAIL: a core that does not exist is in the mask")  return 1 }
+    putsn("SMP ON MASK OK")
 
     // FP ON A SECONDARY. A value that survives d0 is FP enabled on that core.
     if a64_smp_post(1, fn_addr("smpt_fp_job"), 0x1234567890ABCDEF) != 0 { putsn("SMP FAIL: slot 1 busy before the FP job")  return 1 }

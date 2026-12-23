@@ -115,8 +115,15 @@ jobs:
     # burning six hours -- and HARD_RUNS drops 5 -> 3, which is a real reduction
     # in flake sensitivity and is made deliberately: three runs still catch a
     # flake, and a suite that finishes is worth more than a stricter one nobody
-    # has ever seen finish. RAISE IT BACK once a completed run says what the
-    # real duration is and whether 330 has room.
+    # has ever seen finish.
+    #
+    # 2026-12-23: THE ANSWER CAME BACK, AND IT IS "NO ROOM". Run 51283829839
+    # (550c5f8) finished the hard gate in 5h29m07s -- 53 seconds under the
+    # 330 cap, with three runs. Raising the cap to GitHub's 360 buys half an
+    # hour that the next rows would eat. So HARD_RUNS drops 3 -> 2 here, about
+    # 1h30m back. Two runs still see a flake that fires every other run; the
+    # five-run sensitivity lives in the local merge gate (hardtest.sh defaults
+    # to 5 and is run before every merge), not in CI.
     #
     # NOT ADDRESSED HERE, and worth a decision rather than a quiet edit: this
     # job runs on every push. With pushes batched it is one run per session
@@ -125,8 +132,8 @@ jobs:
     # the cost of learning about a flake a day later.
     timeout-minutes: 330
     env:
-      HARD_RUNS: 3
-      # NO PHONE HERE, AND THERE NEVER WILL BE. Six mutation campaigns drive a
+      HARD_RUNS: 2
+      # NO PHONE HERE, AND THERE NEVER WILL BE. Five mutation campaigns drive a
       # real Redmi Note 8 Pro over fastboot; on a runner their logs read
       # `phone-os-project not found at /home/runner/work/` and the baselines
       # fail. That is not a regression, it is the environment -- and six
@@ -134,15 +141,17 @@ jobs:
       # green, which is how a genuine intermittent desktop flake sat underneath
       # them for two runs with nobody looking.
       #
-      # hardtest.sh skips ONLY the six it names, counts them, and puts the
-      # count on its tally line. A new handset campaign is not on that list and
+      # hardtest.sh skips ONLY the six campaigns it names, counts them, and puts
+      # the count on its tally line: the five handset ones (HANDSET_CAMPAIGNS)
+      # and mutate_a64emu_machine, which needs the built phone image
+      # (build-phone/Image) that a runner without phone-os-project cannot make
+      # (PHONE_IMAGE_CAMPAIGNS). A new handset campaign is not on that list and
       # will fail here until someone adds it on purpose, which is the point:
-      # this makes CI honest, not quiet. A SEVENTH, separately named:
-      # mutate_a64emu_machine needs the built phone image (build-phone/Image),
-      # which a runner without phone-os-project cannot make, and is a counted
-      # skip under this variable too (PHONE_IMAGE_CAMPAIGNS in hardtest.sh). Locally the variable is unset and an
-      # unplugged phone still goes red, which is the case that behaviour was
-      # designed for.
+      # this makes CI honest, not quiet. Section 4b adds one more counted skip
+      # on EVERY run, set or not: the handset rows a person proves by hand at a
+      # plan's USER STOP (HANDSET_ROWS), which no gate may type on the phone.
+      # Locally the variable is unset and an unplugged phone still goes red,
+      # which is the case that behaviour was designed for.
       APEX_NO_HANDSET: "1"
     steps:
       - uses: actions/checkout@v4

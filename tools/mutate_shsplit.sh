@@ -24,6 +24,7 @@
 # none of them touches storage, the radio, or the PMIC.
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$DIR/tools/handset_guard.sh" flash || exit 5
 cd "$DIR" || exit 1
 F=boards/begonia/begonia.kr
 BK=/tmp/begonia_shsplit.orig
@@ -100,7 +101,7 @@ run_case M1
 # panel's '[' and its 'A' consumed the arrow.
 echo "=== M2: one escape state machine ==="
 restore
-sed -i 's|beg_sh_esc\[sess\]|beg_sh_esc[0]|g' "$F"
+sed -i 's|beg_sh_esc\[sess\]|beg_sh_esc[0]|g' "$F"   # lines: 11
 grep -q 'beg_sh_esc\[0\]' "$F" || { echo "  M2 did not apply"; exit 2; }
 run_case M2
 
@@ -108,7 +109,7 @@ run_case M2
 # a command typed down the cable never ran.
 echo "=== M3: one CRLF flag ==="
 restore
-sed -i 's|beg_sh_lastcr\[sess\]|beg_sh_lastcr[0]|g' "$F"
+sed -i 's|beg_sh_lastcr\[sess\]|beg_sh_lastcr[0]|g' "$F"   # lines: 4
 grep -q 'beg_sh_lastcr\[0\]' "$F" || { echo "  M3 did not apply"; exit 2; }
 run_case M3
 
@@ -122,14 +123,14 @@ run_case M4
 # M5 -- one cursor position.
 echo "=== M5: one cursor ==="
 restore
-sed -i 's|beg_sh_pos\[sess\]|beg_sh_pos[0]|g' "$F"
+sed -i 's|beg_sh_pos\[sess\]|beg_sh_pos[0]|g' "$F"   # lines: 36
 grep -q 'beg_sh_pos\[0\]' "$F" || { echo "  M5 did not apply"; exit 2; }
 run_case M5
 
 # M6 -- one line length.
 echo "=== M6: one line length ==="
 restore
-sed -i 's|beg_sh_len\[sess\]|beg_sh_len[0]|g' "$F"
+sed -i 's|beg_sh_len\[sess\]|beg_sh_len[0]|g' "$F"   # lines: 27
 grep -q 'beg_sh_len\[0\]' "$F" || { echo "  M6 did not apply"; exit 2; }
 run_case M6
 

@@ -1,0 +1,340 @@
+# The error ladder's texts as the 337 if-code rungs of core/arfs.kr produced them at 2c97aef,
+# read from the old function's own output (SP1 Plan B, B3 fix round 2). S-STRERR compares the
+# record table against these; a deliberate change to a listed text changes this line with it.
+1:block index out of range
+2:device not initialized
+3:heap too small for ramdisk
+4:ramdisk size clamped to fit heap
+5:device read failed
+6:device write failed
+7:device not ready
+8:device timeout
+9:media changed
+10:device read-only
+11:unsupported block size
+12:device smaller than recorded capacity
+13:queue full
+14:flush failed
+15:DMA buffer not usable
+20:mkfs could not allocate root block
+21:device too small for layout
+22:not an ArFS volume
+23:unsupported version
+24:block size mismatch
+25:total blocks exceeds device
+26:inconsistent layout
+27:inode count exceeds table
+28:root inode invalid
+29:bitmap cannot cover volume
+30:volume not cleanly unmounted
+31:no filesystem mounted
+40:no free data block
+41:no free inodes
+42:attempt to free metadata block
+43:attempt to free block out of range
+44:double free of block
+45:bitmap index out of range
+46:inode number out of range
+47:double free of inode
+48:read of unallocated inode
+60:no such file
+61:lookup on non-directory
+62:null child inode
+63:name too long
+64:exists
+65:directory full
+66:could not unhook directory entry
+67:directory block leak
+80:path has too many components
+81:path component is not a directory
+82:broken .. component
+83:path component too long
+84:path prefix too long
+85:final component too long
+86:empty path
+87:refusing .
+88:refusing ..
+89:directory tree too deep
+90:ancestor relationship unprovable
+91:target is an ancestor
+92:not empty
+93:not a regular file
+94:is a directory
+95:recursive removal too deep
+96:invalid inode for stat
+120:offset past end of file
+121:file at maximum size
+122:write ended short
+123:write target is not a file
+124:hole in file read as zeros
+125:truncate target is not a file
+140:missing required argument
+141:no filesystem mounted
+142:cwd path truncated
+143:cwd path drift
+144:self-test refused outside root
+145:target is not a directory
+146:directory .. loops back on itself
+147:container file too small for a header
+148:not an ARX container (bad magic)
+149:unsupported container version
+150:container header size out of range
+151:container built for a different architecture
+152:container is not position-independent
+153:container reserved field is not zero
+154:container load alignment invalid
+155:container checksum mismatch
+156:container table count invalid
+157:container table directory outside file
+158:container needs a table this loader cannot read
+159:container segment table invalid
+160:container segment count invalid
+161:container segment outside file
+162:container segment outside image
+163:container segment filesz exceeds memsz
+164:container segments overlap in memory
+165:container per-segment align must be zero
+166:container image size invalid
+167:not enough heap for the container image
+168:container entry point invalid
+169:file block leaked during truncate
+170:container uses flags this loader does not know
+171:service handle out of range
+172:service handle is not open
+173:no free service handles
+174:kernel heap exhausted
+175:container arch is not one this format defines
+176:arm64 container alignment is below a page
+177:machine override names an unknown mode
+178:declared form factor contradicts probed inputs
+179:image heap exhausted
+180:compiler image produced no output
+181:compiler image reported a compile error
+182:syscall buffer pointer outside the caller's arena
+183:syscall path is not NUL-terminated in-arena
+184:no transmit ring
+185:no receive ring
+186:the card never completed the descriptor
+187:not a dotted-quad address
+188:no reply
+189:no hardware address for the next hop
+190:datagram exceeds the link MTU
+191:no route to host
+192:no echo reply
+193:a connection is already open
+194:connection refused
+195:no answer to the handshake
+196:connection reset by peer
+197:no connection is open
+198:sent data was never acknowledged
+199:no parseable status line
+200:headers never ended
+201:malformed chunked body
+202:no local port is bound
+203:no datagram came back
+204:the resolver did not answer
+205:malformed dns reply
+206:no such name
+207:the name has no address record
+208:the dns reply was truncated
+209:no hardware entropy source
+210:authentication failed
+211:no usable clock
+212:TLS: could not connect
+213:TLS: no record arrived
+214:TLS: the peer sent an alert
+215:TLS: the ServerHello was refused
+216:TLS: a record failed to authenticate
+217:TLS: unexpected handshake message
+218:TLS: no pinned key for this host
+219:TLS: the certificate key is not the pinned one
+220:TLS: the CertificateVerify signature is wrong
+221:TLS: the server's Finished did not match
+222:TLS: could not send
+223:TLS: the peer's key share is a low-order point
+224:the certificate is not valid DER
+225:TLS: the certificate is malformed
+226:TLS: unsupported public key algorithm
+227:no certificate chain to a trusted root
+228:a certificate signature did not verify
+229:a certificate has expired
+230:certificate name does not cover this host
+231:a certificate is not permitted to issue certificates
+232:certificate has an unsupported critical extension
+233:certificate chain too long
+234:no clock to check certificate dates
+235:certificate not authorized for server authentication
+236:leaf key usage forbids signing
+237:a ring-3 program was killed by a CPU exception
+238:no room in arena for the ring-3 exit thunk
+239:record region clobbered by another subsystem
+240:the kernel took a CPU exception at ring 0
+241:a program tried to free a pointer outside its arena
+242:the program arena has no block large enough
+243:a bundled payload ends past the bundle window
+244:a shell buffer cap outgrew its static array
+245:block 0 is not an ArFS superblock
+246:ArFS volume version this build cannot read
+247:ArFS superblock geometry this build cannot mount
+248:redirect output exceeded the capture buffer
+249:no response body to save
+250:wrong URL scheme for this command
+251:persistent volume, not the scratch ramdisk
+252:UFS: no usable GPT on the device
+253:UFS: no partition named userdata
+254:UFS: writes are latched off (read-only)
+255:UFS: device block size is not 4096
+256:UFS: write outside the permitted LBA window
+257:the EL0 gate could not be installed
+258:battery: the PMIC accepted no conversion
+259:battery: this image's AUXADC arithmetic is wrong
+260:no EL0 window: programs would run unisolated
+261:PMIC LDO enabled but its monitor stayed zero
+262:not ext4: no 0xEF53 at the superblock
+263:ext4 feature this reader will not read
+264:device read failed under the ext4 reader
+265:ext4 filesystem contradicts itself
+266:PMIC rejected the voltage selector
+267:connectivity A-die did not identify itself
+268:CONSYS did not come out of reset
+269:SPM domain offset outside the PWR_CON array
+270:BTIF transmitter never reported itself empty
+271:STP payload longer than the 12-bit length field
+272:no client connected before the accept timeout
+273:no STP frame arrived at all
+274:STP frame started and did not complete
+275:no STP frame header found -- stream out of sync
+276:STP frame trailer does not match its payload CRC
+277:command length past the buffer holding it
+278:no DHCP offer came back
+279:a DHCP offer was accepted and never acknowledged
+280:the DHCP server refused the address (NAK)
+281:no memory for a DHCP message
+282:not a module: this container has no MODULE flag
+283:that is a module, not a program
+284:a module with no MODINFO table
+285:a MODINFO table that does not describe itself
+286:a module name that is empty or never terminates
+287:no kernel memory for the module image
+288:the module was built against a different kernel ABI
+289:a module of that name is already loaded
+290:no free module slot
+291:the module's init refused to load
+292:the module returned a descriptor outside its own image
+293:the module's exit function is outside its image
+294:no module of that name is loaded
+295:that module declared no exit and cannot be unloaded
+296:the module refused to be unloaded
+297:no free module command slot
+298:a module command of that name is already registered
+299:the PMIC did not switch the handset off
+300:an XTS length that is not a multiple of 16
+301:XTS has no key installed
+302:this volume is not encrypted
+303:a crypto header this build does not understand
+304:the volume is locked -- no key
+305:wrong passphrase
+306:the device is too small to encrypt
+307:malformed nameConstraints
+308:nameConstraints this build cannot evaluate
+309:a name inside an excluded subtree
+310:a name outside every permitted subtree
+311:malformed container signature table
+312:signed by a key this build does not trust
+313:the container signature does not verify
+314:an unsigned module
+315:no ARSH peer answered
+316:no entropy for an ephemeral key
+317:an ARSH record could not be sent
+318:the ARSH handshake reply never arrived
+319:the host key is not the pinned one
+320:the ARSH handshake does not verify
+321:no ARSH session
+322:an ARSH record larger than the buffer
+323:the ARSH session was cut, not closed
+324:an ARSH record failed authentication
+325:an ARSH record could not be sealed
+326:an unknown ARSH channel opcode
+327:the channel closed without an exit status
+328:the volume is the ramdisk; nothing staged survives a reset
+329:not a multiboot kernel this loader can enter
+330:the image is larger than kstage takes
+331:no /staged.img on this volume
+332:/staged.arm is not a readable arm record
+333:/staged.img is not the image that was armed
+334:the kstage jump latch could not be written
+335:a quoted string that never closes
+336:a chunked body cannot be streamed
+337:the journal could not open, update or append to its log files on the volume
+338:writes to the whole partition need a hand `ufs mount rw` first
+339:the timer is not ticking, so the journal was not started
+340:a cross-boot region lies inside the claimed pstore extent
+341:a cross-boot canary was overwritten between boots
+342:refusing to format a persistent volume nobody asked to format
+343:a boot health check was still undecided at its deadline
+344:the boot health check table is full
+345:this kernel was entered with the MMU or the D-cache already on
+346:bring-up made no progress for 30 s, so the watchdog was not fed
+347:the stamp sentinel is not in the buffer
+348:the stamp sentinel appears more than once in the buffer
+349:the arm record's length is neither the old form nor the new one
+350:nothing on the volume vouches for the buffer kexec was asked to enter
+351:the buffer no longer matches what was read back off the volume
+352:an unstaged swap was asked for on a boot whose volume mounted
+353:that image carries the running kernel's build stamp
+354:bad.lst could not be written
+355:the known-good record is present but unusable
+356:the known-good slot does not match its record
+357:promotion read back different bytes than it wrote
+358:net.cfg is there and does not parse as an SSID and a passphrase
+359:the saved network was not heard on either band
+360:the saved passphrase was refused by the supplicant
+361:the automatic join associated but no address was leased
+362:report.cfg is there and does not parse as an address, a port and a key
+363:the diagnostic report could not reach its collector
+364:the diagnostic report was cut off mid-transfer
+365:the collector never acknowledged the diagnostic report
+366:the staged-image arm bit would not clear, so it boots again
+367:the inbound shell could not take the port it was asked to listen on
+368:an inbound peer's key exchange was refused
+369:an inbound peer did not prove it holds an authorised key
+370:an inbound session broke the protocol or was cut
+371:that file is not a PE image
+372:that PE is for a different processor
+373:that PE has a shape this loader will not run
+374:that PE is too large for the window kexec loads into
+375:the time server's reply was too short to be a message
+376:the time server's reply is not a well-formed message
+377:the time server's reply was not signed by the key we pinned
+378:the time server signed a tree our request is not in
+379:the time server's delegation does not cover the time it asserts
+380:a line in the arsh config does not parse
+381:the arsh config holds as many machines as it can
+382:the arsh identity key can be read by other accounts
+383:no saved arsh profile by that name
+384:no arsh identity key saved
+385:the arsh config directory cannot be reached or written
+386:a CPU rail was set but the buck never reached the requested voltage
+387:a CPU rail raise was refused because VSRAM cache-rail tracking is off
+388:a CPU rail raise exceeds the VSRAM cache-rail tracking ceiling
+389:device read failed while replaying the journal at mount
+390:attempt to free a block inside the journal region
+391:journal transaction exceeded the maximum staged blocks
+392:journal slot holds an unreplayed committed transaction
+393:this arsh mode is not supported on Windows yet
+394:the Windows network stack (Winsock) would not start
+395:the arsh config was not read whole
+396:no phone answered arsh discovery for that host key
+397:no display for a UI surface
+398:present rect exceeds the surface
+399:present flags carry an undefined bit
+400:present buffer not 4-byte aligned
+401:UI service called before surface_info
+402:UI service called from a secondary core
+403:UI output struct too short
+404:event_wait max_events out of range
+405:UI app killed after the quit grace
+406:UI app killed as hung
+407:UI service called from ring 0
+408:uihang value out of range
+409:tz offset malformed or out of range

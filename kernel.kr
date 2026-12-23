@@ -45,6 +45,8 @@ import "core/virtio_blk.kr"
 import "core/errno.kr"
 import "core/arfs.kr"
 import "core/fsjournal.kr"
+import "core/fsrescue.kr"
+import "core/fsck.kr"
 import "tests/fixtures/arx_e2e_fixture.kr"
 import "tests/fixtures/mod_e2e_fixture.kr"
 import "tests/fixtures/mod_sig_fixture.kr"
@@ -55,6 +57,10 @@ import "tests/fixtures/arx_svc_fixture.kr"
 import "tests/fixtures/arx_exit_fixture.kr"
 import "core/arxsvc.kr"
 import "arch/x86_64/arxsvc_x86.kr"
+// SP1 Plan B: UI services 13-16. The compositor is shared and architecture-neutral; the PC layer
+// answers its hooks with this desktop (D2). Exactly one layer per kernel.
+import "core/compositor.kr"
+import "arch/x86_64/comp_pc.kr"
 import "core/arx.kr"
 import "core/module.kr"
 import "crypto/xts.kr"
@@ -73,6 +79,9 @@ import "net/icmp.kr"
 import "crypto/chacha20.kr"
 import "crypto/poly1305.kr"
 import "crypto/sha512.kr"
+import "crypto/crc32c.kr"
+import "crypto/crc32c_x86.kr"
+import "core/crcbench.kr"
 import "tests/sha512test.kr"
 // WPA2's primitives. SHA-1 is here for that and only that -- see crypto/sha1.kr
 // for where it may not go. AES is encryption-only because CCM never needs the
@@ -2385,6 +2394,9 @@ fn cmd_help() {
     putsn("  runup [args]        run the uploaded ARX program")
     putsn("  memclaim            the fixed addresses, audited for overlap")
     putsn("  memclaimtest        self-check the claim audit")
+    putsn("  ui                  the UI compositor: surface, window, counters, IST1 depth")
+    putsn("  tz [+-HH:MM]        the UI time zone (not persisted)")
+    putsn("  uihang [<ticks>]    a UI app's hang budget, 1..2500 ticks")
     putsn("  ansitest            self-check the escape-sequence recogniser")
     putsn("  shqtest             self-check the shell's quoting rules")
     putsn("  tstest              self-check drag-to-scroll arithmetic")
@@ -2392,7 +2404,8 @@ fn cmd_help() {
     putsn("  irqtest             check every PIC vector has an IDT gate")
     putsn("  dindtest            write, verify and free a 14 MiB file")
     putsn("  fsspan              prove the 2nd bitmap block on a > 128 MiB volume")
-    putsn("  fsck [fix]          verify the bitmap agrees with the inodes; `fix` rebuilds it")
+    putsn("  crcbench            time CRC32C against a 4 KiB read; judged at the 25% budget")
+    putsn("  fsck [fix]          check the volume; fix repairs it e2fsck-style (salvage, /lost+found)")
     putsn("  fsjrn               crash-injection self-test of the FS redo-journal engine")
     putsn("  jfsprep yes         REFORMAT this device to a journalled volume and self-test it")
     putsn("  jrtest              the journal's self-test (reformats the ramdisk)")
@@ -2433,9 +2446,11 @@ fn cmd_help() {
     putsn("  disctest <hostkey-64-hex> <seconds>  answer arsh discovery probes (test stand-in)")
     putsn("  modsig [on|off]   modkey [add <64hex>|clear]   module signing")
     putsn("  crypt [status|format|unlock|lock]   whole-volume encryption")
+    putsn("  fs [format|rescue [write]]   make a volume (typed YES), or rebuild a lost superblock")
     putsn("  diagnostics: wptest [yes]  vgacheck  ring3fault <pf|gp|nx|rec>")
     putsn("               ring3busy  ring3hang  ring3spin")
     putsn("  self-tests:  systest fstest errtest arxtest modtest rectest jrtest hltest sttest pgtest")
+    putsn("               bootfstest  the boot's refusal of a persistent disk, on the RAM disk")
     putsn("               nettest tcptest dnstest dhcptest usbtest usbch9test")
     putsn("               usbcdctest tlsrectest tlshstest tlsclienttest tlsfault")
     putsn("               arshtest    ARSH remote-shell transport self-check")
@@ -3565,14 +3580,23 @@ fn run_arx(uint64 arg, uint64 ring3, uint64 name) {
         top = top & 0xFFFFFFFFFFFFFFF0
         rc = ring3_run(entry, top, sarg)
     } else {
+        // GS PUT BACK FIRST, as ring3_run does for ring 3: a program that exited through the SYSCALL
+        // door left it swapped, and a ring-0 program reaching that door would enter with GS base 0
+        // and write through address zero (Fable B3 review M1)
+        sysfast_gs_reset()
         rc = svc_run_program(entry, sarg)
     }
+    // THE ONE TEARDOWN POINT (SPEC 8, D6, D7): the program is gone (svc_kernel_rsp is 0), so no
+    // compositor path can read its buffer; a surface it made is released before the image is.
+    uint64 why = comp_end(rc, name)
     arx_release()
     svc_handles_reset()
     puts(name)
     puts(": exit=")
     print(rc)
     nl()
+    // the reason line for a compositor kill (D6), right under the exit line it explains
+    if why != 0 { comp_say_reason(name, why) }
     // Printed for BOTH, and the ring-0 zero is the half that makes the other
     // half mean something: the counter moves only for traps the CPU stamped
     // CPL 3, so `run` reading 0 and `run3` reading tens of thousands is the
@@ -3831,7 +3855,18 @@ fn cmd_crypt(uint64 args) {
         fs_mkfs_confirm = 1
         if fs_mkfs() == 0 {
             sh_err("crypt", ar_errno())
-            putsn("the volume is encrypted but has no filesystem on it.")
+            if fs_mkfs_cause() != 0 { sh_err("crypt", fs_mkfs_cause()) }     // 548's cause
+            // WHAT THE FORMAT LEFT, as `fs format` says it (fs_mkfs_fail_code): after
+            // 550 the filesystem IS on the volume, only not known durable and not
+            // mounted, and `crypt unlock` mounts it; after 549, or a refusal that
+            // wrote nothing (a fresh bdc_format left nothing to lose), there is none.
+            uint64 fcode = fs_mkfs_fail_code()
+            if fcode != 0 { sh_err("crypt", fcode) }
+            if fcode == E_MKFS_UNFLUSHED {
+                putsn("the volume is encrypted and has a filesystem, not mounted: `crypt unlock` mounts it, or `crypt format` again.")
+            } else {
+                putsn("the volume is encrypted but has no filesystem on it.")
+            }
             return
         }
         jr_start(sys_ticks(), PIT_HZ)
@@ -4008,11 +4043,13 @@ fn cmd_runup(uint64 args) {
     uint64 top = svc_stack_base + SVC_STACK_BYTES - 64
     top = top & 0xFFFFFFFFFFFFFFF0
     uint64 rc = ring3_run(entry, top, sarg)
+    uint64 why = comp_end(rc, "runup")
     arx_release()
     svc_handles_reset()
     puts("runup: exit=")
     print(rc)
     nl()
+    if why != 0 { comp_say_reason("runup", why) }
 }
 
 fn cmd_run(uint64 arg)  { run_arx(arg, 1, "run") }
@@ -4803,6 +4840,145 @@ fn diag_kh(uint64 label, uint64 v) {
     puts(" ")
     put_hex(v)
     nl()
+}
+
+// `ui`: the UI compositor's state (SP1 Plan B, D21), eight lines in a fixed order. Every counter is
+// cumulative since boot. The last line is the IST1 depth: the high-water mark of the stack the
+// `int 0x80` gate runs on, measured against its paint (core/gdt.kr). The kill counts are B6's (0
+// until then), as is the quit-to-teardown time (`-` until then).
+static u64[4] ui_rect_buf
+static u8[8] ui_tz_buf
+fn ui_put_rect(uint64 r) {
+    uint64 i = 0
+    while i < 4 {
+        puts(" ")
+        put_u64(load64(r + i * 8))
+        i = i + 1
+    }
+}
+fn cmd_ui() {
+    if comp_have_v() != 0 {
+        uint64 sz = comp_size_v()
+        puts("ui: surface ")
+        put_u64(sz & 0xFFFF)
+        puts("x")
+        put_u64((sz >> 16) & 0xFFFF)
+        puts(" focus ")
+        put_u64(comp_fg_v())
+        puts(" window")
+        comp_pc_window(ui_rect_buf)
+        ui_put_rect(ui_rect_buf)
+        nl()
+    } else {
+        putsn("ui: surface none")
+    }
+    if comp_pc_last_window(ui_rect_buf) != 0 {
+        puts("ui: last window")
+        ui_put_rect(ui_rect_buf)
+        nl()
+    } else {
+        putsn("ui: last window none")
+    }
+    // the refusals of `present` by code (SPEC 4.3's order: 401 399 400 182 398), then their sum
+    uint64 tot = 0
+    uint64 c = 397
+    while c <= 409 {
+        tot = tot + comp_refused_v(c)
+        c = c + 1
+    }
+    tot = tot + comp_refused_v(182)
+    puts("ui: presents ")
+    put_u64(comp_presents_v())
+    puts(" refused ")
+    put_u64(tot)
+    if comp_refused_v(182) != 0 {
+        puts(" 182=")
+        put_u64(comp_refused_v(182))
+    }
+    c = 397
+    while c <= 409 {
+        if comp_refused_v(c) != 0 {
+            puts(" ")
+            put_u64(c)
+            puts("=")
+            put_u64(comp_refused_v(c))
+        }
+        c = c + 1
+    }
+    puts(" ticks ")
+    put_u64(comp_ticks_v())
+    puts(" frames ")
+    put_u64(comp_pc_frames_v())
+    puts(" kills ")
+    put_u64(comp_kills_v())
+    puts(" (service ")
+    put_u64(comp_kills_svc_v())
+    puts(", timer ")
+    put_u64(comp_kills_timer_v())
+    putsn(")")
+    puts("ui: queue posts ")
+    put_u64(comp_posts_v())
+    puts(" coalesced ")
+    put_u64(comp_coalesced_v())
+    puts(" motion-drops ")
+    put_u64(comp_drop_motion_v())
+    puts(" input-drops ")
+    put_u64(comp_drop_input_v())
+    nl()
+    puts("ui: pointer packets ")
+    put_u64(mouse_packet_count())
+    puts(" resyncs ")
+    put_u64(mouse_resync_count())
+    nl()
+    puts("ui: keyboard bytes lost ")
+    put_u64(ps2_kbd_dropped())
+    nl()
+    puts("ui: last wait ticks ")
+    put_u64(comp_wait_entry_v())
+    puts(" ")
+    put_u64(comp_wait_exit_v())
+    nl()
+    puts("ui: last quit->end ")
+    if comp_quit_end_v() == COMP_NONE { puts("-") } else { put_u64(comp_quit_end_v()) }
+    puts(" ticks, console discarded ")
+    put_u64(comp_pc_last_discarded_v())
+    nl()
+    puts("ui: hang ")
+    put_u64(ui_hang_v())
+    puts(" ticks, tz ")
+    ui_tz_fmt(ui_tz_v(), ui_tz_buf)
+    putsn(ui_tz_buf)
+    puts("ui: ist1 high-water ")
+    put_u64(gdt_ist1_highwater())
+    puts(" of ")
+    put_u64(gdt_kstack_size())
+    putsn(" bytes")
+}
+
+// `tz` (plan D20): no argument prints the zone; `[+-]HH:MM` sets it (not persisted); a malformed or
+// out-of-range offset is E409 and changes nothing.
+fn cmd_tz(uint64 args) {
+    if load8(args) == 0 {
+        ui_tz_fmt(ui_tz_v(), ui_tz_buf)
+        puts("tz: ")
+        putsn(ui_tz_buf)
+        return
+    }
+    uint64 v = ui_tz_set(args)
+    if v != 0 { sh_err("tz", v) }
+}
+
+// `uihang` (plan D20): no argument prints the hang budget; all decimal digits in 1..2500 sets it;
+// anything else is E408 and changes nothing.
+fn cmd_uihang(uint64 args) {
+    if load8(args) == 0 {
+        puts("uihang: ")
+        put_u64(ui_hang_v())
+        putsn(" ticks")
+        return
+    }
+    uint64 v = ui_hang_set(args)
+    if v != 0 { sh_err("uihang", v) }
 }
 
 fn cmd_diag() {
@@ -5785,6 +5961,7 @@ fn cmd_ring3test() {
     if ar_mm_is_user(ar_heap_base) != 0 { putsn("YES (leak!)") } else { putsn("no") }
 
     uint64 r = ring3_run(code, top, 0)
+    comp_end(r, "ring3test")
     arena_free(code)
     puts("ring3 exit: ")
     print(r)
@@ -5837,6 +6014,7 @@ fn cmd_ring3fast() {
     uint64 before = sys_call_count()
     uint64 ubefore = sys_user_call_count()
     uint64 r = ring3_run(code, top, 0)
+    comp_end(r, "ring3fast")
     uint64 delta = sys_call_count() - before
     uint64 udelta = sys_user_call_count() - ubefore
     arena_free(code)
@@ -5924,6 +6102,7 @@ fn cmd_ring3busy() {
     prog_budget_set(20)
     uint64 t0 = sys_ticks()
     uint64 r = ring3_run(c, svc_stack_top(), 0)
+    comp_end(r, "ring3busy")
     uint64 t1 = sys_ticks()
     prog_budget_set(saved)
     arena_free(c)
@@ -5967,6 +6146,7 @@ fn cmd_ring3hang() {
     uint64 o0 = prog_overruns_v()
     uint64 t0 = sys_ticks()
     uint64 r = ring3_run(code, svc_stack_top(), 0)
+    comp_end(r, "ring3hang")
     uint64 t1 = sys_ticks()
     prog_budget_set(saved)
     arena_free(code)
@@ -6013,6 +6193,7 @@ fn cmd_ring3spin() {
     // range-check a RIP instead of merely requiring one.
     uint64 t0 = sys_ticks()
     uint64 r = ring3_run(code, top, 0)
+    comp_end(r, "ring3spin")
     uint64 t1 = sys_ticks()
     arena_free(code)
     puts("ring3 spin exit: ")
@@ -6157,6 +6338,7 @@ fn cmd_ring3fault(uint64 arg) {
     // "the write did not land", which are not the same claim.
     uint64 before = load64(ar_heap_base)
     uint64 r = ring3_run(code, top, 0)
+    comp_end(r, "ring3fault")
     uint64 after = load64(ar_heap_base)
     arena_free(code)
     puts("ring3 fault exit: ")
@@ -6277,15 +6459,33 @@ fn dispatch(uint64 cmd, uint64 args) {
     }
     if cstr_eq(cmd, "fstest") != 0 { cmd_fstest(); return }
     if cstr_eq(cmd, "fsspan") != 0 { fs_span_test(); return }
+    if cstr_eq(cmd, "crcbench") != 0 {
+        if fs_gate("crcbench") == 0 { return }
+        if bd_backend() == BD_BACKEND_RAM {
+            ar_set_err(E_CRCBENCH_RAMDISK)
+            sh_err("crcbench", E_CRCBENCH_RAMDISK)
+            return
+        }
+        cmd_crcbench()
+        return
+    }
     if cstr_eq(cmd, "fsck") != 0 {
         if fs_gate("fsck") == 0 { return }
+        // Anything but `fix` is a usage error, as on the phone: a mistyped `fsck fxi` must not run a
+        // check in place of the repair that was meant.
+        if load8(args) != 0 && cstr_eq(args, "fix") == 0 { sh_usage("fsck [fix]")  return }
         if cstr_eq(args, "fix") != 0 {
-            if fs_repair() != 0 {
-                // Re-verify from disk: prove the rebuilt bitmap really agrees
-                // with the inodes rather than trusting the in-memory result.
-                if fs_verify() != 0 { putsn("fsck: repair confirmed clean") } else { putsn("fsck: WARNING repair did NOT produce a clean volume") }
-            }
-        } else { fs_verify() }
+            // fsck_run(FIX) prints `fsck: repair confirmed clean` itself on a clean re-check. Anything
+            // else is told and named by fsck_fix_report (core/fsck.kr): what was and was not done, and a code.
+            uint64 fr = fsck_run(FSCK_MODE_FIX)
+            if fr != 0 { sh_err("fsck", fsck_fix_report(fr)) }
+        } else {
+            // a check that could not run (no memory) names its code; one that found problems names the
+            // next step with E_FSCK_FOUND (`fsck fix`), after its own `FSVERIFY: PROBLEMS FOUND`
+            uint64 cr = fsck_run(FSCK_MODE_CHECK)
+            if cr == FSCK_ERR { sh_err("fsck", ar_errno()) }
+            if cr != FSCK_ERR && cr != 0 { sh_err("fsck", E_FSCK_FOUND) }
+        }
         return
     }
     if cstr_eq(cmd, "fsjrn") != 0 { jfstest(); return }
@@ -6359,6 +6559,9 @@ fn dispatch(uint64 cmd, uint64 args) {
     if cstr_eq(cmd, "runup")    != 0 { cmd_runup(args); return }
     if cstr_eq(cmd, "ansitest") != 0 { cmd_ansitest(); return }
     if cstr_eq(cmd, "memclaim") != 0 { cmd_memclaim(); return }
+    if cstr_eq(cmd, "ui")       != 0 { cmd_ui(); return }
+    if cstr_eq(cmd, "tz")       != 0 { cmd_tz(args); return }
+    if cstr_eq(cmd, "uihang")   != 0 { cmd_uihang(args); return }
     if cstr_eq(cmd, "memclaimtest") != 0 { memclaim_selftest(); return }
     if cstr_eq(cmd, "resolve")  != 0 { cmd_resolve(args); return }
     if cstr_eq(cmd, "rtime")    != 0 { cmd_rtime(args); return }
@@ -6366,6 +6569,8 @@ fn dispatch(uint64 cmd, uint64 args) {
     if cstr_eq(cmd, "dns")      != 0 { cmd_dns(args); return }
     if cstr_eq(cmd, "run")     != 0 { cmd_run(args);  return }
     if cstr_eq(cmd, "crypt")   != 0 { cmd_crypt(args);  return }
+    if cstr_eq(cmd, "fs")      != 0 { cmd_fs(args);     return }
+    if cstr_eq(cmd, "bootfstest") != 0 { cmd_bootfstest(); return }
     if cstr_eq(cmd, "insmod")  != 0 { cmd_insmod(args); return }
     if cstr_eq(cmd, "rmmod")   != 0 { cmd_rmmod(args);  return }
     if cstr_eq(cmd, "lsmod")   != 0 { cmd_lsmod();      return }
@@ -7146,6 +7351,8 @@ fn wm_contains(uint64 i, uint64 mx, uint64 my) -> uint64 {
     return 1
 }
 fn wm_window_at(uint64 mx, uint64 my) -> uint64 {
+    // THE APP WINDOW IS ALWAYS ON TOP while it lives (plan D8, G22): tested first
+    if NWIN > COMP_PC_SLOT { if wm_contains(COMP_PC_SLOT, mx, my) != 0 { return COMP_PC_SLOT } }
     if wm_contains(wfocus, mx, my) != 0 { return wfocus }
     uint64 i = 0
     while i < NWIN {
@@ -7225,7 +7432,7 @@ fn wm_draw_window(uint64 i) {
     // there is more than one window type to open, it very nearly is.
     fb_rect(fbp, x + w - 20, y + 7, 10, 10, NORD_BAD)
     fb_rect_outline(fbp, x, y, w, h, NORD_SEL)
-    if wtype[i] == 0 { wm_draw_terminal(x + 8, y + 30) } else { wm_draw_sysmon(x + 12, y + 34) }
+    if wtype[i] == 0 { wm_draw_terminal(x + 8, y + 30) } else { if wtype[i] == 1 { wm_draw_sysmon(x + 12, y + 34) } else { comp_pc_draw_client(i) } }
 }
 
 // Draw at most `cells` characters of `str`, with an ellipsis if it was cut.
@@ -7357,10 +7564,11 @@ fn wm_render() {
     fb_fill(fbp, NORD_BG)
     uint64 i = 0
     while i < NWIN {
-        if i != wfocus { wm_draw_window(i) }
+        if i != wfocus && wtype[i] != 2 { wm_draw_window(i) }
         i = i + 1
     }
-    wm_draw_window(wfocus)                       // focused window on top
+    if wtype[wfocus] != 2 { wm_draw_window(wfocus) }   // focused window on top
+    if NWIN > COMP_PC_SLOT { wm_draw_window(COMP_PC_SLOT) }   // the app window is always on top (D8)
     // THE PANEL IS DRAWN AFTER THE WINDOWS, not before. Theirs is not a
     // window-manager strut this compositor honours -- there is no reservation
     // machinery -- so a window dragged upwards would otherwise paint over it.
@@ -7568,6 +7776,45 @@ fn wm_init() -> uint64 {
     return 1
 }
 
+// The desktop's own pointer step, after one mouse_poll_edge(), IN THE ORDER IT HAPPENED: that poll stops
+// right after a press, a release or a wheel notch, so whatever moved did so before it. The motion first, with the
+// drag as it was (a drag ends where the button was let go), then the left button. B8, the lost click: mouse_poll()
+// reported only the buttons' final state, so a press and its release in one batch (a stalled loop, a short click)
+// left no edge. When packets were lost (its answer 3) no button is reported down until it has been let go and
+// pressed again, so here a drag stops where it is; nothing on the desktop acts on a release, so there is no more to cancel.
+static uint64 desk_was_down = 0
+fn desk_pointer_step() {
+    uint64 down = 0
+    if (mouse_buttons() & MOUSE_BTN_LEFT) != 0 { down = 1 }
+    if dragging != 0 { wm_drag(mouse_x(), mouse_y()) }
+    if down != desk_was_down {
+        if down != 0 { wm_mouse_down(mouse_x(), mouse_y()) } else { dragging = 0 }
+        desk_was_down = down
+    }
+    // THE WHEEL SCROLLS THE TERMINAL, three lines a notch -- the
+    // step most desktops use. Unlike a key it does not return the
+    // view to live: scrolling is what the reader is doing.
+    uint64 wup = mouse_take_wheel_up()
+    uint64 wdn = mouse_take_wheel_down()
+    if wup != 0 { term_scroll_view(wup * 3, 0) }
+    if wdn != 0 { term_scroll_view(0, wdn * 3) }
+}
+
+// The desktop loop's pointer pass: `first` is the answer the pass already has, and while it is 2 more may be
+// waiting. Bounded, so a flood still gets a frame drawn; the next pass takes the rest.
+fn desk_pointer(uint64 first) {
+    uint64 st = first
+    uint64 stops = 0
+    desk_pointer_step()
+    while comp_stop_more(st, stops) != 0 {
+        cli()
+        st = mouse_poll_edge()
+        sti()
+        desk_pointer_step()
+        stops = stops + 1
+    }
+}
+
 @noreturn
 fn wm_run() {
     // The GOP console lets go of the framebuffer HERE, not in wm_init: this
@@ -7590,7 +7837,6 @@ fn wm_run() {
     prompt()
     wm_render()
 
-    uint64 was_down = 0
     loop {
         // cli() guards ONLY the ring drain: ps2_drain() appends to the same
         // rings the IRQ1/IRQ12 handlers do, so popping must be atomic against
@@ -7604,7 +7850,7 @@ fn wm_run() {
         // 295b512) plus full GP save/restore in the stubs below, so the timer
         // no longer has to skip ticks during a long drag.
         cli()
-        uint64 m = mouse_poll()
+        uint64 m = mouse_poll_edge()
         uint64 k = ps2_poll()
         uint64 s = serial_poll()
         uint64 sec = tick_count / 100
@@ -7615,22 +7861,7 @@ fn wm_run() {
         if s != 0 { act = 1 }
         if sec != last_sec { act = 1; last_sec = sec }
         if act != 0 {
-            if m != 0 {
-                uint64 down = 0
-                if (mouse_buttons() & MOUSE_BTN_LEFT) != 0 { down = 1 }
-                if down != was_down {
-                    if down != 0 { wm_mouse_down(mouse_x(), mouse_y()) } else { dragging = 0 }
-                    was_down = down
-                }
-                if dragging != 0 { wm_drag(mouse_x(), mouse_y()) }
-                // THE WHEEL SCROLLS THE TERMINAL, three lines a notch -- the
-                // step most desktops use. Unlike a key it does not return the
-                // view to live: scrolling is what the reader is doing.
-                uint64 wup = mouse_take_wheel_up()
-                uint64 wdn = mouse_take_wheel_down()
-                if wup != 0 { term_scroll_view(wup * 3, 0) }
-                if wdn != 0 { term_scroll_view(0, wdn * 3) }
-            }
+            if m != 0 { desk_pointer(m) }
             // EVERYTHING ALREADY WAITING, THEN ONE FRAME. This took one key per
             // pass and repainted the whole desktop after each, so a line pasted
             // into the serial console arrived at the frame rate -- measured
@@ -7714,8 +7945,22 @@ fn irq0_handle() {
     // The same shape apex_fault_dispatch already uses to kill a faulting ring-3
     // program from inside the fault handler; prog_tick is what decides that the
     // interrupted context is the PROGRAM's own code and not a service call.
-    if prog_tick(tick_count) != 0 {
+    //
+    // EVERY KILL HERE MARKS ITS REASON FIRST (SP1 Plan B, D4): prog_kill_mark
+    // records the exit code for the launcher's comp_end and disarms both
+    // verdicts for the rest of this launch, so a tick in the few instructions
+    // between svc_exit_asm's popfq and ring3_run's svc_kernel_rsp = 0 cannot
+    // kill a second time (Review Focus 2). Then the UI verdict (SPEC 8): a quit
+    // the app has ignored past its grace, or a UI app hung in its own code.
+    // ui_timer_verdict only READS compositor state; this handler writes none.
+    if prog_tick(sys_ticks()) != 0 {
+        prog_kill_mark(PROG_EXIT_OVERRUN)
         svc_proc_exit(PROG_EXIT_OVERRUN)
+    }
+    uint64 uk = ui_timer_verdict(sys_ticks())
+    if uk != 0 {
+        prog_kill_mark(uk)
+        svc_proc_exit(uk)
     }
 }
 
@@ -8727,6 +8972,77 @@ fn uefi_install_bin(uint64 name, uint64 buf, uint64 len) -> uint64 {
     return 1
 }
 
+// ---------------------------------------------------------------------------
+// crcbench: CRC32C of a 4 KiB block against a 4 KiB bd_read_block of sb_data_start.
+// Read-only. Refused on the RAM disk (E520): a memcpy "read" would judge the budget against
+// nothing. On an ENCRYPTED volume read_ns includes the XTS decryption, which is the spec's
+// wording: the CRC is weighed against what a real read costs. Each figure is the MEDIAN of
+// CRCBENCH_RUNS runs (core/crcbench.kr). The clock is the TSC,
+// because mod_host_time_ns() here is tick_count * 10 ms and cannot time a microsecond; the
+// TSC rate is measured once against the PIT tick (5 ticks = 50 ms), so the figures are real
+// nanoseconds only to the accuracy of that calibration. The RATIO does not depend on it.
+// EVERY TIMED CRC IS CHECKED (E521): right after it is timed, the CRC must equal the table path's
+// CRC of the same bytes, so the figure cannot come from a timed region that did no work. This
+// replaced a speed floor (crc_ns >= 1000), which a hardware CRC (under a microsecond) fails.
+static u8[4096] crcb_buf
+static u64[CRCBENCH_RUNS] crcb_crc
+static u64[CRCBENCH_RUNS] crcb_rd
+static uint64 crcb_sink = 0     // keeps the CRC result live
+static uint64 crcb_hz = 0
+
+fn crcb_calibrate() -> uint64 {
+    if crcb_hz != 0 { return crcb_hz }
+    uint64 spin = 0
+    uint64 t = tick_count
+    while tick_count == t {              // align to a tick edge
+        spin = spin + 1
+        if spin > 2000000000 { return 0 }
+    }
+    uint64 t0 = rdtsc()
+    uint64 t1 = tick_count
+    while tick_count < t1 + 5 {
+        spin = spin + 1
+        if spin > 4000000000 { return 0 }
+    }
+    uint64 dt = rdtsc() - t0
+    crcb_hz = dt * PIT_HZ / 5            // 5 ticks -> per second
+    return crcb_hz
+}
+
+fn cmd_crcbench() {
+    uint64 hz = crcb_calibrate()
+    if hz == 0 { putsn("crcbench: no timer"); return }
+    uint64 i = 0
+    memset(crcb_buf, 0xA5, 4096)
+    if bd_read_block(sb_data_start, crcb_buf) == 0 { putsn("crcbench: read failed"); return }
+    while i < CRCBENCH_RUNS {
+        crcb_sink = 0
+        uint64 a = rdtsc()
+        crcb_sink = crc32c(crcb_buf, 4096)
+        uint64 b = rdtsc()
+        crcb_crc[i] = (b - a) * 1000000000 / hz
+        if crcb_sink != ((crc32c_sw_update(0xFFFFFFFF, crcb_buf, 4096) ^ 0xFFFFFFFF) & 0xFFFFFFFF) {
+            ar_set_err(E_CRCBENCH_MISMATCH)
+            sh_err("crcbench", E_CRCBENCH_MISMATCH)
+            return
+        }
+        a = rdtsc()
+        uint64 r = bd_read_block(sb_data_start, crcb_buf)
+        b = rdtsc()
+        crcb_rd[i] = (b - a) * 1000000000 / hz
+        if r == 0 { putsn("crcbench: read failed"); return }
+        i = i + 1
+    }
+    uint64 crc_ns = crcbench_median(crcb_crc, CRCBENCH_RUNS)
+    uint64 read_ns = crcbench_median(crcb_rd, CRCBENCH_RUNS)
+    puts("CRCBENCH crc_ns=")   put_u64(crc_ns)
+    puts(" read_ns=")          put_u64(read_ns)
+    puts(" ratio_pct=")        put_u64(crcbench_ratio_pct(crc_ns, read_ns))
+    puts(" budget=")           put_u64(CRCBENCH_BUDGET_PCT)
+    puts(" ")
+    if crcbench_verdict(crc_ns, read_ns) != 0 { putsn("OVER") } else { putsn("WITHIN") }
+}
+
 fn boot_autoload() {
     if fs_ready == 0 { return }
     // The image's own bundle first; fw_cfg then overrides it, so a developer
@@ -8776,6 +9092,383 @@ fn boot_autoload() {
     fs_mkdir(FS_ROOT_INODE, "/bin")
     boot_autoload_one("opt/bin/krc", "/bin/krc")
     boot_autoload_one("opt/bin/kr",  "/bin/kr")
+}
+
+// --- a persistent disk is never formatted at boot -------------------------------
+//
+// ONLY THE RAM DISK IS FORMATTED WITHOUT BEING ASKED. It is blank at every boot
+// by construction (bdram_init clears it), so there is nothing on it to lose. A
+// persistent device -- virtio-blk today, NVMe or UFS on a PC tomorrow -- either
+// mounts or is left exactly as it was, with a code that says why, and a person
+// formats it with `fs format` and a typed YES (the user's decision of
+// 2026-12-22: "never auto-format a disk").
+//
+// WHY NOT "FORMAT WHEN IT LOOKS BLANK". 245 says what block 0 is NOT, and every
+// cheap test of "blank" was shown to format something real:
+//   - an ENCRYPTED volume has its crypto header at block 0 and no ArFS there
+//     before `crypt unlock` (docs/CRYPTFS.md) -- the first version of this
+//     guard came from a gate row that booted one and found SFrA over it;
+//   - an ArFS volume whose block 0 ALONE was zeroed (2026-12-14, on the phone)
+//     has an all-zero block 0 and every file behind it, and fs_mkfs zeroes the
+//     inode table the rescue needs;
+//   - a foreign disk can keep its first blocks zero and its data further in.
+// Only a whole-device scan could prove a disk empty, and that is hours on a
+// big one. Asking is exact and costs one typed line.
+//
+// THE REFUSAL SAYS WHAT IS THERE, because each answer has a different remedy:
+//   516  the crypto header's magic words at block 0     -> `crypt unlock`
+//   519  block 0 zero, inode 0's 0xFF marker in place   -> `fs rescue`
+//   518  block 0 and every block a format writes before
+//        the data region (1..data_start) zero           -> `fs format`
+//   517  anything else                                  -> find out first
+// A failed read anywhere is reported with the device's own code and decides
+// nothing else. The classification only words the refusal: nothing here
+// formats, so a wrong answer costs a sentence, never a volume.
+static uint64 E_FS_BOOT_ENCRYPTED = 516
+static uint64 E_FS_BOOT_FOREIGN   = 517
+static uint64 E_FS_BOOT_BLANK     = 518
+static uint64 E_FS_BOOT_LOST_SB   = 519
+
+static uint64 B0_BLANK   = 0     // block 0 and the front footprint all zero
+static uint64 B0_CRYPT   = 1     // the crypto header's two magic words
+static uint64 B0_FOREIGN = 2     // anything else
+static uint64 B0_UNREAD  = 3     // a read failed; ar_errno says why
+static uint64 B0_LOST    = 4     // block 0 zero, an ArFS inode table behind it
+
+// Its own buffer: SB_BUF and DATA_BUF belong to a mounted volume, and
+// bootfstest asks these questions with one mounted.
+static u8[4096] BOOT_KIND_BUF
+
+fn boot_blk_zero(uint64 b) -> uint64 {
+    uint64 i = 0
+    while i < BLOCK_SIZE {
+        if load64(b + i) != 0 { return 0 }
+        i = i + 8
+    }
+    return 1
+}
+
+// What is on the device, read RAW -- below the encryption layer, which is not
+// installed at boot and must not be consulted if it were.
+//
+// THE MAGIC WORDS ALONE decide "encrypted", not bdc_probe: a header of a version
+// this build cannot read is still somebody's encrypted volume, and bdc_probe
+// answers that one with 0 (and 303). `crypt unlock` reports the 303.
+//
+// THE LOST-SUPERBLOCK WITNESS is fs_rescue_check's own first one: fs_mkfs
+// writes 0xFF as inode 0 at the start of the inode table, and nothing else
+// does. `fs rescue` then checks the whole volume before it writes anything.
+fn boot_dev_kind() -> uint64 {
+    uint64 b = BOOT_KIND_BUF
+    if bd_raw_read(0, b) == 0 { return B0_UNREAD }
+    if load32(b + CH_MAGIC0) == CRYPT_MAGIC0 {
+        if load32(b + CH_MAGIC1) == CRYPT_MAGIC1 { return B0_CRYPT }
+    }
+    if boot_blk_zero(b) == 0 { return B0_FOREIGN }
+    uint64 total = bd_raw_blocks()
+    u8[48] lay
+    uint64 pl = lay
+    fs_layout(total, pl)
+    uint64 itbl   = load64(pl + 16)
+    uint64 dstart = load64(pl + 24)
+    if dstart >= total { dstart = total - 1 }
+    if itbl <= dstart {
+        if bd_raw_read(itbl, b) == 0 { return B0_UNREAD }
+        if load32(b) == 0xFF { return B0_LOST }
+    }
+    // 1..dstart INCLUSIVE: the bitmap, the whole inode table and the block the
+    // root directory would take.
+    uint64 n = 1
+    while n <= dstart {
+        if bd_raw_read(n, b) == 0 { return B0_UNREAD }
+        if boot_blk_zero(b) == 0 { return B0_FOREIGN }
+        n = n + 1
+    }
+    return B0_BLANK
+}
+
+// The code that names a kind, for the refusal and for `fs format`'s warning.
+// B0_UNREAD has none of its own: the device's code is already in ar_errno.
+fn boot_kind_code(uint64 kind) -> uint64 {
+    if kind == B0_CRYPT   { return E_FS_BOOT_ENCRYPTED }
+    if kind == B0_LOST    { return E_FS_BOOT_LOST_SB }
+    if kind == B0_BLANK   { return E_FS_BOOT_BLANK }
+    if kind == B0_FOREIGN { return E_FS_BOOT_FOREIGN }
+    return ar_errno()
+}
+
+// The boot's refusal line, one shape for every reason it leaves a disk alone:
+// the sentence, the code, and that nothing is mounted.
+fn boot_fs_refuse(uint64 why) {
+    puts("[fs] ")
+    puts(why)
+    puts(": ")
+    puts(ar_strerror(ar_errno()))
+    puts(" (E")
+    print(ar_errno())
+    putsn("); ArFS not mounted")
+}
+
+// fs_mount refused a PERSISTENT device with 245. Say what is there, and write
+// nothing. Returns the kind, for bootfstest.
+fn boot_fs_refuse_device() -> uint64 {
+    uint64 kind = boot_dev_kind()
+    if kind == B0_UNREAD {
+        boot_fs_refuse("leaving this device untouched: a block could not be read")
+        return kind
+    }
+    ar_set_err(boot_kind_code(kind))
+    boot_fs_refuse("leaving this device untouched")
+    return kind
+}
+
+// --- fs: format and rescue, typed ----------------------------------------------
+//
+// `fs format` IS THE ONE WAY A PERSISTENT ArFS VOLUME IS MADE ON THIS KERNEL
+// (`crypt format` makes one inside a volume it has just rewritten). It says what
+// it is about to destroy, in the boot's own words, and wants YES typed -- the
+// same gate `crypt format` uses. ONE OF THE THREE DELIBERATE NON-SCRATCH FORMATS
+// (docs/ERRORS.md 342), with the flag on the line above the call.
+//
+// A FRESH VOLUME GETS WHAT A FRESH BOOT WOULD GIVE IT: the root as the cwd, the
+// journal, and the files the image, the ESP or fw_cfg bring (boot_autoload),
+// which the boot could not install because there was no volume to install on.
+fn fs_format_cmd() {
+    putsn("fs format ERASES this device. Everything on it becomes unreadable.")
+    puts("  device        : ")  put_u64(bd_block_count())  putsn(" blocks")
+    if bd_is_scratch() == 0 { putsn("  THIS IS NOT A SCRATCH VOLUME.") }
+    puts("  it holds      : ")
+    // WHAT THE FORMAT WILL WRITE OVER, not what was once known about it.
+    //   - The crypt HOOK decides "inside an encrypted volume", not bdc_active:
+    //     bdc_on stays 1 after `crypt lock` and after a wrong passphrase, and
+    //     with no hook installed fs_mkfs writes device block 0 -- the header.
+    //     A locked volume falls through and reads as 516.
+    //   - ArFS magic at block 0 with no mount is a volume this build cannot
+    //     read (246/247): real data, which boot_dev_kind alone would call 517.
+    if fs_ready != 0 {
+        putsn("a MOUNTED ArFS volume")
+    } else {
+        if bd_crypt_installed() != 0 {
+            putsn("an unlocked encrypted volume (the header stays; the filesystem inside it goes)")
+        } else {
+            uint64 b0 = BOOT_KIND_BUF
+            uint64 arfs = 0
+            if bd_raw_read(0, b0) != 0 {
+                if load32(b0 + SB_MAGIC) == FS_MAGIC { arfs = 1 }
+            }
+            if arfs != 0 {
+                putsn("an ArFS volume this build cannot mount (the boot said why: E246 or E247) -- its files are real")
+            } else {
+                uint64 kind = boot_dev_kind()
+                if kind == B0_UNREAD { puts("unknown, a block could not be read: ") }
+                putsn(ar_strerror(boot_kind_code(kind)))
+            }
+        }
+    }
+    puts("type YES to continue: ")
+    u8[16] confirm
+    read_line(confirm, 16)
+    nl()
+    if cstr_eq(confirm, "YES") == 0 { putsn("fs: not confirmed, nothing written"); return }
+    // THE JOURNAL LETS GO BEFORE THE VOLUME IS DESTROYED, as in crypt format.
+    jr_detach()
+    fs_mkfs_confirm = 1
+    if fs_mkfs() == 0 {
+        sh_err("fs", ar_errno())
+        // 548 replaced the device's code: print that cause too (fs_mkfs_cause).
+        if fs_mkfs_cause() != 0 { sh_err("fs", fs_mkfs_cause()) }
+        // SAY WHAT THE FAILURE LEFT (fs_mkfs_fail_code, core/arfs.kr): 549 when
+        // the format got past its first write but not its superblock (the old
+        // volume is gone and the device does not mount: name the rescue), 550
+        // when the superblock landed and only the last flush failed (the new
+        // volume mounts but is not known durable). A refusal that wrote nothing
+        // (21, 342, a failed zeroing of block 0) prints neither.
+        uint64 fcode = fs_mkfs_fail_code()
+        if fcode != 0 { sh_err("fs", fcode) }
+        putsn("fs: no filesystem is mounted.")
+        // 550's volume is whole but unmounted (fs_mkfs drops fs_ready), and this
+        // shell has no `fs mount`: the boot is what mounts a persistent volume.
+        if fcode == E_MKFS_UNFLUSHED { putsn("fs: reboot to mount the new volume, or format again.") }
+        return
+    }
+    set_cwd(1, "/")
+    boot_autoload()
+    jr_start(sys_ticks(), PIT_HZ)
+    putsn("formatted; a fresh ArFS volume is mounted.")
+}
+
+// `fs rescue [write]` -- core/fsrescue.kr on this kernel, for the volume the
+// boot refused with 519. `fs rescue` CHECKS and writes nothing: it proposes the
+// superblock fs_mkfs would have written for this size and reads the whole volume
+// through it. `fs rescue write` runs the same check, asks for YES, writes block 0
+// alone and mounts. The handset's `ufs rescue` also offers a mount from memory
+// before the write and a `save` of every metadata block; neither is here. The
+// mount from memory is safe on the phone only because its write latch stays
+// shut, and this kernel has no latch -- a `write` typed into such a mount would
+// allocate from a bitmap nothing has committed to. A disk image on a PC is a
+// host file, and copying it is the save.
+fn fs_rescue_cmd(uint64 rest) {
+    uint64 want_write = 0
+    if cstr_eq(rest, "write") != 0 { want_write = 1 }
+    if want_write == 0 {
+        if load8(rest) != 0 { sh_usage("fs [format|rescue [write]]"); return }
+    }
+    if fs_ready != 0 { putsn("fs: a volume is mounted; there is no lost superblock to rebuild"); return }
+    if bdc_active() != 0 { putsn("fs: this volume is encrypted; rescue reads a plain one"); return }
+    jr_detach()
+    if fs_rescue_check() == 0 {
+        sh_err("fs", ar_errno())
+        return
+    }
+    if want_write == 0 {
+        putsn("fs: nothing was written. `fs rescue write` writes block 0 and mounts.")
+        return
+    }
+    puts("write the superblock above to block 0? type YES: ")
+    u8[16] confirm
+    read_line(confirm, 16)
+    nl()
+    if cstr_eq(confirm, "YES") == 0 { putsn("fs: not confirmed, nothing written"); return }
+    if fs_rescue_write() == 0 { sh_err("fs", ar_errno()); return }
+    if fs_mount() == 0 {
+        sh_err("fs", ar_errno())
+        putsn("fs: block 0 was written, but the volume does not mount")
+        return
+    }
+    fs_ready = 1
+    set_cwd(1, "/")
+    jr_start(sys_ticks(), PIT_HZ)
+    putsn("rescued; the volume is mounted.")
+}
+
+fn cmd_fs(uint64 args) {
+    uint64 rest = cstr_split_word(args)
+    if cstr_eq(args, "format") != 0 {
+        if load8(rest) != 0 { sh_usage("fs [format|rescue [write]]"); return }
+        fs_format_cmd()
+        return
+    }
+    if cstr_eq(args, "rescue") != 0 { fs_rescue_cmd(rest); return }
+    sh_usage("fs [format|rescue [write]]")
+}
+
+// --- bootfstest: the boot's refusal, on the RAM disk ----------------------------
+//
+// boot_fs_refuse_device is what the boot runs on a persistent device, and the
+// row that matters most cannot be made on one: a READ ERROR. Every backend
+// zeroes the buffer of a failed read, so a classifier that ignored the result
+// would read the failure as a blank block. bd_fail_arm can only fail the RAM
+// disk, so this drives the same function there, with the device faults and
+// block layouts the QEMU rows cannot make. Scratch only; it reformats.
+static uint64 bft_ok = 1
+fn bft_row(uint64 cond, uint64 name) {
+    if cond != 0 { puts("BOOTFSTEST PASS: ") } else { puts("BOOTFSTEST FAIL: ")  bft_ok = 0 }
+    putsn(name)
+}
+// No write or zero reached the device since the last oplog reset.
+fn bft_no_writes() -> uint64 {
+    if bdram_oplog_full() != 0 { return 0 }
+    if oplog_first_in(BD_OP_WRITE | BD_OP_ZERO, 0, OPLOG_UNBOUNDED) != OPLOG_NONE { return 0 }
+    return 1
+}
+fn bft_file_intact() -> uint64 {
+    uint64 ino = fs_resolve(1, "/bft.txt")
+    if ino == 0 { return 0 }
+    u8[32] got
+    uint64 g = got
+    uint64 r = fs_read(ino, 0, g, 32)
+    if r != 20 { return 0 }
+    store8(g + 20, 0)
+    return cstr_eq(g, "boot-read-error-kept")
+}
+fn bft_zero_front() {
+    u8[48] lay
+    uint64 pl = lay
+    fs_layout(bd_raw_blocks(), pl)
+    uint64 n = 0
+    while n <= load64(pl + 24) { bd_zero_block(n)  n = n + 1 }
+}
+fn bft_poke(uint64 blk) {
+    uint64 b = BOOT_KIND_BUF
+    memset(b, 0, BLOCK_SIZE)
+    store8(b + BLOCK_SIZE - 1, 0x5A)
+    bd_raw_write(blk, b)
+}
+fn cmd_bootfstest() {
+    if bd_is_scratch() == 0 {
+        ar_set_err(E_SH_SELFTEST_NOT_SCRATCH)
+        sh_err("bootfstest", ar_errno())
+        return
+    }
+    if cwd_inode != 1 {
+        ar_set_err(E_SH_SELFTEST_REFUSED)
+        sh_err("bootfstest", ar_errno())
+        putsn("bootfstest: cd / first (it reformats the ramdisk)")
+        return
+    }
+    putsn("bootfstest: reformatting the ramdisk - all files will be lost")
+    jr_detach()
+    bft_ok = 1
+    u8[48] lay
+    uint64 pl = lay
+    fs_layout(bd_raw_blocks(), pl)
+    uint64 itbl   = load64(pl + 16)
+    uint64 dstart = load64(pl + 24)
+
+    // 1. A READ ERROR ON BLOCK 0 OF A REAL VOLUME. Nothing is written, the
+    //    device's code is the answer, and the file is still there.
+    fs_mkfs()
+    uint64 ino = fs_create(1, "/bft.txt")
+    fs_write(ino, 0, "boot-read-error-kept", 20)
+    bdram_oplog_reset()
+    bd_fail_arm(BD_OP_READ, 0, 0, E_BD_IO_READ)
+    uint64 k = boot_fs_refuse_device()
+    uint64 e = ar_errno()
+    bft_row(k == B0_UNREAD, "a read error on block 0 is reported as unreadable")
+    bft_row(e == E_BD_IO_READ, "with the device's own code (5)")
+    bft_row(bd_fail_fired() == 1 && bd_fail_hit_block() == 0, "the fault fired, on block 0")
+    bft_row(bft_no_writes(), "nothing was written or zeroed")
+    bft_row(bft_file_intact(), "the file on the volume reads back")
+
+    // 2. A LOST SUPERBLOCK: the same volume with block 0 alone zeroed.
+    bd_zero_block(0)
+    bdram_oplog_reset()
+    k = boot_fs_refuse_device()
+    bft_row(k == B0_LOST && ar_errno() == E_FS_BOOT_LOST_SB, "block 0 zeroed over a volume reads as a lost superblock (519)")
+    bft_row(bft_no_writes(), "and nothing was written")
+
+    // 3. A READ ERROR ON THE INODE TABLE, where the lost-superblock witness is.
+    bd_fail_arm(BD_OP_READ, itbl, 0, E_BD_IO_READ)
+    k = boot_fs_refuse_device()
+    bft_row(k == B0_UNREAD && ar_errno() == E_BD_IO_READ && bd_fail_fired() == 1, "a read error on the inode table decides nothing")
+
+    // 4. A BLANK FRONT, then one byte at the end of the last footprint block
+    //    (data_start) and of the last inode-table block.
+    bft_zero_front()
+    bdram_oplog_reset()
+    k = boot_fs_refuse_device()
+    bft_row(k == B0_BLANK && ar_errno() == E_FS_BOOT_BLANK, "a zero front reads as blank (518)")
+    bft_row(bft_no_writes(), "and nothing was written")
+    bd_fail_arm(BD_OP_READ, dstart, 0, E_BD_IO_READ)
+    k = boot_fs_refuse_device()
+    bft_row(k == B0_UNREAD && bd_fail_fired() == 1 && bd_fail_hit_block() == dstart, "a read error on the last footprint block decides nothing")
+    bft_poke(dstart)
+    k = boot_fs_refuse_device()
+    bft_row(k == B0_FOREIGN && ar_errno() == E_FS_BOOT_FOREIGN, "one byte in block data_start is foreign (517)")
+    bft_zero_front()
+    bft_poke(dstart - 1)
+    k = boot_fs_refuse_device()
+    bft_row(k == B0_FOREIGN, "one byte in the last inode-table block is foreign")
+    bft_zero_front()
+    bft_poke(0)
+    k = boot_fs_refuse_device()
+    bft_row(k == B0_FOREIGN, "one byte at the end of block 0 is foreign")
+
+    bd_fail_disarm()
+    fs_mkfs()
+    set_cwd(1, "/")
+    jr_restart_after_reformat()
+    if bft_ok != 0 { putsn("BOOTFSTEST OK") } else { putsn("BOOTFSTEST FAILED") }
 }
 
 fn main() -> uint64 {
@@ -8927,7 +9620,7 @@ fn main() -> uint64 {
     uint64 bd_ok = bd_init()   // block-addressed RAM ramdisk (ArFS storage seam)
     if bd_ok != 0 {
         // fs_mkfs owns fs_ready; only self-check a volume it actually built.
-        // MOUNT FIRST, FORMAT ONLY IF THERE IS NOTHING TO LOSE.
+        // MOUNT FIRST; FORMAT ONLY THE RAM DISK.
         //
         // This called fs_mkfs unconditionally, which is correct exactly once --
         // on a device that has never held a volume. The ramdisk is blank at
@@ -8935,47 +9628,46 @@ fn main() -> uint64 {
         // correct right up until the first persistent device, where it would
         // reformat the disk it failed to understand.
         //
-        // 245 is the only refusal that means "there is nothing here": block 0
-        // carries no ArFS magic, which is what a blank device and a foreign one
-        // both look like. 246 (a version this build cannot read) and 247 (a
-        // geometry it cannot honour) mean the volume is REAL, so the machine
-        // comes up without a filesystem and says why. Losing the mount is
-        // recoverable; formatting over it is not.
+        // 245 says only that block 0 carries no ArFS magic -- which is what a
+        // blank device, an ENCRYPTED one (its crypto header is block 0), an
+        // ArFS volume that lost block 0 alone, and a foreign disk all look
+        // like. So 245 formats ONLY THE RAM DISK, which bdram_init has just
+        // cleared. A persistent device is never formatted here: it is left as
+        // it was, with 516/517/518/519 saying what is on it and which command
+        // to type (boot_fs_refuse_device, and `fs format` to make a volume).
+        // 246 (a version this build cannot read) and 247 (a geometry it
+        // cannot honour) mean the volume is REAL and get the same answer.
+        // Losing the mount is recoverable; formatting over it is not.
         uint64 mounted = fs_mount()
         if mounted == 0 {
             if ar_errno() == E_FS_NOT_ARFS {
-                // SAY SO. A format is the one boot-time action that destroys
-                // data, and this path was silent unless it FAILED -- so a
-                // machine that reformatted its disk every boot looked exactly
-                // like one that mounted it, right down to the file you wrote
-                // last session being quietly absent. Measured, on the first
-                // persistent volume this tree ever ran on.
-                puts("[fs] no ArFS volume on this device; formatting it\n")
-                // ONE OF THE THREE DELIBERATE NON-SCRATCH FORMATS
-                // (docs/ERRORS.md 342). This branch is reached only when
-                // the device carries no ArFS AT ALL -- the else below
-                // refuses any volume that does mount, whatever else is
-                // wrong with it -- so there is no filesystem here to
-                // destroy. Consumed by the call on the next line.
-                fs_mkfs_confirm = 1
-                mounted = fs_mkfs()
-                if mounted == 0 {
-                    puts("[fs] warning: mkfs failed (")
-                    puts(ar_strerror(ar_errno()))
-                    putsn("); ArFS not mounted")
+                if bd_is_scratch() != 0 {
+                    // SAY SO, even here: a format is the one boot-time action
+                    // that destroys data, and a line that appears only on the
+                    // RAM disk is what tells a reader the volume did not survive.
+                    // fs_mkfs needs no flag for the RAM disk (bd_is_scratch).
+                    puts("[fs] the RAM disk is blank at every boot; formatting it\n")
+                    mounted = fs_mkfs()
+                    if mounted == 0 {
+                        puts("[fs] warning: mkfs failed (")
+                        puts(ar_strerror(ar_errno()))
+                        putsn("); ArFS not mounted")
+                    }
+                } else {
+                    boot_fs_refuse_device()
                 }
             } else {
-                puts("[fs] REFUSING to format an existing volume: ")
-                puts(ar_strerror(ar_errno()))
-                puts(" (E")
-                print(ar_errno())
-                putsn("); ArFS not mounted")
+                boot_fs_refuse("REFUSING to format an existing volume")
             }
         }
+        // THE SERVICE TABLE AND THE MEMORY LINE DO NOT WAIT FOR A VOLUME. A disk
+        // the boot refused can be formatted, unlocked or rescued from the shell,
+        // and a program run after that needs the ARX services this sets up (each
+        // file service checks fs_ready itself). `volume=` is the device's size.
+        svc_init()
+        svc_stack_init()
+        ar_report_memory()
         if mounted != 0 {
-            svc_init()
-            svc_stack_init()
-            ar_report_memory()
             fs_boot_selfcheck()
             // THE JOURNAL, ONCE, ON THE VOLUME THE BOOT JUST MOUNTED OR MADE.
             // tick_count is still 0 here (the PIT starts in timer_init, far
@@ -8997,7 +9689,10 @@ fn main() -> uint64 {
             //   crypt lock            -- detach, no start (nothing to write on);
             //   fstest/errtest        -- detach before, start after
             //                            (jr_restart_after_reformat);
-            //   jrtest                -- reset and start after (cmd_jrtest).
+            //   jrtest                -- reset and start after (cmd_jrtest);
+            //   fs format / fs rescue -- detach before, start after a volume
+            //                            is mounted (fs_format_cmd,
+            //                            fs_rescue_cmd).
             jr_start(tick_count, PIT_HZ)
         }
     } else {

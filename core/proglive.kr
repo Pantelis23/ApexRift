@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// proglive.kr -- the liveness clock and the "still alive" line (phone-observe D2).
+//
+// WHY THIS EXISTS. A program running on begonia is silent for as long as it does
+// not print. The kernel therefore prints one line every 10 s while a program runs,
+// carrying the figures that say whether it is stuck: elapsed time, the service
+// count, and how long ago the last service happened ("last svc" growing toward the
+// 30 s kill is the signal), plus the arena high-water mark.
+//
+// PURE ON PURPOSE. The unit touches no device and reads no clock: the caller passes
+// `now` in whatever unit it likes (begonia uses CNTVCT ticks, never the 100 Hz tick
+// count, which undercounts across masked spans) and owns a 32-byte state block:
+//   +0 period   +8 next_due   +16 last_svcs   +24 last_svc_at
+// all in that same unit. Period 0 means off: live_begin(st, 0, 0) is the disarm.
+// This file imports nothing; the embedder must have imported std/cstr.kr.
+//
+// THE LABEL SAYS "arena peak" and means it. arena_peak_bytes() is a high-water
+// mark refreshed after every successful allocation; printing it as a bare "arena"
+// would claim it is current use, and after frees it is not (controller ruling).
+//
+// LINE FORMAT (live_fmt):
+//   [run <name>] <elapsed s>  svcs <n>  last svc <s>.<tenths> s ago  arena peak <MiB> MiB
+// Elapsed is whole seconds, last svc is tenths of a second, MiB is floor(bytes>>20).
+// The fresh-line CR LF the caller owes before it prints is NOT here: it depends on
+// the console column, which only the board knows.
+
+fn live_begin(uint64 st, uint64 now, uint64 period) {
+    store64(st, period)
+    store64(st + 8, now + period)
+    store64(st + 16, 0)
+    store64(st + 24, now)
+}
+
+// Returns 1 when a line is due. The next deadline is measured from NOW, not from
+// the old deadline, so a long masked span yields one line, not a burst.
+fn live_step(uint64 st, uint64 now, uint64 svcs) -> uint64 {
+    if svcs != load64(st + 16) {
+        store64(st + 16, svcs)
+        store64(st + 24, now)
+    }
+    uint64 period = load64(st)
+    if period != 0 {
+        if now >= load64(st + 8) {
+            store64(st + 8, now + period)
+            return 1
+        }
+    }
+    return 0
+}
+
+fn live_since(uint64 st, uint64 now) -> uint64 {
+    return now - load64(st + 24)
+}
+
+// Append the decimal of v to buf, within the whole-buffer cap.
+fn live_app_dec(uint64 buf, uint64 cap, uint64 v) {
+    u8[24] t
+    cstr_u64_dec(t, 24, v)
+    cstr_append(buf, t, cap)
+}
+
+// Returns the bytes written, excluding the NUL. Never writes past cap.
+fn live_fmt(uint64 buf, uint64 cap, uint64 name, uint64 elapsed_ms, uint64 svcs, uint64 since_ms, uint64 arena_bytes) -> uint64 {
+    if cap == 0 { return 0 }
+    uint64 lim = cap
+    store8(buf, 0)
+    cstr_append(buf, "[run ", lim)
+    cstr_append(buf, name, lim)
+    cstr_append(buf, "] ", lim)
+    live_app_dec(buf, lim, elapsed_ms / 1000)
+    cstr_append(buf, " s  svcs ", lim)
+    live_app_dec(buf, lim, svcs)
+    cstr_append(buf, "  last svc ", lim)
+    live_app_dec(buf, lim, since_ms / 1000)
+    cstr_append(buf, ".", lim)
+    live_app_dec(buf, lim, (since_ms / 100) % 10)
+    cstr_append(buf, " s ago  arena peak ", lim)
+    live_app_dec(buf, lim, arena_bytes >> 20)
+    cstr_append(buf, " MiB", lim)
+    return cstr_len(buf)
+}

@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/tablepages.kr -- where a begonia kernel keeps its page tables, and whether a jump
+// into it from the running kernel is one of the two that fail.
+//
+// WHY. The trampoline leaves the OLD kernel's L2 table in the cache. A new kernel that does
+// not drop those lines before its MMU comes on reads them instead of its own memory:
+//
+//   the new L1 table on the old L2's page   the DMA window becomes cacheable: USB and UFS
+//                                           go mute (12 of 12 logged jumps)
+//   the new vector statics on that page     a hang before USB starts (2 of 2)
+//
+// and none of the other 29 logged jumps met either rule (docs/PHONE.md, "the page rule").
+// A kernel with beg_adopt_caches drops the lines, so neither matters there.
+//
+//   tablepages <Image>              prints `l1 0x..`, `vectors 0x..`, `drops-stale-lines 0|1`
+//   tablepages <Image> <old-l1>     and one WARNING per rule that the jump meets
+//
+// Exit 0: nothing to warn about. 3: warned. 2: usage, or the image could not be read -- the
+// addresses are found by the shape of two functions, and "not found" must not look like
+// "safe".
+//
+// FOUND BY SHAPE, BECAUSE THE IMAGE HAS NO SYMBOLS. mmu_l1_base is `adrp; add` of the table
+// storage, then +4095 and a mask, then ret. a64_vectors_init starts by loading
+// a64_vec_installed and then the word below it, and tests the base against 2047 soon after.
+// Each must be found at exactly one address.
+
+import "../std/cstr.kr"
+import "../std/io.kr"
+
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+const uint64 TP_MAX = 16777216
+static u8[TP_MAX] TP_IMG
+static u8[32] TP_NUM
+static uint64 TP_WORDS = 0
+static uint64 TP_LOAD  = 0x40080000
+// The kernel's code and statics end far below this; the blobs after it are not code.
+static uint64 TP_CODE_MAX = 2097152
+
+fn tp_puts(uint64 s) { write(1, s, cstr_len(s)) }
+fn tp_hex(uint64 v) { cstr_u64_hex(TP_NUM, 32, v, 8)  tp_puts("0x")  tp_puts(TP_NUM) }
+fn tp_w(uint64 i) -> uint64 {
+    if i >= TP_WORDS { return 0 }
+    return load32(TP_IMG + i * 4)
+}
+
+// The page address in `adrp` word i, or 0 if it is not an adrp.
+fn tp_adrp(uint64 i) -> uint64 {
+    uint64 a = tp_w(i)
+    if (a & 0x9F000000) != 0x90000000 { return 0 }
+    uint64 imm = ((a >> 29) & 3) | (((a >> 5) & 0x7FFFF) << 2)
+    if (imm & 0x100000) != 0 { imm = imm | 0xFFFFFFFFFFE00000 }
+    return ((TP_LOAD + i * 4) & 0xFFFFFFFFFFFFF000) + (imm << 12)
+}
+// The address `adrp; <op>` names, where op has these fixed bits, with its offset scaled.
+fn tp_pair(uint64 i, uint64 bits, uint64 scale) -> uint64 {
+    uint64 p = tp_adrp(i)
+    if p == 0 { return 0 }
+    uint64 n = tp_w(i + 1)
+    if (n & 0xFFC00000) != bits { return 0 }
+    if ((n >> 5) & 31) != (tp_w(i) & 31) { return 0 }
+    return p + (((n >> 10) & 0xFFF) << scale)
+}
+
+// `found` keeps the one address, or 1 when two different ones matched.
+static uint64 tp_l1  = 0
+static uint64 tp_vec = 0
+fn tp_note(uint64 slot, uint64 v) {
+    uint64 have = load64(slot)
+    if have == 0 { store64(slot, v)  return }
+    if have != v { store64(slot, 1) }
+}
+
+fn tp_scan() {
+    u64[2] f
+    f[0] = 0
+    f[1] = 0
+    uint64 i = 0
+    while i < TP_WORDS {
+        uint64 t = tp_pair(i, 0x91000000, 0)
+        if t != 0 {
+            uint64 plus = 0
+            uint64 mask = 0
+            uint64 ret  = 0
+            uint64 k = 2
+            while k < 22 {
+                uint64 w = tp_w(i + k)
+                if k < 12 {
+                    if (w & 0xFFFFFC00) == 0x913FFC00 || (w & 0xFFFFFFE0) == 0xD281FFE0 { plus = 1 }
+                    if (w & 0xFFFFFFE0) == 0xD29E0000 || (w & 0xFFFFFFE0) == 0x9281FFE0 { mask = 1 }
+                }
+                if w == 0xD65F03C0 { ret = 1 }
+                k = k + 1
+            }
+            if plus != 0 && mask != 0 && ret != 0 { tp_note(f, (t + 4095) & 0xFFFFFFFFFFFFF000) }
+        }
+        t = tp_pair(i, 0xF9400000, 3)
+        if t != 0 {
+            uint64 base = 0
+            uint64 m = 0
+            uint64 k = 2
+            while k < 40 {
+                if k < 10 && tp_pair(i + k, 0xF9400000, 3) == t - 8 { base = 1 }
+                if (tp_w(i + k) & 0xFFFFFFE0) == 0xD280FFE0 { m = 1 }
+                k = k + 1
+            }
+            if base != 0 && m != 0 { tp_note(f + 8, t) }
+        }
+        i = i + 1
+    }
+    tp_l1 = f[0]
+    tp_vec = f[1]
+}
+
+// beg_adopt_caches's own words in the `mmu` command. A string, so it is in the file as
+// bytes; row W37 keeps it there.
+fn tp_drops(uint64 len) -> uint64 {
+    uint64 s = "stale lines dropped in us"
+    uint64 n = cstr_len(s)
+    uint64 i = 0
+    while i + n <= len {
+        uint64 k = 0
+        while k < n {
+            if TP_IMG[i + k] != load8(s + k) { break }
+            k = k + 1
+        }
+        if k == n { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn main() -> uint64 {
+    if cli_argc < 2 || cli_argc > 3 { tp_puts("usage: tablepages <Image> [<running kernel's l1 table, hex>]\n")  return 2 }
+    uint64 h = file_open(load64(cli_argv + 8), 0)
+    if is_errno(h) != 0 { tp_puts("tablepages: cannot open the image\n")  return 2 }
+    uint64 len = file_size(h)
+    if len > TP_MAX { tp_puts("tablepages: image larger than 16 MiB\n")  return 2 }
+    len = file_read(h, TP_IMG, len)
+    file_close(h)
+    uint64 code = len
+    if code > TP_CODE_MAX { code = TP_CODE_MAX }
+    TP_WORDS = code >> 2
+    tp_scan()
+    if tp_l1 < 2 || tp_vec < 2 {
+        tp_puts("tablepages: could not find the table page and the vector statics in this image\n")
+        return 2
+    }
+    uint64 drops = tp_drops(code)
+    tp_puts("l1 ")  tp_hex(tp_l1)
+    tp_puts("\nvectors ")  tp_hex(tp_vec)
+    tp_puts("\ndrops-stale-lines ")
+    if drops != 0 { tp_puts("1\n") } else { tp_puts("0\n") }
+    if cli_argc < 3 { return 0 }
+    uint64 e = 0
+    uint64 old = cstr_parse_hex(load64(cli_argv + 16), e)
+    if old == 0 || (old & 4095) != 0 { tp_puts("tablepages: the running kernel's l1 table is not a page address\n")  return 2 }
+    if drops != 0 { return 0 }
+    uint64 old2 = old + 4096
+    uint64 rc = 0
+    if tp_l1 == old2 {
+        tp_puts("WARNING: this kernel's L1 table is on the running kernel's L2 page (")  tp_hex(old2)
+        tp_puts("): USB and UFS go mute on such a jump\n")
+        rc = 3
+    }
+    if (tp_vec & 0xFFFFFFFFFFFFF000) == old2 {
+        tp_puts("WARNING: this kernel's vector statics are on the running kernel's L2 page (")  tp_hex(old2)
+        tp_puts("): it hangs before USB on such a jump\n")
+        rc = 3
+    }
+    return rc
+}

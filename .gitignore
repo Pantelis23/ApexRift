@@ -115,9 +115,10 @@ arsh_windows_run.txt
 # test.sh's per-section scratch directories, made fresh and removed at the end
 # of their section; a run killed mid-section leaves one behind. `arsh` uses
 # .arshcfg, `ui-host` uses .uihost (and tools/mutate_ui.sh's in-tree baseline
-# runs ui-host, so hardtest.sh can leave it too).
+# runs ui-host, so hardtest.sh can leave it too), `ui-x86` uses .uix.
 /.arshcfg/
 /.uihost/
+/.uix/
 
 # generated specimens and per-app build trees (Tasks F2 and T3)
 /build/font/

@@ -205,6 +205,9 @@ static uint64 E_ARX_ALIGN_PAGE    = 176
 // a file of x86_64 inline asm -- fatal for any non-x86 host, and the reason
 // arm64_witness.kr could not build without it.
 static uint64 E_ARX_FLAGS_UNKNOWN = 170
+// arx_load could not get a kernel buffer as long as the file. Reachable only where
+// alloc returns 0 (begonia's free-list heap); x86_64's alloc halts first (174).
+static uint64 E_ARX_NO_BUFFER     = 506
 static uint64 E_ARX_SIG_RANGE     = 311
 static uint64 E_ARX_SIG_UNKNOWN   = 312
 static uint64 E_ARX_SIG_BAD       = 313
@@ -628,6 +631,8 @@ fn arx_load_image(uint64 buf, uint64 len) -> uint64 {
     // returns 0 -- it hlt-loops via ar_heap_oom -- so "allocate, then refuse on
     // failure" is unreachable code and the machine would simply hang. The size
     // cap above is the first guard; this is the second.
+    // (That holds for x86_64 only. begonia's alloc RETURNS 0 when no block fits,
+    // so arx_load below checks it: see E_ARX_NO_BUFFER.)
     // PAGE OWNERSHIP, NOT JUST BYTE FIT.
     //
     // ar_mm_protect works in whole 4 KiB pages, so the last page it touches is
@@ -651,7 +656,17 @@ fn arx_load_image(uint64 buf, uint64 len) -> uint64 {
     if image_pages < image_size { return ar_set_err(E_ARX_IMAGE_SIZE) }
     uint64 need = image_pages + align
     if need < image_size { return ar_set_err(E_ARX_IMAGE_SIZE) }   // paranoia: cannot wrap given the cap
-    if need > arena_largest_free() { return ar_set_err(E_ARX_NO_HEAP) }
+    // PROGRAMS ONLY (phone-run Task 6b review I1). A module never touches the
+    // arena -- it goes in kernel memory below -- but this pre-check ran for modules
+    // too, before that branch, and arena_largest_free() is not a read: it walks the
+    // arena's in-band headers and COALESCES them, writing merged sizes back. On
+    // begonia the arena is the upload buffer: before any launch (arena_ready 0) it
+    // refused every insmod as "no heap"; after an upload with no launch since, it
+    // wrote into the uploaded bytes (a later `save` stored altered data) and a
+    // garbage size could walk forever. A module's own budget is arx_mod_alloc's.
+    if arx_want_module == 0 {
+        if need > arena_largest_free() { return ar_set_err(E_ARX_NO_HEAP) }
+    }
 
     // 9. No aligned-alloc primitive exists (ar_heap hands back 16-byte-aligned
     // blocks), so over-allocate and round up. The slack is included above.
@@ -816,6 +831,7 @@ fn arx_load(uint64 base_dir, uint64 path) -> uint64 {
     // fs_stat's size is trusted (it is ours, not the file's content), so this
     // allocation is not attacker-controlled the way image_size is.
     uint64 buf = alloc(len)
+    if buf == 0 { return ar_set_err(E_ARX_NO_BUFFER) }
     uint64 got = fs_read(ino, 0, buf, len)
     if got != len { dealloc(buf); return 0 }
     uint64 e = arx_load_image(buf, len)

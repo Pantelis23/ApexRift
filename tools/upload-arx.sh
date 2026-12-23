@@ -13,6 +13,7 @@
 # that reason alone. The tool was right and the number given to it was wrong.
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$DIR/tools/handset_guard.sh" talk || exit 5
 FILE="${1:?usage: upload-arx.sh <file> [--run [args]]}"
 shift
 RUN=0; ARGS=""

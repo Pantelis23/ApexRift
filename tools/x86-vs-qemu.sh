@@ -48,6 +48,8 @@ cat > "$W/script.txt"
 # A virtio-blk disk, when asked for. QEMU's `-drive if=virtio` is the transitional
 # device tools/x86emu.kr models at 00:04.0, and each engine gets its OWN fresh copy
 # of the same blank image so a write in one run cannot leak into the other's.
+# The boot never formats a persistent disk: a blank one is refused (518), so a
+# script that wants a volume starts with `fs format\nYES\n`.
 QEMU_DISK=""
 EMU_DISK=""
 if [ -n "${APEX_XVQ_DISK_MB:-}" ]; then

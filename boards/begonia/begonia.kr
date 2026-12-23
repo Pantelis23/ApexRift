@@ -42,6 +42,7 @@ import "../../arch/arm64/a64_gic.kr"
 import "../../arch/arm64/a64_el1.kr"
 import "begonia_heap.kr"
 import "../../std/cstr.kr"
+import "../../core/shpath.kr"
 import "../../arch/arm64/fdt.kr"
 import "../../std/fb.kr"
 import "../../std/font.kr"
@@ -49,6 +50,11 @@ import "mtk_bits.kr"
 import "mt6785_gpio.kr"
 import "mt65xx_spi.kr"
 import "nvt.kr"
+// A TX queue restart re-offers its packet instead of losing it (phone-observe
+// USER STOP 5 step 2); mtu3.kr calls it, the OBS witness proves it.
+import "../../core/txreplay.kr"
+// Whether a stalled console may be called a wedge (the health check; re-review C-1).
+import "../../core/txwedge.kr"
 import "mtu3.kr"
 import "pwrap.kr"
 import "vproc.kr"
@@ -62,12 +68,21 @@ import "sdp.kr"
 import "mtk_i2c.kr"
 import "msdc.kr"
 import "ufs.kr"
+// IS AN IMAGE AS LONG AS ITS OWN HEADER SAYS (phone-observe D3, codes 484/485).
+// Pure; before fallback.kr, whose fb_try_good is one of the six callers.
+import "kimg.kr"
 import "fallback.kr"
 // The byte pipes are not wired to the bulk endpoints yet -- that is the stage
 // after this one -- but usb_cdc_init also clears the DTR-derived attach state,
 // and starting enumeration with stale pipe state would be a bug waiting for the
 // moment the endpoints appear.
 import "../../core/usb_cdc.kr"
+// THE BOUNDED, LATCHED PUSH that beg_tx_push and beg_tx_flush_all run (phone-observe
+// D1). Pure: it is proven under QEMU by tests/fixtures/a64_obs_witness.kr.
+import "../../core/txpush.kr"
+// THE LIVENESS CLOCK AND LINE that beg_run_live prints every 10 s while a program
+// runs (phone-observe D2). Pure, proven by the same QEMU witness.
+import "../../core/proglive.kr"
 // THE NETWORK STACK, AND IT ARRIVES WHOLE. net/link.kr is the seam and says
 // what the contract is; link_eem.kr is this board's backend for it. Everything
 // above the link -- arp, ip, icmp, udp, dns, tcp, http -- has no architecture
@@ -112,7 +127,11 @@ import "blockdev_ufs.kr"
 import "ext4.kr"
 import "../../core/errno.kr"
 import "../../core/arfs.kr"
+import "../../core/cwd.kr"
+import "../../core/fsave.kr"
 import "../../core/fsjournal.kr"
+import "../../core/fsrescue.kr"
+import "../../core/fsck.kr"
 import "../../core/record.kr"
 // AFTER record.kr AND arfs.kr, both of which it calls: the journal pulls
 // crash-record entries into its own ring (rec_seq_now, rec_event) and
@@ -160,6 +179,9 @@ import "../../arch/arm64/arxsvc_a64.kr"
 import "../../crypto/chacha20.kr"
 import "../../crypto/poly1305.kr"
 import "../../crypto/sha512.kr"
+import "../../crypto/crc32c.kr"
+import "../../crypto/crc32c_nohw.kr"
+import "../../core/crcbench.kr"
 import "../../crypto/field25519.kr"
 import "../../crypto/x25519.kr"
 import "../../std/sha256.kr"
@@ -945,15 +967,26 @@ fn scr_putc(uint64 ch) {
 //     pointless, so the ring's overwrite is exactly right. Gated on DTR.
 //   * a host opened the port and stopped reading -- the spin bound gives up,
 //     and beg_tx_blocked stops every later character from paying that cost
-//     again. Cleared in the main loop once the ring empties, so a host that
-//     comes back is served again.
+//     again. Cleared here once the ring is back at a quarter or below, and in
+//     the main loop once it empties, so a host that comes back is served again.
 //   * recursion -- mtu3_bulk_service moves bytes and never prints, so this
 //     cannot re-enter itself.
 static uint64 beg_tx_waits   = 0     // drain episodes entered
 static uint64 beg_tx_gaveup  = 0     // drains that timed out (host not reading)
-static uint64 beg_tx_blocked = 0     // latched after a give-up; cleared when the ring empties
+static uint64 beg_tx_blocked = 0     // the DRAIN's latch: set on its give-up; cleared at <= a quarter (below) or empty (main loop)
+// THE PUSH'S OWN STATE, a core/txpush.kr block: +0 its latch, +8 its give-ups.
+// NOT beg_tx_blocked, and nothing but tx_push_run and the read below touch it
+// (W20 counts its mentions: the declaration, the give-up read, and the three
+// pushes -- per service, once per run, and from the liveness interrupt). A
+// latch shared with the drain was cleared by the drain's quarter-full rule on
+// the next printed character, so against a host that had stopped reading it
+// never held (Task 4 review C1, plan D1 amended 2026-11-24). Zero is unlatched
+// with nothing counted; the image carries it zeroed (filesz == memsz, no bss).
+static u8[16] BEG_PUSH_ST
 fn beg_tx_waits_v() -> uint64  { return beg_tx_waits }
-fn beg_tx_gaveup_v() -> uint64 { return beg_tx_gaveup }
+// `tx drains abandoned` (the usb command): the drain's give-ups plus the push's,
+// so USER STOP 5 reads one figure for both.
+fn beg_tx_gaveup_v() -> uint64 { return beg_tx_gaveup + tx_push_gaveups(BEG_PUSH_ST) }
 
 fn beg_tx_drain() {
     if usb_cdc_attached() == 0 { return }
@@ -992,6 +1025,139 @@ fn beg_tx_drain() {
         beg_tx_blocked = 1
         beg_tx_gaveup = beg_tx_gaveup + 1
     }
+}
+
+// --- the console keeps moving while a program runs (phone-observe F1, D1) -------
+//
+// beg_tx_drain is a THROTTLE: it does nothing until the ring is three quarters
+// full. That is right for a shell command, which returns to the main loop -- and
+// the main loop's mtu3 service -- between prints. A PROGRAM does not: nothing
+// moved its output to the host until the run ended, so a program that printed
+// a line a second was silent for its whole run (the spec's "Why", item 1).
+//
+// So the end of every service call pushes (core/arxsvc.kr svc_service_leave ->
+// beg_svc_flush -> beg_tx_push), and every byte a program has printed by the
+// time it next calls the kernel is on its way out.
+//
+// BOUNDED AND LATCHED, BY core/txpush.kr. A push makes at most
+// BEG_TX_PUSH_CALLS consecutive calls to mtu3_bulk_service (which has no inner
+// loop) that deliver nothing; a delivered packet restarts that budget, so a
+// healthy host never reads as a give-up. A give-up sets THE PUSH'S OWN latch
+// (BEG_PUSH_ST), and while it is set a push makes ONE call -- the shape
+// beg_tx_drain already has -- so a host that stopped reading costs one packet
+// attempt per service, not 200000. Nothing pending makes no call at all.
+//
+// TWO THINGS MAKE THE LATCH HOLD, AND BOTH ARE REQUIRED (Task 4 review C1; the
+// first build had neither, and every printing service then paid the full bound
+// plus a queue restart, uncounted):
+//   * the push counts what is PENDING -- the ring plus a packet the engine
+//     still owns (beg_tx_pending). The 200,000th call reaches mtu3's restart,
+//     which re-arms in the same call (since USER STOP 5 step 2 the SAME packet,
+//     core/txreplay.kr; before, the next <= 512 bytes); counted by ring depth
+//     alone that read as "empty, not blocked";
+//   * the latch is not beg_tx_blocked. beg_tx_drain clears its own latch at a
+//     quarter full, on the very next printed character.
+//
+// NO HOST, NO COST. With DTR clear nobody will ever read, so the push returns
+// at once and the ring's overwrite-oldest policy stands, as it does for the
+// drain.
+//
+// THE BOUND MUST MOVE WITH mtu3's RESTART THRESHOLD. 200000 is
+// MTU3_TXSTUCK_KICK * 4 (mtu3.kr), the stuck-run length at which
+// mtu3_bulk_service restarts the TX queue. A give-up against an attached host
+// that is not reading therefore ends on mtu3_tx_restart(), which re-offers the
+// packet it found in flight (core/txreplay.kr) -- counted in `restart` and
+// `replay`, nothing lost. It used to abandon up to 512 bytes per restart, and
+// with the main loop restarting every 200,000 passes against a host holding
+// the port unread that drained the whole ring (USER STOP 5 step 2, 2026-12-07).
+// beg_tx_drain spins to the same figure. NEVER MOVE
+// ONE CONSTANT WITHOUT THE OTHER. If the handset measures one give-up above
+// 250 ms (plan USER STOP 5), the drain and this push become time bounds
+// together, and MTU3_TXSTUCK_KICK is re-derived with them -- a new task.
+//
+// NOT FROM ANOTHER CORE. svc_service_leave skips the flush when prog_remote is
+// set: mtu3 belongs to this core, and beg_run_remote's own loop pumps USB.
+//
+// RECURSION IS NOT POSSIBLE. mtu3_bulk_service moves bytes and never prints, so
+// a push cannot re-enter beg_putc, beg_tx_drain or itself.
+//
+// KNOWN LIMIT: A HOST THAT OPENS THE PORT DURING A LOCAL RUN NEVER ATTACHES.
+// EP0 is serviced only by the main loop, so DTR stays clear and every push is
+// skipped for the rest of that run. Servicing EP0 from here is deliberately not
+// done (plan "Later", F4).
+static uint64 BEG_TX_PUSH_CALLS = 200000
+
+// What the push waits for: bytes queued, plus 1 while the engine owns a packet
+// (mtu3_d_txbusy is 0 or 1). Only zero versus non-zero matters to the push.
+fn beg_tx_pending() -> uint64 {
+    return usb_cdc_tx_count() + mtu3_d_txbusy_v()
+}
+
+// The one-packet mover, in the shape call_ptr needs: a uint64 return, non-zero
+// iff this call saw the engine COMPLETE a packet. mtu3_d_txpkts counts
+// completions only; a queue restart abandons its packet and is not one.
+fn beg_tx_svc() -> uint64 {
+    uint64 before = mtu3_d_txpkts_v()
+    mtu3_bulk_service()
+    if mtu3_d_txpkts_v() != before { return 1 }
+    return 0
+}
+
+// The per-service push: honours the push's latch (full = 0), so while latched
+// it costs one service call. tx_push_run counts a give-up only when the latch
+// was clear on entry; a latched call that stays latched is the same give-up.
+fn beg_tx_push() {
+    if usb_cdc_attached() == 0 { return }
+    tx_push_run(BEG_PUSH_ST, fn_addr("beg_tx_pending"), fn_addr("beg_tx_svc"), BEG_TX_PUSH_CALLS, 0)
+}
+
+// A FULL FLUSH, ONCE PER RUN: after `running...` and after `on core`, before the
+// program takes the machine. It ignores the latch (full = 1) and overwrites it,
+// because it runs once per run, not once per character, so the full bound is
+// affordable and a host that came back is found at once. Every call is a full
+// attempt, so EVERY give-up counts (plan review M10), latched or not. A healthy
+// host does not give up here even with the ring full: each delivered packet
+// restarts the budget (review M5).
+fn beg_tx_flush_all() {
+    if usb_cdc_attached() == 0 { return }
+    tx_push_run(BEG_PUSH_ST, fn_addr("beg_tx_pending"), fn_addr("beg_tx_svc"), BEG_TX_PUSH_CALLS, 1)
+}
+
+// The flush hook core/arxsvc.kr runs at the end of every service
+// (svc_flush_set, registered by beg_prog_init). fn() -> uint64, for call_ptr.
+fn beg_svc_flush() -> uint64 {
+    beg_tx_push()
+    return 0
+}
+
+// THE INTERRUPT-SIDE PUSH (phone-observe Task 5; Task 4 re-review 1). The
+// liveness line is printed by beg_run_live FROM THE TIMER INTERRUPT, with IRQs
+// masked, so its push must be ONE bound and no more. beg_tx_push's mover
+// (beg_tx_svc) restarts the budget on every delivered packet, which is right in
+// a service -- flow control, like a blocking write -- and wrong here: against a
+// host that delivers one packet just under every bound it could hold the
+// handler for (pending + 1) x 200,000 calls, seconds. So this push moves with
+// beg_live_svc, which calls mtu3 and ALWAYS reports "no delivery": the total is
+// at most BEG_TX_PUSH_CALLS calls, the figure the plan review accepted for the
+// interrupt. With a healthy host it returns once nothing is pending -- for one
+// ~70-byte line, one packet, about one USB frame (~1 ms).
+//
+// THE SAME STATE BLOCK, BEG_PUSH_ST, and the same latch rule (full = 0): while
+// latched it is one call. A false give-up here (a healthy host that needed more
+// than the bound) is harmless: it latches, and the latch lifts the next time a
+// push finds nothing pending. One latch, three callers, NO RACE: the interrupt
+// side runs only on ticks that interrupted EL0 program code (prog_live_eligible:
+// never inside a service), and every service runs with IRQs masked, so the
+// service push and this one cannot overlap; beg_tx_flush_all runs before
+// beg_run_arm, with no program loaded, when the hook is never eligible. W19 and
+// W20 pin both movers and all three calls.
+fn beg_live_svc() -> uint64 {
+    mtu3_bulk_service()
+    return 0
+}
+fn beg_live_push() {
+    if usb_cdc_attached() == 0 { return }
+    tx_push_run(BEG_PUSH_ST, fn_addr("beg_tx_pending"), fn_addr("beg_live_svc"), BEG_TX_PUSH_CALLS, 0)
 }
 
 // --- two shells, and where their output goes ----------------------------------
@@ -1155,6 +1321,15 @@ fn beg_putc(uint64 c) {
     }
 }
 
+// THE WORKING DIRECTORY IS PER SESSION, like the line and the history (phone-run
+// spec 7.1). core/cwd.kr holds three slots: 0 the glass, 1 the cable, 2 everything
+// that runs with no session entered -- ARSH, the diagnostic report and the boot
+// WiFi join. A shared directory would let the person at the glass `cd /tmp` and
+// change which file the cable's `rm x` deletes. The slot is chosen here and in
+// beg_sess_leave, and nowhere else (wiring row R9).
+static uint64 BEG_CWD_OTHER = 2
+static uint64 beg_cwd_slot = 2
+
 // Serve `sess`: its output goes to its own device and nowhere else, and its
 // state is the state the editor and the commands see. Returns the previous
 // sink so the caller can put it back -- boot and anything unsolicited runs with
@@ -1162,11 +1337,15 @@ fn beg_putc(uint64 c) {
 fn beg_sess_enter(uint64 sess) -> uint64 {
     uint64 was = beg_sink
     beg_sh_cur = sess
+    beg_cwd_slot = sess
     if sess == BEG_SH_USB { beg_sink = BEG_SINK_USB }
     else { beg_sink = BEG_SINK_PANEL }
     return was
 }
-fn beg_sess_leave(uint64 was) { beg_sink = was }
+fn beg_sess_leave(uint64 was) {
+    beg_sink = was
+    beg_cwd_slot = BEG_CWD_OTHER
+}
 
 // Paint the keyboard once. Key faces are inset by 3 px rather than 2 so the
 // gaps read as gaps at arm's length, and the label is centred by arithmetic now
@@ -1717,6 +1896,10 @@ fn beg_sh_replace(uint64 sess, uint64 src) {
 // this board disables the watchdog, has no idle path (the main loop is a busy
 // spin), and runs the display at whatever brightness LK left it at.
 //
+// THE TIMER SWITCHES THE BACKLIGHT OFF, NOT THE PHONE (beg_idle_check). It did power off
+// once, and the paragraphs below are from then. The boot message still said so until
+// 2026-12-14.
+//
 // THE DEAD-MAN TIMER IS THE PART THAT MATTERS. A `poweroff` command only helps
 // somebody who is present and remembers; the timer helps the case that actually
 // drains the cell, which is walking away from a booted phone. Any console
@@ -1983,6 +2166,12 @@ fn beg_upload_cap()  -> uint64 { return 0x2000000 }
 // past the end of the buffer. Every writer into base + 8 bounds by THIS.
 fn beg_upload_payload_cap() -> uint64 { return beg_upload_cap() - 8 }
 fn beg_upload_len()  -> uint64 { return fg_st[7] }
+// Error code 418, d0's, with d0's NAME (kernel.kr there): a command that consumes
+// the upload buffer found nothing in it. On this board `save` raises it; its
+// causes are nothing uploaded since boot, a push that did not complete or verify,
+// or a program run since (every launch claims the arena, which is this buffer).
+// See docs/ERRORS.md.
+static uint64 E_UPLOAD_EMPTY = 418
 
 // PLAIN FNV-1a. arx_checksum is not this: it deliberately reads the container's
 // own checksum field as zeroes, which is right for a container and wrong for a
@@ -2578,6 +2767,126 @@ fn beg_sh_err_note(uint64 cmd, uint64 code) {
     jr_event(JR_ERR, cmd, code, ar_strerror(code))
 }
 
+// ---- the working directory and the usage line (phone-run Task 4) -----------
+
+// This session's directory: its slot's inode, or 0 with 507 when the slot's
+// volume has changed since the cd (the slot is reset to / by cwd_of). Called only
+// by beg_cwd_or_say (wiring row R8b), so no command can take a base and skip the
+// refusal.
+fn beg_cwd() -> uint64 { return cwd_of(beg_cwd_slot) }
+
+// The base a path command resolves against, or 0 after printing why not. A 0
+// STOPS THE COMMAND: resolving the path from "/" instead would act on a file
+// nobody named (`rm notes.txt` typed in /work after a remount would delete
+// /notes.txt). The slot is already back at /, so retyping works.
+fn beg_cwd_or_say(uint64 cmd) -> uint64 {
+    uint64 base = beg_cwd()
+    if base != 0 { return base }
+    beg_sh_fail(cmd, "", ar_errno())
+    return 0
+}
+
+// A failed file command, printed through beg_sh_err (so it is journalled): 507
+// always gets the one sentence that says what happened and what is true now; any
+// other code gets "<cmd>: <what>, error N" and its text on the next line. The
+// code is ArFS's own, never a sentence chosen for it -- a cwd-relative path can
+// fail for several reasons (a middle component that is a file, a path past 84/85,
+// a device fault), and "no such file" would name only one. `what` may be "" when
+// the caller can only fail with 507.
+fn beg_sh_fail(uint64 cmd, uint64 what, uint64 code) {
+    u8[128] lb
+    uint64 lp = lb
+    cstr_copy(lp, cmd, 128)
+    if code == E_SH_CWD_STALE {
+        cstr_append(lp, ": your directory was on a volume that has since changed; it is / now, error", 128)
+    } else {
+        cstr_append(lp, ": ", 128)
+        cstr_append(lp, what, 128)
+        cstr_append(lp, ", error", 128)
+    }
+    beg_sh_err(cmd, lp, code)
+}
+
+// THE BOARD-LEVEL FLUSH of every command that changes the volume (put, rm, mkdir,
+// rmdir), CHECKED. A flush does not write anything: ArFS has already written
+// the blocks (UFS is write-through). It asks the device to make what it holds
+// durable against power loss (SYNCHRONIZE CACHE on UFS). ArFS flushes between its
+// own steps too and discards the results (core/arfs.kr, fs_write's decision
+// record), so this is where a failure gets REPORTED, twice over:
+//   - this flush failing (14 on UFS);
+//   - any flush failing DURING the command: `f0` is bd_flush_fails_v() taken by
+//     the caller before its first write, so an ordering flush inside ArFS that
+//     failed is reported as 14 even when this last one succeeded.
+// 1, or 0 after printing why. The command's own success line comes after this,
+// so "deleted" or "wrote bytes" is never printed over a flush that failed.
+//
+// THE ASSUMPTION THE COUNT RESTS ON (Task 4 re-review R-M3): a moved count is
+// blamed on THIS command because nothing else flushes while a file command runs.
+// That holds because the main loop is single-threaded and every other flusher
+// runs only at its top level, between commands: jr_flush (the main loop, boot,
+// hl_poll), ARSH, the report and the netboot pollers; no interrupt hook does
+// device I/O and SMP jobs may not touch the volume. A flush inside ArFS (the
+// fsjournal's included) is part of the command and rightly blamed on it. Anything
+// added later that flushes INSIDE a command's window -- a jr_flush from a long
+// command's loop, say -- must snapshot the count around itself, or this reports
+// a false 14.
+fn beg_sh_flush(uint64 cmd, uint64 f0) -> uint64 {
+    if bd_flush() == 0 { beg_sh_fail(cmd, "flush failed", ar_errno())  return 0 }
+    if bd_flush_fails_v() != f0 {
+        ar_set_err(E_BD_FLUSH)
+        beg_sh_fail(cmd, "a flush inside the filesystem failed", ar_errno())
+        return 0
+    }
+    return 1
+}
+
+// x86_64's fs_gate: a file command with nothing mounted is refused with 141 and
+// says so, instead of falling through to "no such file" from a volume that is not
+// there. The code is raised and then read back, as kernel.kr does, so the printed
+// number is the state and not a constant.
+fn beg_fs_gate(uint64 cmd) -> uint64 {
+    if fs_ready != 0 { return 1 }
+    ar_set_err(E_SH_NOT_MOUNTED)
+    u8[64] lb
+    uint64 lp = lb
+    cstr_copy(lp, cmd, 64)
+    cstr_append(lp, ": nothing is mounted, error", 64)
+    beg_sh_err(cmd, lp, ar_errno())
+    return 0
+}
+
+// A missing or malformed argument: kernel.kr's sh_usage, step for step (spec
+// 9c), on this board's printers so the session sink and the capture apply.
+//   1. raise 140;
+//   2. "usage: <form> (E<code>)", the code READ BACK from ar_errno() -- printing
+//      the constant would keep the line right if the raise were deleted;
+//   3. the newline;
+//   4. journal it under the form's first word (at most 15 characters), the
+//      command, with the whole form as the text.
+// Forms are passed without "usage: ". Task 6c moves every existing usage line
+// onto this; new commands use it from their first commit.
+fn beg_sh_usage(uint64 form) {
+    ar_set_err(E_SH_USAGE)
+    beg_usb_str("usage: ")
+    beg_usb_str(form)
+    beg_usb_str(" (E")
+    beg_usb_dec(ar_errno())
+    beg_usb_str(")")
+    beg_sh_nl()
+    u8[16] ucmd_arr
+    uint64 ucmd = ucmd_arr
+    uint64 ui = 0
+    while ui < 15 {
+        uint64 uc = load8(form + ui)
+        if uc == 0 { break }
+        if uc == 32 { break }
+        store8(ucmd + ui, uc)
+        ui = ui + 1
+    }
+    store8(ucmd + ui, 0)
+    jr_event(JR_ERR, ucmd, ar_errno(), form)
+}
+
 // A `fw join` that gives up. Prints the line the site already printed and
 // journals it as ERR wifi, so a join that failed while nobody was watching
 // the console is still on the volume afterwards. CODE 0, not an ar_errno:
@@ -2882,14 +3191,13 @@ fn beg_stage_blob(uint64 blob, uint64 name, uint64 args, uint64 quiet) -> uint64
         return 0
     }
     if blen > 8388608 { beg_sh_dec("blob length is implausible", blen)  return 0 }
-    if beg_prog_init() == 0 {
-        // NAMED, NOT GUESSED. This printed "arena would not initialise" for
-        // every failure, and there are two now -- the other one is the EL0
-        // window, which has nothing to do with the arena and a completely
-        // different remedy.
-        beg_sh_err("prog", "cannot launch programs, error", ar_errno())
-        return 0
-    }
+    // THE COPY COMES BEFORE THE ARENA IS TOUCHED (phone-run spec 9a). This used
+    // to call beg_prog_init here; on the first launch of a boot that is
+    // arena_heap_init, which writes 16 bytes at 0x50200000 -- inside the upload
+    // buffer, which for `runup` IS this blob. A first-of-boot runup of an upload
+    // over 2 MiB was corrupted before it was copied. The claim is in
+    // beg_load_file, after the copy; "cannot launch programs" (260) now prints
+    // after "staged, bytes".
 
     cstr_copy(BEG_PROG_NAME, name, 56)
     cstr_append(BEG_PROG_NAME, ".arx", 64)
@@ -2909,11 +3217,27 @@ fn beg_stage_blob(uint64 blob, uint64 name, uint64 args, uint64 quiet) -> uint64
     }
     if quiet == 0 { beg_sh_dec("staged, bytes", blen) }
 
-    svc_set_progname(name)
+    return beg_load_file(FS_ROOT_INODE, BEG_PROG_NAME, name, args, "prog")
+}
+
+// THE SHARED LOAD (phone-run spec 5): a program file already on the volume, read
+// by the loader where it sits. beg_stage_blob ends here after its copy, and `run`
+// calls it on the user's file with no copy at all. `cmd` names the command in the
+// load-failure line; the blob paths pass "prog", as they always printed.
+//
+// THE CLAIM IS HERE, for every caller: beg_stage_blob (after its copy), `run` and
+// the /bin lookup. beg_arena_claim is also where the arena and the EL0 window are
+// made on the first launch of a boot (beg_prog_init).
+fn beg_load_file(uint64 base, uint64 path, uint64 progname, uint64 args, uint64 cmd) -> uint64 {
+    if beg_arena_claim() == 0 {
+        beg_sh_err("prog", "cannot launch programs, error", ar_errno())
+        return 0
+    }
+    svc_set_progname(progname)
     svc_set_cmdline(args)
-    uint64 entry = arx_load(FS_ROOT_INODE, BEG_PROG_NAME)
+    uint64 entry = arx_load(base, path)
     if entry == 0 {
-        beg_sh_err("prog", "load failed, error", ar_errno())
+        beg_sh_err(cmd, "load failed, error", ar_errno())
         return 0
     }
     return entry
@@ -2981,8 +3305,22 @@ fn beg_stage_file(uint64 blob, uint64 name) -> uint64 {
 fn beg_run_blob(uint64 blob, uint64 name, uint64 args) -> uint64 {
     uint64 entry = beg_stage_blob(blob, name, args, 0)
     if entry == 0 { return 0 }
+    return beg_launch(entry, name)
+}
+
+// THE ONE LAUNCH (phone-run spec 5): beg_run_blob's launch half, moved verbatim,
+// so `run` and the /bin lookup get exactly what krc, kr and runup get -- runon,
+// F1's pre-launch flush, F2's liveness clock, the per-run arena peak, the
+// watchdog policy and beg_run_report. `entry` is a loaded program's entry point
+// (beg_stage_blob or beg_load_file); `name` is the liveness label and must be
+// kernel memory, because the timer interrupt reads it (beg_run_live).
+// `bat load` keeps its own launch on purpose: it is a measurement loop.
+fn beg_launch(uint64 entry, uint64 name) -> uint64 {
     beg_sh_line("running...")
-    beg_tx_drain()
+    // R-M3: the flush below can take a second or two against a slow host; it
+    // starts with the whole watchdog window, not what staging left of it.
+    begonia_wdt_pet()
+    beg_tx_flush_all()
     // THE MAIN LOOP IS NOT RUNNING WHILE A PROGRAM IS, so nothing pets the
     // watchdog for however long the program takes. A compile of anything small
     // is seconds and fits inside 31; a self-compile does not.
@@ -3008,9 +3346,14 @@ fn beg_run_blob(uint64 blob, uint64 name, uint64 args) -> uint64 {
             svc_handles_reset()
             return 0
         }
+        // F2 (D2 item 5): the liveness clock runs for exactly this launch.
+        // Here, after the refusal above, so a launch that never happened
+        // leaves nothing armed.
+        beg_run_arm(name)
         uint64 rt0 = a64_cntvct()
         uint64 rrc = beg_run_remote(rslot, entry, svc_table_ptr())
         uint64 rt1 = a64_cntvct()
+        beg_run_disarm()
         return beg_run_report(rrc, rt0, rt1)
     }
     begonia_wdt_disable()
@@ -3018,11 +3361,129 @@ fn beg_run_blob(uint64 blob, uint64 name, uint64 args) -> uint64 {
     // the console round trip and whatever the desktop was doing; CNTVCT_EL0
     // measures the program. The counter is the same one `boot` reports phases
     // with, so the two numbers are comparable.
+    beg_run_arm(name)
     uint64 t0 = a64_cntvct()
     uint64 rc = arx_run_payload(entry, svc_table_ptr())
     uint64 t1 = a64_cntvct()
+    beg_run_disarm()
     begonia_wdt_arm(31)
     return beg_run_report(rc, t0, t1)
+}
+
+// `run <path> [args]` (phone-run spec 5, 8, 11): an ARX program ON THE VOLUME,
+// loaded where it sits -- no staging copy, so `run /upload.arx` cannot delete the
+// file it runs, and nothing is written. The path resolves against this session's
+// directory (spec 8); a program then resolves its OWN files from the root (spec
+// 7.4). It launches through beg_launch, so runon, F1's flush, F2's liveness line,
+// the per-run arena peak and the watchdog policy are exactly krc's.
+//
+// THE ARGUMENTS ARE THE REST OF THE LINE, QUOTES INCLUDED, as x86_64's `run` and
+// this board's `krc` pass them: the program's shim splits on spaces (spec 11).
+// argv[0] is the basename: svc_set_progname strips at the last '/'.
+//
+// A module (ARX flag bit 2) is refused by the loader with 283 and printed as
+// "run: load failed, error 283" by beg_load_file; nothing is launched.
+//
+// THE LIVENESS LABEL IS A KERNEL COPY. beg_run_live reads it from the timer
+// interrupt up to a NUL; svc_progname() is arena memory the program can rewrite,
+// and the shell line has no promised lifetime. So the basename is copied here,
+// at most 56 bytes (core/shpath.kr shp_label, proven under QEMU).
+static u8[64] BEG_RUN_LABEL
+fn beg_run_label(uint64 path) { shp_label(path, BEG_RUN_LABEL, 56) }
+
+fn beg_cmd_run(uint64 args) {
+    if beg_fs_gate("run") == 0 { return }
+    if load8(args) == 0 { beg_sh_usage("run <path> [args]")  return }
+    uint64 base = beg_cwd_or_say("run")
+    if base == 0 { return }
+    uint64 progargs = cstr_split_word(args)
+    uint64 entry = beg_load_file(base, args, args, progargs, "run")
+    if entry == 0 { return }
+    beg_run_label(args)
+    beg_launch(entry, BEG_RUN_LABEL)
+}
+
+// A BARE WORD THAT NAMES NO COMMAND RUNS /bin/<word> (phone-run spec 6), the
+// x86_64 rule (kernel.kr sh_try_path): "/bin/" + word with NOTHING appended (the
+// same word names the same file on both machines), from the ROOT and never the
+// working directory, never for a word with a '/' or for `.`/`..`
+// (core/shpath.kr shp_bin_path, proven under QEMU). Called once, as the last
+// thing before `unknown:`, so every built-in wins: bare `krc` stays the baked-in
+// blob even when /bin/krc exists (`run /bin/krc` reaches the file).
+// 0: not ours (nothing mounted, no such word, no such file) -- the caller says
+// `unknown:` as before. 1: handled -- launched, or the loader refused and
+// beg_load_file said why (93 a directory, 283 a module, the ARX codes).
+// The program gets the word as argv[0] and the rest of the line, quotes kept,
+// as `run` does.
+fn beg_sh_try_bin(uint64 cmd, uint64 args) -> uint64 {
+    if fs_ready == 0 { return 0 }
+    u8[320] pb
+    if shp_bin_path(cmd, pb, 320) == 0 { return 0 }
+    if fs_resolve(FS_ROOT_INODE, pb) == 0 { return 0 }
+    uint64 entry = beg_load_file(FS_ROOT_INODE, pb, cmd, args, cmd)
+    if entry != 0 {
+        beg_run_label(cmd)
+        beg_launch(entry, BEG_RUN_LABEL)
+    }
+    return 1
+}
+
+// `save <path>`: the upload payload to a NEW file (phone-run spec 9a). It keeps a
+// pushed program (or any uploaded file) as a file, so upload, `save /bin/hello`,
+// `hello` works.
+//   - gate (141), usage (140), nothing uploaded (418), the UFS write latch (254,
+//     the condition the backend would raise on the first block write, checked
+//     before anything is created), the session's directory (507);
+//   - NEVER OVERWRITES: ArFS has no rename, so a replace that failed midway would
+//     leave neither copy. An existing name is fs_create's own 64; `rm` it first;
+//   - fsv_save (core/fsave.kr, proven under QEMU) writes in 64 KiB chunks with a
+//     watchdog pet every 1 MiB and removes its partial file on a failed write,
+//     reporting the WRITE's code; in the rare case that removal fails too it says
+//     the partial file remains;
+//   - then the checked flush (beg_sh_flush), and only then "saved", with the
+//     FNV-1a in hex (as `upload` prints it) and decimal (as `sum` prints it).
+// It must come before any program runs: every launch clears the upload (418).
+fn beg_save_tick() -> uint64 {
+    begonia_wdt_pet()
+    return 0
+}
+
+fn beg_sh_save(uint64 path) {
+    if beg_fs_gate("save") == 0 { return }
+    if load8(path) == 0 { beg_sh_usage("save <path>")  return }
+    uint64 len = beg_upload_len()
+    if len == 0 {
+        ar_set_err(E_UPLOAD_EMPTY)
+        beg_sh_err("save", "save: nothing uploaded (a program run since clears it), error", ar_errno())
+        return
+    }
+    if bd_backend() == BD_BACKEND_UFS {
+        if bdufs_writable() == 0 {
+            ar_set_err(E_BD_UFS_LOCKED)
+            beg_sh_err("save", "save: the volume is read-only (ufs mount rw), error", ar_errno())
+            return
+        }
+    }
+    uint64 base = beg_cwd_or_say("save")
+    if base == 0 { return }
+    uint64 f0 = bd_flush_fails_v()
+    uint64 n = fsv_save(base, path, beg_upload_base() + 8, len, fn_addr("beg_save_tick"))
+    if n == 0 {
+        uint64 code = ar_errno()
+        if code == E_EXISTS { beg_sh_fail("save", "exists -- rm it first", code) }
+        else { beg_sh_fail("save", "failed", code) }
+        if fsv_left_partial_v() != 0 {
+            beg_usb_str("  a partial file remains: rm ")
+            beg_usb_str(path)
+            beg_sh_nl()
+        }
+        return
+    }
+    if beg_sh_flush("save", f0) == 0 { return }
+    uint64 h = beg_fnv1a(beg_upload_base() + 8, len)
+    beg_sh_dec("saved bytes", n)
+    beg_sh_hex("fnv1a", h)
+    beg_sh_dec("fnv1a (as sum)", h)
 }
 
 fn beg_run_report(uint64 rc, uint64 t0, uint64 t1) -> uint64 {
@@ -3037,6 +3498,113 @@ fn beg_run_report(uint64 rc, uint64 t0, uint64 t1) -> uint64 {
     arx_release()
     svc_handles_reset()
     return rc
+}
+
+// --- a running program is visible: the liveness line (phone-observe F2, D2) ------
+//
+// While a program runs the kernel prints, every 10 s,
+//   [run upload] 120 s  svcs 1154  last svc 0.1 s ago  arena peak 61 MiB
+// so a silent program is told apart from a hung one: `svcs` rising means it is
+// talking to the kernel, `last svc` growing toward 30 s means the overrun kill is
+// coming, and NO LINE AT ALL means the kernel itself is stuck.
+//
+// FROM THE TIMER PATH, NOT THE SERVICE PATH. From svc_service_enter `last svc`
+// would always read about 0, and a program in a tight loop with no service calls
+// -- the case this line exists for -- would print nothing. So core/arxsvc.kr's
+// prog_tick calls beg_run_live on ticks that interrupted program code
+// (prog_live_eligible: a program loaded, no service in flight, on this core, not
+// the kill). Why printing from that interrupt is safe (D2):
+//   * begonia has no console lock; during a local run the console is kept
+//     exclusive by DAIF.I, and every service -- the only other writer -- runs
+//     with IRQs masked (W15 pins that nothing else unmasks);
+//   * the predicate is the one under which prog_tick already unwinds the kernel
+//     through svc_proc_exit from this very interrupt; printing and returning is
+//     strictly less invasive;
+//   * programs are entered only at EL0 through a64_el0_run (W18), so "no service
+//     in flight" means the tick landed on program code or a launcher window that
+//     never touches the console.
+//
+// ON A `runon` RUN THE TICK NEVER PRINTS: prog_tick returns first while
+// prog_remote is raised, because this core's tick then interrupts
+// beg_run_remote's own loop, which may be inside mtu3_pump. That loop prints the
+// same line instead, outside interrupt context (beg_run_live(0) there).
+//
+// ARMED ONLY FOR A LAUNCH beg_launch MAKES (D2 item 5): beg_run_arm just before
+// each launch, beg_run_disarm when it returns, and beg_prog_init disarms before
+// registering the hook, so `spin`, the `bat load` burn loop or any future
+// launcher never prints a stale line.
+//
+// TIME IS CNTVCT, NOT TICKS. Ticks undercount across masked spans (every service
+// is one); elapsed and the cadence are read from the counter.
+//
+// `arena peak` IS PER RUN since 2026-11-16: beg_run_arm resets the high-water
+// mark at launch and notes the image itself, so beg_run_report's figure is per
+// run too. It is a high-water mark, hence the label (controller ruling).
+static uint64 beg_run_name = 0
+static uint64 beg_run_t0 = 0
+static u8[32] BEG_LIVE_ST
+static u8[128] BEG_LIVE_BUF
+static uint64 BEG_LIVE_PERIOD_S = 10
+
+// Called by beg_launch immediately before each launch, never from an
+// interrupt: arena_note_peak walks the heap, which beg_run_live must not.
+// beg_hz 0 (no time base) gives period 0, which is off.
+fn beg_run_arm(uint64 name) {
+    beg_run_name = name
+    beg_run_t0 = a64_cntvct()
+    arena_peak_reset()
+    arena_note_peak()
+    live_begin(BEG_LIVE_ST, beg_run_t0, BEG_LIVE_PERIOD_S * beg_hz)
+}
+
+fn beg_run_disarm() {
+    live_begin(BEG_LIVE_ST, 0, 0)
+}
+
+// THE LIVENESS HOOK, fn(uint64 now) -> uint64 (prog_live_set). RUNS IN THE TIMER
+// INTERRUPT on a local run, and from beg_run_remote's loop on a remote one. `now`
+// (the tick count) is ignored: the clock is CNTVCT. On a tick that is not due it
+// costs one counter read and live_step's compares.
+//
+// ITS OWN BODY IS INTERRUPT-SAFE BY RULE (W9): no heap walk (arena_in_use,
+// arena_note_peak), no journal or filesystem, no allocation, and its push is
+// beg_live_push -- one bound, never the delivery-reset beg_tx_push. The figures
+// are statics or counters; the line is formatted into a static buffer (the
+// longest line is 127 bytes + NUL, proglive's live-fmt-cap row).
+//
+// THE HANDLER'S CEILING IS ONE BOUND, NOT TWO (Task 5 review, concern 1). The
+// line goes through beg_putc, so beg_tx_drain runs before each byte, and it
+// spins (up to its own 200,000) only when the ring is at three quarters with
+// its latch clear. Both bounds cannot be paid in one interrupt: the hook runs
+// only over EL0 code, so the ring is as the last push left it (a service's, or
+// the pre-launch flush). Either that push found nothing pending -- the ring is
+// empty and a ~130-byte line cannot reach three quarters, so the drain never
+// spins -- or it gave up, and then the push's latch is set and beg_live_push is
+// one call. With DTR clear neither runs. Worst case about 200,130 mtu3 calls,
+// once per latch cycle; with a reading host, one packet. Do NOT bypass the
+// drain with a raw ring write: beg_putc also owns the column, capture and mute.
+//
+// THE BODY IS PINNED EXACTLY (W9, review I1), so any added call -- a heap walk,
+// an EP0 service, a lost not-due return -- turns the wiring gate red.
+//
+// THE LINE STARTS ON A FRESH LINE (W8, call order; USER STOP 4 step 5 proves the
+// behaviour): a program can be interrupted between two con_writes of one line,
+// so a non-zero column for the current session gets a CR LF first.
+//
+// live_step returns 1 only with a non-zero period, and the period is non-zero
+// only when beg_hz is, so the divisions below never see 0.
+fn beg_run_live(uint64 now) -> uint64 {
+    uint64 cv = a64_cntvct()
+    uint64 svcs = prog_svcs_v()
+    if live_step(BEG_LIVE_ST, cv, svcs) == 0 { return 0 }
+    uint64 elapsed_ms = ((cv - beg_run_t0) * 1000) / beg_hz
+    uint64 since_ms = (live_since(BEG_LIVE_ST, cv) * 1000) / beg_hz
+    live_fmt(BEG_LIVE_BUF, 128, beg_run_name, elapsed_ms, svcs, since_ms, arena_peak_bytes())
+    if beg_sh_col[beg_sh_cur] != 0 { beg_sh_nl() }
+    beg_usb_str(BEG_LIVE_BUF)
+    beg_sh_nl()
+    beg_live_push()
+    return 1
 }
 
 // --- running a program on another core ------------------------------------------
@@ -3093,7 +3661,8 @@ fn beg_run_remote(uint64 slot, uint64 entry, uint64 arg) -> uint64 {
     store64(j + 16, svc_stack_top())
     store64(j + 24, 0)
     beg_sh_hex("  on core", slot * 256)
-    beg_tx_drain()
+    begonia_wdt_pet()      // R-M3: the flush starts with the whole window
+    beg_tx_flush_all()
     begonia_wdt_arm(31)
     if a64_smp_post(slot, fn_addr("a64_smp_el0_job"), j) != 0 {
         a64_smp_prog_end()
@@ -3118,6 +3687,9 @@ fn beg_run_remote(uint64 slot, uint64 entry, uint64 arg) -> uint64 {
         if (spins & 0x3FF) == 0 {
             mtu3_pump(1)
             if (a64_cntvct() - last) < 13000000 * BEG_REMOTE_IDLE_S { begonia_wdt_pet() }
+            // F2 on a remote run (D2 item 4): the tick does not print here,
+            // this loop does, outside interrupt context, beside the pump.
+            beg_run_live(0)
         }
         spins = spins + 1
     }
@@ -3146,6 +3718,35 @@ static u8[64] BEG_REMOTE_JOB
 // Error code 260. See docs/ERRORS.md.
 static uint64 E_MMU_EL0_WINDOW = 260
 
+// EVERY LAUNCH CLAIMS THE ARENA, AND IN BOTH DIRECTIONS (phone-run spec 9a,
+// spec review C2). The only caller of beg_prog_init (wiring row R16).
+//   - Direction 1, the arena over the upload: beg_upload_invalidate, first.
+//   - Direction 2, an upload over the arena: since the last launch an upload may
+//     have overwritten the free list, the command line, the program name and the
+//     EL0 exit thunk -- all live in the first 32 MiB. They are rebuilt, not
+//     trusted: arena_heap_reset, svc_arena_forget, a64_el0_thunk_forget.
+//   - arx_forget_prot (rev 4, N1): `spin` calls arx_release with no load, which
+//     would otherwise arena_free a stale image base into the fresh list and
+//     restore RWX over a stale protected range.
+// UNCONDITIONAL, every claim: re-initialising only after a big upload would need
+// all five upload writers to report here, a list kept complete by hand. It costs
+// two stores and five assignments. Safe because nothing outlives a launch in the
+// arena: the previous program was released by beg_run_report; the service table
+// uses the kernel heap; a module's IMAGE is placed in the kernel heap
+// (arx_mod_alloc), and since the Task 6b review its LOAD does not read the arena
+// either (core/arx.kr: the arena_largest_free pre-check is programs-only), so
+// `insmod` is not a launch, does not claim, and leaves an upload untouched; and
+// `bat load` claims once for its six runs.
+fn beg_arena_claim() -> uint64 {
+    beg_upload_invalidate()
+    if beg_prog_init() == 0 { return 0 }
+    arena_heap_reset()
+    svc_arena_forget()
+    a64_el0_thunk_forget()
+    arx_forget_prot()
+    return 1
+}
+
 static uint64 beg_prog_ready = 0
 fn beg_prog_init() -> uint64 {
     if beg_prog_ready != 0 { return 1 }
@@ -3173,13 +3774,15 @@ fn beg_prog_init() -> uint64 {
     // the rest of the machine, including this kernel and the filesystem's
     // working set, unreachable from a program by the page tables themselves.
     //
-    // REFUSING IS THE POINT OF PUTTING IT HERE. arx_run_payload falls back to
-    // launching at EL1 when no window is open, which is right in the QEMU
-    // harnesses where the MMU is off and there is nothing to grant -- and would
-    // be exactly wrong here. A handset that failed to open its window and then
-    // ran the program anyway would have dropped isolation with no symptom at
-    // all, on a machine where the volume under the filesystem is real storage.
-    // So the failure is a refusal with a code, not a downgrade.
+    // REFUSING IS THE POINT OF PUTTING IT HERE. arx_run_payload launches at EL0
+    // unconditionally (arch/arm64/arxsvc_a64.kr: the EL1 fallback it once had
+    // ran an `svc` into the current-EL fault reporter, and is gone). Whether an
+    // UNISOLATED EL0 is acceptable is the embedder's policy, and here it is not:
+    // a handset that failed to open its window and then ran the program anyway
+    // would have dropped isolation with no symptom at all, on a machine where
+    // the volume under the filesystem is real storage. So the failure is a
+    // refusal with code 260, and nothing is launched. (W18 rests on the same
+    // fact: every program on this board is entered at EL0.)
     // SAID ONCE, WHERE AN OPERATOR CAN SEE IT. Isolation that is on and
     // invisible is indistinguishable from isolation that quietly failed, and
     // this is the only line in the tree that reports the level a program will
@@ -3188,16 +3791,94 @@ fn beg_prog_init() -> uint64 {
     beg_sh_line("programs run at EL0: the kernel, the heap and the volume")
     beg_sh_line("bitmap are unreachable from one by the page tables.")
     beg_sh_dec("W^X page tables in use", mmu_l3_tables_used())
+    // F1 (phone-observe D1): every service a program makes ends with a bounded
+    // push of the console ring, so its output reaches the host as it prints.
+    svc_flush_set(fn_addr("beg_svc_flush"))
+    // F2 (D2): the liveness line, from the tick on ticks that interrupted
+    // program code. Disarmed first, so only beg_launch's arm ever starts it.
+    beg_run_disarm()
+    prog_live_set(fn_addr("beg_run_live"))
     beg_prog_ready = 1
     return 1
 }
 
+// `cd [path]`, `pwd`, `mkdir <path>`, `rmdir <path>` (phone-run spec 7.3, 8, 9b):
+// x86_64's semantics on this session's slot. They print nothing on success, as
+// on x86_64. `cd` with no argument resolves "" to the directory itself, so it is
+// a no-op there too, not a jump to /.
+fn beg_sh_cd(uint64 path) {
+    if beg_fs_gate("cd") == 0 { return }
+    // The slot is unchanged on any failure (cwd_cd), including the 507 that
+    // resets a stale one to /.
+    if cwd_cd(beg_cwd_slot, path) == 0 { beg_sh_fail("cd", "cannot go there", ar_errno()) }
+}
+
+fn beg_sh_pwd() {
+    if beg_fs_gate("pwd") == 0 { return }
+    // CWD_PATH_MAX, NEVER A LITERAL: cwd_path takes no capacity, because its
+    // longest path fits that size by construction -- so a smaller buffer here
+    // would be overrun silently (wiring row R8, pwd-buffer). Computed fresh every
+    // time; on 142/143/507 the error is printed and no path is.
+    u8[CWD_PATH_MAX] pb
+    uint64 pp = pb
+    if cwd_path(beg_cwd_slot, pp) == 0 {
+        beg_sh_fail("pwd", "cannot name this directory", ar_errno())
+        return
+    }
+    beg_sh_line(pp)
+}
+
+fn beg_sh_mkdir(uint64 path) {
+    if beg_fs_gate("mkdir") == 0 { return }
+    if load8(path) == 0 { beg_sh_usage("mkdir <path>")  return }
+    uint64 base = beg_cwd_or_say("mkdir")
+    if base == 0 { return }
+    uint64 f0 = bd_flush_fails_v()
+    if fs_mkdir(base, path) == 0 { beg_sh_fail("mkdir", "failed", ar_errno())  return }
+    beg_sh_flush("mkdir", f0)
+}
+
+// THROUGH cwd_rmdir, NEVER fs_rmdir (wiring row R20). fs_rmdir knows one working
+// directory; this phone has three sessions', and removing the one another session
+// stands in would leave it holding an inode that is gone. cwd_rmdir refuses the
+// root (91), any OTHER session's directory or an ancestor of one (508), and
+// then lets fs_rmdir refuse this session's own (91), a non-empty one (92) or a
+// non-directory (145). It also does this session's 507 itself.
+fn beg_sh_rmdir(uint64 path) {
+    if beg_fs_gate("rmdir") == 0 { return }
+    if load8(path) == 0 { beg_sh_usage("rmdir <path>")  return }
+    uint64 f0 = bd_flush_fails_v()
+    if cwd_rmdir(beg_cwd_slot, path) == 0 {
+        uint64 code = ar_errno()
+        if code == E_SH_RMDIR_IN_USE {
+            // NAMED, because the remedy is in that other login, possibly someone
+            // else's: 91 says "cd out", 508 says "ask the other session to".
+            uint64 who = "the ARSH session"
+            if cwd_rmdir_holder_v() == BEG_SH_PANEL { who = "the panel session" }
+            if cwd_rmdir_holder_v() == BEG_SH_USB { who = "the cable session" }
+            u8[96] lb
+            uint64 lp = lb
+            cstr_copy(lp, "rmdir: in use by ", 96)
+            cstr_append(lp, who, 96)
+            cstr_append(lp, ", error", 96)
+            beg_sh_err("rmdir", lp, code)
+            return
+        }
+        beg_sh_fail("rmdir", "cannot remove it", code)
+        return
+    }
+    beg_sh_flush("rmdir", f0)
+}
+
 fn beg_sh_ls(uint64 path) {
-    uint64 dir = FS_ROOT_INODE
+    if beg_fs_gate("ls") == 0 { return }
+    uint64 base = beg_cwd_or_say("ls")
+    if base == 0 { return }
+    uint64 dir = base
     if load8(path) != 0 {
-        dir = fs_resolve(FS_ROOT_INODE, path)
+        dir = fs_resolve(base, path)
         if dir == 0 {
-            beg_sh_line("ls: no such path")
+            beg_sh_fail("ls", "cannot open it", ar_errno())
             return
         }
     }
@@ -3264,36 +3945,48 @@ fn beg_sh_ls(uint64 path) {
 // disables promotion. Without a delete there is no way back to "no record at
 // all", and therefore no way to test the promotion path at all.
 //
-// ROOT ONLY, and by name rather than by path. fs_unlink takes a parent inode
-// and a name; resolving a path would mean either walking to the parent or
-// handing fs_unlink a name it did not parse, and this shell has no use for
-// either -- everything it manages lives in the root.
+// ANY PATH, RELATIVE TO THIS SESSION'S DIRECTORY (phone-run spec 8). It was root
+// only and by name, because everything this shell managed lived in the root;
+// that stopped being true when `mkdir` arrived. fs_unlink takes a base and a path
+// and refuses a directory itself (93), so `rm` still cannot remove a directory,
+// and so cannot remove any session's working directory.
 //
 // NOT GUARDED AGAINST REMOVING SOMETHING IMPORTANT, deliberately and in the
 // same spirit as `put`, which will happily overwrite a known-good record. An
 // operator who deletes `good-a.img` has removed a fallback image and the next
 // `good verify` will say so. Refusing particular names here would be a policy
 // this file cannot keep consistent as the set of names grows.
-fn beg_sh_rm(uint64 name) {
-    if load8(name) == 0 { beg_sh_line("rm: need a name")  return }
-    if fs_lookup(FS_ROOT_INODE, name) == 0 {
-        beg_sh_line("rm: no such file")
+fn beg_sh_rm(uint64 path) {
+    if beg_fs_gate("rm") == 0 { return }
+    if load8(path) == 0 { beg_sh_usage("rm <path>")  return }
+    uint64 base = beg_cwd_or_say("rm")
+    if base == 0 { return }
+    if fs_resolve(base, path) == 0 {
+        beg_sh_fail("rm", "cannot open it", ar_errno())
         return
     }
-    if fs_unlink(FS_ROOT_INODE, name) == 0 {
+    uint64 f0 = bd_flush_fails_v()
+    if fs_unlink(base, path) == 0 {
         // ERRNO FIRST. Anything called between the failure and the report is
         // free to clear it, including a call made to classify the failure --
         // the trap that made `good` print "error 0" on 2026-09-23.
-        beg_sh_dec("rm: could not delete it, error", ar_errno())
+        beg_sh_fail("rm", "could not delete it", ar_errno())
         return
     }
+    // CHECKED: on UFS the unlink's own flushes can fail and ArFS drops the result,
+    // so without this a deleted file could come back after a power cut with
+    // nothing said (Task 4 review M5).
+    if beg_sh_flush("rm", f0) == 0 { return }
     beg_sh_line("rm: deleted")
 }
 
 fn beg_sh_cat(uint64 path) {
-    if load8(path) == 0 { beg_sh_line("cat: need a path")  return }
-    uint64 ino = fs_resolve(FS_ROOT_INODE, path)
-    if ino == 0 { beg_sh_line("cat: no such file")  return }
+    if beg_fs_gate("cat") == 0 { return }
+    if load8(path) == 0 { beg_sh_usage("cat <path>")  return }
+    uint64 base = beg_cwd_or_say("cat")
+    if base == 0 { return }
+    uint64 ino = fs_resolve(base, path)
+    if ino == 0 { beg_sh_fail("cat", "cannot open it", ar_errno())  return }
     u8[128] ibuf
     uint64 ip = ibuf
     if inode_read(ino, ip) == 0 { beg_sh_line("cat: unreadable inode")  return }
@@ -3308,6 +4001,12 @@ fn beg_sh_cat(uint64 path) {
         uint64 want = n - off
         if want > 512 { want = 512 }
         uint64 got = fs_read(ino, off, cp, want)
+        if got == FS_ERR {
+            beg_sh_nl()
+            beg_sh_err("cat", "cat: read error", ar_errno())
+            beg_sh_dec("  at byte", off)
+            return
+        }
         if got == 0 { off = n }
         else {
             uint64 k = 0
@@ -3352,7 +4051,7 @@ fn beg_cmd_journal(uint64 args) {
         if load8(je2) != 0 { jbad = 1 }
         if je2 - args > 9 { jbad = 1 }
         if jv == 0 { jbad = 1 }
-        if jbad != 0 { beg_sh_line("usage: journal [n]")  return }
+        if jbad != 0 { beg_sh_usage("journal [n]")  return }
         want = jv
     }
     uint64 jname = jr_current_name()
@@ -3429,7 +4128,12 @@ fn beg_sh_help() {
     beg_sh_line("  ls [path]     list a directory")
     beg_sh_line("  cat <path>    print a file (max 64 KiB)")
     beg_sh_line("  put <n> <txt> create a file and write one line into it")
-    beg_sh_line("  rm <name>     delete a file from the volume's root")
+    beg_sh_line("  rm <path>     delete a file")
+    beg_sh_line("  cd [path]     change the directory this session is in")
+    beg_sh_line("  pwd           print the directory this session is in")
+    beg_sh_line("  mkdir <path>  make a directory")
+    beg_sh_line("  rmdir <path>  remove an empty directory no session is in")
+    beg_sh_line("  save <path>   write the uploaded file to the volume (never overwrites)")
     beg_sh_line("  ub            bulk USB state: tp, busy, stuckrun, rekick, restart, dtr")
     beg_sh_line("  kbdchars      which printable ASCII the on-screen keyboard cannot reach")
     beg_sh_line("  usbwedge      stall the USB TX queue on purpose, to test the recovery")
@@ -3462,7 +4166,7 @@ fn beg_sh_help() {
     beg_sh_line("  net serve [port] / net ip A.B.C.D / net gw A.B.C.D")
     beg_sh_line("  src           write krc's own source to /self.kr")
     beg_sh_line("  krc <args>    the KernRift compiler, on the phone")
-    beg_sh_line("  runon [mpidr] run krc/runup on that core (600 = an A76); 0 = this one")
+    beg_sh_line("  runon [mpidr] run krc/kr/runup/run on that core (600 = an A76); 0 = this one")
     beg_sh_line("  kr <args>     the .krbo runner")
     beg_sh_line("  el1           drop EL2 -> EL1 (one way; enables EL0)")
     beg_sh_line("  sum <path>    length and FNV-1a of a file")
@@ -3477,6 +4181,8 @@ fn beg_sh_help() {
     beg_sh_line("  pmicmono show reprint the last sweep (survives an unplug)")
     beg_sh_line("  upload <hex> take a binary into RAM over this console")
     beg_sh_line("  runup [args] run the uploaded ARX program")
+    beg_sh_line("  run <path> [args]  run an ARX program from the volume")
+    beg_sh_line("  <word> [args]  runs /bin/<word> if no command has that name")
     beg_sh_line("  kexec [go]   swap in the uploaded kernel (check, then go)")
     beg_sh_line("  hlog         the handoff log: how far the last kernel got")
     beg_sh_line("  fnvtime      time an FNV pass over the uploaded image")
@@ -3520,8 +4226,8 @@ fn beg_sh_help() {
     beg_sh_line("  resmem        where the bootloader put the connectivity memory")
     beg_sh_line("  fw [stage P|emi]  stage a firmware image into the connectivity EMI window")
     beg_sh_line("  btif [init | loop | wake | wmt [crc] | shift]  the radio link")
-    beg_sh_line("  power         time base, idle seconds, auto-off setting")
-    beg_sh_line("  idle <min>    auto power-off after N idle minutes (0 = off)")
+    beg_sh_line("  power         time base, idle seconds, backlight-off setting")
+    beg_sh_line("  idle <min>    backlight off after N idle minutes (0 = never)")
     beg_sh_line("  scrmode [0|1] 1 = paint the panel per frame, 0 = per character")
     beg_sh_line("  cpu           core identity and the feature bits ports depend on")
     beg_sh_line("  smp [mpidr]   start another core through PSCI CPU_ON")
@@ -3529,6 +4235,7 @@ fn beg_sh_help() {
     beg_sh_line("  clk           this core's measured clock, and its PLL")
     beg_sh_line("  cpufreq <mhz> [big] [volt] set a cluster's clock (little 600..1701, big 600..2050); volt sets its rail too")
     beg_sh_line("  vproc [opp|set <big|little> <uv>]  read the CPU rails, or set one (guarded)")
+    beg_sh_line("  crcbench      time CRC32C against a 4 KiB read; judged at the 25% budget")
     beg_sh_line("  locktest [nolock] [cores] [iters]  contend the kernel lock across cores")
     beg_sh_line("  sched [jobs] [iters] [cores]  run more jobs than cores off one queue")
     beg_sh_line("  govern [on|off]  scale both clusters by run-queue load (off at boot)")
@@ -3537,7 +4244,9 @@ fn beg_sh_help() {
     beg_sh_line("  mmu [on]      translation state; `mmu on` enables it (caches too)")
     beg_sh_line("  ufs [nop|scsi|gpt|peek|mount [rw]|mkfs|umount]  the real storage")
     beg_sh_line("  ufs wtest <block>  reversible write proof on one block")
+    beg_sh_line("  ufs rescue [save|write]  rebuild a blank superblock; only `write` writes")
     beg_sh_line("  ufs perm      may mkfs/wtest write the partition? (writes nothing)")
+    beg_sh_line("  fsck [fix]    check the mounted volume; fix needs ufs mount rw on userdata")
     beg_sh_line("  emmc [...]    MSDC probes -- correct, but there is no card on that bus")
     beg_sh_line("  fstest        the full ArFS suite (reformats the ramdisk)")
     beg_sh_line("  errtest       the full error-registry suite (reformats it too)")
@@ -3887,6 +4596,7 @@ fn beg_rep_load() -> uint64 {
     uint64 rp = BEG_REP_CFG
     memset(rp, 0, 80)
     uint64 rgot = fs_read(rino, 0, rp, 78)
+    if rgot == FS_ERR { beg_rep_err = ar_errno()  return 0 }
     if rgot == 0 { beg_rep_err = E_REPCFG_PARSE  return 0 }
     // Trim at the first newline so the file may end with one, as every editor
     // writes it and as `wifi save` writes net.cfg.
@@ -4122,8 +4832,8 @@ fn beg_asrv_key_name()  -> uint64 { return "arsh.key" }
 fn beg_asrv_auth_name() -> uint64 { return "arsh.auth" }
 fn beg_asrv_port() -> uint64 { return BEG_ASRV_PORT }
 
-// Read the host secret. RETURNS 0 AND LEAVES NOTHING BEHIND on any failure --
-// a half-loaded key is a handset that would sign with rubbish and be refused by
+// Read the host secret. RETURNS 0 AND LEAVES NOTHING BEHIND on any failure, or FS_ERR when
+// the file could not be read, which it has then logged itself -- a half-loaded key is a handset that would sign with rubbish and be refused by
 // every client, which is a worse failure than not listening.
 fn beg_asrv_load_key() -> uint64 {
     uint64 kino = fs_lookup(FS_ROOT_INODE, beg_asrv_key_name())
@@ -4131,6 +4841,7 @@ fn beg_asrv_load_key() -> uint64 {
     uint64 kp = BEG_ASRV_KEYBUF
     memset(kp, 0, 80)
     uint64 kgot = fs_read(kino, 0, kp, 78)
+    if kgot == FS_ERR { beg_sh_err_note("arsh", ar_errno())  return FS_ERR }
     if kgot < 64 { return 0 }
     if arsh_hex_parse_n(kp, BEG_ASRV_SK, 32) == 0 { return 0 }
     arsh_srv_set_host_key(BEG_ASRV_SK)
@@ -4142,7 +4853,8 @@ fn beg_asrv_load_key() -> uint64 {
     return 1
 }
 
-// Read the allow-list. Returns the number of keys accepted.
+// Read the allow-list. Returns the number of keys accepted, or FS_ERR when the file could not
+// be read, which it has then logged itself.
 //
 // A LINE IS A KEY ONLY IF IT IS EXACTLY 64 HEX DIGITS. Anything else -- a
 // comment, a blank, a truncated paste -- is skipped rather than guessed at, so
@@ -4156,6 +4868,7 @@ fn beg_asrv_load_auth() -> uint64 {
     uint64 ap = BEG_ASRV_AUTHBUF
     memset(ap, 0, 1024)
     uint64 agot = fs_read(aino, 0, ap, 1022)
+    if agot == FS_ERR { beg_sh_err_note("arsh", ar_errno())  return FS_ERR }
     if agot == 0 { return 0 }
     uint64 i = 0
     while i < agot {
@@ -4310,11 +5023,16 @@ fn beg_asrv_poll(uint64 now, uint64 ev) {
         // the rest of the boot.
         beg_asrv_tried = 1
         if fs_lookup(FS_ROOT_INODE, beg_asrv_key_name()) == 0 { return }
-        if beg_asrv_load_key() == 0 {
+        // FS_ERR was logged where it happened; "will not parse" would be a second, wrong reason.
+        uint64 hk = beg_asrv_load_key()
+        if hk == FS_ERR { return }
+        if hk == 0 {
             jr_event(JR_ERR, "arshsrv", E_ASRV_LISTEN, "arsh.key is present and will not parse")
             return
         }
-        if beg_asrv_load_auth() == 0 {
+        uint64 nk = beg_asrv_load_auth()
+        if nk == FS_ERR { return }
+        if nk == 0 {
             jr_event(JR_ERR, "arshsrv", E_ASRV_AUTH, "no usable client key in arsh.auth -- not listening")
             return
         }
@@ -4492,6 +5210,7 @@ fn wifi_cfg_load() -> uint64 {
     uint64 p = cb
     memset(p, 0, 160)
     uint64 got = fs_read(ino, 0, p, 158)
+    if got == FS_ERR { wifi_cfg_err = ar_errno()  return 0 }
     if got == 0 { wifi_cfg_err = E_NETCFG_PARSE  return 0 }
     // Split on the first newline; the SSID may contain spaces, so a word split
     // would be wrong here in a way that only shows up on somebody else's
@@ -6023,6 +6742,7 @@ static uint64 E_KEXEC_UNVOUCHED  = 350
 static uint64 E_KEXEC_STL_MISMATCH = 351
 static uint64 E_KEXEC_UNSTAGED_SHUT = 352
 static uint64 E_KSTAGE_SAME_STAMP   = 353
+static uint64 E_KEXEC_CORES_ON      = 511
 
 // What kstage_read_into returns when it refused and has already said why.
 // Distinct from 0, which is "there is no staged.img" -- and a refusal must not
@@ -6078,6 +6798,34 @@ fn kstage_same_stamp(uint64 src, uint64 len) -> uint64 {
 fn kstage_write(uint64 src, uint64 len) -> uint64 {
     if kstage_persistent() == 0 { return 0 }
     if len == 0 { beg_sh_line("nothing staged")  return 0 }
+    // ONLY AN arm64 KERNEL IS STAGED (Task 8 review M-2). The other five image
+    // paths test the magic before the size check; this one did not, so an ARX
+    // uploaded by mistake was refused (or passed) on whatever word sat at offset
+    // 16, and an upload under 64 bytes printed a "header image_size" read from an
+    // earlier upload's bytes. The length test comes first, as beg_kexec's does, so
+    // the magic word at 0x38 is never read from past the upload. THEN THE SIZE:
+    // a truncated upload must not replace a good staged.img (D3 site 2). All
+    // three come before anything below touches the volume.
+    if len < 4096 {
+        ar_set_err(E_IMAGE_TINY)
+        beg_sh_dec("kstage: implausibly small for a kernel, error", ar_errno())
+        beg_sh_line("  NOT staged; staged.img is unchanged.")
+        jr_event(JR_WARN, "kstage", E_IMAGE_TINY, "refused: image under 4096 bytes")
+        return 0
+    }
+    if load32(src + 0x38) != 0x644d5241 {
+        ar_set_err(E_IMAGE_NOT_ARM64)
+        beg_sh_dec("kstage: NOT an arm64 kernel image, error", ar_errno())
+        beg_sh_line("  NOT staged; staged.img is unchanged.")
+        jr_event(JR_WARN, "kstage", E_IMAGE_NOT_ARM64, "refused: bad image magic")
+        return 0
+    }
+    uint64 kc = kimg_size_check(src, len)
+    if kc != 0 {
+        beg_kimg_refuse(kc, "kstage: ", src, len, JR_WARN, "kstage", "")
+        beg_sh_line("  NOT staged; staged.img is unchanged.")
+        return 0
+    }
     // STAGING THE RUNNING KERNEL IS REFUSED, and it is refused HERE rather than
     // at arm time so the volume never holds it in the first place.
     //
@@ -6206,6 +6954,19 @@ fn beg_stl_len_v() -> uint64   { return beg_stl_len }
 // the whole class of mistake `kexec go`'s comparison exists to catch.
 fn beg_stl_clear() { beg_stl_valid = 0  beg_stl_fnv = 0  beg_stl_len = 0 }
 
+// THE ONE WRITER THAT NEVER FOLLOWED THE RULE ABOVE: a launch. The arena
+// (0x50000000, 256 MiB) and the upload buffer (0x50000000, 32 MiB) are the same
+// memory, and a program's stack, heap header, command line and image land on the
+// payload. So every launch says so first (beg_arena_claim): the kstage record is
+// cleared, the length is zeroed and so is the in-buffer length word. After any
+// run, `save`, `runup` and `kstage` find nothing uploaded instead of damaged
+// bytes (phone-run spec 9a).
+fn beg_upload_invalidate() {
+    beg_stl_clear()
+    fg_st[7] = 0
+    store64(beg_upload_base(), 0)
+}
+
 fn kstage_load() {
     uint64 kl_t0 = rdtsc()
     if kstage_persistent() == 0 { return }
@@ -6220,7 +6981,16 @@ fn kstage_load() {
     uint64 magic = load32(dst + 0x38)
     beg_sh_hex("  image magic (expect 644d5241)", magic)
     if magic != 0x644d5241 {
+        ar_set_err(E_IMAGE_NOT_ARM64)
         beg_sh_line("  NOT an arm64 kernel -- not offering it to kexec.")
+        return
+    }
+    // NOT VOUCHED FOR IF IT IS SHORT (D3 site 3): the operator hears it now,
+    // not at the jump.
+    uint64 kc = kimg_size_check(dst, off)
+    if kc != 0 {
+        beg_kimg_refuse(kc, "kstage: ", dst, off, JR_WARN, "kstage", "")
+        beg_sh_line("  NOT offering it to kexec.")
         return
     }
     store64(beg_upload_base(), off)
@@ -6417,8 +7187,16 @@ fn kstage_arm() -> uint64 {
     if n == 0 { beg_sh_line("no staged.img on this volume -- `kstage` writes one")  return 0 }
     uint64 magic = load32(dst + 0x38)
     if magic != 0x644d5241 {
+        ar_set_err(E_IMAGE_NOT_ARM64)
         beg_sh_hex("image magic (expect 644d5241)", magic)
         beg_sh_line("not an arm64 kernel -- NOT arming it.")
+        return 0
+    }
+    // NOT ARMED IF IT IS SHORT (D3 site 4), for the reason kstage_load gives.
+    uint64 kc = kimg_size_check(dst, n)
+    if kc != 0 {
+        beg_kimg_refuse(kc, "kstage: ", dst, n, JR_WARN, "kstage", "")
+        beg_sh_line("NOT arming it.")
         return 0
     }
     // The buffer now holds the staged image whole, so it is also what `kexec`
@@ -6591,9 +7369,10 @@ static uint64 beg_ufs_hand_rw = 0
 static uint64 beg_vol_mount_failed = 0
 fn beg_vol_mount_failed_v() -> uint64 { return beg_vol_mount_failed }
 
-// docs/ERRORS.md 338. A volume-wide write (`ufs mkfs`, `ufs wtest`) was typed
-// without a hand `ufs mount rw` first, or `ufs perm` asked whether one may run.
-// All three raise it through beg_ufs_hand_rw_ok, and all three journal it.
+// docs/ERRORS.md 338. A volume-wide write (`ufs mkfs`, `ufs wtest`) or a repair
+// (`fsck fix` on UFS) was typed without a hand `ufs mount rw` first, or `ufs perm`
+// asked whether one may run. All four raise it through beg_ufs_hand_rw_ok, and
+// all four journal it, each under its own command name.
 static uint64 E_SH_UFS_HAND_RW = 338
 
 // docs/ERRORS.md 339. The journal was not started because the timer did not
@@ -6621,12 +7400,14 @@ static uint64 E_MEMCLAIM_CANARY  = 341
 // the same reason.
 static uint64 BEG_TICK_HZ = 100
 
-// The one gate both commands call before their first write. 1 = go ahead;
-// 0 = refused, printed, journalled and coded.
-fn beg_ufs_hand_rw_ok(uint64 what) -> uint64 {
+// The one gate every hand-written command calls before its first write. 1 = go
+// ahead; 0 = refused, printed, journalled and coded. `cmd` is the journal's
+// source: the command that was typed (`ufs`, `fsck`), so a refused repair is
+// found under `fsck` and not under a command nobody typed. `what` is the label.
+fn beg_ufs_hand_rw_ok(uint64 cmd, uint64 what) -> uint64 {
     if beg_ufs_hand_rw != 0 { return 1 }
     ar_set_err(E_SH_UFS_HAND_RW)
-    beg_sh_err("ufs", what, ar_errno())
+    beg_sh_err(cmd, what, ar_errno())
     beg_sh_line("  writes are open for the journal only -- type `ufs mount rw` first")
     return 0
 }
@@ -6772,6 +7553,7 @@ fn beg_journal_volume() {
         // flush either. It is still what `journal` counts as pending, which
         // is the one place this state is visible after the splash has gone.
         jr_event(JR_ERR, "timer", E_SH_JR_NO_TICK, ar_strerror(E_SH_JR_NO_TICK))
+        beg_vol_err = E_SH_JR_NO_TICK
         beg_vol_mount_failed = 1
         return
     }
@@ -6784,6 +7566,7 @@ fn beg_journal_volume() {
     wdt_milestone()
     if n == 0 {
         uint64 c1 = ar_errno()
+        beg_vol_err = c1
         beg_sh_line("journal: no UFS block backend -- RAM only")
         jr_event(JR_ERR, "ufs", c1, ar_strerror(c1))
         beg_vol_mount_failed = 1
@@ -6791,6 +7574,7 @@ fn beg_journal_volume() {
     }
     if fs_mount() == 0 {
         uint64 c2 = ar_errno()
+        beg_vol_err = c2
         beg_sh_line("journal: no ArFS on `userdata` -- RAM only")
         jr_event(JR_ERR, "fs", c2, ar_strerror(c2))
         // The backend came up and the volume did not mount, so the block layer
@@ -6817,6 +7601,7 @@ fn beg_journal_volume() {
     if jr_start(sys_ticks(), BEG_TICK_HZ) == 0 {
         beg_sh_line("journal: could not open a log file -- RAM only")
         beg_sh_err_print("  error", E_JR_WRITE)
+        beg_vol_err = E_JR_WRITE
         // THE LATCH GOES BACK DOWN, AND THE BLOCK LAYER GOES BACK TO THE
         // RAMDISK. The only argument for an automatic path opening the latch
         // is that the journal needs to write; with no log file that argument
@@ -7015,7 +7800,18 @@ fn kstage_autoboot() {
         return
     }
     if load32(dst + 0x38) != 0x644d5241 {
+        ar_set_err(E_IMAGE_NOT_ARM64)
         beg_sh_line("kstage: armed image has no arm64 magic -- refusing.")
+        kstage_back(ks_reuse)
+        return
+    }
+    // CHECKED BEFORE THE LATCH, NOT LEFT TO beg_kexec (D3 site 5): a refusal
+    // there would come after the one automatic jump per power cycle was spent.
+    // This also covers an image armed by a kernel older than this check. JR_ERR:
+    // nobody watches an armed boot.
+    uint64 kc = kimg_size_check(dst, n)
+    if kc != 0 {
+        beg_kimg_refuse(kc, "kstage: ", dst, n, JR_ERR, "kstage", "")
         kstage_back(ks_reuse)
         return
     }
@@ -7272,6 +8068,66 @@ static uint64 beg_hl_t0 = 0
 static uint64 beg_entry_sctlr   = 0
 static uint64 beg_reentered     = 0
 static uint64 beg_reentry_sctlr = 0
+static uint64 beg_entry_el      = 0
+
+// --- whose cache lines are these --------------------------------------------------
+//
+// THE WEDGE THIS EXISTS FOR (docs/PHONE.md, "the page rule"). The trampoline cleans and
+// invalidates memory with its MMU still on, so its own table walks pull the old L2 table
+// back into the cache. The copy and this kernel's bring-up then write memory with the
+// caches off, and nothing dropped those lines. When the new L1 table lay on the old L2's
+// page, the new MMU walked the old table: the DMA window became cacheable, and neither USB
+// nor UFS saw what the CPU had written for it.
+//
+// THE RULE: every line written while the caches were off is dropped once before they come
+// on. WHAT was written depends on who handed the machine over, and only the registers at
+// entry say so: the trampoline writes its SCTLR itself and refuses to run at EL2, and the
+// bootloader enters at EL2. The target record is not asked: it can be stale.
+//
+//   1 the trampoline  the image was copied uncached, so every byte of it is good in memory.
+//   2 the bootloader  it ran with its caches on. If it left a line dirty, that is the only
+//                     good copy, so only the two pages this kernel writes in full are
+//                     dropped. Nothing else has ever been needed there.
+//   3 neither         as 2. Dropping too little is what every boot did before this existed;
+//                     dropping too much could lose the bootloader's bytes. Raises 512.
+//   4 still running   M or C was already on: the lines are live. Nothing is dropped.
+//
+// beg_kexec_tramp_build must keep writing this SCTLR; row W38 ties the two together, and
+// holds LK's to the value measured on the phone.
+static uint64 BEG_TRAMP_SCTLR = 0x30D00800
+static uint64 BEG_LK_SCTLR    = 0x30C50830
+static uint64 E_HL_ENTRY      = 512
+static uint64 beg_adopt_kind  = 0
+static uint64 beg_adopt_ticks = 0
+
+fn beg_entry_kind(uint64 el, uint64 sctlr) -> uint64 {
+    if (sctlr & 5) != 0 { return 4 }
+    if el == 1 && sctlr == BEG_TRAMP_SCTLR { return 1 }
+    if el == 2 && sctlr == BEG_LK_SCTLR { return 2 }
+    return 3
+}
+
+// Directly before mmu_activate(). The ranges are what a boot writes with the caches off,
+// measured with tools/a64emu.kr --cachecheck, which is also the gate: test-arm64.sh fails if
+// a written line is missed and if anything else is dropped. The crash record at 0x4D040000
+// is left out on purpose: nothing writes it before the MMU is on.
+fn beg_adopt_caches() {
+    beg_adopt_kind = beg_entry_kind(beg_entry_el, beg_entry_sctlr)
+    if beg_adopt_kind == 4 { return }
+    beg_hlog_put(0x4B5820494E562020)                  // "KX INV  " -- dropping stale lines
+    uint64 t0 = a64_cntvct()
+    mmu_ivac_range(mmu_l1_base(), mmu_l1_base() + 8192)
+    if beg_adopt_kind == 1 {
+        mmu_ivac_range(beg_kexec_dst(), 0x41000000)   // image, blobs, statics, the stack
+        mmu_ivac_range(0x42000000, 0x42010000)        // the head of the heap
+        mmu_ivac_range(beg_hlog_base(), beg_hlog_base() + 16 + beg_hlog_cap() * 8)
+        mmu_ivac_range(0x4D0A0000, 0x4D0A0040)        // the trampoline's breadcrumbs
+        mmu_ivac_range(beg_tgt_at(), beg_hold_at() + 64)   // target, verdict, hold
+        mmu_ivac_range(BEG_REC_SCRATCH, BEG_REC_SCRATCH + 64)
+    }
+    beg_adopt_ticks = a64_cntvct() - t0
+    beg_hlog_put(0x4B5820494E4F4B20)                  // "KX INOK "
+}
 
 // THE ONE TICK RATE THE CHECKS COUNT IN, and it is the same number
 // BEG_TICK_HZ carries -- a static initialiser cannot name another static on
@@ -7465,10 +8321,13 @@ static uint64 beg_usb_c0_set = 0
 // nobody listening into a FAIL, and a FAIL here is a BAD verdict, which under
 // plan 5 resets a kernel that is working. The cost of not latching is the
 // reverse and it is cheap: a dead bulk endpoint on a host that has already
-// walked away is reported UNKNOWN instead of FAIL. Nothing acts on UNKNOWN, and
-// the failure this check exists to catch is watched with the cable in --
-// tools/begonia-swap.sh and build-tools/krconsole hold the tty open across the
-// whole window. Timing and a host's comings and goings never produce BAD.
+// walked away is reported UNKNOWN instead of FAIL. Nothing acts on UNKNOWN.
+// (An earlier version of this comment said tools/begonia-swap.sh and krconsole
+// hold the tty open across the whole window; they do not -- swap polls
+// `version` every 2 s and krconsole closes in between, so DTR comes and goes.)
+// Timing and a host's comings and goings never produce BAD -- which is also why
+// a stalled queue is FAIL only while the host has taken too little to have
+// throttled (mtu3_tx_wedged, core/txwedge.kr; re-review C-1).
 // IT RESOLVES LATE ON PURPOSE, and it did not used to.
 //
 // WHY "BYTES FLOWED ONCE" IS NOT THE PROPERTY. The buffered boot log drains the
@@ -7494,7 +8353,9 @@ static uint64 beg_usb_c0_set = 0
 //
 // A WEDGE IS A FAIL, NOT AN UNKNOWN, and that is the whole point of the change:
 // FAIL is what reaches a BAD verdict, and a BAD verdict is what resets this
-// handset into the flashed kernel instead of leaving it mute.
+// handset into the flashed kernel instead of leaving it mute. BUT ONLY A WEDGE
+// THE DEVICE CAN TELL FROM A HOST THAT STOPPED READING: a stall after the host
+// took 2,048 B or more since its open is UNKNOWN (re-review C-1).
 fn beg_hl_eval_usb() -> uint64 {
     if usb_cdc_attached() == 0 {
         if sys_ticks() - beg_hl_t0 >= 19 * BEG_HL_HZ { return HL_UNKNOWN }
@@ -7513,8 +8374,42 @@ fn beg_hl_eval_usb() -> uint64 {
     if usb_cdc_tx_count() < beg_usb_c0 { beg_usb_flowed = 1 }
     if beg_usb_flowed == 0 { return HL_PENDING }
     if sys_ticks() - beg_hl_t0 < BEG_HL_USB_SETTLE * BEG_HL_HZ { return HL_PENDING }
-    if mtu3_tx_wedged() != 0 { return HL_FAIL }
+    // ONLY "ANSWERS NOTHING" IS A FAIL (re-review C-1). mtu3_tx_wedged says 1
+    // when the queue is stalled while the host has taken under 2,048 B since
+    // it opened the port -- it cannot have throttled, so the engine is wedged.
+    // It says 2 when the host took more: a desktop process holding the port
+    // and not reading stalls the queue identically, and BAD here would reset a
+    // good kernel and bad-list it. That is UNKNOWN, journalled once.
+    uint64 w = mtu3_tx_wedged()
+    if w == 1 { return HL_FAIL }
+    if w == 2 {
+        beg_hl_usb_cannot_tell()
+        return HL_UNKNOWN
+    }
     return HL_PASS
+}
+
+// The usb check's UNKNOWN for a stall it cannot judge, journalled ONCE per boot
+// with the two numbers that decide it: stuck passes since the last completion
+// and bytes the host took since it opened the port. Code 0: a verdict note,
+// not an error -- nothing failed that the kernel can name.
+static uint64 beg_hl_usb_ct_said = 0
+fn beg_hl_usb_cannot_tell() {
+    if beg_hl_usb_ct_said != 0 { return }
+    beg_hl_usb_ct_said = 1
+    u8[96] nb
+    uint64 np = nb
+    // MEANING FIRST (re-review M-2): jr_event keeps 63 characters, so the words
+    // that say what this is lead and the numbers follow.
+    cstr_copy(np, "usb: cannot judge a stall; B=", 96)
+    u8[24] db
+    uint64 dp = db
+    cstr_u64_dec(dp, 24, mtu3_d_attbytes_v())
+    cstr_append(np, dp, 96)
+    cstr_append(np, " nocomp=", 96)
+    cstr_u64_dec(dp, 24, mtu3_d_txnocomp_v())
+    cstr_append(np, dp, 96)
+    jr_event(JR_WARN, "health", 0, np)
 }
 
 // --- check 2: this boot's own writes to DRAM came back ------------------------
@@ -7704,7 +8599,64 @@ fn beg_hl_fail_codes() -> uint64 {
 // finding measured it: uncached writes, cache-clean before the jump) and the
 // KX handoff tag ladder (every broken boot on 2026-09-20/21 read back through
 // `hlog` after the power-press that followed it).
-fn beg_hl_bad_usb_witness() {
+// WHAT ELSE WAS DOWN, AND WHOSE BOOT THIS IS (NC1, 2026-12-08).
+//
+// The USB witness could not say that the fault is wider than the USB queue. On
+// every wedged boot that can be checked, the boot also has no log file, and the
+// bytes it had queued for the console are exactly a boot log that says "no UFS
+// block backend": the storage controller did not come up either. EP0, which the CPU
+// moves by hand, kept working. Both dead engines fetch their descriptors from the
+// DMA window at 0x42E00000. So the witness now carries:
+//   34  the volume: mount failed << 32 | the error code of the refusal (339 = the
+//       timer is stuck, 337 = the log file would not open)
+//   35  the UFS engine's last command: OCS << 40 | response type << 32 | doorbell
+//       (doorbell bit still set = a command was issued and never completed; OCS
+//       0xF, doorbell 0 = completed, but the status never reached memory; OCS 0xFF
+//       = none was ever issued, or UFS was never tried: see docs/PHONE.md)
+//   36  how THIS core translates the DMA window: PAR_EL1.F << 40 | its MAIR
+//       attribute << 32 | the low word of the L2 descriptor in memory. Healthy is
+//       0x04_42E00409; attribute 0xFF would mean the CPU caches what the engines
+//       read from DRAM.
+//   37  the boot sequence, and 38 the build id hash. After a power loss the record
+//       has come back holding an OLDER boot (2026-12-13), so a witness that does
+//       not name its boot proves nothing about the one being asked about.
+//   39  packets and 40 bytes RECEIVED through the OUT queue. Either one above zero
+//       means the USB engine did fetch a descriptor and write memory this boot.
+// `rec tail` prints the index in HEX: 34-40 read as 22-28.
+// PAR_EL1 for `va`, stored at `to`. @naked because the two raw words cannot be checked
+// against a register contract, so nothing may be allocated around them
+// (tools/check_asm_contract.py refuses them in an ordinary function); through an
+// address because the compiler refuses a @naked function that returns a value. The
+// assembler knows neither AT nor PAR_EL1 -- docs/KERNRIFT_GAPS.md G28.
+@naked
+fn beg_at_el1r(uint64 va, uint64 to) {
+    asm { "0xD5087800" }            // at s1e1r, x0
+    asm { "isb" }
+    asm { "0xD5387400" }            // mrs x0, par_el1
+    asm { "str x0, [x1]" }
+    asm { "ret" }
+}
+static uint64 beg_vol_err = 0
+fn beg_vol_state_v() -> uint64 { return (beg_vol_mount_failed << 32) | (beg_vol_err & 0xFFFFFFFF) }
+fn beg_ufs_state_v() -> uint64 {
+    return ((ufs_last_ocs_v() & 0xFF) << 40) | ((ufs_last_resp_v() & 0xFF) << 32) | (ufs_last_dbr_v() & 0xFFFFFFFF)
+}
+// The descriptor is read through mmu_l2_base and not mmu_leaf_entry: nothing else on
+// this board calls that one, and linking it in moved mtu3.kr -- which shifts the
+// layout the wedge is sensitive to, and voided the tx-wedge pad calibration.
+fn beg_dma_window_v() -> uint64 {
+    u8[8] pb
+    uint64 pp = pb
+    beg_at_el1r(0x42E00000, pp)
+    uint64 par = load64(pp)
+    return ((par & 1) << 40) | (((par >> 56) & 0xFF) << 32) | (load64(mmu_l2_base() + MMU_DMA_L2_INDEX * 8) & 0xFFFFFFFF)
+}
+
+// 41: who handed the machine over (beg_entry_kind) << 48, and how long dropping the stale
+// lines took, in CNTVCT ticks of 1/13 us.
+fn beg_adopt_v() -> uint64 { return (beg_adopt_kind << 48) | (beg_adopt_ticks & 0xFFFFFFFFFFFF) }
+
+fn beg_hl_usb_witness() {
     // THE STRUCTURED COPY, in the same shape as the kind-8/kind-9 diagnostic
     // dumps above (beg_looplog): one rec_event per value, the value's own
     // index packed into the top byte so eight 56-bit fields do not collide.
@@ -7737,6 +8689,55 @@ fn beg_hl_bad_usb_witness() {
     // matters: a zero here says the wedge never reached the threshold, and a
     // non-zero says the restart ran and did not save it.
     rec_event(12, 0, (12 << 56) | (mtu3_d_txrestart_v() & 0xFFFFFFFFFFFFFF))
+    // 13: EP2-IN's own TX2CSR0, live -- a halted/stalling endpoint is cleared by
+    // neither RESUME nor the restart (re-review 3 M-3). 14 and 15: service
+    // passes and sys_ticks, so the pass rate the recovery's thresholds stand on
+    // can be read off any BAD boot (M-2).
+    rec_event(12, 0, (13 << 56) | (mtu3_ep2_txcsr_live_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (14 << 56) | (mtu3_d_svcpasses_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (15 << 56) | (sys_ticks() & 0xFFFFFFFFFFFFFF))
+    // 16-21 (tx-wedge, 2026-12-08): HOW THE QUEUE CAME TO BE STOPPED. A bus
+    // reset after the configuration (16) resets the configuration generation,
+    // so the next SET_CONFIGURATION can hand mtu3_bulk_init the generation it
+    // already set up for (18: host's << 24 | ours) and the endpoints are not
+    // brought up again (17 stays 1). 19 and 20 are the other two EP0-side
+    // events that touch endpoint state; 21 is TXQCSR2 read now, not sampled.
+    rec_event(12, 0, (16 << 56) | (mtu3_c_busrst_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (17 << 56) | (mtu3_d_inits_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (18 << 56) | (((usb_ctrl_config_gen() & 0xFFFFFFFF) << 24) | (mtu3_d_gen_v() & 0xFFFFFF)))
+    rec_event(12, 0, (19 << 56) | (mtu3_c_speedchg_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (20 << 56) | (mtu3_c_setups_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (21 << 56) | (mtu3_txq_live_v() & 0xFFFFFFFFFFFFFF))
+    // 22-29 (tx-wedge): what the idle ladder did, and what the QMU said the
+    // first time the queue was found INACTIVE on an owned descriptor -- before
+    // RESUME or a re-init changed anything. 24 is QCR0 as bring-up found it.
+    rec_event(12, 0, (22 << 56) | (mtu3_d_idlekick_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (23 << 56) | (mtu3_d_txreinit_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (24 << 56) | (mtu3_d_qcr0_init_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (25 << 56) | ((mtu3_idle_seen_v() << 32) | (mtu3_idle_qcr0_v() & 0xFFFFFFFF)))
+    rec_event(12, 0, (26 << 56) | (mtu3_idle_tqerr_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (27 << 56) | (mtu3_idle_qisar1_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (28 << 56) | (mtu3_idle_qisar0_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (29 << 56) | (((mtu3_idle_dw0_v() & 0xFFFFFFFF) << 16) | (mtu3_idle_dw3_v() & 0xFFFF)))
+    // 30-33 (review I-1, M-2, M-4): packets completed before the first idle
+    // sample << 8 | a host attached then; TQERRIR0 and QISAR1 as bring-up found
+    // them before cleaning; re-inits abandoned because the queue would not stop.
+    rec_event(12, 0, (30 << 56) | (((mtu3_idle_tp_v() & 0xFFFFFFFFFF) << 8) | (mtu3_idle_att_v() & 0xFF)))
+    rec_event(12, 0, (31 << 56) | (mtu3_d_tqerr_init_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (32 << 56) | (mtu3_d_qisar1_init_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (33 << 56) | (mtu3_d_txstopfail_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (34 << 56) | (beg_vol_state_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (35 << 56) | (beg_ufs_state_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (36 << 56) | (beg_dma_window_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (37 << 56) | (rec_boot_seq() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (38 << 56) | (beg_stamp_id() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (39 << 56) | (mtu3_d_rxpkts_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (40 << 56) | (mtu3_d_rxbytes_v() & 0xFFFFFFFFFFFFFF))
+    rec_event(12, 0, (41 << 56) | (beg_adopt_v() & 0xFFFFFFFFFFFFFF))
+}
+
+fn beg_hl_bad_usb_witness() {
+    beg_hl_usb_witness()
     // THE CHEAP BELT-AND-BRACES. A bare positional marker, not the values
     // themselves -- the handoff tag needs no rec_region at all (three stores
     // and a magic, same as every other KX tag) and is the one thing every
@@ -7781,6 +8782,16 @@ fn hl_board_verdict(uint64 v) {
         beg_sh_line("health: verdict BAD -- see `health`")
         beg_hl_bad(v)
         return
+    }
+    // A JUMPED KERNEL THAT RESOLVES UNKNOWN STAYS UP (NC1). Nobody opened the port,
+    // or a host held it open without reading: either way nothing asks the usb check
+    // again, so if its console is dead it stays mute until somebody resets it by
+    // hand, and the BAD path that writes the witness never runs. Write it here too,
+    // under its own tag. Jumped kernels only: an ordinary boot with no cable is not
+    // evidence of anything.
+    if v == HV_UNKNOWN && beg_jumped() != 0 {
+        beg_hl_usb_witness()
+        beg_hlog_store(0x4B5820554E4B5520)            // "KX UNKU "
     }
     // THE BOOT WORKED, AND ONLY NOW IS THAT KNOWN. These two used to run at
     // shell start, where not one check had been evaluated yet: clearing there
@@ -7865,7 +8876,7 @@ fn beg_cmd_health(uint64 rest) {
             beg_sh_line("health: the NEXT boot will journal a BAD verdict and not act on it (one boot).")
             return
         }
-        beg_sh_line("usage: health [hold]")
+        beg_sh_usage("health [hold]")
         return
     }
     beg_usb_str("health: verdict ")
@@ -8529,6 +9540,29 @@ fn beg_kexec_publish(uint64 tbase, uint64 len) {
     asm { "isb" }
 }
 
+// THE ONE REFUSAL THE SIX image_size SITES SHARE (phone-observe D3/Task 8):
+// beg_kexec, kstage_write, kstage_load, kstage_arm, kstage_autoboot and
+// fallback.kr's fb_try_good. kimg_size_check never sets the code itself, so
+// this does, then prints "<prefix><text>, error <code>", the declared size and
+// the length, and journals the text with the code (plus jsuffix, "" except
+// for the fallback's). jr_event keeps 63 characters of the text.
+fn beg_kimg_refuse(uint64 kc, uint64 prefix, uint64 src, uint64 len, uint64 sev, uint64 source, uint64 jsuffix) {
+    ar_set_err(kc)
+    u8[128] lb
+    uint64 lp = lb
+    cstr_copy(lp, prefix, 128)
+    cstr_append(lp, kimg_refusal_text(kc), 128)
+    cstr_append(lp, ", error", 128)
+    beg_sh_dec(lp, ar_errno())
+    beg_sh_dec("  header image_size", kimg_declared_size(src))
+    beg_sh_dec("  bytes here", len)
+    u8[128] jb
+    uint64 jp = jb
+    cstr_copy(jp, kimg_refusal_text(kc), 128)
+    cstr_append(jp, jsuffix, 128)
+    jr_event(sev, source, kc, jp)
+}
+
 // `kexec [go]` -- replace the running kernel with the uploaded image.
 // tgt_src is the target record's source byte -- 1 staged, 4 an unstaged
 // upload -- and it is a PARAMETER because this function is the only writer of
@@ -8565,13 +9599,36 @@ fn beg_kexec(uint64 go, uint64 tgt_src, uint64 unstaged) {
     beg_sh_hex("source", src)
     beg_sh_hex("destination", beg_kexec_dst())
     if magic != 0x644d5241 {
+        ar_set_err(E_IMAGE_NOT_ARM64)
         beg_sh_line("NOT an arm64 kernel image -- refusing.")
-        jr_event(JR_WARN, "kexec", 0, "refused: bad image magic")
+        jr_event(JR_WARN, "kexec", E_IMAGE_NOT_ARM64, "refused: bad image magic")
         return
     }
     if len < 4096 {
+        ar_set_err(E_IMAGE_TINY)
         beg_sh_line("implausibly small -- refusing.")
-        jr_event(JR_WARN, "kexec", 0, "refused: image under 4096 bytes")
+        jr_event(JR_WARN, "kexec", E_IMAGE_TINY, "refused: image under 4096 bytes")
+        return
+    }
+    // SHORTER THAN ITS OWN HEADER SAYS, OR NO SIZE AT ALL (D3 site 1). Before
+    // the dry run, so plain `kexec` says so too. NO ESCAPE HATCH: `kexec go
+    // unstaged` is refused the same way (Resolved question 3).
+    uint64 kc = kimg_size_check(src, len)
+    if kc != 0 {
+        beg_kimg_refuse(kc, "kexec: ", src, len, JR_WARN, "kexec", "")
+        return
+    }
+    // NOT WHILE ANOTHER CORE RUNS. It keeps its caches and its MMU on over the memory the
+    // trampoline replaces: it can execute half-copied code, and it can pull old lines back
+    // after the new kernel has dropped them (beg_adopt_caches). Only smp, sched, runon,
+    // smpsha and locktest start one, so an ordinary swap never meets this. The kernel cannot
+    // switch a core off yet; a reboot does. Before the dry run returns, so plain `kexec`
+    // says it too.
+    if a64_smp_on_mask() != 0 {
+        ar_set_err(E_KEXEC_CORES_ON)
+        beg_sh_dec("kexec: another core is running, error", ar_errno())
+        beg_sh_line("  `reboot`, then swap before using smp, sched, runon, smpsha or locktest.")
+        jr_event(JR_WARN, "kexec", E_KEXEC_CORES_ON, "refused: another core is running")
         return
     }
     // Rounded up so the copy (8 bytes a step) and the clean (64) both cover the
@@ -9973,6 +11030,60 @@ fn beg_do_sched(uint64 rest) -> uint64 {
     return 0
 }
 
+// `crcbench`: CRC32C of a 4 KiB block against a 4 KiB bd_read_block of sb_data_start.
+// Read-only. Refused on the RAM disk (E520): a memcpy "read" would judge the budget against
+// nothing. On an ENCRYPTED volume read_ns includes the XTS decryption, which is the spec's
+// wording. Each figure is the MEDIAN of CRCBENCH_RUNS runs (core/crcbench.kr). The clock is the
+// generic timer's count scaled by beg_hz, NOT mod_host_time_ns(): that one divides first and
+// so ticks once a SECOND, which cannot time a microsecond. Deltas only, so the scaling
+// cannot overflow. Every timed CRC is checked against the table path's CRC of the same bytes
+// (E521), so the figure cannot come from a timed region that did no work.
+static u8[4096] crcb_buf
+static u64[CRCBENCH_RUNS] crcb_crc
+static u64[CRCBENCH_RUNS] crcb_rd
+static uint64 crcb_sink = 0     // keeps the CRC result live
+
+fn beg_do_crcbench() -> uint64 {
+    if fs_ready == 0 {
+        beg_sh_err("crcbench", "crcbench, error", E_SH_NOT_MOUNTED)
+        return 0
+    }
+    if bd_backend() == BD_BACKEND_RAM {
+        beg_sh_err("crcbench", "crcbench, error", E_CRCBENCH_RAMDISK)
+        return 0
+    }
+    if beg_hz == 0 { beg_sh_line("crcbench: no timer")  return 0 }
+    uint64 i = 0
+    memset(crcb_buf, 0xA5, 4096)
+    if bd_read_block(sb_data_start, crcb_buf) == 0 { beg_sh_line("crcbench: read failed")  return 0 }
+    while i < CRCBENCH_RUNS {
+        crcb_sink = 0
+        uint64 a = rdtsc()
+        crcb_sink = crc32c(crcb_buf, 4096)
+        uint64 b = rdtsc()
+        crcb_crc[i] = (b - a) * 1000000000 / beg_hz
+        if crcb_sink != ((crc32c_sw_update(0xFFFFFFFF, crcb_buf, 4096) ^ 0xFFFFFFFF) & 0xFFFFFFFF) {
+            beg_sh_err("crcbench", "crcbench, error", E_CRCBENCH_MISMATCH)
+            return 0
+        }
+        a = rdtsc()
+        uint64 r = bd_read_block(sb_data_start, crcb_buf)
+        b = rdtsc()
+        crcb_rd[i] = (b - a) * 1000000000 / beg_hz
+        if r == 0 { beg_sh_line("crcbench: read failed")  return 0 }
+        i = i + 1
+    }
+    uint64 crc_ns = crcbench_median(crcb_crc, CRCBENCH_RUNS)
+    uint64 read_ns = crcbench_median(crcb_rd, CRCBENCH_RUNS)
+    beg_usb_str("CRCBENCH crc_ns=")   beg_usb_dec(crc_ns)
+    beg_usb_str(" read_ns=")          beg_usb_dec(read_ns)
+    beg_usb_str(" ratio_pct=")        beg_usb_dec(crcbench_ratio_pct(crc_ns, read_ns))
+    beg_usb_str(" budget=")           beg_usb_dec(CRCBENCH_BUDGET_PCT)
+    beg_usb_str(" ")
+    if crcbench_verdict(crc_ns, read_ns) != 0 { beg_sh_line("OVER") } else { beg_sh_line("WITHIN") }
+    return 0
+}
+
 // `spin [nolock] [cores] [iters]`
 fn beg_do_locktest(uint64 rest) -> uint64 {
     uint64 a1 = cstr_split_word(rest)
@@ -10147,7 +11258,8 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
     // is the bus that did it.
     if cstr_eq(p, "mt6360") != 0 {
         if load8(rest) == 0 {
-            beg_sh_line("usage: mt6360 <bus 0-9>   read DEV_INFO at 0x34")
+            beg_sh_usage("mt6360 <bus 0-9>|status|reg <hex>|watch [n]|show|dump <hex start> [count]|adc")
+            beg_sh_line("  <bus 0-9>: read DEV_INFO at 0x34")
             beg_sh_line("  mt6360 status|reg <hex>|watch [n]|show")
             beg_sh_line("  mt6360 dump <hex start> [count]   read-only sweep")
             beg_sh_line("  mt6360 adc    VBUS/VSYS/VBAT/IBUS/IBAT via the ADC")
@@ -10261,7 +11373,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         }
         if cstr_eq(rest, "reg") != 0 {
             uint64 rr = sub
-            if load8(rr) == 0 { beg_sh_line("mt6360 reg <hex>")  return 0 }
+            if load8(rr) == 0 { beg_sh_usage("mt6360 reg <hex>")  return 0 }
             uint64 e6 = 0
             uint64 ra = cstr_parse_hex(rr, e6)
             beg_sh_hex("mt6360 reg", ra)
@@ -10324,8 +11436,11 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         return 0
     }
     if cstr_eq(p, "insmod") != 0 {
-        if load8(rest) == 0 { beg_sh_line("usage: insmod <file.arxm>")  return 0 }
-        uint64 mi = mod_load(FS_ROOT_INODE, rest)
+        if beg_fs_gate("insmod") == 0 { return 0 }
+        if load8(rest) == 0 { beg_sh_usage("insmod <file.arxm>")  return 0 }
+        uint64 base = beg_cwd_or_say("insmod")
+        if base == 0 { return 0 }
+        uint64 mi = mod_load(base, rest)
         if mi >= MOD_MAX {
             beg_sh_err("insmod", "insmod failed, error", ar_errno())
             return 0
@@ -10347,7 +11462,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         return 0
     }
     if cstr_eq(p, "rmmod") != 0 {
-        if load8(rest) == 0 { beg_sh_line("usage: rmmod <name>")  return 0 }
+        if load8(rest) == 0 { beg_sh_usage("rmmod <name>")  return 0 }
         if mod_unload(rest) == 0 {
             beg_sh_err("rmmod", "rmmod failed, error", ar_errno())
             return 0
@@ -10442,6 +11557,11 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
     if cstr_eq(p, "ls") != 0     { beg_sh_ls(rest) return 0 }
     if cstr_eq(p, "cat") != 0    { beg_sh_cat(rest) return 0 }
     if cstr_eq(p, "rm") != 0     { beg_sh_rm(rest)  return 0 }
+    if cstr_eq(p, "cd") != 0     { beg_sh_cd(rest)  return 0 }
+    if cstr_eq(p, "pwd") != 0    { beg_sh_pwd()  return 0 }
+    if cstr_eq(p, "mkdir") != 0  { beg_sh_mkdir(rest)  return 0 }
+    if cstr_eq(p, "rmdir") != 0  { beg_sh_rmdir(rest)  return 0 }
+    if cstr_eq(p, "save") != 0   { beg_sh_save(rest)  return 0 }
     // FOUR NUMBERS, SO THE PANEL CAN CARRY THEM. `diag` is refused on the glass
     // because it is long, and on 2026-09-24 that left the one channel still
     // working unable to answer the one question that mattered: with the cable
@@ -10604,7 +11724,8 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
             beg_sh_dec("arsh-keygen: the write did not complete, error", ar_errno())
             return 0
         }
-        if beg_asrv_load_key() == 0 {
+        uint64 hk = beg_asrv_load_key()
+        if hk == 0 || hk == FS_ERR {
             beg_sh_line("arsh-keygen: written, but it does not read back -- NOT usable")
             return 0
         }
@@ -10613,11 +11734,11 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         beg_asrv_retry()
         return 0
     }
-    // `arsh-allow <64-hex>` -- append a client public key to the allow-list.
+    // `arsh allow <64-hex>` -- append a client public key to the allow-list.
     if cstr_eq(p, "arsh") != 0 && cstr_starts_with(rest, "allow") != 0 {
         uint64 av = cstr_skip_spaces(cstr_split_word(rest))
         if cstr_len(av) != 64 {
-            beg_sh_line("usage: arsh allow <64-hex client public key>")
+            beg_sh_usage("arsh allow <64-hex client public key>")
             return 0
         }
         if arsh_hex_parse(av, BEG_ASRV_PKTMP, 32) == 0 {
@@ -10653,14 +11774,24 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
             beg_sh_dec("arsh allow: the write did not complete, error", ar_errno())
             return 0
         }
-        beg_sh_dec("arsh allow: keys now authorised", beg_asrv_load_auth())
+        uint64 nauth = beg_asrv_load_auth()
+        if nauth == FS_ERR {
+            beg_sh_dec("arsh allow: written, but arsh.auth cannot be read back, error", ar_errno())
+            return 0
+        }
+        beg_sh_dec("arsh allow: keys now authorised", nauth)
         beg_asrv_retry()
         return 0
     }
+    // ANY OTHER `arsh ...` IS A USAGE ERROR, NOT A MISS (Task 6 review I1). Its
+    // only guard above depends on the argument, so without this a bare or
+    // mistyped `arsh` fell through to the /bin lookup and would run /bin/arsh
+    // with the typo as its arguments -- over ARSH too.
+    if cstr_eq(p, "arsh") != 0 { beg_sh_usage("arsh allow <64-hex client public key>")  return 0 }
     if cstr_eq(p, "report") != 0 && cstr_starts_with(rest, "save") != 0 {
         uint64 rv = cstr_skip_spaces(cstr_split_word(rest))
         if load8(rv) == 0 {
-            beg_sh_line("usage: report save <ip> <port> <host-key-hex>")
+            beg_sh_usage("report save <ip> <port> <host-key-hex>")
             return 0
         }
         fs_unlink(FS_ROOT_INODE, beg_rep_cfg_name())
@@ -10692,7 +11823,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
     }
     if cstr_eq(p, "report now") != 0 || (cstr_eq(p, "report") != 0 && cstr_eq(rest, "now") != 0) {
         if beg_rep_load() == 0 {
-            if beg_rep_err != 0 { beg_sh_line("report: report.cfg does not parse") }
+            if beg_rep_err != 0 { beg_sh_err_print("report: report.cfg cannot be used, error", beg_rep_err) }
             else { beg_sh_line("report: no report.cfg -- `report save <ip> <port> <key>` first") }
             return 0
         }
@@ -10715,12 +11846,14 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         if beg_cap_drop_v() != 0 { beg_sh_dec("  TRUNCATED, dropped", beg_cap_drop_v()) }
         return 0
     }
+    // The same for `report`: both of its guards above depend on the argument.
+    if cstr_eq(p, "report") != 0 { beg_sh_usage("report save <ip> <port> <host-key-hex>|now")  return 0 }
     if cstr_eq(p, "wifi") != 0 && cstr_starts_with(rest, "save") != 0 {
         uint64 sv = cstr_skip_spaces(cstr_split_word(rest))
         uint64 svs = sv
         uint64 svp = cstr_skip_spaces(cstr_split_word(sv))
         if load8(svs) == 0 || load8(svp) == 0 {
-            beg_sh_line("usage: wifi save <ssid> <passphrase>")
+            beg_sh_usage("wifi save <ssid> <passphrase>")
             return 0
         }
         fs_unlink(FS_ROOT_INODE, wifi_cfg_name())
@@ -10901,7 +12034,62 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         beg_sh_dec("stuckrun", mtu3_d_txstuckrun_v())
         beg_sh_dec("rekick", mtu3_d_txrekick_v())
         beg_sh_dec("restart", mtu3_d_txrestart_v())
+        // Each restart re-offers the packet it found in flight: `replay`
+        // counts those. A restart is only reached with a packet out, so
+        // restart minus replay is the restarts of a synthetic wedge
+        // (`mtu3_tx_wedge`, no payload). `replayrun` is re-offers since the
+        // last completion and `replaymax` the longest such run: one that keeps
+        // climbing while `tp` stands still on a host that IS reading is a
+        // packet-specific wedge (core/txreplay.kr). `nocomp` is stuck passes
+        // since the last completion, through restarts (mtu3_tx_wedged reads
+        // it; counted only while a host has the port open, zeroed otherwise), and
+        // `cfgdrop` the bytes a re-configuration dropped in flight.
+        beg_sh_dec("replay", mtu3_d_txreplay_v())
+        beg_sh_dec("replayrun", mtu3_d_txreplayrun_v())
+        beg_sh_dec("replaymax", mtu3_d_txreplaymax_v())
+        beg_sh_dec("nocomp", mtu3_d_txnocomp_v())
+        // The attached-only run that times RESUME (50,000) and the restart
+        // (200,000); a restart starts it again (core/txwedge.kr).
+        beg_sh_dec("atrun", mtu3_d_txatrun_v())
+        // EP2-IN's live control/status (raw; a halt or stall shows here) and
+        // the service-pass count beside sys_ticks, for the pass rate.
+        beg_sh_hex("ep2csr", mtu3_ep2_txcsr_live_v())
+        beg_sh_dec("passes", mtu3_d_svcpasses_v())
+        beg_sh_dec("ticks", sys_ticks())
+        beg_sh_dec("cfgdrop", mtu3_d_txcfgdrop_v())
+        // Bytes the host has taken since it last opened the port: under 2,048
+        // with a stall is a wedge to the health check; above, it cannot tell.
+        beg_sh_dec("attbytes", mtu3_d_attbytes_v())
         beg_sh_hex("tk", mtu3_d_txcpr_v())
+        // THE IDLE LADDER (tx-wedge): RESUMEs and TX re-inits issued because the
+        // queue read INACTIVE on an owned descriptor; QCR0 as bring-up found it;
+        // and the QMU's own account the first time it was found that way.
+        beg_sh_dec("idlekick", mtu3_d_idlekick_v())
+        beg_sh_dec("reinit", mtu3_d_txreinit_v())
+        beg_sh_hex("qcr0init", mtu3_d_qcr0_init_v())
+        beg_sh_dec("idleseen", mtu3_idle_seen_v())
+        beg_sh_hex("idleqcr0", mtu3_idle_qcr0_v())
+        beg_sh_hex("idletqerr", mtu3_idle_tqerr_v())
+        beg_sh_hex("idleqisar1", mtu3_idle_qisar1_v())
+        beg_sh_hex("idleqisar0", mtu3_idle_qisar0_v())
+        beg_sh_hex("idledw0", mtu3_idle_dw0_v())
+        beg_sh_hex("idledw3", mtu3_idle_dw3_v())
+        // idletp 0: the stall predates any delivery (the post-swap wedge, first
+        // seen with idleatt 0 because the boot log's packet is armed before any
+        // open); idletp > 0: a stop after traffic. These cannot tell a wedge from
+        // a false-inactive read after the fact -- the negative controls (unopened
+        // boot, closed port with a packet parked) establish that a healthy queue
+        // never fires the ladder (mtu3.kr mtu3_idle_tp).
+        beg_sh_dec("idletp", mtu3_idle_tp_v())
+        beg_sh_dec("idleatt", mtu3_idle_att_v())
+        beg_sh_hex("tqerrinit", mtu3_d_tqerr_init_v())
+        beg_sh_hex("qisar1init", mtu3_d_qisar1_init_v())
+        beg_sh_dec("stopfail", mtu3_d_txstopfail_v())
+        // The other DMA users (witness 34-36): readable on the panel's own
+        // keyboard when the cable is the thing that is dead.
+        beg_sh_hex("volstate", beg_vol_state_v())
+        beg_sh_hex("ufsstate", beg_ufs_state_v())
+        beg_sh_hex("dmawindow", beg_dma_window_v())
         // THE RECEIVE SIDE, ADDED BECAUSE THE FIRST FOUR NUMBERS POINTED THE
         // OTHER WAY. `rdy 1 tp 24 busy 0` says the TX engine is IDLE -- nothing
         // armed, nothing awaited -- so the console is not silent because the
@@ -10973,31 +12161,26 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         return 0
     }
     if cstr_eq(p, "put") != 0 {
-        if load8(rest) == 0 { beg_sh_line("usage: put <name> <text>")  return 0 }
-        // Split at the first space: name, then the rest as content.
-        u8[96] nm
-        uint64 i = 0
-        while i < 95 {
-            uint64 c = load8(rest + i)
-            if c == 0 { break }
-            if c == 32 { break }
-            store8(nm + i, c)
-            i = i + 1
-        }
-        store8(nm + i, 0)
-        uint64 body = rest + i
-        if load8(body) == 32 { body = body + 1 }
+        if beg_fs_gate("put") == 0 { return 0 }
+        if load8(rest) == 0 { beg_sh_usage("put <path> [text]")  return 0 }
+        uint64 base = beg_cwd_or_say("put")
+        if base == 0 { return 0 }
+        // SPLIT IN PLACE: `rest` becomes the path, `body` the content. The path is
+        // handed to ArFS WHOLE, so an over-long one is refused by its own 84/85;
+        // the copy into a 96-byte buffer this replaced cut a path at 95 bytes and
+        // wrote its tail into the file as content (phone-run spec 8, review I2).
+        uint64 body = cstr_split_word(rest)
         shq_unquote(body)
         uint64 blen = cstr_len(body)
         // Unlink first so `put` on an existing name replaces it rather than
         // failing -- and so a shorter second write cannot leave the tail of the
         // first behind, which is the shape of stale-data bug that looks like a
         // filesystem corruption.
-        // FS_ROOT_INODE, not a cwd: this shell has no working directory --
-        // beg_sh_cat resolves from the root too. Matching it keeps `put` and
-        // `cat` naming the same file.
-        fs_unlink(FS_ROOT_INODE, nm)
-        uint64 ino = fs_create(FS_ROOT_INODE, nm)
+        // THIS SESSION'S DIRECTORY, as `cat` resolves it, so `put` and `cat` name
+        // the same file (phone-run spec 8).
+        uint64 f0 = bd_flush_fails_v()
+        fs_unlink(base, rest)
+        uint64 ino = fs_create(base, rest)
         if ino == 0 {
             beg_sh_err("put", "create failed, error", ar_errno())
             return 0
@@ -11007,13 +12190,11 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
             beg_sh_err("put", "short write, error", ar_errno())
             return 0
         }
-        // ORDERED, NOT OPTIONAL. bd_flush is what makes the bytes durable
-        // against power loss on the UFS backend; without it this proves the
-        // file exists in a cache.
-        if bd_flush() == 0 {
-            beg_sh_dec("flush failed, error", ar_errno())
-            return 0
-        }
+        // CHECKED, AND BEFORE THE SUCCESS LINE. The bytes are already on the
+        // device; the flush asks it to keep them across a power loss, and
+        // beg_sh_flush reports a failure of it or of any flush ArFS made (and
+        // discarded) during the write.
+        if beg_sh_flush("put", f0) == 0 { return 0 }
         beg_sh_dec("wrote bytes", wrote)
         return 0
     }
@@ -11054,14 +12235,25 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
     // twenty characters and answers the question that matters -- whether the
     // bytes the phone produced are the bytes the host produces.
     if cstr_eq(p, "sum") != 0 {
-        if load8(rest) == 0 { beg_sh_line("usage: sum <path>")  return 0 }
-        uint64 sino = fs_resolve(FS_ROOT_INODE, rest)
-        if sino == 0 { beg_sh_line("no such file")  return 0 }
+        if beg_fs_gate("sum") == 0 { return 0 }
+        if load8(rest) == 0 { beg_sh_usage("sum <path>")  return 0 }
+        uint64 base = beg_cwd_or_say("sum")
+        if base == 0 { return 0 }
+        uint64 sino = fs_resolve(base, rest)
+        if sino == 0 { beg_sh_fail("sum", "cannot open it", ar_errno())  return 0 }
         uint64 h = 0xcbf29ce484222325
         u8[4096] sb
         uint64 soff = 0
         while 1 {
             uint64 got = fs_read(sino, soff, sb, 4096)
+            // FS_ERR IS ALL ONES, NOT ZERO. Taken as a count, the loop below hashes memory past
+            // `sb` until the CPU faults, and the phone resets. NO SUM IS PRINTED either: half
+            // a file's checksum looks like a whole one's.
+            if got == FS_ERR {
+                beg_sh_err("sum", "sum: read error", ar_errno())
+                beg_sh_dec("  at byte", soff)
+                return 0
+            }
             if got == 0 { break }
             uint64 i = 0
             while i < got {
@@ -11298,7 +12490,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
             beg_sh_line("DUMP END")
             return 0
         }
-        beg_sh_line("usage: vendor mount | ls | stat | head | sum | dump <p> <off> <len>")
+        beg_sh_usage("vendor mount|ls <path>|stat <path>|head <path>|sum <path>|dump <path> [off] [len]")
         return 0
     }
 
@@ -15130,21 +16322,21 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         // full post-state. The instrument that separates "this command crashed
         // the firmware" from "raw bytes crash the firmware": the same transport
         // with a different payload, judged by 0x18002600 and the PC afterwards.
-        if cstr_starts_with(rest, "raw ") != 0 {
+        if beg_cmd_is(rest, "raw") != 0 {
             uint64 rp = cstr_split_word(rest)
+            if load8(rp) == 0 { beg_sh_usage("btif raw <hex byte>...")  beg_sh_line("  1 to 24 bytes")  return 0 }
             uint64 rn = 0
             while rn < 24 {
                 rp = cstr_skip_spaces(rp)
                 if load8(rp) == 0 { break }
                 uint64 nxt = cstr_split_word(rp)
-                store8(WMT_CMD + rn, cstr_parse_hex(rp, 0) & 0xFF)
+                uint64 rnb = shp_hex_byte(rp)
+                if rnb > 255 { beg_sh_usage("btif raw <hex byte>...")  beg_sh_line("  1 to 24 bytes")  return 0 }
+                store8(WMT_CMD + rn, rnb)
                 rn = rn + 1
                 rp = nxt
             }
-            if rn == 0 {
-                beg_sh_line("usage: btif raw <hex byte> ...")
-                return 0
-            }
+            if load8(rp) != 0 { beg_sh_usage("btif raw <hex byte>...")  beg_sh_line("  1 to 24 bytes")  return 0 }
             btif_hw_init()
             btif_wake()
             a64_delay_us(50000)
@@ -15179,21 +16371,21 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         // stack sets BTIF FULL mode before power-on, and a full-mode receiver
         // treats an unchecksummed frame differently -- which one the firmware
         // actually runs is decided by which of these two gets an answer.
-        if cstr_starts_with(rest, "cmdc ") != 0 {
+        if beg_cmd_is(rest, "cmdc") != 0 {
             uint64 qp = cstr_split_word(rest)
+            if load8(qp) == 0 { beg_sh_usage("btif cmdc <hex byte>...")  beg_sh_line("  1 to 24 bytes")  return 0 }
             uint64 qn = 0
             while qn < 24 {
                 qp = cstr_skip_spaces(qp)
                 if load8(qp) == 0 { break }
                 uint64 qnxt = cstr_split_word(qp)
-                store8(WMT_CMD + qn, cstr_parse_hex(qp, 0) & 0xFF)
+                uint64 qnb = shp_hex_byte(qp)
+                if qnb > 255 { beg_sh_usage("btif cmdc <hex byte>...")  beg_sh_line("  1 to 24 bytes")  return 0 }
+                store8(WMT_CMD + qn, qnb)
                 qn = qn + 1
                 qp = qnxt
             }
-            if qn == 0 {
-                beg_sh_line("usage: btif cmdc <hex byte> ...")
-                return 0
-            }
+            if load8(qp) != 0 { beg_sh_usage("btif cmdc <hex byte>...")  beg_sh_line("  1 to 24 bytes")  return 0 }
             btif_hw_init()
             btif_wake()
             uint64 qw = btif_collect(300)
@@ -15221,21 +16413,21 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         // to a fresh firmware), and only then send the command, STP-framed in
         // mode 0. Bytes sent before the wake event are dropped by a chip still
         // waking, which is what the vendor's 27 ms ACT wait is for.
-        if cstr_starts_with(rest, "cmd ") != 0 {
+        if beg_cmd_is(rest, "cmd") != 0 {
             uint64 cp = cstr_split_word(rest)
+            if load8(cp) == 0 { beg_sh_usage("btif cmd <hex byte>...")  beg_sh_line("  1 to 24 bytes")  return 0 }
             uint64 cn = 0
             while cn < 24 {
                 cp = cstr_skip_spaces(cp)
                 if load8(cp) == 0 { break }
                 uint64 cnxt = cstr_split_word(cp)
-                store8(WMT_CMD + cn, cstr_parse_hex(cp, 0) & 0xFF)
+                uint64 cnb = shp_hex_byte(cp)
+                if cnb > 255 { beg_sh_usage("btif cmd <hex byte>...")  beg_sh_line("  1 to 24 bytes")  return 0 }
+                store8(WMT_CMD + cn, cnb)
                 cn = cn + 1
                 cp = cnxt
             }
-            if cn == 0 {
-                beg_sh_line("usage: btif cmd <hex byte> ...")
-                return 0
-            }
+            if load8(cp) != 0 { beg_sh_usage("btif cmd <hex byte>...")  beg_sh_line("  1 to 24 bytes")  return 0 }
             btif_hw_init()
             btif_wake()
             uint64 wgot = btif_collect(300)
@@ -15345,21 +16537,21 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         // patch download, coredump setup -- so it is the instrument for the rest
         // of the init rather than a one-off. Judged by the reply AND the PC:
         // a command the firmware acts on moves 0x18007104 off 0xB04.
-        if cstr_starts_with(rest, "wcmd ") != 0 {
+        if beg_cmd_is(rest, "wcmd") != 0 {
             uint64 wp = cstr_split_word(rest)
+            if load8(wp) == 0 { beg_sh_usage("btif wcmd <hex byte>...")  beg_sh_line("  1 to 64 bytes")  return 0 }
             uint64 wn = 0
             while wn < 64 {
                 wp = cstr_skip_spaces(wp)
                 if load8(wp) == 0 { break }
                 uint64 wnxt = cstr_split_word(wp)
-                store8(WMT_CMD + wn, cstr_parse_hex(wp, 0) & 0xFF)
+                uint64 wnb = shp_hex_byte(wp)
+                if wnb > 255 { beg_sh_usage("btif wcmd <hex byte>...")  beg_sh_line("  1 to 64 bytes")  return 0 }
+                store8(WMT_CMD + wn, wnb)
                 wn = wn + 1
                 wp = wnxt
             }
-            if wn == 0 {
-                beg_sh_line("usage: btif wcmd <hex byte> ...")
-                return 0
-            }
+            if load8(wp) != 0 { beg_sh_usage("btif wcmd <hex byte>...")  beg_sh_line("  1 to 64 bytes")  return 0 }
             btif_hw_init()
             uint64 ww = wmt_wake()
             beg_sh_dec("wake evt bytes", ww)
@@ -15386,21 +16578,21 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         // preamble; the only difference from wcmd is the type nibble (2, not 4),
         // so an HCI Reset is `btif stp2 01 03 0c 00` and the controller's
         // Command Complete comes back framed as type 2.
-        if cstr_starts_with(rest, "stp2 ") != 0 {
+        if beg_cmd_is(rest, "stp2") != 0 {
             uint64 sp = cstr_split_word(rest)
+            if load8(sp) == 0 { beg_sh_usage("btif stp2 <hex byte>...")  beg_sh_line("  1 to 64 bytes")  return 0 }
             uint64 sn = 0
             while sn < 64 {
                 sp = cstr_skip_spaces(sp)
                 if load8(sp) == 0 { break }
                 uint64 snxt = cstr_split_word(sp)
-                store8(WMT_CMD + sn, cstr_parse_hex(sp, 0) & 0xFF)
+                uint64 snb = shp_hex_byte(sp)
+                if snb > 255 { beg_sh_usage("btif stp2 <hex byte>...")  beg_sh_line("  1 to 64 bytes")  return 0 }
+                store8(WMT_CMD + sn, snb)
                 sn = sn + 1
                 sp = snxt
             }
-            if sn == 0 {
-                beg_sh_line("usage: btif stp2 <hex byte> ...")
-                return 0
-            }
+            if load8(sp) != 0 { beg_sh_usage("btif stp2 <hex byte>...")  beg_sh_line("  1 to 64 bytes")  return 0 }
             btif_hw_init()
             uint64 sw = wmt_wake()
             beg_sh_dec("wake evt bytes", sw)
@@ -16332,7 +17524,8 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
             uint64 cp = cstr_split_word(rest)
             cp = cstr_skip_spaces(cp)
             if load8(cp) == 0 {
-                beg_sh_line("btif conn <12 hex digits, e.g. AABBCCDDEEFF>")
+                beg_sh_usage("btif conn <12 hex digits>")
+                beg_sh_line("  e.g. btif conn AABBCCDDEEFF")
                 return 0
             }
             uint64 addr = cstr_parse_hex(cp, 0)
@@ -16561,7 +17754,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
             uint64 sp1 = cstr_skip_spaces(cstr_split_word(rest))
             uint64 saddr = 0
             if load8(sp1) != 0 { saddr = cstr_parse_hex(sp1, 0) }
-            if saddr == 0 { beg_sh_line("usage: btif spp <12 hex digits: the peer address> [channel] [text]")  return 0 }
+            if saddr == 0 { beg_sh_usage("btif spp <12 hex digits: the peer address> [channel] [text]")  return 0 }
             uint64 sp2 = cstr_skip_spaces(cstr_split_word(sp1))
             uint64 schan = 5
             if load8(sp2) != 0 { schan = cstr_parse_u64(sp2, 0) }
@@ -16838,7 +18031,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
             uint64 kp = cstr_skip_spaces(cstr_split_word(rest))
             uint64 kaddr = 0
             if load8(kp) != 0 { kaddr = cstr_parse_hex(kp, 0) }
-            if kaddr == 0 { beg_sh_line("usage: btif rebond <12 hex digits: the peer address>")  return 0 }
+            if kaddr == 0 { beg_sh_usage("btif rebond <12 hex digits: the peer address>")  return 0 }
             if bt_ssp_enable() == 0 { beg_sh_line("no simple pairing")  return 0 }
             uint64 kw = 0
             while kw < 600 { l2_pump(100)  kw = kw + 100  begonia_wdt_pet() }
@@ -16906,7 +18099,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
             uint64 gp = cstr_skip_spaces(cstr_split_word(rest))
             uint64 gaddr = 0
             if load8(gp) != 0 { gaddr = cstr_parse_hex(gp, 0) }
-            if gaddr == 0 { beg_sh_line("usage: btif l2app <12 hex digits: the peer address> [psm] [text]")  return 0 }
+            if gaddr == 0 { beg_sh_usage("btif l2app <12 hex digits: the peer address> [hex psm] [text]")  return 0 }
             uint64 gp2 = cstr_skip_spaces(cstr_split_word(gp))
             uint64 gpsm = 0x1001
             if load8(gp2) != 0 { gpsm = cstr_parse_hex(gp2, 0) }
@@ -17005,7 +18198,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
             uint64 pp2 = cstr_skip_spaces(cstr_split_word(pp))
             uint64 paddr = 0
             if load8(pp2) != 0 { paddr = cstr_parse_hex(pp2, 0) }
-            if paddr == 0 { beg_sh_line("usage: btif pair <handle> <12 hex digits: the peer address>")  return 0 }
+            if paddr == 0 { beg_sh_usage("btif pair <hex handle> <12 hex digits: the peer address>")  return 0 }
             beg_sh_hex("handle", ph)
             // Simple Pairing has to be enabled before it can be asked for;
             // without it the controller uses legacy PIN pairing and asks a
@@ -17894,13 +19087,14 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         // inbound. A connection the HOST opens is established, so the data this
         // end sends back on it is allowed. The property under test is unchanged:
         // these are our bytes, our window and our congestion control.
-        if cstr_starts_with(rest, "txserve ") != 0 {
-            uint64 sa = rest + 8
+        if beg_cmd_is(rest, "txserve") != 0 {
+            uint64 sa = cstr_skip_spaces(cstr_split_word(rest))
+            if load8(sa) == 0 { beg_sh_usage("net txserve <port> <bytes>")  return 0 }
             uint64 snump = cstr_split_word(sa)
             uint64 sport = cstr_parse_u64(sa, 0)
             uint64 sn = cstr_parse_u64(snump, 0)
             if sport == 0 || sport > 65535 || sn == 0 {
-                beg_sh_line("usage: net txserve port bytes")
+                beg_sh_usage("net txserve <port> <bytes>")
                 return 0
             }
             if sn > 4194304 { beg_sh_line("at most 4194304 bytes")  return 0 }
@@ -17944,8 +19138,9 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         //
         // The peer counts and hashes what arrives and says so, because this end
         // cannot know what crossed the air except by being told.
-        if cstr_starts_with(rest, "txsend ") != 0 {
-            uint64 ta = rest + 7
+        if beg_cmd_is(rest, "txsend") != 0 {
+            uint64 ta = cstr_skip_spaces(cstr_split_word(rest))
+            if load8(ta) == 0 { beg_sh_usage("net txsend <a.b.c.d> <port> <bytes>")  return 0 }
             uint64 tportp = cstr_split_word(ta)
             uint64 tnump = cstr_split_word(tportp)
             uint64 tip = net_parse_ip(ta)
@@ -17953,7 +19148,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
             uint64 tport = cstr_parse_u64(tportp, 0)
             uint64 tn = cstr_parse_u64(tnump, 0)
             if tport == 0 || tport > 65535 || tn == 0 {
-                beg_sh_line("usage: net txsend A.B.C.D port bytes")
+                beg_sh_usage("net txsend <a.b.c.d> <port> <bytes>")
                 return 0
             }
             if tn > 4194304 { beg_sh_line("at most 4194304 bytes")  return 0 }
@@ -17990,8 +19185,9 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         // hashed as it streams past and never kept (http_sink). `net get` holds
         // the whole body in TCP's 2 MiB buffer, and over 5 GHz that finished
         // inside slow start.
-        if cstr_starts_with(rest, "sink ") != 0 {
-            uint64 ka = rest + 5
+        if beg_cmd_is(rest, "sink") != 0 {
+            uint64 ka = cstr_skip_spaces(cstr_split_word(rest))
+            if load8(ka) == 0 { beg_sh_usage("net sink <a.b.c.d> <port> </path>")  return 0 }
             uint64 kportp = cstr_split_word(ka)
             uint64 kpathp = cstr_split_word(kportp)
             uint64 kip = net_parse_ip(ka)
@@ -18001,7 +19197,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
             // -- a measurement of the wrong file that prints like the right one.
             uint64 kport = cstr_parse_u64(kportp, 0)
             if kport == 0 || kport > 65535 || load8(kpathp) != 47 {
-                beg_sh_line("usage: net sink A.B.C.D port /path")
+                beg_sh_usage("net sink <a.b.c.d> <port> </path>")
                 return 0
             }
             uint64 kt0 = sys_ticks()
@@ -18273,30 +19469,31 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         // has run it over the radio, because the transport landed while the
         // phone was unbootable. Say so here rather than let the absence of a
         // note read as evidence.
-        if cstr_starts_with(rest, "arsh ") != 0 {
+        if beg_cmd_is(rest, "arsh") != 0 {
+            uint64 aargs = cstr_skip_spaces(cstr_split_word(rest))
+            if load8(aargs) == 0 { beg_sh_usage("net arsh <ip> <port> <host-key-hex> <command>")  return 0 }
             if link_rx_ready() == 0 {
                 beg_sh_line("the carrier is not up -- `net if` says which one it is")
                 return 0
             }
-            uint64 aargs = rest + 5
             uint64 arest = cstr_split_word(aargs)
             uint64 aip = net_parse_ip(aargs)
             if net_parse_ok() == 0 {
-                beg_sh_line("usage: net arsh <ip> <port> <host-key-hex> <command>")
+                beg_sh_usage("net arsh <ip> <port> <host-key-hex> <command>")
                 return 0
             }
             if cstr_len(arest) == 0 {
-                beg_sh_line("usage: net arsh <ip> <port> <host-key-hex> <command>")
+                beg_sh_usage("net arsh <ip> <port> <host-key-hex> <command>")
                 return 0
             }
             uint64 apk = cstr_split_word(arest)
             uint64 aport = cstr_parse_u64(arest, BEG_ARSH_PEND)
             if load64(BEG_ARSH_PEND) == arest {
-                beg_sh_line("usage: net arsh <ip> <port> <host-key-hex> <command>")
+                beg_sh_usage("net arsh <ip> <port> <host-key-hex> <command>")
                 return 0
             }
-            if aport == 0 { beg_sh_line("usage: net arsh <ip> <port> <host-key-hex> <command>")  return 0 }
-            if aport > 65535 { beg_sh_line("usage: net arsh <ip> <port> <host-key-hex> <command>")  return 0 }
+            if aport == 0 { beg_sh_usage("net arsh <ip> <port> <host-key-hex> <command>")  return 0 }
+            if aport > 65535 { beg_sh_usage("net arsh <ip> <port> <host-key-hex> <command>")  return 0 }
             uint64 amsg = cstr_split_word(apk)
             if arsh_hex_parse(apk, BEG_ARSH_PIN, 32) == 0 {
                 beg_sh_line("the host key is 64 hex digits")
@@ -18430,9 +19627,9 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         // A machine that can route and cannot look anything up is not on the
         // internet in any useful sense, and until `net dhcp` asked for option 6
         // this one had no resolver at all.
-        if cstr_starts_with(rest, "resolve ") != 0 {
-            uint64 rn = rest + 8
-            if load8(rn) == 0 { beg_sh_line("usage: net resolve <name>")  return 0 }
+        if beg_cmd_is(rest, "resolve") != 0 {
+            uint64 rn = cstr_skip_spaces(cstr_split_word(rest))
+            if load8(rn) == 0 { beg_sh_usage("net resolve <name>")  return 0 }
             if dns_server_of() == 0 {
                 beg_sh_line("no resolver -- `net dhcp` asks the network for one")
                 return 0
@@ -18535,7 +19732,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
     // address to compare against a driver, and a decoder that is subtly wrong
     // about cell counts would hide exactly the mistake this exists to prevent.
     if cstr_eq(p, "dtreg") != 0 {
-        if load8(rest) == 0 { beg_sh_line("usage: dtreg <node substring>, e.g. `dtreg t-phy`")  return 0 }
+        if load8(rest) == 0 { beg_sh_usage("dtreg <node substring>")  beg_sh_line("  e.g. dtreg t-phy")  return 0 }
         uint64 blob = begonia_dtb_addr()
         if blob == 0 { beg_sh_line("no dtb")  return 0 }
         uint64 reg = fdt_find_prop(blob, rest, "reg")
@@ -18583,7 +19780,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
     // BEG_OURS ends at 0x43000000 and the record sits at 0x4D040000 -- so a
     // transfer cannot land on the kernel that is receiving it.
     if cstr_eq(p, "upload") != 0 {
-        if load8(rest) == 0 { beg_sh_line("upload <hex bytes>   -- then send the raw file")  return 0 }
+        if load8(rest) == 0 { beg_sh_usage("upload <hex length>")  beg_sh_line("  then send the raw file")  return 0 }
         uint64 ue = 0
         uint64 want = cstr_parse_hex(rest, ue)
         if want == 0 { beg_sh_line("length must be non-zero")  return 0 }
@@ -18643,6 +19840,8 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
     // results somewhere that outlives the console -- the failure that lost
     // three PMIC sweeps this evening. No new loader: the upload lands in the
     // [u64 length][data] shape beg_run_blob already takes.
+    // `run <path> [args]`: a program from the volume, in place (beg_cmd_run).
+    if cstr_eq(p, "run") != 0 { beg_cmd_run(rest)  return 0 }
     if cstr_eq(p, "runup") != 0 {
         if beg_upload_len() == 0 { beg_sh_line("nothing uploaded -- `upload <hex bytes>` first")  return 0 }
         beg_sh_dec("running uploaded bytes", beg_upload_len())
@@ -18692,7 +19891,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         uint64 nl_ip_s = rest
         uint64 nl_portp = cstr_split_word(nl_ip_s)
         uint64 nl_pathp = cstr_split_word(nl_portp)
-        if load8(nl_ip_s) == 0 { beg_sh_line("netload <ip> <port> <path>")  return 0 }
+        if load8(nl_ip_s) == 0 { beg_sh_usage("netload <ip> [port] [path]")  return 0 }
         uint64 nl_ip = net_parse_ip(nl_ip_s)
         if net_parse_ok() == 0 { beg_sh_line("not an address")  return 0 }
         uint64 nl_port = cstr_parse_u64(nl_portp, 0)
@@ -18807,7 +20006,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         if cstr_eq(rest, "add") != 0 {
             uint64 be = 0
             uint64 bf = cstr_parse_hex(brest2, be)
-            if bf == 0 { beg_sh_line("badlst add <hex>  -- the image FNV to condemn")  return 0 }
+            if bf == 0 { beg_sh_usage("badlst add <hex fnv>")  return 0 }
             if fb_bad_add(bf) == 0 {
                 if beg_jumped() != 0 {
                     beg_sh_line("badlst: this kernel was entered by a jump -- only the flashed one writes bad.lst")
@@ -18819,7 +20018,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
             beg_sh_hex("badlst: listed", bf)
             return 0
         }
-        if load8(rest) != 0 { beg_sh_line("badlst [add <hex>]")  return 0 }
+        if load8(rest) != 0 { beg_sh_usage("badlst [add <hex fnv>]")  return 0 }
         uint64 bn = fb_bad_count()
         beg_sh_dec("bad.lst entries", bn)
         uint64 bi = 0
@@ -18859,7 +20058,8 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
     // condition under test.
     if cstr_eq(p, "hlrecplant") != 0 {
         if load8(rest) == 0 {
-            beg_sh_line("hlrecplant <hex>  -- the TARGET stamp to plant; 0 means \"cannot say\"")
+            beg_sh_usage("hlrecplant <hex stamp>")
+            beg_sh_line("  0 means \"cannot say\"")
             return 0
         }
         uint64 pe = 0
@@ -19063,9 +20263,13 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         // Testing what a handset does when it boots with nothing plugged in
         // needs a boot that begins after the cable is out, and there was no way
         // to arrange one. `reboot` needs the console, which needs the cable.
-        // Holding the power button was assumed to do it and does NOT while
-        // ApexRift is running -- proved by the boot-sequence counter sitting at
-        // 131 through an entire test built on the assumption that it moved.
+        // Pressing the power button did not arrange one either: the
+        // boot-sequence counter sat at 131 through an entire test built on the
+        // assumption that it moved. How long the button was held that time was
+        // not recorded. A SHORT HOLD DOES NOTHING while ApexRift runs (keytest:
+        // three deliberate three-second holds, the kernel ran on). A LONG ONE
+        // DOES cut the power: witnessed 2026-09-24 in the middle of a
+        // promotion's copy (docs/PHONE.md, "Plan 5 Task 6 Step 4").
         // Every "boot with no cable" result before this is therefore suspect:
         // the phone was very likely still running the cable-in boot it had been
         // running all along, with a shell that had already started.
@@ -19121,7 +20325,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
     if cstr_eq(p, "bl") != 0 {
         if load8(rest) == 0 {
             beg_sh_dec("brightness now (percent)", lm36274_get_pct())
-            beg_sh_line("bl <0-100>")
+            beg_sh_line("  set it: bl <0-100>")
             return 0
         }
         uint64 e3 = 0
@@ -19197,7 +20401,7 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
         // "brightness set" could be the controller cheerfully reporting
         // completion into an empty bus. Now that ACKERR_DET_EN is actually the
         // right bit, this is the row that proves it.
-        if load8(rest) == 0 { beg_sh_line("i2cping <hex-addr>")  return 0 }
+        if load8(rest) == 0 { beg_sh_usage("i2cping <hex-addr>")  return 0 }
         uint64 e4 = 0
         uint64 a4 = cstr_parse_hex(rest, e4)
         store8(LM_BUF + 0, 0x01)
@@ -19380,9 +20584,9 @@ fn beg_sh_exec(uint64 line, uint64 ev) -> uint64 {
             uint64 lentry = beg_stage_blob(BEG_LOAD_BLOB, "batload", bsub, 1)
             if lentry == 0 { return 0 }
             // THE WATCHDOG STAYS ARMED HERE, and that is a deliberate break
-            // from beg_run_blob.
+            // from beg_launch.
             //
-            // beg_run_blob disables it because krc can take minutes and 31 s is
+            // beg_launch disables it because krc can take minutes and 31 s is
             // the hardware ceiling -- there is no longer timeout to ask for, so
             // the choice there is between disabling it and resetting the phone
             // mid-compile. None of that applies to a burn batload clamps to 5 s.
@@ -19669,7 +20873,9 @@ charge is the remaining work.")
             beg_sh_line("refusing rather than demonstrating it.")
             return 0
         }
-        if beg_prog_init() == 0 {
+        // A launch like any other: it claims the arena (and its 64-byte block
+        // then comes from the reset heap).
+        if beg_arena_claim() == 0 {
             beg_sh_dec("cannot launch programs, error", ar_errno())
             return 0
         }
@@ -19726,7 +20932,7 @@ charge is the remaining work.")
     // EMI while running. The answer it gave was "no", and it would have given
     // that answer regardless.
     if cstr_eq(p, "mdi") != 0 {
-        if load8(rest) == 0 { beg_sh_line("mdi <hex-addr> [count]")  return 0 }
+        if load8(rest) == 0 { beg_sh_usage("mdi <hex-addr> [count]")  return 0 }
         uint64 e4 = 0
         uint64 mbase = cstr_parse_hex(rest, e4)
         uint64 mcp = cstr_split_word(rest)
@@ -19749,7 +20955,7 @@ charge is the remaining work.")
         return 0
     }
     if cstr_eq(p, "md") != 0 {
-        if load8(rest) == 0 { beg_sh_line("md <hex-addr> [count]")  return 0 }
+        if load8(rest) == 0 { beg_sh_usage("md <hex-addr> [count]")  return 0 }
         uint64 e3 = 0
         uint64 base = cstr_parse_hex(rest, e3)
         uint64 cntp = cstr_split_word(rest)
@@ -19785,11 +20991,11 @@ charge is the remaining work.")
     // cycles while pretending the shell is what stood between the operator and
     // the hardware.
     if cstr_eq(p, "mw") != 0 {
-        if load8(rest) == 0 { beg_sh_line("mw <hex-addr> <hex-val>")  return 0 }
+        if load8(rest) == 0 { beg_sh_usage("mw <hex-addr> <hex-val>")  return 0 }
         uint64 e7 = 0
         uint64 wa = cstr_parse_hex(rest, e7)
         uint64 vp = cstr_split_word(rest)
-        if load8(vp) == 0 { beg_sh_line("mw <hex-addr> <hex-val>")  return 0 }
+        if load8(vp) == 0 { beg_sh_usage("mw <hex-addr> <hex-val>")  return 0 }
         uint64 wv = cstr_parse_hex(vp, e7)
         if (wa & 3) != 0 { beg_sh_line("address must be 4-byte aligned")  return 0 }
         beg_sh_hex("before", load32(wa))
@@ -19815,7 +21021,7 @@ charge is the remaining work.")
     // regulator is one typo away from a rail this handset needs.
     if cstr_eq(p, "rail") != 0 {
         if load8(rest) == 0 {
-            beg_sh_line("rail <vcn18|vcn33_1|vcn33_2> [on|off]")
+            beg_sh_usage("rail <vcn18|vcn33_1|vcn33_2> [on|off]")
             return 0
         }
         uint64 rcon = 0
@@ -19886,7 +21092,7 @@ charge is the remaining work.")
     if cstr_eq(p, "pmic") != 0 {
         // Read one PMIC register by byte address, so a wrong guess costs a
         // command rather than a flash cycle. Read-only by construction.
-        if load8(rest) == 0 { beg_sh_line("pmic <hex-addr>")  return 0 }
+        if load8(rest) == 0 { beg_sh_usage("pmic <hex-addr>")  return 0 }
         uint64 e2 = 0
         uint64 a2 = cstr_parse_hex(rest, e2)
         u8[32] pb
@@ -19910,7 +21116,7 @@ charge is the remaining work.")
     // `reboot` for a noise floor, and once across `poweroff`, and compare the
     // three. Read-only: this writes nothing to the PMIC.
     if cstr_eq(p, "pmicdump") != 0 {
-        if load8(rest) == 0 { beg_sh_line("pmicdump <hex-lo> <hex-hi>")  return 0 }
+        if load8(rest) == 0 { beg_sh_usage("pmicdump <hex-lo> [hex-hi]")  return 0 }
         uint64 e4 = 0
         uint64 lo = cstr_parse_hex(rest, e4)
         uint64 hip = cstr_split_word(rest)
@@ -20049,9 +21255,9 @@ charge is the remaining work.")
     if cstr_eq(p, "power") != 0 {
         beg_sh_dec("timer hz", beg_hz)
         beg_sh_dec("idle seconds", beg_idle_secs())
-        beg_sh_dec("auto-off minutes", beg_idle_min)
+        beg_sh_dec("backlight-off minutes (0 = never)", beg_idle_min)
         if beg_hz == 0 {
-            beg_sh_line("NO TIME BASE: CNTFRQ_EL0 reads 0, so auto-off is DISABLED.")
+            beg_sh_line("NO TIME BASE: CNTFRQ_EL0 reads 0, so the backlight never goes off by itself.")
             beg_sh_line("this phone will run until the battery is flat. use poweroff.")
         }
         beg_sh_line("battery: try `bat`")
@@ -20233,15 +21439,46 @@ charge is the remaining work.")
         errtest()
         return 0
     }
-    // FINDING THE eMMC CONTROLLER, BY READING. There is no device tree on this
-    // handset, so the base address cannot be looked up; MediaTek uses more than
-    // one for MSDC0 across this generation. Every offset read here is
-    // side-effect free -- MSDC_RXDATA at 0x1C pops the receive FIFO and is
-    // deliberately not among them.
+    // `fsck` / `fsck fix` -- core/fsck.kr on whatever is mounted, as x86_64's command does, and
+    // reported by the same helper (fsck_fix_report: what was and was not done, and one code).
     //
-    // The registers are PRINTED, not just scored. A probe that reports only its
-    // conclusion is a probe nobody can check, and this one is guessing at an
-    // address on a chip whose datasheet is not to hand.
+    // THE GATE IS THE HAND PERMISSION, NOT THE LATCH. On a normal boot the journal holds the UFS
+    // write latch OPEN, so a repair nobody asked for would go straight to the owner's volume.
+    // `fix` on UFS therefore takes beg_ufs_hand_rw_ok (338) first, like the format and the write
+    // test: only a `ufs mount rw` typed by hand lets it write. The ramdisk needs no gate. A plain
+    // `fsck` writes nothing anywhere (tests/fsck_host.kr's dry-run rows).
+    //
+    // THE SWEEP PETS THE WATCHDOG. It reads every inode and every block of the volume, which on
+    // userdata is longer than the dog's window; fsck_tick_fn is pointed at begonia_wdt_pet for
+    // the run and put back on every way out. check_begonia_journal.py pins both
+    // (fsck-fix-needs-hand-rw, fsck-pets-watchdog).
+    if cstr_eq(p, "fsck") != 0 {
+        if beg_fs_gate("fsck") == 0 { return 0 }
+        if load8(rest) != 0 && cstr_eq(rest, "fix") == 0 {
+            beg_sh_usage("fsck [fix]")
+            return 0
+        }
+        uint64 fix = cstr_eq(rest, "fix")
+        if fix != 0 && bd_backend() == BD_BACKEND_UFS {
+            if beg_ufs_hand_rw_ok("fsck", "fsck fix refused, error") == 0 { return 0 }
+        }
+        uint64 ftick = fsck_tick_fn
+        fsck_tick_fn = fn_addr("begonia_wdt_pet")
+        if fix != 0 {
+            // fsck_run(FIX) prints `fsck: repair confirmed clean` itself on a clean re-check.
+            uint64 fr = fsck_run(FSCK_MODE_FIX)
+            fsck_tick_fn = ftick
+            if fr != 0 { beg_sh_err("fsck", "fsck fix, error", fsck_fix_report(fr)) }
+            return 0
+        }
+        // a check that could not run (no memory) names its code; one that found problems names the
+        // next step with E_FSCK_FOUND (`fsck fix`, after `ufs mount rw` here)
+        uint64 cr = fsck_run(FSCK_MODE_CHECK)
+        fsck_tick_fn = ftick
+        if cr == FSCK_ERR { beg_sh_err("fsck", "fsck, error", ar_errno()) }
+        if cr != FSCK_ERR && cr != 0 { beg_sh_err("fsck", "fsck found problems, error", E_FSCK_FOUND) }
+        return 0
+    }
     // THE REAL STORAGE. UFSHCI is a JEDEC standard, so every offset below 0xA0
     // is specified rather than reconstructed -- which is the opposite of the
     // position the MSDC work was in.
@@ -20300,7 +21537,7 @@ charge is the remaining work.")
         // is no `poke`.
         if cstr_eq(rest, "peek") != 0 {
             beg_sh_nl()
-            if load8(rest2) == 0 { beg_sh_line("usage: ufs peek <lba>")  return 0 }
+            if load8(rest2) == 0 { beg_sh_usage("ufs peek <lba>")  return 0 }
             uint64 pe = 0
             uint64 lba = cstr_parse_u64(rest2, pe)
             if ufs_read_capacity(BDUFS_LUN) == 0 { beg_sh_line("capacity read failed")  return 0 }
@@ -20385,7 +21622,7 @@ charge is the remaining work.")
         // attached. The restore is verified too, because a restore that failed
         // silently is the worst outcome of all.
         if cstr_eq(rest, "wtest") != 0 {
-            if beg_ufs_hand_rw_ok("wtest refused, error") == 0 { return 0 }
+            if beg_ufs_hand_rw_ok("ufs", "wtest refused, error") == 0 { return 0 }
             if bdufs_writable() == 0 { beg_sh_line("not writable -- `ufs mount rw` first")  return 0 }
             uint64 we = 0
             uint64 wblk = cstr_parse_u64(rest2, we)
@@ -20474,10 +21711,6 @@ charge is the remaining work.")
             if want_rw != 0 {
                 bdufs_unlock()
                 beg_ufs_hand_rw = 1
-                // THE ESCAPE HATCH SHUTS HERE. Whatever went wrong at boot, a
-                // writable volume is mounted now, so `kstage` works and an
-                // unstaged swap has no excuse left. See beg_vol_mount_failed.
-                beg_vol_mount_failed = 0
             }
             beg_sh_line("block layer is now on UFS `userdata`")
             beg_sh_dec("  blocks", n)
@@ -20499,9 +21732,19 @@ charge is the remaining work.")
             beg_sh_hex("  bytes 1024..1027 (zeros: this partition is unformatted)", load32(probe + 1024))
             beg_sh_dec("read of block n (one past the end)", bd_read_block(n, probe))
             beg_sh_dec("  refused with error", ar_errno())
+            // THE REFUSAL IS ONLY TRIED WITH THE LATCH SHUT. A write meant to be refused must
+            // not depend on the refusal: on 2026-12-14 a kernel with the latch open wrote this
+            // probe, zeroed by the failed read above, over the superblock (docs/PHONE.md). So
+            // the latch is asked first, and the bytes are block 0's own.
             if want_rw == 0 {
-                beg_sh_dec("write of block 0", bd_write_block(0, probe))
-                beg_sh_dec("  refused with error", ar_errno())
+                if bdufs_writable() != 0 {
+                    beg_sh_line("the write latch is OPEN on a read-only mount -- no write tried")
+                } else {
+                    if bd_read_block(0, probe) != 0 {
+                        beg_sh_dec("write of block 0", bd_write_block(0, probe))
+                        beg_sh_dec("  refused with error", ar_errno())
+                    }
+                }
             }
             // MOUNTED IN BOTH MODES. The latch governs writing, not reading,
             // and reading back a volume without permission to change it is the
@@ -20509,6 +21752,15 @@ charge is the remaining work.")
             // with the latch shut cannot be reading anything this boot wrote.
             beg_sh_nl()
             if fs_mount() != 0 {
+                // THE ESCAPE HATCH SHUTS HERE, not where the latch opens above: a
+                // mount that FAILED left no volume to stage to, so it must keep
+                // both the hatch and the code. Whatever went wrong at boot, a
+                // writable volume is mounted now, so `kstage` works and an
+                // unstaged swap has no excuse left. See beg_vol_mount_failed.
+                if want_rw != 0 {
+                    beg_vol_mount_failed = 0
+                    beg_vol_err = 0
+                }
                     beg_sh_line("*** ArFS MOUNTED FROM THE HANDSET'S OWN STORAGE ***")
                 beg_sh_dec("  free blocks", free_block_count())
                 beg_sh_dec("  free inodes", free_inode_count())
@@ -20554,8 +21806,82 @@ charge is the remaining work.")
         // is, since it is the same call.
         if cstr_eq(rest, "perm") != 0 {
             beg_sh_nl()
-            if beg_ufs_hand_rw_ok("perm refused, error") == 0 { return 0 }
+            if beg_ufs_hand_rw_ok("ufs", "perm refused, error") == 0 { return 0 }
             beg_sh_line("writes to the whole partition: allowed")
+            return 0
+        }
+        // `ufs rescue` -- rebuild the superblock of a volume whose block 0 is blank and nothing
+        // else (core/fsrescue.kr). Three forms, and all of them run the whole check first:
+        //
+        //   ufs rescue        writes nothing. If the check passes, the volume is mounted from
+        //                     memory: `ls` and `sum <path>` judge it BEFORE the write.
+        //   ufs rescue save   also prints every metadata block, for tools/rescue_meta.py on the
+        //                     desktop. It prints them when the check refuses, too.
+        //   ufs rescue write  opens the latch for block 0 and shuts it again.
+        //
+        // BEFORE THE WRITE IS THE ONLY TIME TO LOOK. The next boot mounts the volume, opens the
+        // latch and writes its log without checking anything but block 0.
+        if cstr_eq(rest, "rescue") != 0 {
+            beg_sh_nl()
+            jr_detach()
+            beg_ufs_hand_rw = 0
+            if bd_use_ufs() == 0 {
+                beg_sh_err("ufs", "rescue: no UFS, error", ar_errno())
+                if bd_backend() == BD_BACKEND_UFS { beg_back_to_ramdisk() }
+                return 0
+            }
+            if bdufs_writable() != 0 {
+                beg_sh_line("rescue: the write latch is OPEN after init -- refusing to go on")
+                beg_back_to_ramdisk()
+                return 0
+            }
+            if cstr_eq(rest2, "save") != 0 {
+                fsck_tick_fn = fn_addr("begonia_wdt_pet")
+                uint64 ml = alloc(8192)
+                uint64 mn = fs_rescue_meta(ml, 2048)
+                beg_sh_dec("METADATA BLOCKS", mn)
+                if mn > 2048 { beg_sh_line("  more than 2048: the list is cut short")  mn = 2048 }
+                uint64 mi = 0
+                while mi < mn {
+                    fs_rescue_print(load32(ml + mi * 4))
+                    begonia_wdt_pet()
+                    mi = mi + 1
+                }
+                beg_sh_dec("METADATA END", mn)
+                dealloc(ml)
+            }
+            fsck_tick_fn = fn_addr("begonia_wdt_pet")
+            uint64 fits = fs_rescue_check()
+            if fits == 0 {
+                beg_sh_err("ufs", "rescue refused, error", ar_errno())
+                beg_back_to_ramdisk()
+                return 0
+            }
+            if cstr_eq(rest2, "write") == 0 {
+                if fs_rescue_open() == 0 {
+                    beg_sh_err("ufs", "rescue: the bitmap cannot be read again, error", ar_errno())
+                    beg_back_to_ramdisk()
+                    return 0
+                }
+                beg_sh_line("*** MOUNTED FROM MEMORY, READ ONLY. Block 0 is still blank. ***")
+                beg_sh_line("  check it with `ls` and `sum <path>`, then `ufs rescue write`.")
+                return 0
+            }
+            bdufs_unlock()
+            uint64 wrote = fs_rescue_write()
+            bdufs_lock()
+            if wrote == 0 {
+                beg_sh_err("ufs", "rescue: the write failed, error", ar_errno())
+                beg_back_to_ramdisk()
+                return 0
+            }
+            if fs_mount() == 0 {
+                beg_sh_err("ufs", "rescue: written, but it does not mount, error", ar_errno())
+                beg_back_to_ramdisk()
+                return 0
+            }
+            beg_sh_line("*** SUPERBLOCK WRITTEN. The volume is mounted, READ ONLY. ***")
+            beg_sh_line("  check it with `ls` and `sum <path>`; `reboot` starts the journal.")
             return 0
         }
         // `ufs wincheck` -- interrogate the write-window guard. No I/O.
@@ -20578,7 +21904,7 @@ charge is the remaining work.")
                 beg_sh_line("run `ufs mount rw` first")
                 return 0
             }
-            if beg_ufs_hand_rw_ok("refused, error") == 0 { return 0 }
+            if beg_ufs_hand_rw_ok("ufs", "refused, error") == 0 { return 0 }
             if bdufs_writable() == 0 {
                 ar_set_err(E_BD_UFS_LOCKED)
                 beg_sh_dec("refused, error", ar_errno())
@@ -20600,6 +21926,20 @@ charge is the remaining work.")
             fs_mkfs_confirm = 1
             if fs_mkfs() == 0 {
                 beg_sh_err("ufs", "mkfs FAILED, error", ar_errno())
+                // 548 replaced the device's code: print that cause too (fs_mkfs_cause).
+                if fs_mkfs_cause() != 0 { beg_sh_err("ufs", "  its cause, error", fs_mkfs_cause()) }
+                // What the failure left (fs_mkfs_fail_code): 549 past the first
+                // write but before the superblock (not mountable now; its text
+                // names `ufs rescue`), 550 when the superblock landed and only
+                // the last flush failed (mounts, not known durable). A refusal
+                // that wrote nothing prints neither.
+                uint64 fcode = fs_mkfs_fail_code()
+                if fcode != 0 { beg_sh_err("ufs", "what the format left, error", fcode) }
+                // 550's volume is whole but unmounted (fs_mkfs drops fs_ready): name
+                // the step that mounts it. And the journal was detached above and
+                // is not restarted on any failure: say so, as the boot does.
+                if fcode == E_MKFS_UNFLUSHED { beg_sh_line("  the new volume mounts: `ufs mount rw` mounts it") }
+                beg_sh_line("  journal: detached for the format -- RAM only until a volume mounts")
                 return 0
             }
             bd_flush()
@@ -20809,6 +22149,15 @@ charge is the remaining work.")
         }
         return 0
     }
+    // FINDING THE eMMC CONTROLLER, BY READING. There is no device tree on this
+    // handset, so the base address cannot be looked up; MediaTek uses more than
+    // one for MSDC0 across this generation. Every offset read here is
+    // side-effect free -- MSDC_RXDATA at 0x1C pops the receive FIFO and is
+    // deliberately not among them.
+    //
+    // The registers are PRINTED, not just scored. A probe that reports only its
+    // conclusion is a probe nobody can check, and this one is guessing at an
+    // address on a chip whose datasheet is not to hand.
     if cstr_eq(p, "emmc") != 0 {
         // `emmc id` runs the JEDEC power-up sequence: CMD0, CMD1, CMD2, CMD3,
         // CMD9, CMD7. Every response arrives on the command line, so this
@@ -21136,6 +22485,8 @@ charge is the remaining work.")
         beg_sh_dec("  D-cache (SCTLR.C)", (a64_sctlr() >> 2) & 1)
         beg_sh_hex("ttbr0 (in effect)", a64_ttbr0())
         beg_sh_hex("tcr (in effect)", a64_tcr())
+        beg_sh_dec("entered by (1 kexec, 2 LK, 3 neither, 4 a running kernel)", beg_adopt_kind)
+        beg_sh_dec("  stale lines dropped in us", beg_adopt_ticks / 13)
         beg_sh_hex("l1 table", mmu_l1_base())
         beg_sh_hex("  entry 0", load64(mmu_l1_base()))
         beg_sh_hex("  entry 1", load64(mmu_l1_base() + 8))
@@ -21159,7 +22510,7 @@ charge is the remaining work.")
     // It still pumps USB and pets the watchdog: 16384 device reads take long
     // enough that a console which goes quiet looks like a hang.
     if cstr_eq(p, "mscan") != 0 {
-        if load8(rest) == 0 { beg_sh_line("mscan <hex-base> <words>")  return 0 }
+        if load8(rest) == 0 { beg_sh_usage("mscan <hex-base> [words]")  return 0 }
         uint64 se = 0
         uint64 sbase = cstr_parse_hex(rest, se)
         uint64 srest = cstr_split_word(rest)
@@ -21253,13 +22604,14 @@ charge is the remaining work.")
             if cstr_eq(tok, "big") != 0 { big = 1 }
             else { if cstr_eq(tok, "volt") != 0 { volt = 1 }
             else {
-                beg_sh_line("usage: cpufreq <mhz> [big] [volt]")
+                beg_sh_usage("cpufreq <mhz> [big] [volt]")
                 return 0
             } }
             tok = nxt
         }
         if load8(rest) == 0 {
-            beg_sh_line("usage: cpufreq <mhz> [big] [volt].  volt sets the rail too; `clk`/`smp` measure.")
+            beg_sh_line("  set it: cpufreq <mhz> [big] [volt]")
+            beg_sh_line("  volt sets the rail too; clk/smp measure")
             beg_sh_hex("little CON1 now", load32(0x1000c204))
             beg_sh_hex("big CON1 now", load32(0x1000c214))
             return 0
@@ -21302,7 +22654,7 @@ charge is the remaining work.")
             return 0
         }
         if load8(rest) != 0 {
-            beg_sh_line("usage: govern on|off")
+            beg_sh_usage("govern [on|off]")
             return 0
         }
         // No argument: report state.
@@ -21312,6 +22664,9 @@ charge is the remaining work.")
         beg_sh_dec("  moves made", gov_moves)
         beg_sh_line("  `govern on` / `govern off`")
         return 0
+    }
+    if cstr_eq(p, "crcbench") != 0 {
+        return beg_do_crcbench()
     }
     // `vproc` -- READ the CPU rails; `vproc set <big|little> <uv>` WRITES one, guarded.
     //
@@ -21366,13 +22721,13 @@ charge is the remaining work.")
             uint64 vs_known = 0
             if cstr_eq(vs_rest, "big") != 0 { vs_big = 1  vs_known = 1 }
             if cstr_eq(vs_rest, "little") != 0 { vs_big = 0  vs_known = 1 }
-            if vs_known == 0 { beg_sh_line("usage: vproc set <big|little> <uv>"); return 0 }
-            if load8(vs_uv) == 0 { beg_sh_line("usage: vproc set <big|little> <uv>"); return 0 }
+            if vs_known == 0 { beg_sh_usage("vproc set <big|little> <uv>"); return 0 }
+            if load8(vs_uv) == 0 { beg_sh_usage("vproc set <big|little> <uv>"); return 0 }
             uint64 vs_fe = 0
             return beg_vproc_set(vs_big, cstr_parse_u64(vs_uv, vs_fe))
         }
         if load8(rest) != 0 {
-            beg_sh_line("usage: vproc [opp] | vproc set <big|little> <uv>")
+            beg_sh_usage("vproc [opp]|set <big|little> <uv>")
             return 0
         }
         beg_sh_line("VPROC1 -- big cluster, the A76 pair (cpu_id 6)")
@@ -21713,7 +23068,8 @@ charge is the remaining work.")
         if blen == 0 { beg_sh_line("no source blob in this image")  return 0 }
         if blen > 8388608 { beg_sh_dec("source blob length is implausible", blen)  return 0 }
         if load8(rest) == 0 {
-            beg_sh_line("usage: smpsha <rounds> [mpidr ...], e.g. smpsha 4 600 700")
+            beg_sh_usage("smpsha <rounds> [mpidr...]")
+            beg_sh_line("  e.g. smpsha 4 600 700")
             return 0
         }
         uint64 se = 0
@@ -21920,18 +23276,20 @@ charge is the remaining work.")
     }
     if cstr_eq(p, "idle") != 0 {
         if load8(rest) == 0 {
-            beg_sh_dec("auto-off minutes (0 = off)", beg_idle_min)
+            beg_sh_dec("backlight-off minutes (0 = never)", beg_idle_min)
             return 0
         }
         uint64 endp = 0
         uint64 v = cstr_parse_u64(rest, endp)
         beg_idle_min = v
         beg_alive()
-        if v == 0 { beg_sh_line("auto power-off DISABLED -- the battery is yours to watch now") }
-        else { beg_sh_dec("auto power-off after minutes", v) }
+        if v == 0 { beg_sh_line("the backlight stays on -- the battery is yours to watch now") }
+        else { beg_sh_dec("backlight off after minutes", v) }
         return 0
     }
 
+    // LAST, after every built-in: a file in /bin never shadows a command.
+    if beg_sh_try_bin(p, rest) != 0 { return 0 }
     beg_usb_str("unknown: ")
     beg_usb_str(p)
     beg_sh_nl()
@@ -22731,6 +24089,7 @@ fn main() -> uint64 {
     // writes SCTLR itself.
     uint64 sc0 = a64_sctlr()
     beg_entry_sctlr = sc0
+    beg_entry_el = a64_current_el()                   // before the drop, or it says nothing
     // THE FIRST THING THIS KERNEL DOES, and it exists for the kexec work: a
     // swapped-in image that dies before painting leaves no other trace, and
     // this window (EL drop, irq mask, usb rings, mmu_program) is entirely
@@ -23180,6 +24539,7 @@ fn main() -> uint64 {
         // and the crypto battery went from 102.5 s to 3.2 s with output still
         // byte-identical to x86_64.
         beg_mark(BEG_FG)                       // 9: about to enable the MMU
+        beg_adopt_caches()
         beg_hlog_put(0x4B58204D4D5532)              // "KX MMU2" -- SCTLR on
         mmu_activate()
         // THE STALE-CACHE WITNESS, AND IT HAS TO BE EXACTLY HERE. mmu_activate
@@ -23206,6 +24566,7 @@ fn main() -> uint64 {
         // was entered from a running kernel and then died still tells the next
         // one why.
         if beg_reentered != 0 { rec_event(7, E_HL_REENTRY, beg_reentry_sctlr) }
+        if beg_adopt_kind == 3 { rec_event(7, E_HL_ENTRY, (beg_entry_el << 32) | beg_entry_sctlr) }
         // WHERE THIS BOOT'S RECORD ENTRIES START, taken before BEGONIA1 below
         // writes the first one. Only entries at or below it are labelled
         // "recovered after reset" in the journal (core/journal.kr's
@@ -23776,6 +25137,9 @@ fn main() -> uint64 {
     if beg_reentered != 0 {
         jr_event(JR_ERR, "health", E_HL_REENTRY, "entered with MMU/cache on")
     }
+    if beg_adopt_kind == 3 {
+        jr_event(JR_WARN, "health", E_HL_ENTRY, "entered by neither the trampoline nor LK")
+    }
     beg_hl_report_previous()
     beg_journal_volume()
     kstage_autoboot()
@@ -23800,7 +25164,7 @@ fn main() -> uint64 {
         // the hardware's ceiling -- so anything that holds this loop longer
         // than that resets the phone. That is the intended behaviour for a
         // hang and a hazard for a long legitimate operation, which is why
-        // beg_run_blob pets around a program it launches.
+        // beg_launch pets around a program it launches.
         begonia_wdt_pet()
 
         // THE FLUSH POINT. Every shell command returns to this loop, so this
@@ -24008,11 +25372,11 @@ fn main() -> uint64 {
                 beg_hlog_put(0x4B58205348454C4C)   // "KX SHELL"
                 beg_sh_line("ApexRift console. `help` for commands.")
                 if beg_hz == 0 {
-                    beg_sh_line("WARNING: no timer (CNTFRQ_EL0 = 0) -- auto power-off is OFF.")
+                    beg_sh_line("WARNING: no timer (CNTFRQ_EL0 = 0) -- the backlight never goes off by itself.")
                     beg_sh_line("this will run until the battery is flat. `poweroff` when done.")
                 } else {
-                    beg_sh_dec("auto power-off after idle minutes", beg_idle_min)
-                    beg_sh_line("`idle 0` disables it, `poweroff` stops now")
+                    beg_sh_dec("backlight off after idle minutes", beg_idle_min)
+                    beg_sh_line("`idle 0` disables that. Only `poweroff` switches the phone off.")
                 }
                 // THE ANCHOR, AND THE FOUR CHECKS, AT THE LAST MOMENT BEFORE
                 // THE PROMPT. Every deadline below counts from this tick, and
