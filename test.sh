@@ -1323,6 +1323,14 @@ check "the SYSCALL door is enabled"   "SYSCALL      : enabled"
 check "STAR names the kernel selectors" "STAR kernel : 8"
 check "STAR names the user selectors"   "STAR user   : 16"
 check "LSTAR holds an entry point"      "LSTAR set   : yes"
+# WHERE THE DOOR LANDS (KernRift #160 AR-4). sysfast_init stores the kernel RSP the fast door switches to;
+# syscall_fast_stub's 20 pushes keep its phase, so a top 8 mod 16 enters sys_dispatch 8 off the ABI. Silent under a
+# compiler that never relies on alignment, a #GP at the first movaps under one that does. KernRift aligns static
+# arrays to 8 only, so the raw ist1_stack + 16384 is 0 or 8 mod 16 depending on what statics precede it. MEASURED
+# with ist1_stack + 16384 stored instead of gdt_ist1_top(): this multiboot image's raw top happens to be 16-aligned
+# (the row stays green), the --emit=uefi image's is not (its row, in the UEFI serial boot, prints 8 and goes red).
+# Both rows stay, because either layout can flip with any static added -- which is why the code masks.
+check "the SYSCALL kernel stack top is 16-aligned" "[sysfast] kernel stack top mod 16 = 0"
 
 # AND THE ONLY TEST THAT CAN PROVE IT WORKS RUNS IN RING 3. SYSRET returns to
 # ring 3 UNCONDITIONALLY -- unlike IRET, which returns to the saved CS -- so the
@@ -9583,7 +9591,11 @@ done
 
 echo "=== fat image (three boot paths) ==="
 FATIMG="$DIR/apexrift-fat.img"
-if KRC="$KRC" python3 "$DIR/tools/mkfatimage.py" >/dev/null 2>&1; then
+# THE ONE WAY THIS GATE RUNS mkfatimage.py, and the KRC="$KRC" is the point: test.sh's KRC is exported only when it
+# came from the environment, so KRC_LOCAL=1 or a fallback compiler would otherwise never reach the script. The row
+# after this block calls this function with KRC unexported, so it tests this line and not a copy of it.
+fat_build() { KRC="$KRC" python3 "$DIR/tools/mkfatimage.py" "$@"; }
+if fat_build >/dev/null 2>&1; then
     fatout="$(printf '\nuname\npoweroff\n' | timeout 60 qemu-system-x86_64 -m 1024 \
         -display none -serial stdio -kernel "$FATIMG" 2>/dev/null | tr -d '\r' \
         | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g')"
@@ -9661,11 +9673,13 @@ fi
 # tested that compiler everywhere except here, silently. The witness is positive, not "it failed": a stub compiler
 # named by KRC records its arguments and refuses, and the row wants both the record (its --emit=uefi slice build was
 # asked of the stub) and the refusal. Without $KRC the script builds with the cache, succeeds, and leaves no record.
+# KRC IS SET UNEXPORTED, as KRC_LOCAL=1 leaves it, and goes through fat_build: so the row is red if mkfatimage.py
+# ignores $KRC AND if fat_build stops passing it (both measured).
 FKW="$(mktemp -d -p /var/tmp ax-fatkrc.XXXXXX)"
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/called"\nexit 1\n' "$FKW" > "$FKW/krc"; chmod +x "$FKW/krc"
-if ! KRC="$FKW/krc" python3 "$DIR/tools/mkfatimage.py" -o "$FKW/fat.img" >/dev/null 2>&1 \
+if ! ( export -n KRC; KRC="$FKW/krc"; fat_build -o "$FKW/fat.img" ) >/dev/null 2>&1 \
    && grep -q -- '--emit=uefi' "$FKW/called" 2>/dev/null; then
-    PASS=$((PASS+1)); echo "  PASS: mkfatimage.py builds with \$KRC (a stub compiler named by KRC was asked for the UEFI slice)"
+    PASS=$((PASS+1)); echo "  PASS: mkfatimage.py builds with test.sh's \$KRC, exported or not (a stub compiler named by an unexported KRC was asked for the UEFI slice)"
 else
     FAIL=$((FAIL+1)); echo "  FAIL: mkfatimage.py did not use \$KRC (the fat image rows test the cached compiler, not the one under test)"
 fi
@@ -10253,6 +10267,13 @@ UFEOF
                 FAIL=$((FAIL+1)); echo "  FAIL: the UEFI shell executes a typed command"
                 printf '%s\n' "$USTXT" | tail -4 | sed 's/^/        /'
             fi
+            # THE SAME AR-4 ROW ON THE --emit=uefi BUILD, whose statics sit elsewhere: the multiboot row above
+            # says nothing about this image's ist1_stack.
+            if printf '%s\n' "$USTXT" | grep -aqF '[sysfast] kernel stack top mod 16 = 0'; then
+                PASS=$((PASS+1)); echo "  PASS: the SYSCALL kernel stack top is 16-aligned under UEFI too"
+            else
+                FAIL=$((FAIL+1)); echo "  FAIL: the SYSCALL kernel stack top is 16-aligned under UEFI too  (got: $(printf '%s\n' "$USTXT" | grep -a '\[sysfast\]' | head -1))"
+            fi
             USGOT="$(printf '%s\n' "$USTXT" | awk '$1 == "sum:" && $NF == "/bin/krc" { print $2; exit }')"
             if [ "$USGOT" = "$USEXP" ]; then
                 PASS=$((PASS+1)); echo "  PASS: a 1.2 MB program arrives from the ESP byte-for-byte"
@@ -10535,6 +10556,18 @@ UFEOF
             else
                 FAIL=$((FAIL+1))
                 echo "  FAIL: three kernels ran, two of them adopted, firmware started one (BdsDxe $PXBDS, adopted $PXAD, banners $PXBAN)"
+            fi
+            # THE STUB ENTERS THE PE AS IF IT HAD CALLED IT (KernRift #160 AR-5). A PE entry is a Microsoft x64
+            # callee and must start at RSP = 8 mod 16; the stub JUMPs, so it is handed PE_STACK_TOP - 8. Each
+            # kernel prints main's rsp mod 16 -- 0 for a correct entry whatever the compiler's frame, because
+            # KernRift keeps a body at 0 exactly when the entry was at 8. The FIRST line is firmware's entry,
+            # the control; the other two are the stub's, and they must match it. With PE_STACK_TOP handed
+            # unchanged the two swapped-in kernels print 8 (measured): red.
+            PXPH="$(printf '%s\n' "$PXTXT" | grep -aoE "\[entry\] main's rsp mod 16 = [0-9]+" | grep -aoE '[0-9]+$' | tr '\n' ' ')"
+            if [ "$PXPH" = "0 0 0 " ]; then
+                PASS=$((PASS+1)); echo "  PASS: the PE kexec stub enters both kernels at firmware's stack phase (main's rsp mod 16: $PXPH)"
+            else
+                FAIL=$((FAIL+1)); echo "  FAIL: the PE kexec stub enters both kernels at firmware's stack phase (main's rsp mod 16, firmware first: [${PXPH}], want [0 0 0 ])"
             fi
             # THE /bin BUFFERS SURVIVE, which is a claim about the REGION and
             # the POINTERS together: they are firmware-allocated EfiLoaderData,

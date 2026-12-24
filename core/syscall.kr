@@ -265,6 +265,9 @@ fn sysfast_enabled() -> uint64 { return sysfast_on }
 // discipline nx_init applies to EFER.
 fn sysfast_star() -> uint64  { return rdmsr(MSR_STAR) }
 fn sysfast_lstar() -> uint64 { return rdmsr(MSR_LSTAR) }
+// The kernel RSP the fast door switches to, as sysfast_init stored it. Read back for the boot line in
+// kernel.kr that says whether it is 16-aligned (KernRift #160 AR-4).
+fn sysfast_ksp() -> uint64 { return load64(SYS_PERCPU + SYS_PC_KSP) }
 
 // CPUID 0x80000001 EDX bit 11. Long mode implies it on every 64-bit part that
 // exists, but "implies" is not "checked", and the read-back below is the same

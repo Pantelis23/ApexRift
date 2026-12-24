@@ -9484,6 +9484,15 @@ fn main() -> uint64 {
     uint64 boot_rdx = 0
     asm { "nop" } out(rcx -> boot_rcx)
     asm { "nop" } out(rdx -> boot_rdx)
+    // THE STACK PHASE THIS ENTRY WAS HANDED (KernRift #160 AR-5), read in main's
+    // body. KernRift lays every frame out so that its body -- where its calls
+    // are made -- sits at 0 mod 16 exactly when the function was entered at
+    // 8 mod 16, as the ABI requires and as UEFI firmware calls this entry. So
+    // the value is 0 for an entry made correctly, by firmware or by the PE kexec
+    // stub, and 8 for one made 8 off, whatever the compiler's frame size. Said
+    // on the boot log below (UEFI only); the PE kexec rows compare all three.
+    uint64 entry_rsp = 0
+    asm { "mov rax, rsp" } out(rax -> entry_rsp)
     // ADOPTED BEFORE ASKED, and the order is the whole of it. uefi_adopt()
     // looks for core/handoff.kr's boot record, which a kexec'ing kernel
     // publishes immediately before the point of no return; finding one means
@@ -9565,6 +9574,11 @@ fn main() -> uint64 {
     // something downstream looks wrong, that is the first fact worth having.
     if by_kexec != 0 {
         putsn("[handoff] adopted a boot record -- kexec'd, no firmware was called")
+    }
+    if on_uefi != 0 {
+        puts("[entry] main's rsp mod 16 = ")
+        put_u64(entry_rsp & 15)
+        putsn(" (0: entered as if CALLed)")
     }
     // THE WARNING THE BOOT LOG CARRIES, which is begonia's phrasing for the
     // same thing and the same argument: a fixed address that something else
@@ -9809,6 +9823,15 @@ fn main() -> uint64 {
     // gate above is then the only way in -- which is exactly what it was
     // before, so nothing is lost by trying.
     sysfast_init()
+    // AND WHERE IT LANDS. syscall_fast_stub's 20 pushes keep this phase, so a
+    // top that is not 16-aligned enters sys_dispatch 8 off the ABI -- silent
+    // until a callee saves with movaps (KernRift #160 AR-4). Read back, not
+    // assumed: the gate wants 0 here on every boot, multiboot and UEFI.
+    if sysfast_enabled() != 0 {
+        puts("[sysfast] kernel stack top mod 16 = ")
+        put_u64(sysfast_ksp() & 15)
+        nl()
+    }
     bdg_mark(19)
     idt_load()
     bdg_mark(20)
