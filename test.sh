@@ -6739,7 +6739,16 @@ if [ -d "$VS_PIN" ]; then
         FAIL=$((FAIL+1)); echo "  FAIL: std/ copies differ from the pinned KernRift std:$VS_BAD (re-sync them, or declare a fork)"
     fi
     # AND IT CAN SAY NO: one shipped copy with a byte added must be named.
-    VS_W="$(mktemp -d)"; cp "$DIR"/std/*.kr "$VS_W/"; printf '\n' >> "$VS_W/pci.kr"
+    # THE SCRATCH IS BUILT FROM THE PINNED COPIES, not from the tree's (KernRift #160 review I-2). The row above judges
+    # the tree; this one judges vs_check alone. Built from the tree, one stale file -- AR-2's std/idt.kr, which waits
+    # for its pin bump -- printed two FAILs for one cause, the second blaming this self-test. The declared forks keep
+    # the TREE's bytes, which differ from the pin: so this still says no to a vs_check that stops skipping them.
+    VS_W="$(mktemp -d)"; cp "$DIR"/std/*.kr "$VS_W/"
+    for VS_F in "$VS_W"/*.kr; do
+        case "$VS_FORKS" in *" $(basename "$VS_F") "*) continue ;; esac
+        if [ -f "$VS_PIN/$(basename "$VS_F")" ]; then cp "$VS_PIN/$(basename "$VS_F")" "$VS_F"; fi
+    done
+    printf '\n' >> "$VS_W/pci.kr"
     if [ "$(vs_check "$VS_W" "$VS_PIN")" = " pci.kr" ]; then
         PASS=$((PASS+1)); echo "  PASS: vendored-std self-test: a one-byte change to std/pci.kr is named, and nothing else is"
     else
