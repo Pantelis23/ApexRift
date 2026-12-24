@@ -388,7 +388,13 @@ fn sysfast_init() -> uint64 {
     // statement about which door was used. Syscalls do not nest here --
     // svc_service_enter holds off preemption for the whole dispatch -- so one
     // stack serves both.
-    store64(SYS_PERCPU + SYS_PC_KSP, ist1_stack + 16384)
+    //
+    // THE TOP IS gdt_ist1_top(), the same 16-aligned value the TSS uses, not
+    // ist1_stack + 16384: KernRift aligns static arrays to 8 only, so the raw
+    // top can be 8 mod 16, and then syscall_fast_stub's 20 pushes enter
+    // sys_dispatch at 0 mod 16 -- an ABI violation that faults the first
+    // movaps callee-saved save under a KernRift with #160.
+    store64(SYS_PERCPU + SYS_PC_KSP, gdt_ist1_top())
     store64(SYS_PERCPU + SYS_PC_SS, SEL_UDATA)
     store64(SYS_PERCPU + SYS_PC_CS, SEL_UCODE)
     wrmsr(MSR_KGSBASE, SYS_PERCPU)
