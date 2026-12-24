@@ -199,16 +199,46 @@ def match_at(i, j):
     return i + K <= a_end and j + K <= len(NB) and NA[i:i + K] == NB[j:j + K]
 
 
+# KernRift #160 boundary functions (every fn_addr target and the UEFI entry) carry instructions the image
+# build has no reason to emit: push rsi/rdi after the callee-saved pushes, movaps saves/restores of
+# xmm6-15 at the top of the frame, a larger `sub rsp`/`add rsp`, and loads of incoming stack arguments
+# displaced by that growth. They are a per-mode difference like the call_ptr lowering: skip the PE-only
+# ones and pair the frame-shifted ones, so the walk stays in lockstep. A compiler without #160 emits none
+# of them and the walk is unchanged.
+BND_ONLY = re.compile(r'^(push (rsi|rdi)|pop (rdi|rsi)'
+                      r'|movaps XMMWORD PTR \[rsp(\+0x[0-9a-f]+)?\],xmm([6-9]|1[0-5])'
+                      r'|movaps xmm([6-9]|1[0-5]),XMMWORD PTR \[rsp(\+0x[0-9a-f]+)?\])$')
+RSP_IMM = re.compile(r'^(sub|add) rsp,0x[0-9a-f]+$')
+RSP_LOAD = re.compile(r'^mov ([a-z0-9]+),QWORD PTR \[rsp\+0x[0-9a-f]+\]$')
+
+
+def same_but_frame(x, y):
+    for rx in (RSP_IMM, RSP_LOAD):
+        mx, my = rx.match(x), rx.match(y)
+        if mx and my and mx.group(1) == my.group(1):
+            return True
+    return False
+
+
+fn_first = set(a_of.values())
 pair = {}
+pending = None      # first PE-only instruction skipped since the last pair: a function's real start
 i = j = resyncs = 0
 while i < a_end:
     if j >= len(B):
         die("the PE ran out of code at image 0x%x" % (A[i][0] - img_off))
-    if NA[i] == NB[j]:
-        pair[i] = j
+    if NA[i] == NB[j] or same_but_frame(NA[i], NB[j]):
+        pair[i] = pending if (pending is not None and i in fn_first) else j
+        pending = None
         i += 1
         j += 1
         continue
+    if BND_ONLY.match(NB[j]):
+        if pending is None:
+            pending = j
+        j += 1
+        continue
+    pending = None
     found = None
     for d in range(1, 2 * W + 1):
         for a in range(0, min(d, W) + 1):
