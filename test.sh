@@ -9583,7 +9583,7 @@ done
 
 echo "=== fat image (three boot paths) ==="
 FATIMG="$DIR/apexrift-fat.img"
-if python3 "$DIR/tools/mkfatimage.py" >/dev/null 2>&1; then
+if KRC="$KRC" python3 "$DIR/tools/mkfatimage.py" >/dev/null 2>&1; then
     fatout="$(printf '\nuname\npoweroff\n' | timeout 60 qemu-system-x86_64 -m 1024 \
         -display none -serial stdio -kernel "$FATIMG" 2>/dev/null | tr -d '\r' \
         | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g')"
@@ -9656,6 +9656,20 @@ if python3 "$DIR/tools/mkfatimage.py" >/dev/null 2>&1; then
 else
     FAIL=$((FAIL+1)); echo "  FAIL: mkfatimage.py failed"
 fi
+# $KRC REACHES mkfatimage.py (KernRift #160 AR-6). The rows above boot the only UEFI fat image this gate builds, and
+# for years mkfatimage.py ignored $KRC and always took the cached krc2 -- so `KRC=<another compiler> ./test.sh`
+# tested that compiler everywhere except here, silently. The witness is positive, not "it failed": a stub compiler
+# named by KRC records its arguments and refuses, and the row wants both the record (its --emit=uefi slice build was
+# asked of the stub) and the refusal. Without $KRC the script builds with the cache, succeeds, and leaves no record.
+FKW="$(mktemp -d -p /var/tmp ax-fatkrc.XXXXXX)"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/called"\nexit 1\n' "$FKW" > "$FKW/krc"; chmod +x "$FKW/krc"
+if ! KRC="$FKW/krc" python3 "$DIR/tools/mkfatimage.py" -o "$FKW/fat.img" >/dev/null 2>&1 \
+   && grep -q -- '--emit=uefi' "$FKW/called" 2>/dev/null; then
+    PASS=$((PASS+1)); echo "  PASS: mkfatimage.py builds with \$KRC (a stub compiler named by KRC was asked for the UEFI slice)"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: mkfatimage.py did not use \$KRC (the fat image rows test the cached compiler, not the one under test)"
+fi
+rm -rf "$FKW"
 
 echo "=== smbios chassis matrix ==="
 smb_blob() {  # <path> <chassis-byte>

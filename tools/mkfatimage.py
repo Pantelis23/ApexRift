@@ -76,6 +76,7 @@ second PE and there is nowhere for its machine type to live.
 from __future__ import annotations
 
 import argparse
+import os
 import struct
 import subprocess
 import sys
@@ -101,6 +102,9 @@ X86_STACK_TOP = 0x3F0000
 
 
 def krc() -> str:
+    # $KRC first, as test.sh and the shell tools do (KRC="${KRC:-...}")
+    if os.environ.get("KRC"):
+        return os.environ["KRC"]
     for c in (DIR / "ci/.krc/kernrift/build/krc2",
               Path(__file__).resolve().parent.parent.parent / "KernRift/build/krc2"):
         if c.is_file():

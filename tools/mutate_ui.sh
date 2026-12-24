@@ -54,7 +54,7 @@
 #     cp -a <wt>/ci/.krc /tmp/claude-1000/sp1-mu.XXXX/ci/.krc
 # ci/.krc IS A SOURCE INPUT, not only the compiler: tools/arshcli.kr,
 # tools/arshcfg.kr and tools/x86emu.kr import KernRift's std through
-# ../ci/.krc/kernrift/std/, and tools/mkfatimage.py ignores $KRC. Without it every
+# ../ci/.krc/kernrift/std/, and tools/mkfatimage.py uses $KRC when it is set, else the cached krc2. Without it every
 # mutant of an importing host tool is "killed" by a compile failure. So both
 # phases refuse to run without a real (not symlinked) ci/.krc.
 set -u
