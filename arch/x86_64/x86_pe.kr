@@ -58,6 +58,7 @@ static uint64 PE_LOAD_MAX = 0x400000
 // AND THE STACK BELOW IT, at the address the multiboot build is linked to use
 // (`--stack-top=0x3F0000`). Same region, same evidence, and below the image so
 // a deep call cannot walk into it.
+// The stub is handed PE_STACK_TOP - 8, not PE_STACK_TOP: a PE entry must see RSP = 8 mod 16 (kernel.kr, kexec ... go).
 static uint64 PE_STACK_TOP = 0x3F0000
 
 static uint64 pe_entry_rva = 0
@@ -284,6 +285,7 @@ fn x86_pe_place(uint64 img, uint64 dst) -> uint64 {
 // needs no stack, but the incoming kernel does, and 0x3F0000 is the address the
 // multiboot build is linked for -- the same region, already proven free, and
 // below 0x400000 so the copy cannot land on it.
+// The stub is handed PE_STACK_TOP - 8, not PE_STACK_TOP: a PE entry must see RSP = 8 mod 16 (kernel.kr, kexec ... go).
 //
 // rcx AND rdx ARE ZEROED DELIBERATELY. They are the Microsoft x64 first two
 // arguments, which is where firmware would have put an ImageHandle and a

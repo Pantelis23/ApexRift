@@ -6787,8 +6787,11 @@ fn dispatch(uint64 cmd, uint64 args) {
             hlog_puts("PEJUMP")
             puts("kexec: entering the PE at "); put_hex(x86_pe_load_at() + x86_pe_entry_rva())
             puts(". this console does not come back.\n")
+            // A PE ENTRY IS A MICROSOFT X64 CALLEE: RSP = 8 mod 16 at its first
+            // instruction, as if CALLed. The stub JUMPs (no return address is
+            // pushed), so hand it a top 8 below the 16-aligned PE_STACK_TOP.
             x86_pe_param(kstage_buf, x86_pe_load_at(), x86_pe_size(),
-                         x86_pe_stack_top(), x86_pe_load_at() + x86_pe_entry_rva())
+                         x86_pe_stack_top() - 8, x86_pe_load_at() + x86_pe_entry_rva())
             call_ptr(x86_pe_stub_at())
             puts("kexec: RETURNED from a PE entry -- the stub did not take.\n")
             return
