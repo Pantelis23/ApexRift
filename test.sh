@@ -17775,49 +17775,143 @@ rm -rf "$T7_DIR"
 
 # THE VIRTIO-BLK COMPLETION WAIT IS BOUNDED BY TIME, not by a spin count. A slow
 # device is not a failed one. The disk is formatted unthrottled, then a second
-# boot writes under throttling.iops-write=1 (a write every second, which the old
-# 100-million-poll loop gave up on in well under that) and a third reads the
-# file back, so the bytes really reached the device.
+# boot writes under throttling.bps-write=1024 (four seconds a block; the old
+# 100-million-poll loop gave up in about a second or less) and a third reads the
+# file back, so the bytes really reached the device. Writes and reads only:
+# QEMU does not throttle a flush; the flush path has its own row below.
 VT_D="$(mktemp -d -p /var/tmp ax-vblk-time.XXXXXX)"; head -c 131072 /dev/zero > "$VT_D/slow.raw"
-vt_boot() { printf "$1" | timeout 150 qemu-system-x86_64 -m 512 -nic none -no-reboot -display none -serial stdio \
+vt_boot() { printf "$1" | timeout 300 qemu-system-x86_64 -m 512 -nic none -no-reboot -display none -serial stdio \
     -kernel "$IMG" -drive "if=virtio,format=raw,file=$VT_D/slow.raw$2" 2>/dev/null | tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g'; }
 VT_FMT="$(vt_boot '\nfs format\nYES\npoweroff\n' '')"
-VT_SLOW="$(vt_boot '\nwrite /v.txt slow-disk-ok\ncat /v.txt\npoweroff\n' ',throttling.iops-write=1')"
+VT_SLOW="$(vt_boot '\nwrite /v.txt slow-disk-ok\ncat /v.txt\npoweroff\n' ',throttling.bps-write=1024')"
 VT_BACK="$(vt_boot '\ncat /v.txt\npoweroff\n' '')"
 if printf '%s\n' "$VT_FMT" | grep -qF 'formatted; a fresh ArFS volume is mounted.' \
     && printf '%s\n' "$VT_SLOW" | grep -qx 'slow-disk-ok' \
     && printf '%s\n' "$VT_SLOW" | grep -qF '[poweroff] ACPI soft-off.' \
     && ! printf '%s\n' "$VT_SLOW" | grep -aqE '\(E[0-9]+\)' \
     && printf '%s\n' "$VT_BACK" | grep -qx 'slow-disk-ok'; then
-    PASS=$((PASS+1)); echo "  PASS: a slow virtio disk (one write a second) is waited for: write, flush and read back succeed"
+    PASS=$((PASS+1)); echo "  PASS: a slow virtio disk (four seconds a block) is waited for: the write and the read back succeed"
 else
     FAIL=$((FAIL+1)); echo "  FAIL: a slow virtio disk was reported as failed"
     printf '%s\n' "$VT_SLOW" | grep -aE '\[fs\]|\(E[0-9]+\)|^(write|cat)|slow-disk' | sed 's/^/        /' | head -12
 fi
 
-# AND A DEVICE THAT NEVER ANSWERS STILL ENDS. null-co with a 200 s latency
-# answers nothing within the test: the boot's first read times out after the
-# 30 s budget (E8), and the next request is refused at once (E554) instead of
-# reusing descriptors the device still owns. The row waits for that line and
-# then kills QEMU, which would otherwise sit out the 200 s draining on exit.
-# cyls/heads/secs: without them QEMU guesses the geometry by reading sector 0
-# before the guest starts, and that read takes the 200 s too.
-# The elapsed time is asserted: an early give-up is the defect above.
-VT_T0=$SECONDS
-printf '\nfs format\nYES\n' | timeout -s KILL 90 qemu-system-x86_64 -m 512 -nic none -no-reboot -display none -serial stdio -kernel "$IMG" \
-    -pidfile "$VT_D/dead.pid" -drive if=none,id=vtd,driver=null-co,size=16M,read-zeroes=on,latency-ns=200000000000 \
-    -device virtio-blk-pci,drive=vtd,cyls=32,heads=16,secs=63 >"$VT_D/dead.log" 2>/dev/null & VT_PID=$!
-while kill -0 "$VT_PID" 2>/dev/null && ! grep -aqF '(E554)' "$VT_D/dead.log"; do sleep 1; done
-VT_SECS=$((SECONDS - VT_T0))
-# KILL, because a QEMU asked to stop drains the request first.
-[ -s "$VT_D/dead.pid" ] && kill -0 "$VT_PID" 2>/dev/null && kill -9 "$(cat "$VT_D/dead.pid")" 2>/dev/null
-wait "$VT_PID" 2>/dev/null
-if grep -aqF 'device timeout (E8); ArFS not mounted' "$VT_D/dead.log" && grep -aqF '(E554)' "$VT_D/dead.log" \
-    && [ "$VT_SECS" -ge 28 ]; then
-    PASS=$((PASS+1)); echo "  PASS: a virtio disk that never answers times out after the 30 s budget (E8) and is then disabled (E554)"
+# A DEVICE THAT NEVER ANSWERS STILL ENDS. vt_qemu starts a guest in the
+# background with its serial log in $VT_D/<name>.log; vt_until waits for a fixed
+# string in it; vt_end KILLs QEMU, which on a polite stop would sit draining the
+# stuck request. timeout -s KILL bounds every guest whatever happens here.
+vt_qemu() { # <name> <image> <qemu args...>   (stdin is the guest's serial input)
+    local n="$1" img="$2"; shift 2
+    # The group's stderr is dropped so that the shell does not report the KILL.
+    { timeout -s KILL 120 qemu-system-x86_64 -m 512 -nic none -no-reboot -display none -serial stdio -kernel "$img" \
+        -pidfile "$VT_D/$n.pid" "$@" >"$VT_D/$n.log"; } 2>/dev/null
+}
+vt_until() { # <name> <fixed string> <seconds>
+    local i=0
+    while [ "$i" -lt $(( $3 * 10 )) ]; do grep -aqF "$2" "$VT_D/$1.log" 2>/dev/null && return 0; sleep 0.1; i=$((i+1)); done
+    return 1
+}
+vt_end() { { [ -s "$VT_D/$1.pid" ] && kill -9 "$(cat "$VT_D/$1.pid")"; wait; } 2>/dev/null; return 0; }
+# null-co with a 200 s latency. cyls/heads/secs: without them QEMU guesses the
+# geometry by reading sector 0 before the guest starts, which takes the 200 s too.
+VT_NULL=(-drive if=none,id=vtd,driver=null-co,size=16M,read-zeroes=on,latency-ns=200000000000
+         -device virtio-blk-pci,drive=vtd,cyls=32,heads=16,secs=63)
+
+# THE BOOT'S FIRST READ: E8 after 30-31 s of RTC time. Timed from the last line
+# the kernel prints before the mount (not from QEMU's launch), bounded on BOTH
+# sides, and the kernel's own report must say the RTC ended the wait.
+: >"$VT_D/dead.log"
+vt_qemu dead "$IMG" "${VT_NULL[@]}" </dev/null &
+vt_until dead '[build] ' 60; VT_T0=$EPOCHREALTIME
+vt_until dead '[vblk] request timed out' 90; VT_T1=$EPOCHREALTIME
+vt_end dead
+VT_MS=$(( (${VT_T1//[.,]/} - ${VT_T0//[.,]/}) / 1000 ))
+if grep -aqF 'device timeout (E8); ArFS not mounted' "$VT_D/dead.log" \
+    && grep -aqE '^\[vblk\] request timed out after 31 RTC seconds, [0-9]+ polls; disk disabled' "$VT_D/dead.log" \
+    && [ "$VT_MS" -ge 29000 ] && [ "$VT_MS" -le 45000 ]; then
+    PASS=$((PASS+1)); echo "  PASS: a virtio read that never completes times out on the RTC after 30-31 s (E8)"
 else
-    FAIL=$((FAIL+1)); echo "  FAIL: a virtio disk that never answers (after ${VT_SECS}s)"
-    tr -d '\r' < "$VT_D/dead.log" | grep -aE '\[fs\]|\(E[0-9]+\)|^fs' | sed 's/^/        /' | head -8
+    FAIL=$((FAIL+1)); echo "  FAIL: a virtio read that never completes (${VT_MS} ms from the boot line)"
+    tr -d '\r' < "$VT_D/dead.log" | grep -aE '\[fs\]|\[vblk\]|\(E[0-9]+\)' | sed 's/^/        /' | head -6
+fi
+
+# A FLUSH THAT NEVER COMPLETES, which no throttle can make: blkdebug suspends it
+# (break flush_to_disk, sent over the monitor). `fs rescue write` makes exactly
+# one flush and reports its code, so the volume is formatted and its block 0
+# zeroed first. The flush must report E8, not the flush code E14; the next
+# request E554 (the stuck one still owns the ring); and kexec must refuse (E555)
+# rather than start a kernel whose device reset would wait for that flush.
+head -c 4194304 /dev/zero > "$VT_D/slow.raw"
+VT_FMT2="$(vt_boot '\nfs format\nYES\npoweroff\n' '')"
+cp "$VT_D/slow.raw" "$VT_D/flush.raw"; dd if=/dev/zero of="$VT_D/flush.raw" bs=4096 count=1 conv=notrunc 2>/dev/null
+mkfifo "$VT_D/mon.in" "$VT_D/mon.out"; : >"$VT_D/flush.log"
+{
+    vt_until flush 'apex > ' 60
+    printf 'qemu-io vtf "break flush_to_disk F"\n' 1<>"$VT_D/mon.in"; sleep 1
+    printf '\nfs rescue write\n';  vt_until flush 'type YES' 30
+    printf 'YES\n';                 vt_until flush '(E8)' 90
+    printf 'fs rescue\n';           vt_until flush '(E554)' 30
+    printf 'kexec self go\n'
+    vt_until flush '(E555)' 20 || vt_until flush 're-entering self' 1
+} | vt_qemu flush "$IMG" -drive if=none,id=vtf,format=raw,file.driver=blkdebug,file.image.driver=file,file.image.filename="$VT_D/flush.raw" \
+    -device virtio-blk-pci,drive=vtf -chardev pipe,id=mon,path="$VT_D/mon" -mon chardev=mon &
+vt_until flush '(E555)' 110 || vt_until flush 're-entering self' 1
+vt_end flush
+if printf '%s\n' "$VT_FMT2" | grep -qF 'formatted; a fresh ArFS volume is mounted.' \
+    && grep -aqE '^fs: .*\(E8\)' "$VT_D/flush.log" && ! grep -aqF '(E14)' "$VT_D/flush.log" \
+    && grep -aqF '[vblk] request timed out after 31 RTC seconds' "$VT_D/flush.log"; then
+    PASS=$((PASS+1)); echo "  PASS: a virtio flush that never completes is a timeout (E8), not a flush error (E14)"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: a virtio flush that never completes is a timeout (E8)"
+    tr -d '\r' < "$VT_D/flush.log" | grep -aE '\[fs\]|\[vblk\]|\(E[0-9]+\)|blkdebug|^fs' | sed 's/^/        /' | head -8
+fi
+if grep -aqF '(E554)' "$VT_D/flush.log"; then
+    PASS=$((PASS+1)); echo "  PASS: after a timeout the disk is disabled: the next request is refused (E554)"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: a request after a timeout was not refused with E554"
+fi
+if grep -aqE '^kexec: .*\(E555\)' "$VT_D/flush.log" && ! grep -aqF 're-entering self' "$VT_D/flush.log"; then
+    PASS=$((PASS+1)); echo "  PASS: kexec refuses while a timed-out disk request is still in flight (E555)"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: kexec did not refuse while a disk request was in flight"
+    tr -d '\r' < "$VT_D/flush.log" | grep -aE '^kexec|\[build\]|\(E555\)' | sed 's/^/        /' | head -6
+fi
+
+# THE TWO BOUNDS UNDER A BROKEN CLOCK, which QEMU cannot give a guest, so each is
+# a second build of the kernel with the RTC read replaced. FROZEN (with the
+# backstop shortened from 1e9 to 2e8 polls, so the row takes seconds): the poll
+# backstop ends the wait and says so. ERRATIC (a new value at every sample, so
+# 31 "seconds" pass in half a million polls): the 100-million-poll floor holds.
+vt_variant() { # <name> <sed script> <string the edited driver must hold>
+    mkdir -p "$VT_D/$1"
+    (cd "$DIR" && find . -name '*.kr' -not -path './ci/*' -not -path './build*' | tar cf - -T -) | tar xf - -C "$VT_D/$1"
+    sed -i "$2" "$VT_D/$1/core/virtio_blk.kr"
+    grep -qF "$3" "$VT_D/$1/core/virtio_blk.kr" || return 1
+    "$KRC" --asm-strict --arch=x86_64 --target=none --emit=image --stack-top=0x3F0000 --load-addr=0x400000 \
+        "$VT_D/$1/kernel.kr" -o "$VT_D/$1.img" >"$VT_D/$1.build" 2>&1 || return 1
+    : >"$VT_D/$1.log"
+    vt_qemu "$1" "$VT_D/$1.img" "${VT_NULL[@]}" </dev/null &
+    vt_until "$1" '[vblk] request timed out' 100
+    vt_end "$1"
+}
+vt_polls() { sed -n 's/^\[vblk\] request timed out after [0-9]* RTC seconds, \([0-9]*\) polls.*/\1/p' "$VT_D/$1.log" | head -1; }
+vt_variant frozen 's/return cmos_rd(CMOS_SEC)$/return 5/; s/^static uint64 VBLK_STALL_POLLS = 1000000000$/static uint64 VBLK_STALL_POLLS = 200000000/' \
+    'VBLK_STALL_POLLS = 200000000'
+VT_P="$(vt_polls frozen)"
+if grep -aqE '^\[vblk\] request timed out after 0 RTC seconds, [0-9]+ polls \(the RTC stopped advancing\)' "$VT_D/frozen.log" \
+    && [ "${VT_P:-0}" -ge 200000000 ] && grep -aqF '(E8)' "$VT_D/frozen.log"; then
+    PASS=$((PASS+1)); echo "  PASS: with a frozen RTC the poll backstop still ends a virtio wait (E8)"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: with a frozen RTC the poll backstop still ends a virtio wait"
+    tr -d '\r' < "$VT_D/frozen.log" 2>/dev/null | grep -aE '\[vblk\]|\(E[0-9]+\)' | sed 's/^/        /' | head -4
+fi
+vt_variant erratic 's/^fn vblk_rtc_second() -> uint64 {$/static uint64 vt_fake = 0\n&/; s/return cmos_rd(CMOS_SEC)$/vt_fake = vt_fake + 1  return vt_fake \& 0x3F/' \
+    'return vt_fake & 0x3F'
+VT_P="$(vt_polls erratic)"
+if [ "${VT_P:-0}" -ge 100000000 ] && ! grep -aqF 'the RTC stopped advancing' "$VT_D/erratic.log"; then
+    PASS=$((PASS+1)); echo "  PASS: an erratic RTC cannot end a virtio wait before the 100-million-poll floor"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: an erratic RTC ended a virtio wait early (polls ${VT_P:-none})"
 fi
 rm -rf "$VT_D"
 

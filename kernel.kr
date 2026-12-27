@@ -3029,12 +3029,29 @@ fn cmd_mem() {
 @noreturn
 fn halt() { halt_forever() }
 
+// docs/ERRORS.md 555.
+static uint64 E_KX_DISK_IN_FLIGHT = 555
+
+// NO OTHER KERNEL WHILE A DISK REQUEST IS IN FLIGHT. After a virtio-blk timeout
+// the device may still complete the request, writing this kernel's ring and
+// bounce buffer. An incoming kernel's vblk_init resets the device, which waits
+// for that request (possibly forever); if it completes first, it writes into
+// whatever the incoming kernel has put at those addresses. Returns 1, having
+// said why, when the jump must not happen.
+fn kx_disk_refused(uint64 cmd) -> uint64 {
+    if vblk_dead_v() == 0 { return 0 }
+    ar_set_err(E_KX_DISK_IN_FLIGHT)
+    sh_err(cmd, ar_errno())
+    return 1
+}
+
 // Everything before the jump into a multiboot image at 0x400000: the trampoline,
 // its parameters, and the framebuffer handoff. Returns 0 if the trampoline
 // refused its base. Shared by `kexec <file> go` and the kstage loader, so there
 // is one preparation and not two that can drift apart; the caller records its
 // hlog tag and then calls the trampoline.
 fn kx_prepare(uint64 kbuf, uint64 klen, uint64 kentry) -> uint64 {
+    if kx_disk_refused("kstage") != 0 { return 0 }
     if x86_kexec_tramp_build(x86_kexec_tramp_at()) == 0 { return 0 }
     x86_kexec_param(kbuf, 0x400000, klen, kentry)
     // TELL THE NEXT KERNEL WHERE THE SCREEN IS. Only from a UEFI host, and
@@ -6659,6 +6676,8 @@ fn dispatch(uint64 cmd, uint64 args) {
             sh_usage("kexec <file> [go|probe|halt|abi] | kexec self go")
             return
         }
+        // Every form, the looking ones included: several of them jump.
+        if kx_disk_refused("kexec") != 0 { return }
         // `kexec self go` -- re-enter THIS image through the trampoline.
         //
         // It copies nothing (source and destination are the same address and the
@@ -7278,10 +7297,12 @@ fn run_line(uint64 line) {
         uint64 a2 = cstr_split_word(s2)
         dispatch(s2, a2)
         redir_flush()
+        vblk_report()
         return
     }
     dispatch(s, args)
     redir_flush()
+    vblk_report()
 }
 
 // ONE PROMPT ON EVERY ARCH: `apex > `. This used to be `apex:<cwd>$ ` here and
@@ -9764,6 +9785,7 @@ fn main() -> uint64 {
     // THE STAGED-KERNEL LOADER, while the console is still serial: a boot path
     // that can enter another kernel has to be able to say that it did. After
     // the filesystem (the arm record is a file) and the PCI walk (the watchdog).
+    vblk_report()                // a timeout during the mount or the arm record
     kst_autoboot()
     bdg_mark(14)
 

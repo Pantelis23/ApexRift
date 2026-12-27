@@ -76,6 +76,10 @@ static uint64 vblk_has_flush = 0
 static uint64 vblk_bounce = 0             // 4096-byte private DMA buffer
 static uint64 vblk_dead = 0               // set for good by a timeout
 static uint64 vblk_timed_out = 0          // the last request is the one that timed out
+static uint64 vblk_report_pending = 0     // a timeout vblk_report has not said yet
+static uint64 vblk_wait_secs = 0          // the three below describe that timeout
+static uint64 vblk_wait_polls = 0
+static uint64 vblk_wait_stalled = 0
 
 // HOW LONG A REQUEST MAY TAKE: 30 seconds of wall time, measured as changes of
 // the CMOS RTC's seconds register (so between 30 and 31 s, plus one sample).
@@ -99,6 +103,8 @@ static uint64 VBLK_RTC_EVERY = 16384
 // more under emulation); a clock that ticks just often enough to reset the
 // count costs VBLK_TIMEOUT_SECS + 1 times that. Finite either way.
 static uint64 VBLK_STALL_POLLS = 1000000000
+// THE FLOOR UNDER THE CLOCK: the old loop's whole spin count. See vblk_wait.
+static uint64 VBLK_MIN_POLLS = 100000000
 
 fn vblk_present() -> uint64  { return vblk_io }
 fn vblk_capacity() -> uint64 { return vblk_sectors }
@@ -228,19 +234,25 @@ fn vblk_rtc_second() -> uint64 {
     return cmos_rd(CMOS_SEC)
 }
 
-// Wait for the used index to move. 1 = completed, 0 = out of time. Every path
-// through the loop is bounded: see VBLK_STALL_POLLS.
+// Wait for the used index to move. 1 = completed, 0 = out of time.
+//
+// Two ways out without a completion. The clock: more than VBLK_TIMEOUT_SECS
+// second changes AND at least VBLK_MIN_POLLS polls, so a clock that runs fast or
+// returns noise (every sample "a new second") can never give up sooner than the
+// spin count this wait replaced. The backstop: VBLK_STALL_POLLS polls with no
+// change at all. Both leave through the same final look at the used index.
+// What ran out is left in vblk_wait_* for vblk_report.
 fn vblk_wait() -> uint64 {
     uint64 polls = 0
     uint64 stalled = 0                // polls since the RTC last changed
     uint64 secs = 0
     uint64 last = 0xFF
-    while secs <= VBLK_TIMEOUT_SECS {
+    while secs <= VBLK_TIMEOUT_SECS || polls < VBLK_MIN_POLLS {
         if load16(vblk_used + 2) != vblk_lastused { return 1 }
         cpu_relax()
         polls = polls + 1
         stalled = stalled + 1
-        if stalled >= VBLK_STALL_POLLS { return 0 }
+        if stalled >= VBLK_STALL_POLLS { break }
         if (polls & (VBLK_RTC_EVERY - 1)) == 0 {
             uint64 now = vblk_rtc_second()
             if now != 0xFF && now != last {
@@ -253,8 +265,30 @@ fn vblk_wait() -> uint64 {
     }
     // One more look: the device may have finished while the clock was read.
     if load16(vblk_used + 2) != vblk_lastused { return 1 }
+    vblk_wait_secs = secs
+    vblk_wait_polls = polls
+    vblk_wait_stalled = 0
+    if stalled >= VBLK_STALL_POLLS { vblk_wait_stalled = 1 }
+    vblk_report_pending = 1
     return 0
 }
+
+// Say once which bound ended the wait. Called by the kernel after the boot's
+// mount and after each shell command, NOT from the storage path: a console
+// write there would run under the UI service's stack budget, and the console
+// may be what is waiting on the disk.
+fn vblk_report() {
+    if vblk_report_pending == 0 { return }
+    vblk_report_pending = 0
+    puts("[vblk] request timed out after "); put_u64(vblk_wait_secs)
+    puts(" RTC seconds, "); put_u64(vblk_wait_polls); puts(" polls")
+    if vblk_wait_stalled != 0 { puts(" (the RTC stopped advancing)") }
+    putsn("; disk disabled until reboot")
+}
+
+// 1 once a request has timed out: the device may still own the ring and the
+// bounce buffer, so nothing may replace this kernel without a power cycle.
+fn vblk_dead_v() -> uint64 { return vblk_dead }
 
 // Build the descriptor chain for one request and hand it to the device.
 // Its own function, as is the wait, to keep the storage path's stack frames
@@ -315,6 +349,10 @@ fn vblk_submit(uint64 rtype, uint64 sector, uint64 len) {
 // a virtio reset waits for in-flight requests (QEMU drains them), so resetting
 // a device that just proved it does not answer would hang the kernel, which is
 // what the timeout exists to prevent. vblk_init (the next boot) resets it.
+// For the same reason `kexec` and the kstage loader refuse while the disk is
+// dead (E_KX_DISK_IN_FLIGHT): the incoming kernel's reset would hang, or the
+// late completion would land in its memory. A machine reset or power-off is
+// outside this kernel's control; QEMU drains the request there too.
 //
 // Descriptor 0 is the header, 1 the data, 2 the status byte, every time. With a
 // single request in flight there is nothing to allocate and nothing to free,

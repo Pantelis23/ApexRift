@@ -224,7 +224,8 @@ fn bd_zero_block(uint64 n) -> uint64 {
 // its data and metadata writes and discards the result (core/arfs.kr, fs_write's
 // decision record), and on a real backend a flush can fail: virtio with no flush
 // feature or a failed request, begonia's UFS when SYNCHRONIZE CACHE fails -- both
-// E_BD_FLUSH (14). The count is how a caller that has to know (the phone's put,
+// E_BD_FLUSH (14); a virtio flush that times out is E_BD_TIMEOUT (8), and one on
+// the device disabled by that timeout is E_BD_DEAD (554). The count is how a caller that has to know (the phone's put,
 // rm, mkdir and rmdir) sees an ordering flush inside ArFS that failed: snapshot
 // bd_flush_fails_v() before the operation, compare after.
 static uint64 bd_flush_fails = 0

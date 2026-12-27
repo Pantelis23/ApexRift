@@ -591,6 +591,7 @@ fn ar_strerror_tab() -> uint64 {
 552:the check found problems: `fsck fix` repairs what is marked would (on the phone after `ufs mount rw`); 537-540 alone are what a power cut leaves\0
 553:a directory's size runs past the 12 blocks a directory has\0
 554:disk disabled after a request timed out; reboot to use it again\0
+555:a disk request is still in flight after a timeout; power-cycle instead of starting another kernel\0
 "
 }
 
@@ -2323,13 +2324,16 @@ fn fs_write(uint64 inode, uint64 off, uint64 buf, uint64 len) -> uint64 {
     // DECISION RECORD (review round 1, M1; corrected by phone-run Task 4 review
     // M5): this return value is discarded, as at every bd_flush() in this file
     // except fs_mkfs's two around the superblock, which a format checks (its
-    // commit point; codes 14 and 550). bd_flush() fails in two ways:
+    // commit point; codes 14 and 550). bd_flush() fails in these ways:
     //   - E_BD_NODEV, no backend or a zero-capacity RAM disk (core/blockdev.kr,
     //     core/blockdev_ram.kr). Unreachable here: nothing above survives a
     //     missing device.
     //   - E_BD_FLUSH (14), REACHABLE: virtio when the device has no flush feature
-    //     or the request fails (core/virtio_blk.kr:319-320), and begonia's UFS
-    //     backend when SYNCHRONIZE CACHE fails (boards/begonia/blockdev_ufs.kr:226).
+    //     or answers the request with an error (vblk_flush, core/virtio_blk.kr),
+    //     and begonia's UFS backend when SYNCHRONIZE CACHE fails
+    //     (boards/begonia/blockdev_ufs.kr:226).
+    //   - E_BD_TIMEOUT (8), REACHABLE: a virtio flush that never completes, and
+    //     E_BD_DEAD (554) for every virtio flush after that (vblk_fail_code).
     // What a 14 here means: the ordering this flush exists for (the data durable
     // before the inode that describes it) was not established. The write still
     // completes and still returns its count.
@@ -2341,7 +2345,7 @@ fn fs_write(uint64 inode, uint64 off, uint64 buf, uint64 len) -> uint64 {
     // THE SHORT COUNT'S CODE IS SAVED HERE AND PUT BACK AFTER THE LAST FLUSH
     // (phone-run Task 4 re-review R-I2). Everything below touches errno even when
     // it succeeds: virtio's successful block write AND successful flush call
-    // ar_clear_ok() (core/virtio_blk.kr:295, :321), which zeroed the loop's
+    // ar_clear_ok() (vblk_write and vblk_flush, core/virtio_blk.kr), which zeroed the loop's
     // E_FILE_MAX/E_NO_SPACE -- x86_64's `write` on a full virtio volume printed
     // "unknown error (E0)" -- and a FAILED flush sets 14 over it, which is what
     // begonia's UFS does. `keep` is the code that stopped the loop (121, 122, or a
