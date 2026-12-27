@@ -78,7 +78,7 @@ static uint64 vblk_dead = 0               // set for good by a timeout
 static uint64 vblk_timed_out = 0          // the last request is the one that timed out
 
 // HOW LONG A REQUEST MAY TAKE: 30 seconds of wall time, measured as changes of
-// the CMOS RTC's seconds register (so between 29 and 30 s plus one sample).
+// the CMOS RTC's seconds register (so between 30 and 31 s, plus one sample).
 // Generous on purpose: a slow host fsync behind a FLUSH, or a loaded desktop,
 // can take seconds, and such a device is slow, not broken. Short enough that a
 // dead device reports itself instead of looking like a hung kernel.
@@ -256,31 +256,11 @@ fn vblk_wait() -> uint64 {
     return 0
 }
 
-// One request, start to finish. `type` is VBLK_T_*, `sector` the 512-byte LBA,
-// `buf` the data (ignored for FLUSH), `len` at most BLOCK_SIZE. Returns 1 on
-// success, else 0 with *no* errno set: the caller names the operation, except
-// that vblk_fail_code() overrides it for a timeout or a dead device.
-//
-// AFTER A TIMEOUT THE DEVICE IS DISABLED FOR GOOD (vblk_dead). The request is
-// still the device's: it may complete at any later moment, writing the data
-// buffer, the status byte and the used ring. Reusing descriptors 0-2 would
-// race it and leave vblk_lastused out of step, so no further request is made.
-// The data goes through vblk_bounce, so a late read lands in a buffer nobody
-// reads again, not in memory the caller has since reused. NO DEVICE RESET:
-// a virtio reset waits for in-flight requests (QEMU drains them), so resetting
-// a device that just proved it does not answer would hang the kernel, which is
-// what the timeout exists to prevent. vblk_init (the next boot) resets it.
-//
-// Descriptor 0 is the header, 1 the data, 2 the status byte, every time. With a
-// single request in flight there is nothing to allocate and nothing to free,
-// and the chain is rebuilt rather than reused so a previous request's flags can
-// never leak into this one.
-fn vblk_request(uint64 rtype, uint64 sector, uint64 buf, uint64 len) -> uint64 {
-    if vblk_io == 0 { return 0 }
-    if vblk_dead != 0 { return 0 }
-    if len > BLOCK_SIZE { return 0 }
-    if len != 0 && rtype == VBLK_T_OUT { memcpy(vblk_bounce, buf, len) }
-
+// Build the descriptor chain for one request and hand it to the device.
+// Its own function, as is the wait, to keep the storage path's stack frames
+// small: KernRift gives every value in a function a slot, this path runs under
+// a UI service on IST1, and test.sh's S-UISTACK budgets it.
+fn vblk_submit(uint64 rtype, uint64 sector, uint64 len) {
     store32(vblk_hdr + 0, rtype)
     store32(vblk_hdr + 4, 0)
     store64(vblk_hdr + 8, sector)
@@ -319,6 +299,34 @@ fn vblk_request(uint64 rtype, uint64 sector, uint64 buf, uint64 len) -> uint64 {
     store16(vblk_avail + 2, (ai + 1) & 0xFFFF)
 
     vp_w16(VP_QUEUE_NOTIFY, 0)
+}
+
+// One request, start to finish. `type` is VBLK_T_*, `sector` the 512-byte LBA,
+// `buf` the data (ignored for FLUSH), `len` at most BLOCK_SIZE. Returns 1 on
+// success, else 0 with *no* errno set: the caller names the operation, except
+// that vblk_fail_code() overrides it for a timeout or a dead device.
+//
+// AFTER A TIMEOUT THE DEVICE IS DISABLED FOR GOOD (vblk_dead). The request is
+// still the device's: it may complete at any later moment, writing the data
+// buffer, the status byte and the used ring. Reusing descriptors 0-2 would
+// race it and leave vblk_lastused out of step, so no further request is made.
+// The data goes through vblk_bounce, so a late read lands in a buffer nobody
+// reads again, not in memory the caller has since reused. NO DEVICE RESET:
+// a virtio reset waits for in-flight requests (QEMU drains them), so resetting
+// a device that just proved it does not answer would hang the kernel, which is
+// what the timeout exists to prevent. vblk_init (the next boot) resets it.
+//
+// Descriptor 0 is the header, 1 the data, 2 the status byte, every time. With a
+// single request in flight there is nothing to allocate and nothing to free,
+// and the chain is rebuilt rather than reused so a previous request's flags can
+// never leak into this one.
+fn vblk_request(uint64 rtype, uint64 sector, uint64 buf, uint64 len) -> uint64 {
+    if vblk_io == 0 { return 0 }
+    if vblk_dead != 0 { return 0 }
+    if len > BLOCK_SIZE { return 0 }
+    if len != 0 && rtype == VBLK_T_OUT { memcpy(vblk_bounce, buf, len) }
+
+    vblk_submit(rtype, sector, len)
 
     if vblk_wait() == 0 {
         vblk_dead = 1
