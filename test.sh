@@ -17813,6 +17813,13 @@ vt_until() { # <name> <fixed string> <seconds>
     while [ "$SECONDS" -lt "$end" ]; do grep -aqF "$2" "$VT_D/$1.log" 2>/dev/null && return 0; sleep 0.1; done
     return 1
 }
+vt_secs() { sed -n 's/^\[vblk\] request timed out after \([0-9]*\) RTC seconds.*/\1/p' "$VT_D/$1.log" | head -1; }
+vt_polls() { sed -n 's/^\[vblk\] request timed out after [0-9]* RTC seconds, \([0-9]*\) polls.*/\1/p' "$VT_D/$1.log" | head -1; }
+vt_budget_ok() { # <name>: the report is one the 30 s budget can produce
+    local sec pol; sec="$(vt_secs "$1")"; pol="$(vt_polls "$1")"
+    [ -n "$sec" ] && [ -n "$pol" ] && ! grep -aqF 'the RTC stopped advancing' "$VT_D/$1.log" \
+        && [ "$sec" -ge 31 ] && { [ "$sec" -eq 31 ] || [ "$pol" -eq 100000000 ]; }
+}
 vt_end() { # <name> <the job's $!>
     { kill -0 "$2" && [ -s "$VT_D/$1.pid" ] && kill -9 "$(cat "$VT_D/$1.pid")"; wait "$2"; } 2>/dev/null
     return 0
@@ -17823,22 +17830,22 @@ VT_NULL=(-drive if=none,id=vtd,driver=null-co,size=16M,read-zeroes=on,latency-ns
          -device virtio-blk-pci,drive=vtd,cyls=32,heads=16,secs=63)
 
 # THE BOOT'S FIRST READ: E8 after 30-31 s of RTC time, and the kernel's own report
-# must say the RTC ended the wait. Parallel gates load the host, and then the
-# 100-million-poll floor can outlast the 31 seconds, so the report may honestly
-# say more: 31 to 99 are accepted (a clock that runs fast reports thousands).
-# What is exact on any host is that the reported seconds are WALL seconds: the
-# time measured here, from the last line the kernel prints before the mount (not
-# from QEMU's launch), must be within -5/+12 s of the number the kernel gave.
-VT_SECS_RE='(3[1-9]|[4-9][0-9])'
+# must say the RTC ended the wait. vt_budget_ok is what the wait loop guarantees
+# on any host, however loaded: at least 31 seconds, and ended either by the clock
+# (exactly 31) or, when the 100-million-poll floor outlasted them, by the floor
+# (exactly that many polls, more seconds). A longer or shorter budget fits neither.
+# And the reported seconds are WALL seconds: the time measured here, from the last
+# line the kernel prints before the mount (not from QEMU's launch), must be within
+# -5/+12 s of the number the kernel gave.
 : >"$VT_D/dead.log"
 vt_qemu dead "$IMG" "${VT_NULL[@]}" </dev/null & VT_J=$!
 vt_until dead '[build] ' 30; VT_T0=$EPOCHREALTIME
 vt_until dead '[vblk] request timed out' 180; VT_T1=$EPOCHREALTIME
 vt_end dead "$VT_J"
 VT_MS=$(( (${VT_T1//[.,]/} - ${VT_T0//[.,]/}) / 1000 ))
-VT_S="$(sed -n 's/^\[vblk\] request timed out after \([0-9]*\) RTC seconds.*/\1/p' "$VT_D/dead.log" | head -1)"
+VT_S="$(vt_secs dead)"
 if grep -aqF 'device timeout (E8); ArFS not mounted' "$VT_D/dead.log" \
-    && grep -aqE "^\[vblk\] request timed out after $VT_SECS_RE RTC seconds, [0-9]+ polls; disk disabled" "$VT_D/dead.log" \
+    && vt_budget_ok dead \
     && [ "$VT_MS" -ge $(( (VT_S - 5) * 1000 )) ] && [ "$VT_MS" -le $(( (VT_S + 12) * 1000 )) ]; then
     PASS=$((PASS+1)); echo "  PASS: a virtio read that never completes times out on the RTC after 30 s or more of wall time (E8)"
 else
@@ -17870,7 +17877,7 @@ vt_until flush '(E555)' 225 || vt_until flush 're-entering self' 1
 vt_end flush "$VT_J"
 if printf '%s\n' "$VT_FMT2" | grep -qF 'formatted; a fresh ArFS volume is mounted.' \
     && grep -aqE '^fs: .*\(E8\)' "$VT_D/flush.log" && ! grep -aqF '(E14)' "$VT_D/flush.log" \
-    && grep -aqE "^\[vblk\] request timed out after $VT_SECS_RE RTC seconds" "$VT_D/flush.log"; then
+    && vt_budget_ok flush; then
     PASS=$((PASS+1)); echo "  PASS: a virtio flush that never completes is a timeout (E8), not a flush error (E14)"
 else
     FAIL=$((FAIL+1)); echo "  FAIL: a virtio flush that never completes is a timeout (E8)"
@@ -17905,7 +17912,6 @@ vt_variant() { # <name> <sed script> <string the edited driver must hold>
     vt_until "$1" '[vblk] request timed out' 200
     vt_end "$1" "$job"
 }
-vt_polls() { sed -n 's/^\[vblk\] request timed out after [0-9]* RTC seconds, \([0-9]*\) polls.*/\1/p' "$VT_D/$1.log" | head -1; }
 vt_variant frozen 's/return cmos_rd(CMOS_SEC)$/return 5/; s/^static uint64 VBLK_STALL_POLLS = 1000000000$/static uint64 VBLK_STALL_POLLS = 200000000/' \
     'VBLK_STALL_POLLS = 200000000'
 VT_P="$(vt_polls frozen)"
