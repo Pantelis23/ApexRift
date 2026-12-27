@@ -9785,8 +9785,9 @@ fn main() -> uint64 {
     // THE STAGED-KERNEL LOADER, while the console is still serial: a boot path
     // that can enter another kernel has to be able to say that it did. After
     // the filesystem (the arm record is a file) and the PCI walk (the watchdog).
-    vblk_report()                // a timeout during the mount or the arm record
+    vblk_report()                // a timeout during the mount
     kst_autoboot()
+    vblk_report()                // or on the arm record, the image or the latch
     bdg_mark(14)
 
     // As early as the heap allows: gopcon needs alloc for its shadow grid, and
