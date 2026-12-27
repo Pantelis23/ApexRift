@@ -830,7 +830,7 @@ fn rec_latchtest() -> uint64 {
 // ar_strerror does NOT decode; the gate compares that list against the numbers
 // ERRORS.md does not document. Both sides derived, and the answer comes from
 // calling the function rather than reading its source.
-static uint64 REC_CODE_MAX = 554
+static uint64 REC_CODE_MAX = 555
 
 fn rec_undecoded_dump() {
     puts("RECCODES:")

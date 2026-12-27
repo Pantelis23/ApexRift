@@ -17773,6 +17773,54 @@ else
 fi
 rm -rf "$T7_DIR"
 
+# THE VIRTIO-BLK COMPLETION WAIT IS BOUNDED BY TIME, not by a spin count. A slow
+# device is not a failed one. The disk is formatted unthrottled, then a second
+# boot writes under throttling.iops-write=1 (a write every second, which the old
+# 100-million-poll loop gave up on in well under that) and a third reads the
+# file back, so the bytes really reached the device.
+VT_D="$(mktemp -d -p /var/tmp ax-vblk-time.XXXXXX)"; head -c 131072 /dev/zero > "$VT_D/slow.raw"
+vt_boot() { printf "$1" | timeout 150 qemu-system-x86_64 -m 512 -nic none -no-reboot -display none -serial stdio \
+    -kernel "$IMG" -drive "if=virtio,format=raw,file=$VT_D/slow.raw$2" 2>/dev/null | tr -d '\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g'; }
+VT_FMT="$(vt_boot '\nfs format\nYES\npoweroff\n' '')"
+VT_SLOW="$(vt_boot '\nwrite /v.txt slow-disk-ok\ncat /v.txt\npoweroff\n' ',throttling.iops-write=1')"
+VT_BACK="$(vt_boot '\ncat /v.txt\npoweroff\n' '')"
+if printf '%s\n' "$VT_FMT" | grep -qF 'formatted; a fresh ArFS volume is mounted.' \
+    && printf '%s\n' "$VT_SLOW" | grep -qx 'slow-disk-ok' \
+    && printf '%s\n' "$VT_SLOW" | grep -qF '[poweroff] ACPI soft-off.' \
+    && ! printf '%s\n' "$VT_SLOW" | grep -aqE '\(E[0-9]+\)' \
+    && printf '%s\n' "$VT_BACK" | grep -qx 'slow-disk-ok'; then
+    PASS=$((PASS+1)); echo "  PASS: a slow virtio disk (one write a second) is waited for: write, flush and read back succeed"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: a slow virtio disk was reported as failed"
+    printf '%s\n' "$VT_SLOW" | grep -aE '\[fs\]|\(E[0-9]+\)|^(write|cat)|slow-disk' | sed 's/^/        /' | head -12
+fi
+
+# AND A DEVICE THAT NEVER ANSWERS STILL ENDS. null-co with a 200 s latency
+# answers nothing within the test: the boot's first read times out after the
+# 30 s budget (E8), and the next request is refused at once (E554) instead of
+# reusing descriptors the device still owns. The row waits for that line and
+# then kills QEMU, which would otherwise sit out the 200 s draining on exit.
+# cyls/heads/secs: without them QEMU guesses the geometry by reading sector 0
+# before the guest starts, and that read takes the 200 s too.
+# The elapsed time is asserted: an early give-up is the defect above.
+VT_T0=$SECONDS
+printf '\nfs format\nYES\n' | timeout -s KILL 90 qemu-system-x86_64 -m 512 -nic none -no-reboot -display none -serial stdio -kernel "$IMG" \
+    -pidfile "$VT_D/dead.pid" -drive if=none,id=vtd,driver=null-co,size=16M,read-zeroes=on,latency-ns=200000000000 \
+    -device virtio-blk-pci,drive=vtd,cyls=32,heads=16,secs=63 >"$VT_D/dead.log" 2>/dev/null & VT_PID=$!
+while kill -0 "$VT_PID" 2>/dev/null && ! grep -aqF '(E554)' "$VT_D/dead.log"; do sleep 1; done
+VT_SECS=$((SECONDS - VT_T0))
+# KILL, because a QEMU asked to stop drains the request first.
+[ -s "$VT_D/dead.pid" ] && kill -0 "$VT_PID" 2>/dev/null && kill -9 "$(cat "$VT_D/dead.pid")" 2>/dev/null
+wait "$VT_PID" 2>/dev/null
+if grep -aqF 'device timeout (E8); ArFS not mounted' "$VT_D/dead.log" && grep -aqF '(E554)' "$VT_D/dead.log" \
+    && [ "$VT_SECS" -ge 28 ]; then
+    PASS=$((PASS+1)); echo "  PASS: a virtio disk that never answers times out after the 30 s budget (E8) and is then disabled (E554)"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: a virtio disk that never answers (after ${VT_SECS}s)"
+    tr -d '\r' < "$VT_D/dead.log" | grep -aE '\[fs\]|\(E[0-9]+\)|^fs' | sed 's/^/        /' | head -8
+fi
+rm -rf "$VT_D"
+
 # @@section arm64
 APX_SEEN="$APX_SEEN arm64"
 echo "=== arm64 (delegated to test-arm64.sh) ==="

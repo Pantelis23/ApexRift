@@ -590,6 +590,7 @@ fn ar_strerror_tab() -> uint64 {
 551:fsck ran out of memory; the lines before this one say what, if anything, it had done\0
 552:the check found problems: `fsck fix` repairs what is marked would (on the phone after `ufs mount rw`); 537-540 alone are what a power cut leaves\0
 553:a directory's size runs past the 12 blocks a directory has\0
+554:disk disabled after a request timed out; reboot to use it again\0
 "
 }
 

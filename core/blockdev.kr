@@ -45,6 +45,7 @@ static uint64 E_BD_CAPACITY      = 12
 static uint64 E_BD_QUEUE_FULL    = 13
 static uint64 E_BD_FLUSH         = 14
 static uint64 E_BD_DMA           = 15
+static uint64 E_BD_DEAD          = 554
 
 // Which backend is live. NONE until bd_init succeeds, so any call made before
 // (or after a failed) bd_init reports E_BD_NODEV rather than reaching into a
