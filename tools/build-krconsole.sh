@@ -34,16 +34,26 @@ mkdir -p "$OUTDIR"
 #      capture goes to /dev/null and --no-log writes no session log. So a build
 #      that does let it through fails on that open. It must answer with the
 #      "Set APEX_HANDSET=1" refusal.
-# ANY NON-ZERO EXIT LEAVES NOTHING AT $BIN: a failed compile, a wrong answer to
-# either probe, or a witness that will not build or fails. $BIN is only ever a
-# build of the current source that has just refused and passed the witness, or
-# absent -- never "the console that worked yesterday" for somebody to type.
+# A LIMIT, STATED: probe 2 trusts this tree's source to honour --dev. A source
+# edited both to break the default no AND to ignore --dev would open the real
+# port on probe 2, without the yes; only a probe run with no /dev at all (a
+# mount namespace) would close that.
+#
+# NOTHING IS AT $BIN WHILE THIS SCRIPT RUNS, AND ONLY A FINISHED RUN PUTS
+# ANYTHING THERE. $BIN is deleted first, before the compile, and the fresh build
+# is moved into place as the very last step, after both probes and the witness.
+# So a failed compile, a wrong answer to either probe, a witness that will not
+# build or fails -- and a run that is KILLED part way (a power cut, a caller's
+# timeout, Ctrl-C) -- all leave nothing at $BIN. $BIN is only ever a build of
+# the current source that has just refused and passed the witness, or absent --
+# never "the console that worked yesterday" for somebody to type. (A kill can
+# leave $NEW behind, the EXIT trap cannot run on SIGKILL; nothing runs $NEW.)
+rm -f "$BIN"
 NEW="$BIN.new.$$"
 trap 'rm -f "$NEW"' EXIT
-kc_fail() { rm -f "$NEW" "$BIN"; echo "krconsole: $1"; exit 1; }
+kc_fail() { echo "krconsole: $1"; exit 1; }
 "$KRC" --asm-strict --arch=x86_64 --target=linux --emit=elfexe \
     "$DIR/tools/krconsole.kr" -o "$NEW" >/dev/null 2>&1 || {
-    rm -f "$BIN"
     echo "krconsole: BUILD FAILED"
     "$KRC" --asm-strict --arch=x86_64 --target=linux --emit=elfexe \
         "$DIR/tools/krconsole.kr" -o "$NEW" 2>&1 | grep -E 'error' | head -10

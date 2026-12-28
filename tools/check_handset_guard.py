@@ -46,8 +46,8 @@ NAMED_ONLY = {
         '    "$DIR/tools/krconsole.kr" -o "$NEW" >/dev/null 2>&1 || {',
         '    echo "krconsole: BUILD FAILED"',
         '        "$DIR/tools/krconsole.kr" -o "$NEW" 2>&1 | grep -E \'error\' | head -10',
-        # Any failure: delete the fresh build and $BIN, say why, exit 1. Runs nothing.
-        'kc_fail() { rm -f "$NEW" "$BIN"; echo "krconsole: $1"; exit 1; }',
+        # Any failure: say why and exit 1. Runs nothing ($BIN was deleted first; the EXIT trap removes $NEW).
+        'kc_fail() { echo "krconsole: $1"; exit 1; }',
         # Compare the fresh build's two answers with the tool's two refusal texts.
         'if [ "$kc_rc" != 5 ] || [ "$kc_out" != "REFUSED: krconsole reaches the phone, and APEX_NO_HANDSET is set" ]; then',
         'if [ "$kc_rc" != 5 ] || [ "$kc_out" != "REFUSED: krconsole reaches the phone. Set APEX_HANDSET=1 to allow it" ]; then',
@@ -55,7 +55,12 @@ NAMED_ONLY = {
     # Source files handed to a rule checker, strings inside such a checker, and the row that builds the console tool.
     'test.sh': [
         # The handset-guard section asks whether the build script left a file at its scratch output path; runs nothing.
-        '        if [ "$rc" = 1 ] && printf \'%s\\n\' "$out" | grep -qF "$2" && [ ! -e "$1/FAKE-RAN" ] && [ ! -e "$1/build-tools/krconsole" ]; then',
+        '        if [ "$rc" = 1 ] && printf \'%s\\n\' "$out" | grep -qF "$2" && [ ! -e "$1/FAKE-RAN" ] && [ ! -e "$1/build-tools/krconsole" ] \\',
+        # ... and no krconsole.new.* left there; and, for the run killed during the witness, that one IS left (the run
+        # got past both probes) while nothing is at the path. find only lists; nothing is run.
+        '           && [ -z "$(find "$1/build-tools" -name \'krconsole.new.*\')" ]; then',
+        '    if [ "$KB_RC" = 137 ] && [ ! -e "$KB.killed/FAKE-RAN" ] && [ ! -e "$KB.killed/build-tools/krconsole" ] \\',
+        '       && [ -n "$(find "$KB.killed/build-tools" -name \'krconsole.new.*\')" ]; then',
         'HLOUT="$(python3 - "$BEGSRC" "$DIR/boards/begonia/board_begonia.kr" "$DIR/boards/begonia/mtu3.kr" "$DIR/tools/begonia-swap.sh" "$DIR/boards/begonia/fallback.kr" "$DIR/boards/begonia/link_wifi.kr" "$DIR/arch/arm64/mmu_arm64.kr" "$DIR/net/arsh_srv.kr" <<\'PYEOF\'',
         'SEQ = [\'tools/upload-arx.sh\', \'KSOUT="$(run\', \'KLOUT="$(run\', \'"kexec go"\']',
         "    'begonia-swap.sh uploads then stages then loads then jumps in that order')",
@@ -109,7 +114,7 @@ VARS = {
     'tools/build-krconsole.sh': {
         'BIN': ('krconsole', [
             'NEW="$BIN.new.$$"',
-            '    rm -f "$BIN"',
+            'rm -f "$BIN"',
             'mv -f "$NEW" "$BIN"',
             'echo "$BIN"',
         ]),
@@ -201,8 +206,9 @@ BUILD_ONLY = {
                 'sed -e \'s|"/dev/apexrift"|"/nonexistent/kx-default"|\' -e \'s|"/dev/ttyACM0"|"/nonexistent/kx-fallback"|\' "$DIR/tools/krconsole.kr" > "$KX/tools/kc.kr"',
                 # The same section's scratch tree for build-krconsole.sh's own check: a copy of the script, the same
                 # device-literal-free copy of the tool (the row refuses to go on while a "/dev/ string other than the
-                # witness's /dev/ptmx is left), a fake binary at the output path (a three-line shell script that leaves a marker if run), and the check
-                # deleted from a second copy. Each writes into the scratch only; the copy of the script is what runs.
+                # witness's /dev/ptmx is left), a fake binary at the output path (a three-line shell script that
+                # leaves a marker if run), and the check deleted from a second copy. Each writes into the scratch only;
+                # the copy of the script is what runs.
                 'cp "$DIR/tools/build-krconsole.sh" "$KB/tools/kb.sh"',
                 'sed -e \'s|"/dev/apexrift"|"/nonexistent/kx-default"|\' -e \'s|"/dev/ttyACM0"|"/nonexistent/kx-fallback"|\' "$DIR/tools/krconsole.kr" > "$KB/tools/krconsole.kr"',
                 'printf \'%s\\n\' \'#!/bin/sh\' \'touch "$(dirname "$0")/../FAKE-RAN"\' \'exit 2\' > "$KB/build-tools/krconsole" && chmod +x "$KB/build-tools/krconsole" && touch -d \'2099-01-01\' "$KB/build-tools/krconsole"',
