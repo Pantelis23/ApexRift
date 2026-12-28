@@ -21,6 +21,7 @@
 #   3. one PROFILED run under `perf trace` + `perf prof HZ`, dumped through -debugcon: the sampled
 #      functions (tools/perf_report.py) and the allocation trace, replayed on the host
 #      (tools/allocreplay.kr --stats, and --time for the host's own allocator cost).
+#   4. the ranked table of where the time goes, tools/perf_rank.py, from all of the above.
 #
 # The load average is printed before every boot: this machine is shared, and a figure taken under
 # load says so. Nothing here is a gate; it measures. summary.txt in --out has every figure.
@@ -110,6 +111,7 @@ for A in $ACCELS; do
     python3 -I "$DIR/tools/perf_report.py" "$OUT/$A-prof.dump" --arx "$OUT/krc.arx" --asm "$OUT/krc.s" > "$OUT/$A-prof.report" 2>&1
     "$OUT/allocreplay" "$OUT/$A-prof.dump" --stats > "$OUT/$A-replay.txt" 2>&1 || FAILED=1
     "$OUT/allocreplay" "$OUT/$A-prof.dump" --time 5 2>&1 | tail -1 >> "$OUT/$A-replay.txt"
+    python3 -I "$DIR/tools/perf_rank.py" "$OUT" "$A" > "$OUT/$A-rank.txt" 2>&1 || FAILED=1
 done
 
 # ---- the summary ----------------------------------------------------------------------------------
@@ -140,6 +142,8 @@ for a in accels:
     pc = field(pt, "last_run_cycles")
     print("profiled run (perf trace + prof): %d cycles = %+.1f%% against the median" % (pc, 100.0 * (pc - med) / med))
     print()
+    print("WHERE THE TIME GOES (tools/perf_rank.py):")
+    print(open(os.path.join(out, "%s-rank.txt" % a)).read())
     print(open(os.path.join(out, "%s-count.report" % a)).read())
     print(open(os.path.join(out, "%s-prof.report" % a)).read())
     print(open(os.path.join(out, "%s-replay.txt" % a)).read())
