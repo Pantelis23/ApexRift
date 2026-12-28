@@ -3547,7 +3547,9 @@ static u8[128] BEG_LIVE_BUF
 static uint64 BEG_LIVE_PERIOD_S = 10
 
 // Called by beg_launch immediately before each launch, never from an
-// interrupt: arena_note_peak walks the heap, which beg_run_live must not.
+// interrupt: arena_note_peak writes the allocator's high-water mark, which
+// beg_run_live must not race (W9). It no longer walks the heap -- it reads the
+// running in-use count (core/arena.kr arena_used, perf-mem Task 2).
 // beg_hz 0 (no time base) gives period 0, which is off.
 fn beg_run_arm(uint64 name) {
     beg_run_name = name

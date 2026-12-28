@@ -567,6 +567,8 @@ fn main() -> uint64 {
     row("claim-forgets-kernel-blocks", ck)
 
     // The free list is one block again, the whole heap, and the per-run peak is 0.
+    // (The running in-use count must be 0 too: arena-live-matches-walk, below.)
+    uint64 live_after_claim = arena_live_bytes()
     uint64 ch = 1
     if arena_largest_free() != ar_arena_len - AR_STACK_BYTES - 16 { ch = 0 }
     if arena_peak_bytes() != 0 { ch = 0 }
@@ -609,6 +611,20 @@ fn main() -> uint64 {
     if use1 == 0 { er = 0 }
     if arena_in_use() != use1 { er = 0 }
     row("arena-reinit-after-overwrite", er)
+
+    // THE RUNNING IN-USE COUNTER (core/arena.kr arena_used, what arena_note_peak
+    // reads since perf-mem Task 2) against its oracle, the full walk: 0 after the
+    // claim reset the heap; equal to the walk after the launches since; and
+    // arena_reclaim's own check at every program exit ran and never disagreed.
+    uint64 lv = 1
+    if live_after_claim != 0 { lv = 0 }
+    if use1 == 0 { lv = 0 }
+    if arena_live_bytes() != arena_in_use() { lv = 0 }
+    if arena_live_checks == 0 { lv = 0 }
+    if arena_live_mismatch != 0 { lv = 0 }
+    puts("  arena live ")  a64_dec(arena_live_bytes())  puts(" walk ")  a64_dec(arena_in_use())
+    puts(" exit checks ")  a64_dec(arena_live_checks)  puts(" bad ")  a64_dec(arena_live_mismatch)  nl()
+    row("arena-live-matches-walk", lv)
 
     // ---- arx_load's allocation (506) and the module refusal (283) ---------------
     // begonia's alloc returns 0 when no block fits; arx_load used to read the file

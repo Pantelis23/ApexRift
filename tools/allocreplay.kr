@@ -18,7 +18,9 @@
 // IT CHECKS ITSELF AS IT GOES, which is what makes it a replay and not a simulation: every allocation
 // must land at the offset the guest recorded, every refused free must be refused, and the final heap
 // digest (core/arena.kr arena_state_digest) must equal the one the guest printed at `perf dump`. Any
-// difference is 561 with the record index. Imports are relative, so a copy built inside <dir>/tools/
+// difference is 561 with the record index. In the same (untimed) pass arena.kr's running in-use counter
+// must equal its full walk after every operation, and the peak it kept must be the walk's (COUNTER MATCH;
+// a difference is 561 too). Imports are relative, so a copy built inside <dir>/tools/
 // replays <dir>/core/.
 //
 // Exit: 0 replayed and matched; 1 with E559 (not a dump), E560 (the trace lost records), E561 (diverged);
@@ -180,6 +182,7 @@ fn rebuild() {
     }
     if cur != arena_heap_hi() { fail(E_REPLAY_FORMAT, "the heap's blocks do not add up to its span") }
     rp_first_op = k
+    arena_live_resync()          // the headers were written by hand, not by arena_alloc
 }
 
 fn diverged(uint64 k, uint64 what, uint64 want, uint64 got) {
@@ -263,7 +266,7 @@ fn st_alloc(uint64 k, uint64 n, uint64 p, uint64 dirty_before) {
     if p != 0 {
         st_poison = st_poison + load64(p - 16)
         uint64 nb = arena_block_count()
-        st_peakwalk_tot = st_peakwalk_tot + nb  // arena_note_peak's arena_in_use walks them all
+        st_peakwalk_tot = st_peakwalk_tot + nb  // what a full walk (the old arena_note_peak) visits
         if nb > st_peak_blocks { st_peak_blocks = nb }
         uint64 u = arena_in_use()
         if u > st_peak_inuse { st_peak_inuse = u }
@@ -308,11 +311,33 @@ fn st_pct(uint64 m, uint64 pc) -> uint64 {
     return st_walk_max
 }
 
+// ---- the counter against its oracle --------------------------------------------------------------
+// arena.kr keeps a running in-use count (arena_live_bytes) so that arena_note_peak is a compare, and
+// keeps the full walk (arena_in_use) as its oracle. In the checked pass the two must agree after EVERY
+// operation of the trace, and the high-water mark arena_note_peak kept must be the one the walk gives
+// after every successful allocation (reset where the trace resets). Off in the timed passes: --time
+// times the allocator, not the walk that watches it.
+static uint64 rp_check = 1
+static uint64 rp_walk_peak = 0
+static uint64 rp_checked = 0
+fn check_counter(uint64 k, uint64 op, uint64 p) {
+    if rp_check == 0 { return }
+    uint64 w = arena_in_use()
+    if arena_live_bytes() != w { diverged(k, "the in-use counter against the walk", w, arena_live_bytes()) }
+    if op == 1 { if p != 0 { if w > rp_walk_peak { rp_walk_peak = w } } }
+    if op == 5 { rp_walk_peak = 0 }
+    rp_checked = rp_checked + 1
+}
+
 // ---- the replay -----------------------------------------------------------------------------------
 fn replay() {
     rebuild()
+    rp_walk_peak = 0
+    rp_checked = 0
+    check_counter(rp_first_op, 0, 0)
     uint64 k = rp_first_op
     while k < rp_trn {
+        uint64 cp = 0
         uint64 op = rec_op(k)
         if op == 1 {
             uint64 n = rec_a(k)
@@ -326,6 +351,7 @@ fn replay() {
             uint64 off = 0
             if p != 0 { off = p - arena_heap_lo() }
             if off != rec_b(k) { diverged(k, "an allocation's offset", rec_b(k), off) }
+            cp = p
             if st_on != 0 { st_alloc(k, n, p, dirty) }
             st_nalloc = st_nalloc + 1
             st_req = st_req + n
@@ -346,7 +372,11 @@ fn replay() {
         } else {
             fail(E_REPLAY_FORMAT, "an unknown record in the trace")
         }
+        check_counter(k, op, cp)
         k = k + 1
+    }
+    if rp_check != 0 {
+        if arena_peak_bytes() != rp_walk_peak { diverged(rp_trn, "the peak against the walk's", rp_walk_peak, arena_peak_bytes()) }
     }
 }
 
@@ -385,13 +415,17 @@ fn main() -> uint64 {
     out(" digest ") outx(dg) nl()
     if dg != want_dg { diverged(rp_trn, "the final heap digest", want_dg, dg) }
     out("allocreplay: REPLAY MATCH (every allocation at the guest's offset, final digest equal)") nl()
+    out("allocreplay: COUNTER MATCH checks ") outd(rp_checked) out(" inuse ") outd(arena_live_bytes())
+    out(" peak ") outd(arena_peak_bytes()) out(" guest_peak ") outd(load64(rp_hdr + 19 * 8)) nl()
     if st_on != 0 {
         uint64 m = st_nalloc
         if m > st_walk_cap { m = st_walk_cap }
         out("stats: fit walk blocks per alloc: min ") outd(st_walk_min) out(" mean ") outq(st_walk_tot, st_nalloc)
         out(" p50 ") outd(st_pct(m, 50)) out(" p99 ") outd(st_pct(m, 99)) out(" max ") outd(st_walk_max)
         out(" total ") outd(st_walk_tot) nl()
-        out("stats: peak walk (arena_note_peak -> arena_in_use) blocks total ") outd(st_peakwalk_tot)
+        // What a full walk after every allocation visits: what arena_note_peak cost before the running
+        // counter (perf-mem Task 2), kept as the figure the counter removed.
+        out("stats: full walk per alloc (the pre-counter arena_note_peak) blocks total ") outd(st_peakwalk_tot)
         out(" mean ") outq(st_peakwalk_tot, st_nalloc - st_nfail) nl()
         out("stats: coalesce sweeps ") outd(st_coal_n) out(" blocks swept ") outd(st_coal_blocks) nl()
         out("stats: bytes poisoned ") outd(st_poison) out(" refused allocs ") outd(st_nfail) nl()
@@ -417,6 +451,7 @@ fn main() -> uint64 {
     }
     if passes != 0 {
         st_on = 0                                // time the allocator, not the walks that watch it
+        rp_check = 0
         u64[64] tv
         if passes > 63 { passes = 63 }
         uint64 i = 0

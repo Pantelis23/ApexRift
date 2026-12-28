@@ -17979,7 +17979,7 @@ echo "=== perf: the self-compile's instruments (syscall histogram, allocator spl
 # `perf trapbench`, and under `perf trace` + `perf prof 1000`, then replays the dumped trace on the host
 # with tools/allocreplay.kr. One row per ID; every row is judged from numbers whose right value is known
 # without the instrument (the source's counts, the guest's own offsets and digest, the TSC). The pin
-# row needs exactly 12 ok lines and the check's own exit 0. Mutants: tools/mutate_perf.sh.
+# row needs exactly 13 ok lines and the check's own exit 0. Mutants: tools/mutate_perf.sh.
 # tools/perf-selfcompile.sh is the baseline driver built on the same instruments; it is not a row (it
 # takes minutes, and it MEASURES, which a gate on a shared machine must not depend on).
 PF_OUT="$(IMG="$IMG" timeout 600 bash "$DIR/tools/check_perf.sh" 2>&1)"; PF_RC=$?
@@ -18005,7 +18005,8 @@ pf_row P8 'off is off: no syscall or allocation counted before perf on, while th
 pf_row P8b 'perf off puts the machine back: nothing more counted, tick_count at 100 Hz against the TSC'
 pf_row P9 'perf prof refuses 50 and 150 Hz with E556'
 pf_row P10 'trapbench: an int 0x80 round trip costs more than its loop, and SYSCALL was timed through its own door'
-PF_PIN='check_perf: 12/12 ok, 0 bad'
+pf_row P11 'the arena'"'"'s running in-use counter equals the full walk: after every replayed op (peak too) and at every guest program exit'
+PF_PIN='check_perf: 13/13 ok, 0 bad'
 if [ "$(printf '%s\n' "$PF_OUT" | tail -1)" = "$PF_PIN" ] && [ "$PF_RC" = 0 ]; then
     PASS=$((PASS+1)); echo "  PASS: P-count check_perf pins '$PF_PIN'"
 else

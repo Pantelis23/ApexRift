@@ -40,13 +40,18 @@
 #       through its own door (more than the loop, and under 2/3 of int 0x80: it measures about half
 #       under both TCG and KVM. A bare "less than" let the mutant that times int 0x80 twice through
 #       on a coin flip, two medians of the same door differing only by noise)
+#   P11 the arena's running in-use counter (core/arena.kr arena_used, what arena_note_peak reads since
+#       perf-mem Task 2) equals its oracle, the full walk: in the host replay after EVERY operation of the
+#       guest's trace, with the peak it kept equal to the walk's and to the guest's (COUNTER MATCH); in
+#       the guest, `perf show` after the runs reads heap_live = heap_inuse, and arena_reclaim's check at
+#       every program exit ran (checks > 0) and never disagreed (bad 0)
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 KRC="${KRC:-$DIR/ci/.krc/kernrift/build/krc2}"
 [ -x "$KRC" ] || KRC="$DIR/../KernRift/build/krc2"
 W="$(mktemp -d -p /var/tmp ax-perf-chk.XXXXXX)"
 trap 'rm -rf "$W"' EXIT
-OK=0; BAD=0; ROWS=12
+OK=0; BAD=0; ROWS=13
 row() { # <id> <0|1> <detail>
     if [ "$2" = 1 ]; then OK=$((OK+1)); echo "$1: ok $3"; else BAD=$((BAD+1)); echo "$1: FAIL $3"; fi
 }
@@ -207,5 +212,21 @@ if [ -n "$TI" ] && [ -n "$TL" ] && [ -n "$TS" ] && [ "$TI" -gt $(( TL * 4 )) ] &
     row P10 1 "int 0x80 $TI cycles, SYSCALL $TS (under 2/3 of it, so it was the SYSCALL door), loop $TL"
 else
     row P10 0 "trapbench line '$TB'"
+fi
+# P11 (the replayed run makes 401 allocations and 335 frees of its own plus the launch's: > 700 checks)
+RPC="$(printf '%s\n' "$RP" | grep '^allocreplay: COUNTER MATCH ')"
+RPK="$(printf '%s\n' "$RPC" | sed -n 's/.* checks \([0-9]*\) .*/\1/p')"
+RPP="$(printf '%s\n' "$RPC" | sed -n 's/.* peak \([0-9]*\) guest_peak.*/\1/p')"
+RPG="$(printf '%s\n' "$RPC" | sed -n 's/.* guest_peak \([0-9]*\)$/\1/p')"
+SHOW="$(printf '%s\n' "$SEG_PROF" | sed -n '/^PP_PROF$/,$p')"
+GIU="$(printf '%s\n' "$SHOW" | sed -n 's/^perf heap_inuse *\([0-9]*\)$/\1/p' | tail -1)"
+GLV="$(printf '%s\n' "$SHOW" | sed -n 's/^perf heap_live *\([0-9]*\)$/\1/p' | tail -1)"
+GLC="$(printf '%s\n' "$SHOW" | sed -n 's/^perf heap_live_checks *\([0-9]*\)$/\1/p' | tail -1)"
+GLB="$(printf '%s\n' "$SHOW" | sed -n 's/^perf heap_live_bad *\([0-9]*\)$/\1/p' | tail -1)"
+if [ "$RPRC" = 0 ] && [ -n "$RPK" ] && [ "$RPK" -gt 700 ] && [ -n "$RPP" ] && [ "$RPP" -gt 0 ] && [ "$RPP" = "$RPG" ] \
+   && [ -n "$GIU" ] && [ "$GIU" = "$GLV" ] && [ -n "$GLC" ] && [ "$GLC" -gt 0 ] && [ "$GLB" = 0 ]; then
+    row P11 1 "replay: counter = walk at $RPK checks, peak $RPP = the guest's; guest: live $GLV = walk $GIU, $GLC exit checks, 0 bad"
+else
+    row P11 0 "replay rc $RPRC [$RPC]; guest heap_live '$GLV' heap_inuse '$GIU' checks '$GLC' bad '$GLB'"
 fi
 finish

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Mutation gate for the perf instruments (arch/x86_64/perf_x86.kr, the hooks in core/arena.kr,
 # core/heap_core.kr, core/syscall.kr and kernel.kr, and tools/allocreplay.kr), judged by
-# tools/check_perf.sh (rows P1-P10; test.sh section perf).
+# tools/check_perf.sh (rows P1-P11; test.sh section perf).
 #
 # THE MUTATION PHASE RUNS ONLY IN A SCRATCH COPY (git archive HEAD | tar -x): restore() is
 # `cp orig $F` and would eat uncommitted edits in a live worktree, so it refuses while $DIR/.git
@@ -115,6 +115,28 @@ mutate "P10 the int 0x80 loop runs nops" arch/x86_64/perf_x86.kr \
 '        uint64 ti = perf_tb_once(code, 0xCD, 0x80)' '        uint64 ti = perf_tb_once(code, 0x90, 0x90)'
 mutate "P10 the SYSCALL bench goes through int 0x80" arch/x86_64/perf_x86.kr \
 'ts = perf_tb_once(code, 0x0F, 0x05)' 'ts = perf_tb_once(code, 0xCD, 0x80)'
+# P11 (perf-mem Task 2: the running in-use counter arena_note_peak reads, against the full walk)
+mutate "P11 a free never uncounts its block" core/arena.kr \
+'            if sz <= arena_used { arena_used = arena_used - sz } else { arena_used = 0 }' \
+'            if sz <= arena_used { } else { arena_used = 0 }'
+mutate "P11 an allocation is counted at 16 bytes, not its block" core/arena.kr \
+'    arena_used = arena_used + load64(p - 16)' '    arena_used = arena_used + 16'
+mutate "P11 arena_reclaim does not recount what it kept" core/arena.kr \
+'    arena_used = kept
+    arena_dirty = 1' '    arena_dirty = 1'
+mutate "P11 the peak is noted before the block is counted" core/arena.kr \
+'    arena_used = arena_used + load64(p - 16)
+    arena_note_peak()' '    arena_note_peak()
+    arena_used = arena_used + load64(p - 16)'
+mutate "P11 [guest] an untraced free never uncounts (only the guest's exit check can see it)" core/arena.kr \
+'        if arena_hdr_plausible(p - 16, sz) != 0 {' '        if arena_hdr_plausible(p - 16, sz) * arena_trace_buf != 0 {'
+mutate "P11 [guest] arena_reclaim never counts its check" core/arena.kr \
+'    arena_live_checks = arena_live_checks + 1
+' ''
+mutate "P11 [guest] perf show prints the counter as 0" arch/x86_64/perf_x86.kr \
+'    perf_kv("perf heap_live        ", arena_live_bytes())' '    perf_kv("perf heap_live        ", 0)'
+mutate "P11 the replay checks the counter only once" tools/allocreplay.kr \
+'    rp_checked = rp_checked + 1' '    rp_checked = 1'
 restore
 echo "=== $KILLED killed, $SURV survived (of $N) ==="
 [ "$SURV" = 0 ] && [ "$KILLED" = "$N" ]

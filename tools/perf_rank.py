@@ -73,7 +73,7 @@ trap = (i80 - loop) * sum(n)
 rows = []
 rows.append(("kernel: int 0x80 trap entry+exit (%d calls x %d cyc, trapbench)" % (sum(n), i80 - loop), trap))
 rows.append(("kernel: arena poison (0xFF over every allocated block)", al["poison_cyc"]))
-rows.append(("kernel: arena peak walk (arena_note_peak -> arena_in_use, whole list per alloc)", al["peak_cyc"]))
+rows.append(("kernel: arena peak update (arena_note_peak: a compare since Task 2; a whole-list walk per alloc before)", al["peak_cyc"]))
 rows.append(("kernel: arena first-fit search + split (heap_fit_in)", al["fit_cyc"]))
 rows.append(("kernel: arena coalesce", al["coal_cyc"]))
 rows.append(("kernel: mem_alloc handler, rest (dispatch, arena_alloc wrapper, timing)", cy[7] - al["alloc_cyc"]))

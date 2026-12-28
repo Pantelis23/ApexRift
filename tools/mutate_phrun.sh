@@ -22,6 +22,7 @@
 # Task 5 owns SL1-SL3 (shp_label, QEMU), P3-P3f (R3), P4, P4b (R4), P12-P12c (R12),
 # P13, P13b (R13); P12d (Task 5 review M1).
 # Task 6 owns P5, P5b (R5), P6, P6b (R6), P7-P7d (R7); its review, Q1-Q5 (R6b).
+# perf-mem Task 2 owns PM1-PM3 (arena-live-matches-walk).
 # Task 6b owns Z1, Z1b, Z2, Z3 (the claim's core helpers, QEMU), W1 (R16), W2, W3
 # (R17), W4 (R18), W5-W7, W15, W16 (R19), W11-W14 (R23), F10 (R8f), P13c (R13);
 # its review, MD1 (core/arx.kr: a module load must not walk the arena, QEMU),
@@ -1011,6 +1012,17 @@ mutate "Z1b [claim-resets-heap] arena_heap_reset keeps the peak" core/arena.kr \
     arena_peak = 0
 }' '    arena_ready = 1
 }'
+mutate "PM1 [arena-live-matches-walk] arena_heap_reset keeps the running in-use count" core/arena.kr \
+'    arena_trace_put(5, 0, 0)
+    arena_used = 0
+' '    arena_trace_put(5, 0, 0)
+'
+mutate "PM2 [arena-live-matches-walk] a free never uncounts its block" core/arena.kr \
+'            if sz <= arena_used { arena_used = arena_used - sz } else { arena_used = 0 }' \
+'            if sz <= arena_used { } else { arena_used = 0 }'
+mutate "PM3 [arena-live-matches-walk] arena_reclaim never counts its check" core/arena.kr \
+'    arena_live_checks = arena_live_checks + 1
+' ''
 mutate "Z2 [claim-forgets-kernel-blocks] svc_arena_forget keeps the program name" core/arxsvc.kr \
 '    svc_progname_buf = 0
     ring3_thunk_blk = 0

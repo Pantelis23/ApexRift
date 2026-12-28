@@ -934,7 +934,7 @@ fi
 # refused with 507, never silently re-rooted), and an EL0 program loaded relative
 # to a directory. tools/mutate_phrun.sh names, for every row, the mutant that must
 # turn it red.
-PHR_DECLARED=43
+PHR_DECLARED=44
 echo "=== phone run: /bin, the working directory and the file loader ==="
 PHR_BIN="$DIR/arm64_phrun.img"
 PHR_LOG="$DIR/arm64_phrun.log"
@@ -954,7 +954,7 @@ if "$KRC" --asm-strict --freestanding --emit=image --image-header --arch=arm64 -
     for r in shp-bare shp-slash shp-empty shp-cap shp-dots shp-label-basename shp-label-cap shp-hex-byte-ok shp-hex-byte-bad cwd-default-root cwd-cd-dir \
              cwd-cd-file-145 cwd-cd-missing cwd-slots-independent cwd-path cwd-path-depth-142 \
              cwd-stale-507 cwd-stale-mount cwd-root-no-stale load-relative \
-             claim-forgets-kernel-blocks claim-resets-heap arena-reinit-after-overwrite \
+             claim-forgets-kernel-blocks claim-resets-heap arena-reinit-after-overwrite arena-live-matches-walk \
              load-no-buffer-506 load-buffer-freed load-module-283 \
              rmdir-empty-ok rmdir-nonempty-92 rmdir-root-91 rmdir-own-cwd-91 \
              rmdir-other-cwd-508 rmdir-other-ancestor-508 rmdir-other-stale-ok \

@@ -473,6 +473,11 @@ fn perf_show() {
     // THE HEAP AS IT IS NOW, the state a replay of the whole trace must reach.
     perf_kv("perf heap_blocks      ", arena_block_count())
     perf_kv("perf heap_inuse       ", arena_in_use())
+    // The running counter arena_note_peak reads, beside the walk above that is its oracle, and the
+    // oracle check arena_reclaim makes at every program exit (P11).
+    perf_kv("perf heap_live        ", arena_live_bytes())
+    perf_kv("perf heap_live_checks ", arena_live_checks)
+    perf_kv("perf heap_live_bad    ", arena_live_mismatch)
     puts("perf heap_digest       ") put_hex(arena_state_digest()) nl()
     perf_kv("perf samples          ", perf_smp_n)
     perf_kv("perf samples_lost     ", perf_smp_lost)
