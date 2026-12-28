@@ -42,17 +42,15 @@ NAMED_ONLY = {
     # Builds the console tool and compiles it again to show the errors. Never runs it.
     'tools/build-krconsole.sh': [
         'BIN="$OUTDIR/krconsole"',
-        'for src in "$DIR/tools/krconsole.kr" "$DIR/tools/hostsys.kr" \\',
-        '        "$DIR/tools/krconsole.kr" -o "$BIN" >/dev/null 2>&1 || {',
-        '        echo "krconsole: BUILD FAILED"',
-        '            "$DIR/tools/krconsole.kr" -o "$BIN" 2>&1 | grep -E \'error\' | head -10',
+        # Compiles the source to a fresh file, $NEW, every call; and the build-failure report.
+        '    "$DIR/tools/krconsole.kr" -o "$NEW" >/dev/null 2>&1 || {',
+        '    echo "krconsole: BUILD FAILED"',
+        '        "$DIR/tools/krconsole.kr" -o "$NEW" 2>&1 | grep -E \'error\' | head -10',
+        # Compares the fresh build's answer with the tool's refusal text, and says when it is wrong.
+        'if [ "$kc_rc" != 5 ] || [ "$kc_out" != "REFUSED: krconsole reaches the phone, and APEX_NO_HANDSET is set" ]; then',
+        '    echo "krconsole: this build does not refuse without APEX_HANDSET=1 -- refusing to use it"',
         '    echo "krconsole: the hostsys witness would not BUILD -- refusing this build"',
         '    echo "krconsole: the hostsys witness FAILED -- refusing to use this build"',
-        # The rebuild after a build that does not ask for the yes: the same compile as above.
-        '        "$DIR/tools/krconsole.kr" -o "$BIN" >/dev/null 2>&1 && chmod +x "$BIN"',
-        '    kc_asks || { echo "krconsole: this build does not refuse without APEX_HANDSET=1 -- refusing to use it"; exit 1; }',
-        # Compares the probe's answer with the tool's refusal text.
-        '    [ "$rc" = 5 ] && [ "$out" = "REFUSED: krconsole reaches the phone. Set APEX_HANDSET=1 to allow it" ]',
     ],
     # Source files handed to a rule checker, strings inside such a checker, and the row that builds the console tool.
     'test.sh': [
@@ -108,14 +106,21 @@ NAMED_ONLY = {
 VARS = {
     'tools/build-krconsole.sh': {
         'BIN': ('krconsole', [
-            '[ -x "$BIN" ] || stale=1',
-            '    [ "$src" -nt "$BIN" ] && stale=1',
-            '    chmod +x "$BIN"',
+            'NEW="$BIN.new.$$"',
+            '    rm -f "$NEW" "$BIN"',
+            'mv -f "$NEW" "$BIN"',
             'echo "$BIN"',
-            # Asks the build for the yes with NO ARGUMENTS and neither variable: every krconsole.kr ever committed
-            # exits at `cli_argc < 2` before it opens anything, so this runs the tool without reaching the phone.
-            '    out="$(env -u APEX_HANDSET -u APEX_NO_HANDSET "$BIN" 2>&1)" || rc=$?',
-            '        "$DIR/tools/krconsole.kr" -o "$BIN" >/dev/null 2>&1 && chmod +x "$BIN"',
+        ]),
+        # The build just compiled from this tree's source. It is run once: with NO ARGUMENTS, APEX_HANDSET removed,
+        # APEX_NO_HANDSET=1 and `timeout 10`, so a build of this source answers with its refusal before it reads an
+        # argument; the file found at $BIN is never run.
+        'NEW': ('krconsole', [
+            'NEW="$BIN.new.$$"',
+            "trap 'rm -f \"$NEW\"' EXIT",
+            'chmod +x "$NEW"',
+            'kc_out="$(env -u APEX_HANDSET APEX_NO_HANDSET=1 timeout 10 "$NEW" 2>&1)" || kc_rc=$?',
+            '    rm -f "$NEW" "$BIN"',
+            'mv -f "$NEW" "$BIN"',
         ]),
         'WITNESS': ('krconsole', [
             '    "$DIR/tools/hostsys_witness.kr" -o "$WITNESS" >/dev/null 2>&1 || {',
@@ -193,11 +198,11 @@ BUILD_ONLY = {
                 'sed -e \'s|"/dev/apexrift"|"/nonexistent/kx-default"|\' -e \'s|"/dev/ttyACM0"|"/nonexistent/kx-fallback"|\' "$DIR/tools/krconsole.kr" > "$KX/tools/kc.kr"',
                 # The same section's scratch tree for build-krconsole.sh's own check: a copy of the script, the same
                 # device-literal-free copy of the tool (the row refuses to go on while a "/dev/ string other than the
-                # witness's /dev/ptmx is left), a fake stale binary that is a two-line shell script, and the check
+                # witness's /dev/ptmx is left), a fake binary at the output path (a three-line shell script that leaves a marker if run), and the check
                 # deleted from a second copy. Each writes into the scratch only; the copy of the script is what runs.
                 'cp "$DIR/tools/build-krconsole.sh" "$KB/tools/kb.sh"',
                 'sed -e \'s|"/dev/apexrift"|"/nonexistent/kx-default"|\' -e \'s|"/dev/ttyACM0"|"/nonexistent/kx-fallback"|\' "$DIR/tools/krconsole.kr" > "$KB/tools/krconsole.kr"',
-                'printf \'%s\\n\' \'#!/bin/sh\' \'exit 2\' > "$KB/build-tools/krconsole" && chmod +x "$KB/build-tools/krconsole" && touch -d \'2099-01-01\' "$KB/build-tools/krconsole"',
+                'printf \'%s\\n\' \'#!/bin/sh\' \'touch "$(dirname "$0")/../FAKE-RAN"\' \'exit 2\' > "$KB/build-tools/krconsole" && chmod +x "$KB/build-tools/krconsole" && touch -d \'2099-01-01\' "$KB/build-tools/krconsole"',
                 'sed -i \'/^    if kc_handset_yes() == 0 { h_exit(5) }$/d\' "$KB.nocheck/tools/krconsole.kr"'],
 }
 # AN EXCUSED .py IS HELD TO READ-ONLY CODE, AS FAR AS A TEXT CHECK CAN: no code line may name these means to start a

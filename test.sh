@@ -18017,37 +18017,39 @@ else
     FAIL=$((FAIL+5)); echo "  FAIL: the console tool's scratch copy (device literals replaced) did not build: $(head -3 "$KX/build.txt" 2>/dev/null | tr '\n' ' ')"
 fi
 rm -rf "$KX"
-# A BUILD THAT DOES NOT ASK IS NOT HANDED OUT. tools/build-krconsole.sh rebuilds by mtime,
-# which misses a binary newer than its sources (a copied tree, a carried-over build-tools/),
-# so it also ASKS the binary, with no arguments and neither variable: every version of the
-# tool ever committed stops at its usage error before it opens anything, so the question
-# reaches no device. Run here in a scratch tree: a copy of the build script, the same
-# device-literal-free copy of the tool as above, and a fake stale binary dated 2099 that
-# answers like a build from before the check (exit 2, no refusal). The script must rebuild
-# and hand out a binary that refuses; given a source with the check deleted, it must refuse
-# to hand anything out. (The path the script prints is run with no arguments only.)
+# A BUILD THAT DOES NOT ASK IS NOT HANDED OUT, AND A FILE FOUND AT ITS PATH IS NEVER RUN.
+# tools/build-krconsole.sh compiles the tool on every call to a fresh file, runs only that
+# file (no arguments, APEX_HANDSET removed, APEX_NO_HANDSET=1, timeout 10), and hands it out
+# only when it answers with the refusal. Run here in a scratch tree: a copy of the build
+# script, the same device-literal-free copy of the tool as above, and a FAKE binary already
+# at the output path, dated 2099, that leaves a marker file if anything ever runs it.
+#   as it is     the script exits 0, the fake was never run, and the binary it hands out
+#                refuses (asked here with no arguments only);
+#   check gone   with the check deleted from a second copy of the source, the script
+#                exits 1 saying so, the fake was never run, and nothing is left at the path.
 KB="$(mktemp -d)"; mkdir -p "$KB/tools" "$KB/std" "$KB/build-tools"
 cp "$DIR/tools/hostsys.kr" "$DIR/tools/hostsys_witness.kr" "$KB/tools/"; cp "$DIR/std/cstr.kr" "$DIR/std/io.kr" "$KB/std/"
 cp "$DIR/tools/build-krconsole.sh" "$KB/tools/kb.sh"
 sed -e 's|"/dev/apexrift"|"/nonexistent/kx-default"|' -e 's|"/dev/ttyACM0"|"/nonexistent/kx-fallback"|' "$DIR/tools/krconsole.kr" > "$KB/tools/krconsole.kr"
-printf '%s\n' '#!/bin/sh' 'exit 2' > "$KB/build-tools/krconsole" && chmod +x "$KB/build-tools/krconsole" && touch -d '2099-01-01' "$KB/build-tools/krconsole"
+printf '%s\n' '#!/bin/sh' 'touch "$(dirname "$0")/../FAKE-RAN"' 'exit 2' > "$KB/build-tools/krconsole" && chmod +x "$KB/build-tools/krconsole" && touch -d '2099-01-01' "$KB/build-tools/krconsole"
 cp -r "$KB" "$KB.nocheck"
 sed -i '/^    if kc_handset_yes() == 0 { h_exit(5) }$/d' "$KB.nocheck/tools/krconsole.kr"
 # (hostsys_witness.kr opens /dev/ptmx, a pty of its own, as build-krconsole.sh always runs it.)
 if [ "$(grep -l '"/dev/' "$KB/tools/"*.kr)" = "$KB/tools/hostsys_witness.kr" ] && ! grep -q 'kc_handset_yes() == 0' "$KB.nocheck/tools/"*.kr; then
     KB_RC=0; KB_OUT="$(env -u APEX_HANDSET -u APEX_NO_HANDSET KRC="$KRC" timeout 120 bash "$KB/tools/kb.sh" 2>&1)" || KB_RC=$?
     KB_BIN="$(printf '%s\n' "$KB_OUT" | tail -1)"; KB_ANS=""; KB_ARC=0
-    case "$KB_BIN" in "$KB"/build-tools/*) KB_ANS="$(env -u APEX_HANDSET -u APEX_NO_HANDSET timeout 10 "$KB_BIN" 2>&1)" || KB_ARC=$? ;; esac
-    if [ "$KB_RC" = 0 ] && [ "$KB_ARC" = 5 ] && printf '%s' "$KB_ANS" | grep -qx 'REFUSED: [a-z]* reaches the phone. Set APEX_HANDSET=1 to allow it'; then
-        PASS=$((PASS+1)); echo "  PASS: the console build script rebuilds a stale binary that does not ask, though it is newer than its sources"
+    case "$KB_BIN" in "$KB"/build-tools/*) [ -e "$KB/FAKE-RAN" ] || KB_ANS="$(env -u APEX_HANDSET -u APEX_NO_HANDSET timeout 10 "$KB_BIN" 2>&1)" || KB_ARC=$? ;; esac
+    if [ "$KB_RC" = 0 ] && [ ! -e "$KB/FAKE-RAN" ] && [ "$KB_ARC" = 5 ] && printf '%s' "$KB_ANS" | grep -qx 'REFUSED: [a-z]* reaches the phone. Set APEX_HANDSET=1 to allow it'; then
+        PASS=$((PASS+1)); echo "  PASS: the console build script never runs the file already at its output path, and hands out a fresh build that refuses"
     else
-        FAIL=$((FAIL+1)); echo "  FAIL: the console build script with a stale binary: exit $KB_RC, the binary answers $KB_ARC '$KB_ANS' ($(printf '%s' "$KB_OUT" | head -2 | tr '\n' ' '))"
+        FAIL=$((FAIL+1)); echo "  FAIL: the console build script with a file already at its path: exit $KB_RC, fake run: $([ -e "$KB/FAKE-RAN" ] && echo yes || echo no), the binary answers $KB_ARC '$KB_ANS' ($(printf '%s' "$KB_OUT" | head -2 | tr '\n' ' '))"
     fi
     KB_RC=0; KB_OUT="$(env -u APEX_HANDSET -u APEX_NO_HANDSET KRC="$KRC" timeout 120 bash "$KB.nocheck/tools/kb.sh" 2>&1)" || KB_RC=$?
-    if [ "$KB_RC" = 1 ] && printf '%s\n' "$KB_OUT" | grep -q 'this build does not refuse without APEX_HANDSET=1 -- refusing to use it$'; then
-        PASS=$((PASS+1)); echo "  PASS: the console build script refuses to hand out a build whose source lost the check"
+    if [ "$KB_RC" = 1 ] && printf '%s\n' "$KB_OUT" | grep -q 'this build does not refuse without APEX_HANDSET=1 -- refusing to use it$' \
+       && [ ! -e "$KB.nocheck/FAKE-RAN" ] && [ -z "$(ls -A "$KB.nocheck/build-tools")" ]; then
+        PASS=$((PASS+1)); echo "  PASS: the console build script refuses a build whose source lost the check, runs no old file, and leaves nothing to use"
     else
-        FAIL=$((FAIL+1)); echo "  FAIL: the console build script with the check deleted: exit $KB_RC ($(printf '%s' "$KB_OUT" | head -2 | tr '\n' ' '))"
+        FAIL=$((FAIL+1)); echo "  FAIL: the console build script with the check deleted: exit $KB_RC, fake run: $([ -e "$KB.nocheck/FAKE-RAN" ] && echo yes || echo no), left: $(ls -A "$KB.nocheck/build-tools" | tr '\n' ' ') ($(printf '%s' "$KB_OUT" | head -2 | tr '\n' ' '))"
     fi
 else
     FAIL=$((FAIL+2)); echo "  FAIL: the scratch tree for the console build script's own check could not be set up"
