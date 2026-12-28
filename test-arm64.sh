@@ -65,6 +65,27 @@ echo "=== compile (arch/arm64/a64_sysreg.kr witness) ==="
 # qemu.
 abi_fail=0
 python3 "$DIR/tools/check_mmu_abi.py" "$RECWBIN" || abi_fail=1
+# CHECK_MMU_ABI TELLS the raw word from compiled code (its SIGNATURE rule, perf-mem Task 2): three
+# synthetic images, words verified with llvm-mc. (1) a prologue, `mrs x1, cntvct_el0`, an x0 write,
+# `str x1, [x0]` -- the raw word with a clobber -- must FAIL; (2) the same with the write BEFORE the mrs
+# must FAIL too; (3) compiled code's `add x0, x26, #8; mov x1, #0; str x1, [x0]`, no mrs -- what
+# arena_reclaim compiles to -- must pass as a NOTE, not be refused.
+MMU_T="$(mktemp -d)"; : > "$MMU_T/a.out"; : > "$MMU_T/b.out"; : > "$MMU_T/c.out"
+printf '\xff\x43\x00\xd1\x41\xe0\x3b\xd5\x00\x00\x80\xd2\x01\x00\x00\xf9' > "$MMU_T/clob_after.bin"
+printf '\xff\x43\x00\xd1\x00\x00\x80\xd2\x41\xe0\x3b\xd5\x01\x00\x00\xf9' > "$MMU_T/clob_before.bin"
+printf '\x1f\x20\x03\xd5\x40\x23\x00\x91\x01\x00\x80\xd2\x01\x00\x00\xf9' > "$MMU_T/compiled.bin"
+if ! python3 "$DIR/tools/check_mmu_abi.py" "$MMU_T/clob_after.bin" >"$MMU_T/a.out" 2>&1 \
+   && grep -q '^  FAIL: str x1, \[x0\] -- x0 is written' "$MMU_T/a.out" \
+   && ! python3 "$DIR/tools/check_mmu_abi.py" "$MMU_T/clob_before.bin" >"$MMU_T/b.out" 2>&1 \
+   && grep -q '^  FAIL: str x1, \[x0\] -- x0 is written' "$MMU_T/b.out" \
+   && python3 "$DIR/tools/check_mmu_abi.py" "$MMU_T/compiled.bin" >"$MMU_T/c.out" 2>&1 \
+   && grep -q '^  NOTE: str x1, \[x0\] -- compiled code' "$MMU_T/c.out"; then
+    echo "  PASS: check_mmu_abi tells the raw word from compiled code: an x0 write after or before the mrs fails, compiled code is a NOTE"
+else
+    echo "  FAIL: check_mmu_abi tells the raw word from compiled code ($(cat "$MMU_T/a.out" "$MMU_T/b.out" "$MMU_T/c.out" | grep -E 'FAIL|NOTE|PASS' | head -4 | tr '\n' ' '))"
+    abi_fail=1
+fi
+rm -rf "$MMU_T"
 
 # It reads the scripts and runs none of them. See tools/handset_guard.sh.
 echo "=== no script reaches the phone without asking ==="

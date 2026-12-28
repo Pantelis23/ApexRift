@@ -92,6 +92,20 @@ TARGETS = {
     # four arguments through in(fid -> x0, mpidr -> x1, entry -> x2, ctx -> x3)
     # and make no parameter-register bet at all.
 }
+# A TARGET WORD THE COMPILER ALSO WRITES BY ACCIDENT needs a second witness that
+# the occurrence is the raw asm and not compiled code. `str x1, [x0]` is the case:
+# a64_sysreg.kr's eight st_* functions emit it after `mrs x1, <sysreg>`, and
+# compiled code emits the same word for `store64(p, 0)` whenever the allocator
+# picks x0/x1 -- perf-mem Task 2's core/arena.kr change moved arena_reclaim's
+# `store64(b + 8, 0)` onto exactly those registers and this checker refused the
+# begonia image over a loop body with no prologue in reach. krc never emits an
+# `mrs` of its own, so an occurrence counts as the raw word only if its window
+# (prologue to word) contains `mrs x1, ...`. The x0 check itself is unchanged and
+# still runs over the WHOLE window: an x0 write inserted between the prologue and
+# the mrs, or between the mrs and the str, still fails (self-tests in
+# test-arm64.sh, "check_mmu_abi tells").
+SIGNATURE = {"str x1, [x0]": ("mrs", "x1")}
+
 # Instructions whose destination is x0/w0. `str x0, [..]` READS x0, which is fine;
 # only a write is fatal, so the check is on the destination operand.
 WRITERS = ("mov", "movz", "movk", "movn", "ldr", "ldp", "add", "sub", "orr",
@@ -160,6 +174,13 @@ def main():
                 if ins.startswith("sub") and "sp, sp," in ins:
                     start = i
             body = window[start:]
+            sig = SIGNATURE.get(name)
+            if sig is not None and not any(
+                    ins.split()[0] == sig[0] and ins[len(sig[0]):].strip().split(",")[0].strip() == sig[1]
+                    for ins in body):
+                print("  NOTE: %s -- compiled code, not the raw word (no %s %s in its window)"
+                      % (tag, sig[0], sig[1]))
+                continue
             bad = []
             for ins in body:
                 op = ins.split()[0]
