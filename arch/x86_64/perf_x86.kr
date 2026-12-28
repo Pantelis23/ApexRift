@@ -368,46 +368,64 @@ fn perf_tb_once(uint64 code, uint64 b0, uint64 b1) -> uint64 {
     return load64(res)
 }
 
-// The median of five, per call.
-fn perf_tb_median(uint64 code, uint64 b0, uint64 b1) -> uint64 {
-    u64[5] v
-    uint64 i = 0
+// The median of the five words at a, per call (sorts them in place).
+fn perf_tb_med5(uint64 a) -> uint64 {
+    uint64 i = 1
     while i < 5 {
-        v[i] = perf_tb_once(code, b0, b1)
-        if v[i] == 0 { return 0 }
-        i = i + 1
-    }
-    // insertion sort, five elements
-    i = 1
-    while i < 5 {
-        uint64 x = v[i]
+        uint64 x = load64(a + i * 8)
         uint64 j = i
         while j > 0 {
-            if v[j - 1] <= x { break }
-            v[j] = v[j - 1]
+            if load64(a + (j - 1) * 8) <= x { break }
+            store64(a + j * 8, load64(a + (j - 1) * 8))
             j = j - 1
         }
-        v[j] = x
+        store64(a + j * 8, x)
         i = i + 1
     }
-    return v[2] / PERF_TB_N
+    return load64(a + 16) / PERF_TB_N
 }
 
+// The trials are INTERLEAVED (loop, int 0x80, SYSCALL, five times over) and each
+// door takes its own median, so a host-load burst lands on all three alike
+// instead of on one door's whole block. The five-word sets live in the code
+// page past the result word (code + 2048): loop at +3072, int 0x80 at +3112,
+// SYSCALL at +3152.
 fn perf_trapbench() -> uint64 {
     uint64 code = arena_alloc(4096)
     if code == 0 { return E_ARENA_EXHAUSTED }
     uint64 was = perf_sys_on
     perf_set_on(0)
     perf_tb_n = PERF_TB_N
-    perf_tb_loop = perf_tb_median(code, 0x90, 0x90)
-    perf_tb_int80 = perf_tb_median(code, 0xCD, 0x80)
+    uint64 sf = sysfast_enabled()
+    uint64 v = code + 3072
+    uint64 bad = 0
+    uint64 i = 0
+    while i < 5 {
+        uint64 tl = perf_tb_once(code, 0x90, 0x90)
+        uint64 ti = perf_tb_once(code, 0xCD, 0x80)
+        uint64 ts = 1
+        if sf != 0 { ts = perf_tb_once(code, 0x0F, 0x05) }
+        if tl == 0 { bad = 1 }
+        if ti == 0 { bad = 1 }
+        if ts == 0 { bad = 1 }
+        store64(v + i * 8, tl)
+        store64(v + 40 + i * 8, ti)
+        store64(v + 80 + i * 8, ts)
+        i = i + 1
+    }
+    perf_tb_loop = 0
+    perf_tb_int80 = 0
     perf_tb_sysc = 0
-    if sysfast_enabled() != 0 { perf_tb_sysc = perf_tb_median(code, 0x0F, 0x05) }
+    if bad == 0 {
+        perf_tb_loop = perf_tb_med5(v)
+        perf_tb_int80 = perf_tb_med5(v + 40)
+        if sf != 0 { perf_tb_sysc = perf_tb_med5(v + 80) }
+    }
     perf_set_on(was)
     arena_free(code)
     if perf_tb_loop == 0 { return E_PERF_BENCH }
     if perf_tb_int80 == 0 { return E_PERF_BENCH }
-    if sysfast_enabled() != 0 { if perf_tb_sysc == 0 { return E_PERF_BENCH } }
+    if sf != 0 { if perf_tb_sysc == 0 { return E_PERF_BENCH } }
     return 0
 }
 

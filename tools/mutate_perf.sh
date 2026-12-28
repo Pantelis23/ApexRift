@@ -112,9 +112,9 @@ mutate "P9 a rate the tick cannot divide is taken" arch/x86_64/perf_x86.kr \
 '    if (hz % 100) != 0 { return E_PERF_HZ }
 ' ''
 mutate "P10 the int 0x80 loop runs nops" arch/x86_64/perf_x86.kr \
-'    perf_tb_int80 = perf_tb_median(code, 0xCD, 0x80)' '    perf_tb_int80 = perf_tb_median(code, 0x90, 0x90)'
+'        uint64 ti = perf_tb_once(code, 0xCD, 0x80)' '        uint64 ti = perf_tb_once(code, 0x90, 0x90)'
 mutate "P10 the SYSCALL bench goes through int 0x80" arch/x86_64/perf_x86.kr \
-'perf_tb_sysc = perf_tb_median(code, 0x0F, 0x05)' 'perf_tb_sysc = perf_tb_median(code, 0xCD, 0x80)'
+'ts = perf_tb_once(code, 0x0F, 0x05)' 'ts = perf_tb_once(code, 0xCD, 0x80)'
 restore
 echo "=== $KILLED killed, $SURV survived (of $N) ==="
 [ "$SURV" = 0 ] && [ "$KILLED" = "$N" ]
