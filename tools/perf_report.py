@@ -37,7 +37,7 @@ HDR = ["version", "tsc_hz", "run_cyc", "img_base", "img_len", "prof_hz", "heap_l
        "trace_n", "trace_lost", "smp_n", "smp_lost", "smp_kernel", "digest", "run_ticks", "clk_ovh",
        "trap_int80", "trap_syscall", "trap_loop", "arena_peak"]
 ALOC = ["alloc_n", "alloc_cyc", "fit_cyc", "poison_cyc", "poison_bytes", "coal_n", "coal_cyc",
-        "peak_cyc"]
+        "peak_cyc", "req_bytes"]
 
 
 def die(msg):

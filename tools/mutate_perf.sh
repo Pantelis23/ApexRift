@@ -25,7 +25,7 @@ fi
 FILES="arch/x86_64/perf_x86.kr core/arena.kr core/heap_core.kr core/syscall.kr kernel.kr tools/allocreplay.kr"
 ORIG="$(mktemp -d)"
 for f in $FILES; do mkdir -p "$ORIG/$(dirname "$f")"; cp "$DIR/$f" "$ORIG/$f"; done
-restore() { for f in $FILES; do cp "$ORIG/$f" "$DIR/$f"; done; }
+restore() { local rf; for rf in $FILES; do cp "$ORIG/$rf" "$DIR/$rf"; done; }
 trap 'restore; rm -rf "$ORIG"' EXIT
 KILLED=0; SURV=0; N=0
 # mutate "<row> <name>" <file> 'old' 'new'
@@ -63,7 +63,7 @@ mutate "P3 frees go untraced" core/arena.kr \
 ' ''
 mutate "P3 the snapshot records each block 16 bytes long" core/arena.kr \
 '        arena_trace_put(8, sz, load64(b + 8))' '        arena_trace_put(8, sz + 16, load64(b + 8))'
-mutate "P3 an allocation is traced with the rounded size" core/arena.kr \
+mutate "P5 an allocation is traced with the rounded size" core/arena.kr \
 '    arena_trace_put(1, n, off)' '    arena_trace_put(1, (n + 15) & 0xFFFFFFFFFFFFFFF0, off)'
 mutate "P4 the replay stops checking offsets" tools/allocreplay.kr \
 '            if off != rec_b(k) { diverged(k, "an allocation'"'"'s offset", rec_b(k), off) }

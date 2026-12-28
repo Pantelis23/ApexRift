@@ -198,6 +198,7 @@ static uint64 st_born = 0         // shadow: alloc op index + 1, per 16-byte off
 static uint64 st_nalloc = 0
 static uint64 st_nfree = 0
 static uint64 st_nfail = 0
+static uint64 st_req = 0          // bytes asked for, before rounding
 
 fn log2c(uint64 v) -> uint64 {
     uint64 c = 0
@@ -316,6 +317,7 @@ fn replay() {
             if off != rec_b(k) { diverged(k, "an allocation's offset", rec_b(k), off) }
             if st_on != 0 { st_alloc(k, n, p, dirty) }
             st_nalloc = st_nalloc + 1
+            st_req = st_req + n
         } else if op == 2 {
             uint64 ok = arena_free(arena_heap_lo() + rec_a(k))
             if st_on != 0 { st_free(k, rec_a(k), ok) }
@@ -367,7 +369,7 @@ fn main() -> uint64 {
     uint64 want_dg = load64(rp_hdr + 13 * 8)
     out("allocreplay: records ") outd(rp_trn) out(" heap_blocks_at_start ") outd(rp_first_op - 1)
     out(" span ") outd(rp_span) nl()
-    out("allocreplay: allocs ") outd(st_nalloc) out(" frees ") outd(st_nfree) nl()
+    out("allocreplay: allocs ") outd(st_nalloc) out(" frees ") outd(st_nfree) out(" requested_bytes ") outd(st_req) nl()
     out("allocreplay: final blocks ") outd(arena_block_count()) out(" inuse ") outd(arena_in_use())
     out(" digest ") outx(dg) nl()
     if dg != want_dg { diverged(rp_trn, "the final heap digest", want_dg, dg) }

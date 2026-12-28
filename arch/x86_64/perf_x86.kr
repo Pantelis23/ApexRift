@@ -208,6 +208,7 @@ fn perf_reset() {
     }
     arena_perf_alloc_n = 0
     arena_perf_alloc_cyc = 0
+    arena_perf_req_bytes = 0
     arena_perf_coal_n = 0
     arena_perf_coal_cyc = 0
     arena_perf_peak_cyc = 0
@@ -432,6 +433,7 @@ fn perf_show() {
     perf_kv("perf sys_total_cyc    ", tc)
     perf_kv("perf alloc_n          ", arena_perf_alloc_n)
     perf_kv("perf alloc_cyc        ", arena_perf_alloc_cyc)
+    perf_kv("perf alloc_req_bytes  ", arena_perf_req_bytes)
     perf_kv("perf alloc_fit_cyc    ", heap_perf_fit_cyc)
     perf_kv("perf alloc_poison_cyc ", heap_perf_poison_cyc)
     perf_kv("perf alloc_poison_b   ", heap_perf_poison_bytes)
@@ -501,7 +503,7 @@ fn perf_dump() {
         perf_out64(perf_sc_cyc[i])
         i = i + 1
     }
-    perf_sect(PERF_TAG_ALOC, 8)
+    perf_sect(PERF_TAG_ALOC, 9)
     perf_out64(arena_perf_alloc_n)
     perf_out64(arena_perf_alloc_cyc)
     perf_out64(heap_perf_fit_cyc)
@@ -510,6 +512,7 @@ fn perf_dump() {
     perf_out64(arena_perf_coal_n)
     perf_out64(arena_perf_coal_cyc)
     perf_out64(arena_perf_peak_cyc)
+    perf_out64(arena_perf_req_bytes)
     uint64 tn = 0
     if perf_trc_buf != 0 { tn = arena_trace_n }
     perf_sect(PERF_TAG_TRCE, tn * 3)
@@ -525,7 +528,7 @@ fn perf_dump() {
         i = i + 1
     }
     perf_sect(PERF_TAG_END, 0)
-    puts("perf dump words=") put_u64(2 + 2 + 20 + 2 + PERF_SLOTS * 2 + 2 + 8 + 2 + tn * 3 + 2 + perf_smp_n * 2 + 2)
+    puts("perf dump words=") put_u64(2 + 2 + 20 + 2 + PERF_SLOTS * 2 + 2 + 9 + 2 + tn * 3 + 2 + perf_smp_n * 2 + 2)
     nl()
 }
 

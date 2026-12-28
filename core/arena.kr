@@ -347,6 +347,7 @@ fn arena_largest_free() -> uint64 {
 static uint64 arena_perf_clk = 0
 static uint64 arena_perf_alloc_n = 0
 static uint64 arena_perf_alloc_cyc = 0
+static uint64 arena_perf_req_bytes = 0     // bytes ASKED for, before rounding: the replay's cross-check
 static uint64 arena_perf_coal_n = 0
 static uint64 arena_perf_coal_cyc = 0
 static uint64 arena_perf_peak_cyc = 0
@@ -361,6 +362,7 @@ fn arena_alloc_perf(uint64 n) -> uint64 {
     uint64 p = arena_alloc_body(n)
     if arena_perf_clk != 0 {
         arena_perf_alloc_n = arena_perf_alloc_n + 1
+        arena_perf_req_bytes = arena_perf_req_bytes + n
         arena_perf_alloc_cyc = arena_perf_alloc_cyc + (heap_perf_now() - t0)
     }
     heap_perf_clk = 0
