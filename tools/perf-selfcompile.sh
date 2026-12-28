@@ -67,6 +67,9 @@ PY
 )"
 echo "host compiler's krc.arx: $WANT"
 
+# A boot that faults leaves QEMU idle at a dead shell until this runs out. The slowest boot measured
+# (TCG, perf trace + prof) is well under ten minutes on a loaded desktop; BOOT_SECS overrides.
+BOOT_SECS="${BOOT_SECS:-1200}"
 # boot <accel> <tag> <shell lines...>: one QEMU boot with krc and its source imported; the serial
 # output goes to $OUT/<tag>.txt, the -debugcon stream to $OUT/<tag>.dump.
 boot() {
@@ -78,7 +81,7 @@ boot() {
     script="${script}poweroff\n"
     echo "  [$tag] load average before: $(cut -d' ' -f1-3 /proc/loadavg)"
     t0="$(date +%s%N)"
-    printf "$script" | timeout 5400 qemu-system-x86_64 "${acc[@]}" -m 1024 -no-reboot -display none -serial stdio -nic none \
+    printf "$script" | timeout "$BOOT_SECS" qemu-system-x86_64 "${acc[@]}" -m 1024 -no-reboot -display none -serial stdio -nic none \
         -kernel "$OUT/apexrift.img" -fw_cfg "name=opt/krc,file=$OUT/krc.arx" -fw_cfg "name=opt/self,file=$OUT/self.kr" \
         -debugcon "file:$OUT/$tag.dump" 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/\r//g' > "$OUT/$tag.txt"
     t1="$(date +%s%N)"
@@ -86,7 +89,9 @@ boot() {
     if grep -qF "sum: $WANT  /r3.arx" "$OUT/$tag.txt"; then
         echo "  [$tag] output byte-identical to the host's; boot-to-poweroff $(cat "$OUT/$tag.wall_ms") ms"
     else
-        echo "  [$tag] FAILED: the compile's output does not match the host's (see $OUT/$tag.txt)"; return 1
+        echo "  [$tag] FAILED: the compile's output does not match the host's (see $OUT/$tag.txt)"
+        grep -m1 '^EXCEPTION' "$OUT/$tag.txt" | sed "s/^/  [$tag]   the kernel faulted: /"
+        return 1
     fi
 }
 COMPILE="run /bin/krc --arch=x86_64 --target=none --emit=arx /self.kr -o /r3.arx"
