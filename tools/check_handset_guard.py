@@ -66,7 +66,14 @@ NAMED_ONLY = {
         "    'begonia-swap.sh uploads then stages then loads then jumps in that order')",
         "    'the known-good fallback fires before the handset gives up and goes to fastboot')",
         '    PASS=$((PASS+1)); echo "  PASS: tools/krconsole.kr builds and the hostsys witness passes"',
-        '    FAIL=$((FAIL+1)); echo "  FAIL: tools/krconsole.kr: $(bash "$DIR/tools/build-krconsole.sh" 2>&1 | head -2 | tr \'\\n\' \' \')"',
+        # The session row's own check that build-tools/ is untouched (stat only), its result and its message; and the
+        # handset-guard row that cuts that block out (sed -n only) and makes two fake files in a scratch build-tools/.
+        'KCO="$(mktemp -d)"; KC_LIVE="$(stat -c \'%i %Y %s\' "$DIR/build-tools/krconsole" "$DIR/build-tools/hostsys_witness" 2>&1)"',
+        'KC_NOW="$(stat -c \'%i %Y %s\' "$DIR/build-tools/krconsole" "$DIR/build-tools/hostsys_witness" 2>&1)"',
+        'if [ "$KC_RC" = 0 ] && [ "$KC_OUT" = "$KCO/krconsole" ] && [ -x "$KCO/krconsole" ] && [ "$KC_NOW" = "$KC_LIVE" ]; then',
+        '    FAIL=$((FAIL+1)); echo "  FAIL: tools/krconsole.kr: exit $KC_RC, build-tools/ $([ "$KC_NOW" = "$KC_LIVE" ] && echo untouched || echo CHANGED): $(printf \'%s\' "$KC_OUT" | head -2 | tr \'\\n\' \' \')"',
+        'for KS_F in krconsole hostsys_witness; do',
+        'sed -n \'/^# @@krconsole-row begin$/,/^# @@krconsole-row end$/p\' "$DIR/test.sh" > "$KS/row.sh"',
     ],
     # The list of campaigns it skips. It starts each through a glob, and each asks for itself.
     'hardtest.sh': [
@@ -199,7 +206,12 @@ def block(text, start, end):
 # phone line added to that script reaches it. Any other spelling (backticks, the output into a file and read back)
 # names krconsole and reaches the phone by itself.
 BUILD_ONLY = {
-    "test.sh": ['if bash "$DIR/tools/build-krconsole.sh" >/dev/null 2>&1; then',
+    # The session row: builds the tool into a temporary directory (KRCONSOLE_OUT), never build-tools/; runs nothing.
+    "test.sh": ['KC_RC=0; KC_OUT="$(KRCONSOLE_OUT="$KCO" bash "$DIR/tools/build-krconsole.sh" 2>&1)" || KC_RC=$?',
+                # The scratch tree for the session row's own check: copies of the script and sources, and the same
+                # device-literal-free copy of the tool. Each writes into the scratch only.
+                'cp "$DIR/tools/hostsys.kr" "$DIR/tools/hostsys_witness.kr" "$DIR/tools/build-krconsole.sh" "$KS/tools/"; cp "$DIR/std/cstr.kr" "$DIR/std/io.kr" "$KS/std/"',
+                'sed -e \'s|"/dev/apexrift"|"/nonexistent/kx-default"|\' -e \'s|"/dev/ttyACM0"|"/nonexistent/kx-fallback"|\' "$DIR/tools/krconsole.kr" > "$KS/tools/krconsole.kr"',
                 # The handset-guard section's scratch copy of the console tool. This line REPLACES both device literals
                 # with paths under /nonexistent, and the row refuses to run the copy while a "/dev/ string is left in
                 # it. The copy is what runs; this line only writes it.

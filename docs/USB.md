@@ -829,6 +829,13 @@ argument or opens anything unless `APEX_HANDSET` is exactly `1`, and
 The scripts that run it source the guard first, so the yes is already in the
 environment they hand it.
 
+**Where it is built.** `tools/build-krconsole.sh` rebuilds into
+`build-tools/krconsole` on every call, and the path is empty while it builds: a
+run that fails or is killed leaves nothing there. `KRCONSOLE_OUT=<dir>` builds
+into `<dir>` instead. The gates set it to a temporary directory, so a gate never
+pulls the console out from under a phone script that is using it; phone scripts
+leave it unset.
+
 The syscall layer is `tools/hostsys.kr`, built on the `syscall_raw` builtin --
 no assembly. `tools/hostsys_witness.kr` runs before the tool is handed over and
 proves the layer reaches the kernel: bytes read back matching bytes written,

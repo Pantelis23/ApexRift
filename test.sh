@@ -6785,11 +6785,23 @@ fi
 # bytes read back matching bytes written, ENOTTY from an ioctl on a regular
 # file, and h_tty_raw exercised against a real /dev/ptmx with every termios flag
 # read back. No handset needed.
-if bash "$DIR/tools/build-krconsole.sh" >/dev/null 2>&1; then
+# IT BUILDS INTO A TEMPORARY DIRECTORY (KRCONSOLE_OUT), NEVER build-tools/: a build
+# empties its output path while it runs, and a phone script in this checkout may
+# be mid-sequence with build-tools/krconsole. The row also checks that the two
+# files at build-tools/ are exactly as they were (inode, mtime, size, or the same
+# "no such file"). The handset-guard section cuts this block out (between the two
+# @@krconsole-row lines) and runs it against a scratch tree to prove that.
+# @@krconsole-row begin
+KCO="$(mktemp -d)"; KC_LIVE="$(stat -c '%i %Y %s' "$DIR/build-tools/krconsole" "$DIR/build-tools/hostsys_witness" 2>&1)"
+KC_RC=0; KC_OUT="$(KRCONSOLE_OUT="$KCO" bash "$DIR/tools/build-krconsole.sh" 2>&1)" || KC_RC=$?
+KC_NOW="$(stat -c '%i %Y %s' "$DIR/build-tools/krconsole" "$DIR/build-tools/hostsys_witness" 2>&1)"
+if [ "$KC_RC" = 0 ] && [ "$KC_OUT" = "$KCO/krconsole" ] && [ -x "$KCO/krconsole" ] && [ "$KC_NOW" = "$KC_LIVE" ]; then
     PASS=$((PASS+1)); echo "  PASS: tools/krconsole.kr builds and the hostsys witness passes"
 else
-    FAIL=$((FAIL+1)); echo "  FAIL: tools/krconsole.kr: $(bash "$DIR/tools/build-krconsole.sh" 2>&1 | head -2 | tr '\n' ' ')"
+    FAIL=$((FAIL+1)); echo "  FAIL: tools/krconsole.kr: exit $KC_RC, build-tools/ $([ "$KC_NOW" = "$KC_LIVE" ] && echo untouched || echo CHANGED): $(printf '%s' "$KC_OUT" | head -2 | tr '\n' ' ')"
 fi
+rm -rf "$KCO"
+# @@krconsole-row end
 
 echo "=== curve25519 ==="
 # THREE PARTIES, ONE ANSWER. The guest prints; tools/x25519_ref.py computes the same
@@ -18037,8 +18049,9 @@ rm -rf "$KX"
 #                the build is moved into place only after the witness passes.
 #   killed       the script SIGKILLed while it builds the witness (a power cut, a caller's
 #                timeout): KRC is a wrapper that hands the console compile to the real
-#                compiler and, asked for the witness, checks that its parent is the copied
-#                script and kills it by that PID ($PPID). Exit 137, the fake never ran, and
+#                compiler and, asked for the witness, checks that its parent's command line
+#                has the copied script's exact path as one argument, and kills it by that
+#                PID ($PPID); any other parent and it only exits 3, which turns the row red. Exit 137, the fake never ran, and
 #                nothing is at the path: the old file was deleted first, and the fresh build,
 #                left beside it as krconsole.new.<pid> (no trap runs on SIGKILL), was never
 #                moved in unwitnessed.
@@ -18053,12 +18066,13 @@ sed -i '/^    if kc_handset_yes() == 0 { h_exit(5) }$/d' "$KB.nocheck/tools/krco
 sed -i 's/^    uint64 granted = 0$/    uint64 granted = 1/' "$KB.weak/tools/krconsole.kr"
 printf '%s\n' 'fn main() { this is not KernRift' > "$KB.broken/tools/krconsole.kr"
 printf '%s\n' 'fn main() { this is not KernRift' > "$KB.nowit/tools/hostsys_witness.kr"
-printf '%s\n' '#!/bin/bash' 'case "$*" in *hostsys_witness.kr*)' '    grep -qa kb.sh "/proc/$PPID/cmdline" || exit 3' \
+printf '%s\n' '#!/bin/bash' 'case "$*" in *hostsys_witness.kr*)' \
+    "    tr '\\0' '\\n' < \"/proc/\$PPID/cmdline\" | grep -qxF $(printf '%q' "$KB.killed/tools/kb.sh") || exit 3" \
     '    kill -9 "$PPID"; exit 3 ;;' 'esac' "exec $(printf '%q' "$KRC") \"\$@\"" > "$KB.killed/krcwrap" && chmod +x "$KB.killed/krcwrap"
 # (hostsys_witness.kr opens /dev/ptmx, a pty of its own, as build-krconsole.sh always runs it.)
 if [ "$(grep -l '"/dev/' "$KB/tools/"*.kr)" = "$KB/tools/hostsys_witness.kr" ] && ! grep -q 'kc_handset_yes() == 0' "$KB.nocheck/tools/"*.kr \
    && grep -qx '    uint64 granted = 1' "$KB.weak/tools/"*.kr; then
-    KB_RC=0; KB_OUT="$(env -u APEX_HANDSET -u APEX_NO_HANDSET KRC="$KRC" timeout 120 bash "$KB/tools/kb.sh" 2>&1)" || KB_RC=$?
+    KB_RC=0; KB_OUT="$(env -u APEX_HANDSET -u APEX_NO_HANDSET -u KRCONSOLE_OUT KRC="$KRC" timeout 120 bash "$KB/tools/kb.sh" 2>&1)" || KB_RC=$?
     KB_BIN="$(printf '%s\n' "$KB_OUT" | tail -1)"; KB_ANS=""; KB_ARC=0
     case "$KB_BIN" in "$KB"/build-tools/*) [ -e "$KB/FAKE-RAN" ] || KB_ANS="$(env -u APEX_HANDSET -u APEX_NO_HANDSET timeout 10 "$KB_BIN" 2>&1)" || KB_ARC=$? ;; esac
     if [ "$KB_RC" = 0 ] && [ ! -e "$KB/FAKE-RAN" ] && [ "$KB_ARC" = 5 ] && printf '%s' "$KB_ANS" | grep -qx 'REFUSED: [a-z]* reaches the phone. Set APEX_HANDSET=1 to allow it'; then
@@ -18068,7 +18082,7 @@ if [ "$(grep -l '"/dev/' "$KB/tools/"*.kr)" = "$KB/tools/hostsys_witness.kr" ] &
     fi
     kb_refuses() {  # kb_refuses <tree> <message the script must end on> <row>
         local rc=0 out
-        out="$(env -u APEX_HANDSET -u APEX_NO_HANDSET KRC="$KRC" timeout 120 bash "$1/tools/kb.sh" 2>&1)" || rc=$?
+        out="$(env -u APEX_HANDSET -u APEX_NO_HANDSET -u KRCONSOLE_OUT KRC="$KRC" timeout 120 bash "$1/tools/kb.sh" 2>&1)" || rc=$?
         if [ "$rc" = 1 ] && printf '%s\n' "$out" | grep -qF "$2" && [ ! -e "$1/FAKE-RAN" ] && [ ! -e "$1/build-tools/krconsole" ] \
            && [ -z "$(find "$1/build-tools" -name 'krconsole.new.*')" ]; then
             PASS=$((PASS+1)); echo "  PASS: $3"
@@ -18084,17 +18098,53 @@ if [ "$(grep -l '"/dev/' "$KB/tools/"*.kr)" = "$KB/tools/hostsys_witness.kr" ] &
         "the console build script, given a source that does not compile, says BUILD FAILED, runs nothing and leaves nothing to use"
     kb_refuses "$KB.nowit" 'the hostsys witness would not BUILD -- refusing this build' \
         "the console build script, given a witness that does not compile, leaves nothing to use"
-    KB_RC=0; KB_OUT="$(env -u APEX_HANDSET -u APEX_NO_HANDSET KRC="$KB.killed/krcwrap" timeout 120 bash "$KB.killed/tools/kb.sh" 2>&1)" || KB_RC=$?
+    KB_RC=0; KB_OUT="$(env -u APEX_HANDSET -u APEX_NO_HANDSET -u KRCONSOLE_OUT KRC="$KB.killed/krcwrap" timeout 120 bash "$KB.killed/tools/kb.sh" 2>&1)" || KB_RC=$?
     if [ "$KB_RC" = 137 ] && [ ! -e "$KB.killed/FAKE-RAN" ] && [ ! -e "$KB.killed/build-tools/krconsole" ] \
        && [ -n "$(find "$KB.killed/build-tools" -name 'krconsole.new.*')" ]; then
         PASS=$((PASS+1)); echo "  PASS: the console build script, killed while it builds the witness, leaves nothing to use (the old file gone, the new one never moved in)"
     else
         FAIL=$((FAIL+1)); echo "  FAIL: the console build script killed during the witness: exit $KB_RC, fake run: $([ -e "$KB.killed/FAKE-RAN" ] && echo yes || echo no), left: $(ls -A "$KB.killed/build-tools" | tr '\n' ' ') ($(printf '%s' "$KB_OUT" | head -2 | tr '\n' ' '))"
     fi
+    # The wrapper kills only the exact script: called for the witness by a shell whose $0 merely CONTAINS that
+    # path (kb.sh.not), it must exit 3 and kill nothing -- the shell lives to print the code.
+    KW_OUT="$(bash -c '"$1" hostsys_witness.kr; echo "wrapper exit $?"' "$KB.killed/tools/kb.sh.not" "$KB.killed/krcwrap" 2>&1)"
+    if [ "$KW_OUT" = "wrapper exit 3" ]; then
+        PASS=$((PASS+1)); echo "  PASS: the killing wrapper kills only a parent whose argument is exactly the copied script's path"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL: the killing wrapper, under a parent that is not the copied script: '$KW_OUT' (wanted: wrapper exit 3)"
+    fi
 else
-    FAIL=$((FAIL+6)); echo "  FAIL: the scratch tree for the console build script's own check could not be set up"
+    FAIL=$((FAIL+7)); echo "  FAIL: the scratch tree for the console build script's own check could not be set up"
 fi
 rm -rf "$KB" "$KB.nocheck" "$KB.weak" "$KB.broken" "$KB.nowit" "$KB.killed"
+# THE SESSION ROW NEVER TOUCHES build-tools/. Its own text -- the block between the two
+# @@krconsole-row lines in this file -- is cut out and run with DIR at a scratch tree that
+# holds the real build script, the device-literal-free copy of the tool and, at
+# build-tools/, two fake files (krconsole and hostsys_witness) that leave a marker if run.
+# The cut block must PASS once and fail nothing, the fakes must be exactly as they were
+# (inode, mtime, size and bytes), nothing else may appear in build-tools/, and the marker
+# must be absent. A row that builds into build-tools/ replaces the fakes and goes red here.
+KS="$(mktemp -d)"; mkdir -p "$KS/tools" "$KS/std" "$KS/build-tools"
+cp "$DIR/tools/hostsys.kr" "$DIR/tools/hostsys_witness.kr" "$DIR/tools/build-krconsole.sh" "$KS/tools/"; cp "$DIR/std/cstr.kr" "$DIR/std/io.kr" "$KS/std/"
+sed -e 's|"/dev/apexrift"|"/nonexistent/kx-default"|' -e 's|"/dev/ttyACM0"|"/nonexistent/kx-fallback"|' "$DIR/tools/krconsole.kr" > "$KS/tools/krconsole.kr"
+for KS_F in krconsole hostsys_witness; do
+    printf '%s\n' '#!/bin/sh' 'touch "$(dirname "$0")/../FAKE-RAN"' 'exit 2' > "$KS/build-tools/$KS_F" && chmod +x "$KS/build-tools/$KS_F"
+done
+KS_BEFORE="$(cd "$KS/build-tools" && ls -A && stat -c '%n %i %Y %s' * && cat *)"
+sed -n '/^# @@krconsole-row begin$/,/^# @@krconsole-row end$/p' "$DIR/test.sh" > "$KS/row.sh"
+if [ "$(grep -l '"/dev/' "$KS/tools/"*.kr)" = "$KS/tools/hostsys_witness.kr" ] && [ "$(grep -c . "$KS/row.sh")" -ge 5 ]; then
+    KS_OUT="$(env -u APEX_HANDSET -u APEX_NO_HANDSET -u KRCONSOLE_OUT DIR="$KS" KRC="$KRC" PASS=0 FAIL=0 \
+        timeout 120 bash -c '. "$1"; echo "TALLY $PASS $FAIL"' ks "$KS/row.sh" 2>&1)"
+    KS_AFTER="$(cd "$KS/build-tools" && ls -A && stat -c '%n %i %Y %s' * && cat *)"
+    if [ "$(printf '%s\n' "$KS_OUT" | tail -1)" = "TALLY 1 0" ] && [ "$KS_AFTER" = "$KS_BEFORE" ] && [ ! -e "$KS/FAKE-RAN" ]; then
+        PASS=$((PASS+1)); echo "  PASS: the session row builds the console tool in a temporary directory and leaves build-tools/ untouched"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL: the session row, run against a scratch tree: $(printf '%s' "$KS_OUT" | tail -2 | tr '\n' ' '), build-tools/ $([ "$KS_AFTER" = "$KS_BEFORE" ] && echo untouched || echo CHANGED), fake run: $([ -e "$KS/FAKE-RAN" ] && echo yes || echo no)"
+    fi
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: the scratch tree for the session row's own check could not be set up (or the row's block is gone)"
+fi
+rm -rf "$KS"
 # THE HARD GATE'S OWN DECISION, WITH NO PHONE. hardtest.sh's own text is cut out and run:
 # the lines that record the yes and take it out of the environment, its campaign lists
 # through PHONE_OS_DIR (the HANDSET_OFF decision included), then everything from "--- 4."

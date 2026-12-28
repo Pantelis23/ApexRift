@@ -7,11 +7,18 @@
 # file already at build-tools/krconsole is never trusted -- see below. A compile
 # is well under a second, and every caller is about to spend far longer on the
 # phone. The ABI witness runs on every invocation too.
+#
+# KRCONSOLE_OUT=<dir> builds into <dir> instead of build-tools/ (the tool, its
+# witness and the temporary build all go there; the directory is created).
+# GATES SET IT, to a temporary directory: a build empties its output path for
+# its whole length (see below), and a gate in the same checkout must never pull
+# build-tools/krconsole out from under a phone script that is mid-sequence with
+# it. Phone scripts leave it unset and use build-tools/, one at a time.
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 KRC="${KRC:-$DIR/ci/.krc/kernrift/build/krc2}"
 [ -x "$KRC" ] || KRC="$DIR/../KernRift/build/krc2"
-OUTDIR="$DIR/build-tools"
+OUTDIR="${KRCONSOLE_OUT:-$DIR/build-tools}"
 BIN="$OUTDIR/krconsole"
 mkdir -p "$OUTDIR"
 
