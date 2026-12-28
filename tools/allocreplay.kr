@@ -1,0 +1,453 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/allocreplay.kr -- replay a program's real arena traffic against the real allocator, on the host.
+//
+// usage: allocreplay <dump.bin> [--stats] [--time <passes>]
+//   dump.bin     what `perf trace` + `perf dump` wrote (QEMU -debugcon); only its PTRCE and PHDR are read
+//   --stats      also walk the heap around every operation and print what the allocator did: blocks
+//                walked per allocation (min/mean/p99/max/total), coalesce sweeps, the peak walks, bytes
+//                poisoned, the peak block count, and size-class and lifetime histograms
+//   --time N     replay N times and print the wall time of the median pass (the only output that is
+//                not deterministic, which is why it is opt-in)
+//
+// WHY THIS EXISTS. The self-compile takes minutes under TCG; tasks that change the allocator need an
+// answer in seconds. This program IMPORTS core/heap_core.kr and core/arena.kr -- the very files the
+// kernel links -- stubs their three embedder hooks, rebuilds the guest's heap from the trace's first
+// records (op 7, then one op 8 per block) and calls arena_alloc / arena_free / arena_reclaim /
+// arena_largest_free / arena_heap_reset in the guest's order.
+//
+// IT CHECKS ITSELF AS IT GOES, which is what makes it a replay and not a simulation: every allocation
+// must land at the offset the guest recorded, every refused free must be refused, and the final heap
+// digest (core/arena.kr arena_state_digest) must equal the one the guest printed at `perf dump`. Any
+// difference is 561 with the record index. Imports are relative, so a copy built inside <dir>/tools/
+// replays <dir>/core/.
+//
+// Exit: 0 replayed and matched; 1 with E559 (not a dump), E560 (the trace lost records), E561 (diverged).
+
+import "../core/heap_core.kr"
+import "../core/arena.kr"
+
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+
+static uint64 E_REPLAY_FORMAT = 559
+static uint64 E_REPLAY_LOST = 560
+static uint64 E_REPLAY_DIVERGED = 561
+
+// ---- the embedder hooks arena.kr needs ------------------------------------------------------------
+fn ar_mm_set_nx(uint64 _base, uint64 _len) -> uint64 { return 1 }
+static uint64 ar_last_err = 0
+fn ar_set_err(uint64 code) -> uint64 { ar_last_err = code  return 0 }
+fn rec_event(uint64 _kind, uint64 _code, uint64 _arg) { }
+
+// ---- output ---------------------------------------------------------------------------------------
+static u8[32] ar_num
+fn out(uint64 s) { print_str(s) }
+fn outd(uint64 v) {
+    uint64 i = 31
+    store8(ar_num + i, 0)
+    if v == 0 { i = i - 1  store8(ar_num + i, 48) }
+    while v != 0 { i = i - 1  store8(ar_num + i, 48 + (v % 10))  v = v / 10 }
+    print_str(ar_num + i)
+}
+fn outx(uint64 v) {
+    uint64 HEX = "0123456789abcdef"
+    uint64 i = 0
+    while i < 16 { store8(ar_num + i, load8(HEX + ((v >> ((15 - i) * 4)) & 15)))  i = i + 1 }
+    store8(ar_num + 16, 0)
+    print_str("0x")
+    print_str(ar_num)
+}
+fn nl() { print_str("\n") }
+// mean to one decimal place: a/b
+fn outq(uint64 a, uint64 b) {
+    if b == 0 { out("0")  return }
+    uint64 t = (a * 10 + b / 2) / b
+    outd(t / 10) out(".") outd(t % 10)
+}
+
+fn fail(uint64 code, uint64 msg) {
+    out("allocreplay: E") outd(code) out(" ") out(msg) nl()
+    exit(1)
+}
+fn is_err(uint64 v) -> uint64 { if v >= 0xFFFFFFFFFFFFF000 { return 1 } return 0 }
+
+// ---- the dump -------------------------------------------------------------------------------------
+static uint64 rp_buf = 0
+static uint64 rp_len = 0
+static uint64 rp_trc = 0        // first word of PTRCE
+static uint64 rp_trn = 0        // records
+static uint64 rp_hdr = 0
+static uint64 rp_hdrn = 0
+
+fn slurp(uint64 path) {
+    uint64 fd = file_open(path, 0)
+    if is_err(fd) != 0 { fail(E_REPLAY_FORMAT, "cannot open the dump") }
+    uint64 sz = file_size(fd)
+    if is_err(sz) != 0 { fail(E_REPLAY_FORMAT, "cannot size the dump") }
+    if sz > 0x100000000 { fail(E_REPLAY_FORMAT, "the dump is not a regular file of a sane size") }
+    rp_buf = alloc(sz + 8)
+    uint64 got = 0
+    while got < sz {
+        uint64 r = file_read(fd, rp_buf + got, sz - got)
+        if is_err(r) != 0 { break }
+        if r == 0 { break }
+        got = got + r
+    }
+    file_close(fd)
+    if got != sz { fail(E_REPLAY_FORMAT, "short read of the dump") }
+    rp_len = sz
+}
+
+fn tag_of(uint64 s) -> uint64 {
+    uint64 v = 0
+    uint64 i = 0
+    while i < 8 {
+        uint64 c = load8(s + i)
+        if c == 0 { return v }
+        v = v | (c << (i * 8))
+        i = i + 1
+    }
+    return v
+}
+
+fn parse() {
+    if rp_len < 8 { fail(E_REPLAY_FORMAT, "no APKPREF1 magic") }
+    if load64(rp_buf) != tag_of("APKPREF1") { fail(E_REPLAY_FORMAT, "no APKPREF1 magic") }
+    uint64 nw = rp_len / 8
+    uint64 i = 1
+    uint64 seen_end = 0
+    while i + 2 <= nw {
+        uint64 t = load64(rp_buf + i * 8)
+        uint64 n = load64(rp_buf + i * 8 + 8)
+        if n > nw - i - 2 { fail(E_REPLAY_FORMAT, "a section runs past the end of the dump") }
+        uint64 body = rp_buf + (i + 2) * 8
+        if t == tag_of("PTRCE") { rp_trc = body  rp_trn = n / 3 }
+        if t == tag_of("PHDR") { rp_hdr = body  rp_hdrn = n }
+        i = i + 2 + n
+        if t == tag_of("END") { seen_end = 1  i = nw }
+    }
+    if seen_end == 0 { fail(E_REPLAY_FORMAT, "no END section (a truncated dump)") }
+    if rp_hdrn < 20 { fail(E_REPLAY_FORMAT, "no PHDR section") }
+    if rp_trc == 0 { fail(E_REPLAY_FORMAT, "no PTRCE section") }
+    if load64(rp_hdr + 9 * 8) != 0 { fail(E_REPLAY_LOST, "the trace lost records; a replay of it would be another program") }
+}
+
+fn rec_op(uint64 k) -> uint64 { return load64(rp_trc + k * 24) }
+fn rec_a(uint64 k) -> uint64 { return load64(rp_trc + k * 24 + 8) }
+fn rec_b(uint64 k) -> uint64 { return load64(rp_trc + k * 24 + 16) }
+
+// ---- the heap -------------------------------------------------------------------------------------
+static uint64 rp_region = 0
+static uint64 rp_span = 0
+static uint64 rp_first_op = 0    // index of the first record after the snapshot
+
+// Rebuild the guest's heap from records 0..: op 7 then op 8s.
+fn rebuild() {
+    if rp_trn == 0 { fail(E_REPLAY_FORMAT, "an empty trace") }
+    if rec_op(0) != 7 { fail(E_REPLAY_FORMAT, "the trace does not start with the heap (op 7)") }
+    uint64 span = rec_a(0)
+    if rp_region == 0 {
+        rp_span = span
+        // the stack page arena.kr keeps out of the heap, plus 2 MiB of alignment slack
+        rp_region = alloc(span + AR_STACK_BYTES + 0x200000)
+    }
+    if span != rp_span { fail(E_REPLAY_FORMAT, "two different heap spans") }
+    ar_arena_base = (rp_region + 0x1FFFFF) & 0xFFFFFFFFFFE00000
+    ar_arena_len = span + AR_STACK_BYTES
+    arena_ready = 1
+    arena_peak = 0
+    arena_perf_clk = 0
+    arena_trace_buf = 0
+    arena_dirty = rec_b(0)
+    uint64 cur = arena_heap_lo()
+    uint64 k = 1
+    while k < rp_trn {
+        if rec_op(k) != 8 { break }
+        store64(cur, rec_a(k))
+        store64(cur + 8, rec_b(k))
+        cur = cur + 16 + rec_a(k)
+        k = k + 1
+    }
+    if cur != arena_heap_hi() { fail(E_REPLAY_FORMAT, "the heap's blocks do not add up to its span") }
+    rp_first_op = k
+}
+
+fn diverged(uint64 k, uint64 what, uint64 want, uint64 got) {
+    out("allocreplay: E561 diverged at record ") outd(k) out(" (") out(what)
+    out("): guest ") outx(want) out(", replay ") outx(got) nl()
+    exit(1)
+}
+
+// ---- stats ----------------------------------------------------------------------------------------
+static uint64 st_on = 0
+static uint64 st_walk = 0         // per allocation: blocks the fit walk(s) visited, as counts[]
+static uint64 st_walk_cap = 0
+static uint64 st_walk_tot = 0
+static uint64 st_walk_min = 0xFFFFFFFFFFFFFFFF
+static uint64 st_walk_max = 0
+static uint64 st_peakwalk_tot = 0
+static uint64 st_coal_n = 0
+static uint64 st_coal_blocks = 0
+static uint64 st_poison = 0
+static uint64 st_peak_blocks = 0
+static uint64 st_peak_inuse = 0
+static u64[64] st_size_h
+static u64[64] st_life_h
+static uint64 st_never_freed = 0
+static uint64 st_born = 0         // shadow: alloc op index + 1, per 16-byte offset (lazy pages)
+static uint64 st_nalloc = 0
+static uint64 st_nfree = 0
+static uint64 st_nfail = 0
+
+fn log2c(uint64 v) -> uint64 {
+    uint64 c = 0
+    while v > 1 { v = v >> 1  c = c + 1 }
+    return c
+}
+
+// (index of the first block that fits `want`, or ~0) and the block count, in one walk
+static uint64 st_fit_idx = 0
+static uint64 st_nblocks = 0
+fn st_prewalk(uint64 want) {
+    uint64 b = arena_heap_lo()
+    uint64 end = arena_heap_hi()
+    uint64 i = 0
+    st_fit_idx = 0xFFFFFFFFFFFFFFFF
+    while b < end {
+        uint64 sz = load64(b)
+        if st_fit_idx == 0xFFFFFFFFFFFFFFFF {
+            if load64(b + 8) == 0 { if sz >= want { st_fit_idx = i } }
+        }
+        i = i + 1
+        b = b + 16 + sz
+    }
+    st_nblocks = i
+}
+fn st_index_of(uint64 blk) -> uint64 {
+    uint64 b = arena_heap_lo()
+    uint64 i = 0
+    while b < blk { b = b + 16 + load64(b)  i = i + 1 }
+    return i
+}
+
+fn st_alloc(uint64 k, uint64 n, uint64 p, uint64 dirty_before) {
+    uint64 want = (n + 15) & 0xFFFFFFFFFFFFFFF0
+    if want == 0 { want = 16 }
+    uint64 walk = 0
+    if st_fit_idx != 0xFFFFFFFFFFFFFFFF {
+        walk = st_fit_idx + 1
+        if p != 0 {
+            // the split leaves every block before the fit alone, so the fit's index is the same after
+            if st_index_of(p - 16) != st_fit_idx { diverged(k, "the predicted fit", st_fit_idx, st_index_of(p - 16)) }
+        }
+    } else {
+        walk = st_nblocks                       // a failed pass over every block
+        if dirty_before != 0 {
+            st_coal_n = st_coal_n + 1
+            st_coal_blocks = st_coal_blocks + st_nblocks
+            if p != 0 { walk = walk + st_index_of(p - 16) + 1 } else { walk = walk + arena_block_count() }
+        }
+    }
+    if p != 0 {
+        st_poison = st_poison + load64(p - 16)
+        uint64 nb = arena_block_count()
+        st_peakwalk_tot = st_peakwalk_tot + nb  // arena_note_peak's arena_in_use walks them all
+        if nb > st_peak_blocks { st_peak_blocks = nb }
+        uint64 u = arena_in_use()
+        if u > st_peak_inuse { st_peak_inuse = u }
+        store64(st_born + ((p - arena_heap_lo()) / 16) * 8, k + 1)
+    } else {
+        st_nfail = st_nfail + 1
+    }
+    if st_nalloc < st_walk_cap { store64(st_walk + st_nalloc * 8, walk) }
+    st_walk_tot = st_walk_tot + walk
+    if walk < st_walk_min { st_walk_min = walk }
+    if walk > st_walk_max { st_walk_max = walk }
+    uint64 c = log2c(n)
+    st_size_h[c] = st_size_h[c] + 1
+}
+
+fn st_free(uint64 k, uint64 off, uint64 ok) {
+    if ok == 0 { return }
+    uint64 slot = st_born + (off / 16) * 8
+    uint64 b = load64(slot)
+    if b == 0 { return }
+    uint64 c = log2c(k + 1 - b)
+    st_life_h[c] = st_life_h[c] + 1
+    store64(slot, 0)
+}
+
+// p-th percentile (0..100) of the first m per-allocation walks: a counting pass over values <= max
+fn st_pct(uint64 m, uint64 pc) -> uint64 {
+    if m == 0 { return 0 }
+    uint64 cnt = alloc((st_walk_max + 1) * 8)
+    memset(cnt, 0, (st_walk_max + 1) * 8)
+    uint64 i = 0
+    while i < m { uint64 w = load64(st_walk + i * 8)  store64(cnt + w * 8, load64(cnt + w * 8) + 1)  i = i + 1 }
+    uint64 need = (m * pc + 99) / 100
+    uint64 acc = 0
+    uint64 v = 0
+    while v <= st_walk_max {
+        acc = acc + load64(cnt + v * 8)
+        if acc >= need { dealloc(cnt)  return v }
+        v = v + 1
+    }
+    dealloc(cnt)
+    return st_walk_max
+}
+
+// ---- the replay -----------------------------------------------------------------------------------
+fn replay() {
+    rebuild()
+    uint64 k = rp_first_op
+    while k < rp_trn {
+        uint64 op = rec_op(k)
+        if op == 1 {
+            uint64 n = rec_a(k)
+            uint64 dirty = arena_dirty
+            if st_on != 0 {
+                uint64 want = (n + 15) & 0xFFFFFFFFFFFFFFF0
+                if want == 0 { want = 16 }
+                st_prewalk(want)
+            }
+            uint64 p = arena_alloc(n)
+            uint64 off = 0
+            if p != 0 { off = p - arena_heap_lo() }
+            if off != rec_b(k) { diverged(k, "an allocation's offset", rec_b(k), off) }
+            if st_on != 0 { st_alloc(k, n, p, dirty) }
+            st_nalloc = st_nalloc + 1
+        } else if op == 2 {
+            uint64 ok = arena_free(arena_heap_lo() + rec_a(k))
+            if st_on != 0 { st_free(k, rec_a(k), ok) }
+            st_nfree = st_nfree + 1
+        } else if op == 3 {
+            if k + 1 >= rp_trn { fail(E_REPLAY_FORMAT, "a reclaim record without its second half") }
+            if rec_op(k + 1) != 4 { fail(E_REPLAY_FORMAT, "a reclaim record without its second half") }
+            uint64 lo = arena_heap_lo()
+            arena_reclaim(lo + rec_a(k), lo + rec_b(k), lo + rec_a(k + 1), lo + rec_b(k + 1))
+            k = k + 1
+        } else if op == 5 {
+            arena_heap_reset()
+        } else if op == 6 {
+            arena_largest_free()
+        } else {
+            fail(E_REPLAY_FORMAT, "an unknown record in the trace")
+        }
+        k = k + 1
+    }
+}
+
+fn main() -> uint64 {
+    if cli_argc < 2 {
+        out("usage: allocreplay <dump.bin> [--stats] [--time <passes>]") nl()
+        return 2
+    }
+    uint64 passes = 0
+    uint64 ai = 2
+    while ai < cli_argc {
+        uint64 a = load64(cli_argv + ai * 8)
+        if cstr_is(a, "--stats") != 0 { st_on = 1 }
+        else if cstr_is(a, "--time") != 0 {
+            ai = ai + 1
+            if ai >= cli_argc { out("usage: allocreplay <dump.bin> [--stats] [--time <passes>]") nl()  return 2 }
+            passes = parse_dec(load64(cli_argv + ai * 8))
+            if passes == 0 { out("usage: allocreplay <dump.bin> [--stats] [--time <passes>]") nl()  return 2 }
+        } else { out("usage: allocreplay <dump.bin> [--stats] [--time <passes>]") nl()  return 2 }
+        ai = ai + 1
+    }
+    slurp(load64(cli_argv + 8))
+    parse()
+    if st_on != 0 {
+        st_walk_cap = rp_trn
+        st_walk = alloc(st_walk_cap * 8 + 8)
+        st_born = alloc((rec_a(0) / 16 + 1) * 8)   // lazy pages: only offsets that were allocated are touched
+    }
+    replay()
+    uint64 dg = arena_state_digest()
+    uint64 want_dg = load64(rp_hdr + 13 * 8)
+    out("allocreplay: records ") outd(rp_trn) out(" heap_blocks_at_start ") outd(rp_first_op - 1)
+    out(" span ") outd(rp_span) nl()
+    out("allocreplay: allocs ") outd(st_nalloc) out(" frees ") outd(st_nfree) nl()
+    out("allocreplay: final blocks ") outd(arena_block_count()) out(" inuse ") outd(arena_in_use())
+    out(" digest ") outx(dg) nl()
+    if dg != want_dg { diverged(rp_trn, "the final heap digest", want_dg, dg) }
+    out("allocreplay: REPLAY MATCH (every allocation at the guest's offset, final digest equal)") nl()
+    if st_on != 0 {
+        uint64 m = st_nalloc
+        if m > st_walk_cap { m = st_walk_cap }
+        out("stats: fit walk blocks per alloc: min ") outd(st_walk_min) out(" mean ") outq(st_walk_tot, st_nalloc)
+        out(" p50 ") outd(st_pct(m, 50)) out(" p99 ") outd(st_pct(m, 99)) out(" max ") outd(st_walk_max)
+        out(" total ") outd(st_walk_tot) nl()
+        out("stats: peak walk (arena_note_peak -> arena_in_use) blocks total ") outd(st_peakwalk_tot)
+        out(" mean ") outq(st_peakwalk_tot, st_nalloc - st_nfail) nl()
+        out("stats: coalesce sweeps ") outd(st_coal_n) out(" blocks swept ") outd(st_coal_blocks) nl()
+        out("stats: bytes poisoned ") outd(st_poison) out(" refused allocs ") outd(st_nfail) nl()
+        out("stats: peak blocks ") outd(st_peak_blocks) out(" peak inuse ") outd(st_peak_inuse) nl()
+        out("stats: alloc/free ratio ") outq(st_nalloc, st_nfree) nl()
+        uint64 c = 0
+        while c < 64 {
+            if st_size_h[c] != 0 {
+                out("stats: size [2^") outd(c) out(", 2^") outd(c + 1) out(") ") outd(st_size_h[c]) nl()
+            }
+            c = c + 1
+        }
+        c = 0
+        uint64 freed = 0
+        while c < 64 {
+            if st_life_h[c] != 0 {
+                out("stats: lifetime ops [2^") outd(c) out(", 2^") outd(c + 1) out(") ") outd(st_life_h[c]) nl()
+                freed = freed + st_life_h[c]
+            }
+            c = c + 1
+        }
+        out("stats: allocations never freed by the program ") outd(st_nalloc - st_nfail - freed) nl()
+    }
+    if passes != 0 {
+        st_on = 0                                // time the allocator, not the walks that watch it
+        u64[64] tv
+        if passes > 63 { passes = 63 }
+        uint64 i = 0
+        while i < passes {
+            uint64 t0 = time_ns()
+            replay()
+            tv[i] = time_ns() - t0
+            i = i + 1
+        }
+        // median by selection: sort the few passes
+        i = 1
+        while i < passes {
+            uint64 x = tv[i]
+            uint64 j = i
+            while j > 0 {
+                if tv[j - 1] <= x { break }
+                tv[j] = tv[j - 1]
+                j = j - 1
+            }
+            tv[j] = x
+            i = i + 1
+        }
+        out("time: passes ") outd(passes) out(" median_ns ") outd(tv[passes / 2])
+        out(" ns_per_record ") outq(tv[passes / 2], rp_trn - rp_first_op) nl()
+    }
+    return 0
+}
+
+fn cstr_is(uint64 a, uint64 b) -> uint64 {
+    uint64 i = 0
+    while load8(a + i) == load8(b + i) {
+        if load8(a + i) == 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+fn parse_dec(uint64 s) -> uint64 {
+    uint64 v = 0
+    uint64 i = 0
+    while load8(s + i) >= 48 {
+        if load8(s + i) > 57 { return 0 }
+        v = v * 10 + load8(s + i) - 48
+        i = i + 1
+    }
+    if load8(s + i) != 0 { return 0 }
+    return v
+}

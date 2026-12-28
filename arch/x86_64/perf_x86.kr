@@ -1,0 +1,579 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arch/x86_64/perf_x86.kr -- the `perf` shell command: where a program's time goes.
+//
+// BUILT FOR ONE QUESTION, asked by the user on 2026-12-28: krc compiling itself
+// inside ApexRift makes tens of thousands of system calls -- is the time in the
+// traps, in the kernel's first-fit allocator, in its poisoning, or in the
+// compiler's own code? tools/perf-selfcompile.sh drives this to answer it, and
+// keeps answering it for the two optimisation tasks that come after.
+//
+// FOUR INSTRUMENTS, each off until asked for, each costing a compare when off:
+//
+//   perf on          every syscall counted and timed (rdtsc around the handler
+//                    body) by slot; the arena's allocations timed and split into
+//                    search / poison / coalesce / peak walk (core/arena.kr's and
+//                    core/heap_core.kr's clock hooks, pointed at perf_clock).
+//   perf trace       on, plus a record of every arena operation (core/arena.kr's
+//                    trace) for tools/allocreplay.kr to replay on the host.
+//   perf prof <hz>   a sampling profile: on each timer interrupt taken from ring
+//                    3 during `run`, the interrupted RIP. hz above 100 reprograms
+//                    the PIT and advances tick_count only on every (hz/100)th
+//                    interrupt, so every clock in the kernel keeps its 100 Hz.
+//   perf trapbench   the round trip of a null system call from ring 3, through
+//                    both doors, timed by the ring-3 code itself.
+//
+// ALWAYS ON, because two rdtsc per launch is nothing: the cycles of the last
+// `run`/`run0` (the program only -- not the shell's load of the image), shown by
+// `perf show`. That is the number the baseline's medians are made of, taken with
+// every other instrument OFF so the baseline is the machine and not the probe.
+//
+// `perf dump` writes everything to port 0xE9 (QEMU's -debugcon) as one binary
+// stream -- a 1.4 MB trace does not belong on the serial console. The format is
+// tagged sections of u64 words, decoded by tools/perf_report.py and, for the
+// TRCE section, by tools/allocreplay.kr.
+//
+// WHAT THE SAMPLES CANNOT SEE, stated where the sampler is: `int 0x80` enters
+// through an INTERRUPT gate, so IF is clear for the whole service and a timer
+// interrupt that falls inside a syscall is held by the PIC until iretq. It is
+// then taken at the first user instruction after the `int 0x80`. So kernel time
+// does not vanish from the profile -- it is charged to the instruction after
+// the trap, inside the shim's sysN functions -- but several ticks inside one
+// long service collapse into one (the PIC latches a single request). The rdtsc
+// accounting of `perf on` is the primary measure of kernel time; the profile is
+// for the user side.
+
+static uint64 PERF_SLOTS = 17          // 0 = refused/unknown number, 1..16 the services
+
+// 556 -- `perf prof <hz>` outside 100..10000 or not a multiple of 100 (the tick
+//        must stay an exact divisor of the sample rate).
+static uint64 E_PERF_HZ = 556
+// 557 -- `perf trace` could not record the heap as it stands: the snapshot did
+//        not fit the trace buffer, and a replay cannot start from a heap it lacks.
+static uint64 E_PERF_TRACE_FULL = 557
+// 558 -- `perf trapbench`'s ring-3 loop did not exit 0, so there is no figure.
+static uint64 E_PERF_BENCH = 558
+
+// syscall accounting
+static uint64 perf_sys_on = 0
+static u64[17] perf_sc_n
+static u64[17] perf_sc_cyc
+
+// the run bracket (always on)
+static uint64 perf_in_run = 0
+static uint64 perf_run_t0 = 0
+static uint64 perf_last_cyc = 0
+static uint64 perf_last_ticks = 0
+static uint64 perf_run_tick0 = 0
+static uint64 perf_last_peak = 0
+static uint64 perf_img_base = 0        // where the running image's offset 0 sat (for the RIP map)
+static uint64 perf_img_len = 0
+
+// the sampler
+static uint64 perf_prof_on = 0
+static uint64 perf_prof_hz = 100
+static uint64 perf_div = 1
+static uint64 perf_sub = 0
+static uint64 perf_smp_buf = 0
+static uint64 perf_smp_cap = 0
+static uint64 perf_smp_n = 0
+static uint64 perf_smp_lost = 0
+static uint64 perf_smp_kernel = 0
+static uint64 PERF_SMP_CAP = 262144
+
+// the trace
+static uint64 perf_trc_buf = 0
+static uint64 PERF_TRC_CAP = 524288    // records of 24 bytes: 12 MiB of kernel heap
+static uint64 perf_trc_blocks = 0
+
+// the trap bench
+static uint64 perf_tb_int80 = 0
+static uint64 perf_tb_sysc = 0
+static uint64 perf_tb_loop = 0
+static uint64 perf_tb_n = 0
+
+// the clock calibration
+static uint64 perf_hz = 0
+static uint64 perf_clk_ovh = 0
+
+// THE CLOCK the arena's hooks call through call_ptr: fn() -> uint64.
+fn perf_clock() -> uint64 { return rdtsc() }
+
+// Called from sys_dispatch around sys_dispatch_body while `perf on`. The count
+// goes in BEFORE the body: proc_exit never returns, and a program's exit is still
+// a syscall it made. The frame's saved rax is the number on both sides -- the
+// stub never writes the result back over it.
+fn perf_sys_slot(uint64 frame) -> uint64 {
+    uint64 slot = load64(frame + SF_RAX)
+    if slot >= PERF_SLOTS { slot = 0 }
+    return slot
+}
+fn perf_sys_pre(uint64 frame) -> uint64 {
+    uint64 slot = perf_sys_slot(frame)
+    perf_sc_n[slot] = perf_sc_n[slot] + 1
+    return rdtsc()
+}
+fn perf_sys_post(uint64 frame, uint64 t0) {
+    uint64 t1 = rdtsc()
+    uint64 slot = perf_sys_slot(frame)
+    perf_sc_cyc[slot] = perf_sc_cyc[slot] + (t1 - t0)
+}
+
+fn perf_slot_name(uint64 s) -> uint64 {
+    if s == 1 { return "con_write" }
+    if s == 2 { return "f_open" }
+    if s == 3 { return "f_read" }
+    if s == 4 { return "f_write" }
+    if s == 5 { return "f_close" }
+    if s == 6 { return "f_size" }
+    if s == 7 { return "mem_alloc" }
+    if s == 8 { return "mem_free" }
+    if s == 9 { return "proc_exit" }
+    if s == 10 { return "cmdline" }
+    if s == 11 { return "time_ns" }
+    if s == 12 { return "progname" }
+    if s == 13 { return "ui_13" }
+    if s == 14 { return "ui_14" }
+    if s == 15 { return "ui_15" }
+    if s == 16 { return "ui_16" }
+    return "bad_number"
+}
+
+// THE TIMER'S SIDE. Returns 1 when this interrupt is also one of the kernel's
+// 100 Hz ticks, 0 when it exists only for the sampler (the caller then EOIs and
+// returns without touching tick_count or the kill verdicts).
+fn perf_tick(uint64 frame) -> uint64 {
+    if perf_in_run != 0 {
+        if (load64(frame + 128) & 3) == 3 {
+            if perf_smp_n < perf_smp_cap {
+                store64(perf_smp_buf + perf_smp_n * 16, load64(frame + 120))
+                store64(perf_smp_buf + perf_smp_n * 16 + 8, perf_caller(load64(frame + 144)))
+                perf_smp_n = perf_smp_n + 1
+            } else {
+                perf_smp_lost = perf_smp_lost + 1
+            }
+        } else {
+            perf_smp_kernel = perf_smp_kernel + 1
+        }
+    }
+    perf_sub = perf_sub + 1
+    if perf_sub >= perf_div { perf_sub = 0  return 1 }
+    return 0
+}
+
+// THE CALLER, BY A STACK SCAN, because krc keeps no frame pointer to walk. The
+// first of the 16 words at the user's rsp that points into the running image
+// just past a `call rel32` (E8 five bytes back) is taken as the return address.
+// For a leaf -- tok_text_len and its kind, the hot functions -- that is its
+// caller exactly; deeper in a frame it can be a stale word, so the report calls
+// it the likely caller. Only read when the 128 bytes are inside the arena: the
+// rsp is the program's, and nothing here may fault on its behalf.
+fn perf_caller(uint64 rsp) -> uint64 {
+    if ar_arena_contains(rsp, 128) == 0 { return 0 }
+    uint64 i = 0
+    while i < 16 {
+        uint64 v = load64(rsp + i * 8)
+        if v >= perf_img_base + 5 {
+            if v < perf_img_base + perf_img_len {
+                if load8(v - 5) == 0xE8 { return v }
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// THE RUN BRACKET, around the program only (not the shell's load of the image,
+// which is ArFS work the compile does not do). ring3_run reclaims the arena
+// inside itself, so the end is after the reclaim.
+fn perf_run_begin() {
+    perf_img_base = arx_last_prot_base()
+    perf_img_len = arx_last_prot_len()
+    perf_in_run = 1
+    perf_run_tick0 = tick_count
+    perf_run_t0 = rdtsc()
+}
+fn perf_run_end() {
+    perf_last_cyc = rdtsc() - perf_run_t0
+    perf_in_run = 0
+    perf_last_ticks = tick_count - perf_run_tick0
+    perf_last_peak = arena_peak_bytes()
+}
+
+fn perf_reset() {
+    uint64 i = 0
+    while i < PERF_SLOTS {
+        perf_sc_n[i] = 0
+        perf_sc_cyc[i] = 0
+        i = i + 1
+    }
+    arena_perf_alloc_n = 0
+    arena_perf_alloc_cyc = 0
+    arena_perf_coal_n = 0
+    arena_perf_coal_cyc = 0
+    arena_perf_peak_cyc = 0
+    heap_perf_fit_cyc = 0
+    heap_perf_poison_cyc = 0
+    heap_perf_poison_bytes = 0
+    perf_smp_n = 0
+    perf_smp_lost = 0
+    perf_smp_kernel = 0
+}
+
+// TSC ticks per second, against the PIT (crcb_calibrate), and the cost of one
+// clock read (the minimum of back-to-back pairs) -- the floor under every
+// per-call figure this file prints.
+fn perf_calibrate() {
+    if perf_hz == 0 { perf_hz = crcb_calibrate() }
+    uint64 best = 0xFFFFFFFFFFFFFFFF
+    uint64 i = 0
+    while i < 64 {
+        uint64 a = rdtsc()
+        uint64 b = rdtsc()
+        if b - a < best { best = b - a }
+        i = i + 1
+    }
+    perf_clk_ovh = best
+}
+
+fn perf_set_on(uint64 on) {
+    if on != 0 {
+        perf_sys_on = 1
+        arena_perf_clk = fn_addr("perf_clock")
+    } else {
+        perf_sys_on = 0
+        arena_perf_clk = 0
+    }
+}
+
+fn perf_pit(uint64 hz) {
+    uint64 div = 1193182 / hz
+    outb(0x43, 0x36)
+    outb(0x40, div & 0xFF)
+    outb(0x40, (div >> 8) & 0xFF)
+}
+
+// 0 on success, else the error code (E_PERF_HZ).
+fn perf_prof_start(uint64 hz) -> uint64 {
+    if hz < 100 { return E_PERF_HZ }
+    if hz > 10000 { return E_PERF_HZ }
+    if (hz % 100) != 0 { return E_PERF_HZ }
+    if perf_smp_buf == 0 {
+        perf_smp_buf = alloc(PERF_SMP_CAP * 16)    // (rip, likely caller) per sample
+        perf_smp_cap = PERF_SMP_CAP
+    }
+    perf_smp_n = 0
+    perf_smp_lost = 0
+    perf_smp_kernel = 0
+    uint64 fl = save_flags_cli()
+    perf_div = hz / 100
+    perf_sub = 0
+    perf_prof_hz = hz
+    perf_prof_on = 1
+    perf_pit(hz)
+    restore_flags(fl)
+    return 0
+}
+fn perf_prof_stop() {
+    uint64 fl = save_flags_cli()
+    perf_prof_on = 0
+    perf_div = 1
+    perf_sub = 0
+    pit_init()
+    restore_flags(fl)
+}
+
+fn perf_trace_start() -> uint64 {
+    if perf_trc_buf == 0 { perf_trc_buf = alloc(PERF_TRC_CAP * 24) }
+    perf_trc_blocks = arena_trace_start(perf_trc_buf, PERF_TRC_CAP)
+    if perf_trc_blocks == 0 { return E_PERF_TRACE_FULL }
+    return 0
+}
+
+// --- the trap bench -----------------------------------------------------------
+//
+// Ring-3 code that times N system calls with rdtsc ITSELF, so the figure is the
+// full round trip a program pays -- the gate, the IST switch, fifteen pushes,
+// sys_dispatch's bookkeeping, the pops and the iretq (or SYSCALL/SYSRET) -- and
+// not a kernel-side estimate of it. Number 0, the refused one, so the handler
+// body is the decode alone.
+//
+//      0: 49 BD <imm64>        mov r13, results
+//     10: 41 BC <imm32>        mov r12d, N
+//     16: 0F 31                rdtsc
+//     18: 48 C1 E2 20          shl rdx, 32
+//     22: 48 09 D0             or rax, rdx
+//     25: 49 89 C6             mov r14, rax
+//     28: B8 00 00 00 00       mov eax, 0           ; loop:
+//     33: CD 80 | 0F 05 | 90 90  int 0x80 | syscall | two nops (the loop's own cost)
+//     35: 49 FF CC             dec r12
+//     38: 75 F2                jnz loop
+//     40: 0F 31                rdtsc
+//     42: 48 C1 E2 20          shl rdx, 32
+//     46: 48 09 D0             or rax, rdx
+//     49: 4C 29 F0             sub rax, r14
+//     52: 49 89 45 00          mov [r13], rax
+//     56: B8 09 00 00 00       mov eax, 9           ; proc_exit(0)
+//     61: 31 FF                xor edi, edi
+//     63: CD 80                int 0x80
+//
+// r12-r14 survive both doors: syscall_stub and syscall_fast_stub save and
+// restore every general register but rax (and rcx/r11, which this never reads).
+static uint64 PERF_TB_N = 20000
+
+fn perf_tb_bytes(uint64 code, uint64 b0, uint64 b1, uint64 res, uint64 n) {
+    uint64 i = 0
+    store8(code + 0, 0x49) store8(code + 1, 0xBD)
+    while i < 8 { store8(code + 2 + i, (res >> (i * 8)) & 0xFF)  i = i + 1 }
+    store8(code + 10, 0x41) store8(code + 11, 0xBC)
+    i = 0
+    while i < 4 { store8(code + 12 + i, (n >> (i * 8)) & 0xFF)  i = i + 1 }
+    store8(code + 16, 0x0F) store8(code + 17, 0x31)
+    store8(code + 18, 0x48) store8(code + 19, 0xC1) store8(code + 20, 0xE2) store8(code + 21, 0x20)
+    store8(code + 22, 0x48) store8(code + 23, 0x09) store8(code + 24, 0xD0)
+    store8(code + 25, 0x49) store8(code + 26, 0x89) store8(code + 27, 0xC6)
+    store8(code + 28, 0xB8) store8(code + 29, 0) store8(code + 30, 0) store8(code + 31, 0) store8(code + 32, 0)
+    store8(code + 33, b0) store8(code + 34, b1)
+    store8(code + 35, 0x49) store8(code + 36, 0xFF) store8(code + 37, 0xCC)
+    store8(code + 38, 0x75) store8(code + 39, 0xF2)
+    store8(code + 40, 0x0F) store8(code + 41, 0x31)
+    store8(code + 42, 0x48) store8(code + 43, 0xC1) store8(code + 44, 0xE2) store8(code + 45, 0x20)
+    store8(code + 46, 0x48) store8(code + 47, 0x09) store8(code + 48, 0xD0)
+    store8(code + 49, 0x4C) store8(code + 50, 0x29) store8(code + 51, 0xF0)
+    store8(code + 52, 0x49) store8(code + 53, 0x89) store8(code + 54, 0x45) store8(code + 55, 0x00)
+    store8(code + 56, 0xB8) store8(code + 57, 9) store8(code + 58, 0) store8(code + 59, 0) store8(code + 60, 0)
+    store8(code + 61, 0x31) store8(code + 62, 0xFF)
+    store8(code + 63, 0xCD) store8(code + 64, 0x80)
+}
+
+// One timed run of the loop with door bytes b0 b1: total cycles for N calls, or
+// 0 if the program did not exit cleanly (the bench then reports nothing).
+fn perf_tb_once(uint64 code, uint64 b0, uint64 b1) -> uint64 {
+    uint64 res = code + 2048
+    store64(res, 0)
+    perf_tb_bytes(code, b0, b1, res, PERF_TB_N)
+    uint64 r = ring3_run(code, svc_stack_top(), 0)
+    comp_end(r, "perf")
+    if r != 0 { return 0 }
+    return load64(res)
+}
+
+// The median of five, per call.
+fn perf_tb_median(uint64 code, uint64 b0, uint64 b1) -> uint64 {
+    u64[5] v
+    uint64 i = 0
+    while i < 5 {
+        v[i] = perf_tb_once(code, b0, b1)
+        if v[i] == 0 { return 0 }
+        i = i + 1
+    }
+    // insertion sort, five elements
+    i = 1
+    while i < 5 {
+        uint64 x = v[i]
+        uint64 j = i
+        while j > 0 {
+            if v[j - 1] <= x { break }
+            v[j] = v[j - 1]
+            j = j - 1
+        }
+        v[j] = x
+        i = i + 1
+    }
+    return v[2] / PERF_TB_N
+}
+
+fn perf_trapbench() -> uint64 {
+    uint64 code = arena_alloc(4096)
+    if code == 0 { return E_ARENA_EXHAUSTED }
+    uint64 was = perf_sys_on
+    perf_set_on(0)
+    perf_tb_n = PERF_TB_N
+    perf_tb_loop = perf_tb_median(code, 0x90, 0x90)
+    perf_tb_int80 = perf_tb_median(code, 0xCD, 0x80)
+    perf_tb_sysc = 0
+    if sysfast_enabled() != 0 { perf_tb_sysc = perf_tb_median(code, 0x0F, 0x05) }
+    perf_set_on(was)
+    arena_free(code)
+    if perf_tb_int80 == 0 { return E_PERF_BENCH }
+    return 0
+}
+
+// --- printing -------------------------------------------------------------------
+
+fn perf_kv(uint64 k, uint64 v) { puts(k) put_u64(v) nl() }
+
+fn perf_show() {
+    if perf_hz == 0 { perf_calibrate() }
+    perf_kv("perf tsc_hz           ", perf_hz)
+    perf_kv("perf clock_overhead   ", perf_clk_ovh)
+    perf_kv("perf last_run_cycles  ", perf_last_cyc)
+    perf_kv("perf last_run_ticks   ", perf_last_ticks)
+    perf_kv("perf arena_peak       ", perf_last_peak)
+    puts("perf instruments     on=") put_u64(perf_sys_on)
+    puts(" trace=") put_u64(arena_trace_n) puts("/lost ") put_u64(arena_trace_lost)
+    puts(" prof_hz=") if perf_prof_on != 0 { put_u64(perf_prof_hz) } else { put_u64(0) }
+    nl()
+    uint64 tn = 0
+    uint64 tc = 0
+    uint64 i = 0
+    while i < PERF_SLOTS {
+        if perf_sc_n[i] != 0 {
+            puts("perf sys ") put_u64(i) puts(" ") puts(perf_slot_name(i))
+            puts(" n=") put_u64(perf_sc_n[i])
+            puts(" cyc=") put_u64(perf_sc_cyc[i])
+            puts(" per=") put_u64(perf_sc_cyc[i] / perf_sc_n[i])
+            nl()
+            tn = tn + perf_sc_n[i]
+            tc = tc + perf_sc_cyc[i]
+        }
+        i = i + 1
+    }
+    perf_kv("perf sys_total_n      ", tn)
+    perf_kv("perf sys_total_cyc    ", tc)
+    perf_kv("perf alloc_n          ", arena_perf_alloc_n)
+    perf_kv("perf alloc_cyc        ", arena_perf_alloc_cyc)
+    perf_kv("perf alloc_fit_cyc    ", heap_perf_fit_cyc)
+    perf_kv("perf alloc_poison_cyc ", heap_perf_poison_cyc)
+    perf_kv("perf alloc_poison_b   ", heap_perf_poison_bytes)
+    perf_kv("perf alloc_coal_n     ", arena_perf_coal_n)
+    perf_kv("perf alloc_coal_cyc   ", arena_perf_coal_cyc)
+    perf_kv("perf alloc_peak_cyc   ", arena_perf_peak_cyc)
+    // THE HEAP AS IT IS NOW, the state a replay of the whole trace must reach.
+    perf_kv("perf heap_blocks      ", arena_block_count())
+    perf_kv("perf heap_inuse       ", arena_in_use())
+    puts("perf heap_digest       ") put_hex(arena_state_digest()) nl()
+    perf_kv("perf samples          ", perf_smp_n)
+    perf_kv("perf samples_lost     ", perf_smp_lost)
+    perf_kv("perf samples_kernel   ", perf_smp_kernel)
+    if perf_tb_n != 0 {
+        perf_kv("perf trap_int80_cyc   ", perf_tb_int80)
+        perf_kv("perf trap_syscall_cyc ", perf_tb_sysc)
+        perf_kv("perf trap_loop_cyc    ", perf_tb_loop)
+    }
+}
+
+// --- the dump -----------------------------------------------------------------
+
+fn perf_out64(uint64 v) {
+    uint64 i = 0
+    while i < 8 { outb(0xE9, (v >> (i * 8)) & 0xFF)  i = i + 1 }
+}
+// A section: an 8-byte tag (ASCII, NUL-padded, as a little-endian u64) and the
+// number of u64 words that follow.
+fn perf_sect(uint64 tag, uint64 words) { perf_out64(tag)  perf_out64(words) }
+
+static uint64 PERF_TAG_MAGIC = 0x31464552504B5041   // "APKPREF1" read LE: the stream's first word
+static uint64 PERF_TAG_HDR  = 0x0000000052444850    // "PHDR"
+static uint64 PERF_TAG_SYSC = 0x0000000043535950    // "PYSC"
+static uint64 PERF_TAG_ALOC = 0x000000434F4C4150    // "PALOC"
+static uint64 PERF_TAG_TRCE = 0x0000004543525450    // "PTRCE"
+static uint64 PERF_TAG_SMPL = 0x0000004C504D5350    // "PSMPL"
+static uint64 PERF_TAG_END  = 0x0000000000444E45    // "END"
+
+fn perf_dump() {
+    if perf_hz == 0 { perf_calibrate() }
+    perf_out64(PERF_TAG_MAGIC)
+    perf_sect(PERF_TAG_HDR, 20)
+    perf_out64(1)                       // 0  format version
+    perf_out64(perf_hz)                 // 1
+    perf_out64(perf_last_cyc)           // 2
+    perf_out64(perf_img_base)           // 3  where the last image's offset 0 sat
+    perf_out64(perf_img_len)            // 4
+    perf_out64(perf_prof_hz)            // 5
+    perf_out64(arena_heap_lo())         // 6
+    perf_out64(arena_heap_hi() - arena_heap_lo())  // 7
+    perf_out64(arena_trace_n)           // 8
+    perf_out64(arena_trace_lost)        // 9
+    perf_out64(perf_smp_n)              // 10
+    perf_out64(perf_smp_lost)           // 11
+    perf_out64(perf_smp_kernel)         // 12
+    perf_out64(arena_state_digest())    // 13  the heap now: a replay must end here
+    perf_out64(perf_last_ticks)         // 14
+    perf_out64(perf_clk_ovh)            // 15
+    perf_out64(perf_tb_int80)           // 16
+    perf_out64(perf_tb_sysc)            // 17
+    perf_out64(perf_tb_loop)            // 18
+    perf_out64(perf_last_peak)          // 19
+    perf_sect(PERF_TAG_SYSC, PERF_SLOTS * 2)
+    uint64 i = 0
+    while i < PERF_SLOTS {
+        perf_out64(perf_sc_n[i])
+        perf_out64(perf_sc_cyc[i])
+        i = i + 1
+    }
+    perf_sect(PERF_TAG_ALOC, 8)
+    perf_out64(arena_perf_alloc_n)
+    perf_out64(arena_perf_alloc_cyc)
+    perf_out64(heap_perf_fit_cyc)
+    perf_out64(heap_perf_poison_cyc)
+    perf_out64(heap_perf_poison_bytes)
+    perf_out64(arena_perf_coal_n)
+    perf_out64(arena_perf_coal_cyc)
+    perf_out64(arena_perf_peak_cyc)
+    uint64 tn = 0
+    if perf_trc_buf != 0 { tn = arena_trace_n }
+    perf_sect(PERF_TAG_TRCE, tn * 3)
+    i = 0
+    while i < tn * 3 {
+        perf_out64(load64(perf_trc_buf + i * 8))
+        i = i + 1
+    }
+    perf_sect(PERF_TAG_SMPL, perf_smp_n * 2)
+    i = 0
+    while i < perf_smp_n * 2 {
+        perf_out64(load64(perf_smp_buf + i * 8))
+        i = i + 1
+    }
+    perf_sect(PERF_TAG_END, 0)
+    puts("perf dump words=") put_u64(2 + 2 + 20 + 2 + PERF_SLOTS * 2 + 2 + 8 + 2 + tn * 3 + 2 + perf_smp_n * 2 + 2)
+    nl()
+}
+
+// --- the command ----------------------------------------------------------------
+
+fn perf_usage() { sh_usage("perf on|off|trace|prof <hz>|show|reset|dump|trapbench") }
+
+fn cmd_perf(uint64 args) {
+    uint64 rest = cstr_split_word(args)
+    if load8(args) == 0 { perf_usage()  return }
+    if cstr_eq(args, "on") != 0 { perf_calibrate()  perf_reset()  perf_set_on(1)  putsn("perf: on")  return }
+    if cstr_eq(args, "off") != 0 {
+        perf_set_on(0)
+        arena_trace_stop()
+        if perf_prof_on != 0 { perf_prof_stop() }
+        putsn("perf: off")
+        return
+    }
+    if cstr_eq(args, "trace") != 0 {
+        perf_calibrate()
+        perf_reset()
+        perf_set_on(1)
+        uint64 e = perf_trace_start()
+        if e != 0 { ar_set_err(e)  sh_err("perf", e)  return }
+        puts("perf: trace on, blocks=") put_u64(perf_trc_blocks) nl()
+        return
+    }
+    if cstr_eq(args, "prof") != 0 {
+        uint64 hz = cstr_parse_u64(rest, 0)
+        if load8(rest) == 0 { hz = 1000 }
+        uint64 e2 = perf_prof_start(hz)
+        if e2 != 0 { ar_set_err(e2)  sh_err("perf", e2)  return }
+        puts("perf: prof hz=") put_u64(hz) nl()
+        return
+    }
+    if cstr_eq(args, "show") != 0 { perf_show()  return }
+    if cstr_eq(args, "reset") != 0 { perf_reset()  putsn("perf: reset")  return }
+    if cstr_eq(args, "dump") != 0 { perf_dump()  return }
+    if cstr_eq(args, "trapbench") != 0 {
+        if perf_hz == 0 { perf_calibrate() }
+        uint64 e3 = perf_trapbench()
+        if e3 != 0 { ar_set_err(e3)  sh_err("perf", e3)  return }
+        puts("perf trapbench n=") put_u64(perf_tb_n)
+        puts(" int80=") put_u64(perf_tb_int80)
+        puts(" syscall=") put_u64(perf_tb_sysc)
+        puts(" loop=") put_u64(perf_tb_loop)
+        nl()
+        return
+    }
+    perf_usage()
+}

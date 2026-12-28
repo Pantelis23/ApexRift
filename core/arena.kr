@@ -116,6 +116,7 @@ fn arena_heap_init() {
 // out of the upload's reach -- there is nothing to redo.
 fn arena_heap_reset() {
     if ar_arena_len <= AR_STACK_BYTES { return }
+    arena_trace_put(5, 0, 0)
     store64(arena_heap_lo(), ar_arena_len - AR_STACK_BYTES - 16)
     store64(arena_heap_lo() + 8, 0)
     arena_ready = 1
@@ -163,11 +164,24 @@ fn arena_oom(uint64 n) -> uint64 {
 // request never occupied anything, and counting it would report a peak the
 // region never actually held.
 fn arena_note_peak() {
+    uint64 t0 = heap_perf_now()
     uint64 u = arena_in_use()
     if u > arena_peak { arena_peak = u }
+    if heap_perf_clk != 0 { arena_perf_peak_cyc = arena_perf_peak_cyc + (heap_perf_now() - t0) }
 }
 
+// THE ORDINARY PATH IS ONE COMPARE LONGER, and that is all a measurement
+// costs when nobody is taking one. Either instrument -- the cycle clock or the
+// trace -- routes through arena_alloc_perf, which calls the SAME body; there is
+// no second allocator to drift from this one.
 fn arena_alloc(uint64 n) -> uint64 {
+    if arena_perf_clk == 0 {
+        if arena_trace_buf == 0 { return arena_alloc_body(n) }
+    }
+    return arena_alloc_perf(n)
+}
+
+fn arena_alloc_body(uint64 n) -> uint64 {
     if arena_ready == 0 { return 0 }
     if n == 0 { return 0 }
     if ar_heap_size_overflows(n) != 0 { return arena_oom(n) }
@@ -178,7 +192,7 @@ fn arena_alloc(uint64 n) -> uint64 {
     if p != 0 { arena_note_peak()  return p }
     if arena_dirty != 0 {
         arena_dirty = 0
-        heap_coalesce_in(arena_heap_lo(), end)
+        arena_coalesce_timed(end)
         // NOT a bare `return heap_fit_in(...)` any more: that expression is a
         // SUCCESS as often as it is a failure, so the record has to see which.
         p = heap_fit_in(arena_heap_lo(), end, want)
@@ -216,6 +230,8 @@ fn arena_alloc(uint64 n) -> uint64 {
 // the arena is corrupt, and stopping is the only safe response.
 fn arena_reclaim(uint64 k0, uint64 k1, uint64 k2, uint64 k3) -> uint64 {
     if arena_ready == 0 { return 0 }
+    arena_trace_put(3, k0 - arena_heap_lo(), k1 - arena_heap_lo())
+    arena_trace_put(4, k2 - arena_heap_lo(), k3 - arena_heap_lo())
     uint64 end = arena_heap_hi()
     uint64 b = arena_heap_lo()
     uint64 n = 0
@@ -267,6 +283,7 @@ fn arena_in_use() -> uint64 {
 fn arena_free(uint64 p) -> uint64 {
     if p == 0 { return 0 }
     if arena_ready == 0 { return 0 }
+    arena_trace_put(2, p - arena_heap_lo(), 0)
     // The header sits 16 bytes below the payload, so the BLOCK must be inside
     // the arena, not merely the pointer.
     // The HEAP sub-range, not the whole arena: the stack is not the allocator's
@@ -281,8 +298,9 @@ fn arena_free(uint64 p) -> uint64 {
 fn arena_largest_free() -> uint64 {
     if arena_ready == 0 { return 0 }
     uint64 end = arena_heap_hi()
+    arena_trace_put(6, 0, 0)
     arena_dirty = 0
-    heap_coalesce_in(arena_heap_lo(), end)
+    arena_coalesce_timed(end)
     uint64 b = arena_heap_lo()
     uint64 best = 0
     while b < end {
@@ -295,3 +313,145 @@ fn arena_largest_free() -> uint64 {
     return best
 }
 
+
+
+// --- THE PERF INSTRUMENTS (tools/perf-selfcompile.sh) -----------------------
+//
+// Two of them, both OFF unless an embedder turns them on, and both
+// dependency-free so every importer of this file (the kernel, begonia, the
+// arm64 harnesses) links unchanged:
+//
+//   arena_perf_clk   a cycle clock, fn() -> uint64, called through call_ptr.
+//                    Times the whole allocation and, through heap_perf_clk,
+//                    its halves: search, poison, coalesce, the peak walk.
+//   arena_trace_buf  a buffer the embedder owns: one 24-byte record per
+//                    arena operation, so tools/allocreplay.kr can replay the
+//                    exact sequence against this very file on a host.
+//
+// TRACE RECORDS, three u64 each: op, a, b. Pointers are OFFSETS from
+// arena_heap_lo() (wrapping), so a replay at another base address is the same
+// replay. The replay checks every allocation lands at the recorded offset.
+//
+//   1 ALLOC   a = bytes asked, b = payload offset (0 = refused)
+//   2 FREE    a = payload offset as passed (refused ones too)
+//   3 RECLAIM a = keep0, b = keep1     followed by
+//   4 (keep)  a = keep2, b = keep3     (offsets, wrapping; a NULL keep is -lo)
+//   5 RESET   the free list was rebuilt as one block
+//   6 COALESCE an explicit sweep (arena_largest_free)
+//   7 BEGIN   a = heap span bytes, b = arena_dirty      followed by the
+//   8 BLOCK   a = size, b = used    one per block: the heap as it stood
+//
+// Records past the capacity are COUNTED, not written (arena_trace_lost): a
+// replay of a truncated trace would be a replay of a different program, so a
+// nonzero count makes the trace unusable and the embedder must say so.
+static uint64 arena_perf_clk = 0
+static uint64 arena_perf_alloc_n = 0
+static uint64 arena_perf_alloc_cyc = 0
+static uint64 arena_perf_coal_n = 0
+static uint64 arena_perf_coal_cyc = 0
+static uint64 arena_perf_peak_cyc = 0
+static uint64 arena_trace_buf = 0
+static uint64 arena_trace_cap = 0
+static uint64 arena_trace_n = 0
+static uint64 arena_trace_lost = 0
+
+fn arena_alloc_perf(uint64 n) -> uint64 {
+    heap_perf_clk = arena_perf_clk
+    uint64 t0 = heap_perf_now()
+    uint64 p = arena_alloc_body(n)
+    if arena_perf_clk != 0 {
+        arena_perf_alloc_n = arena_perf_alloc_n + 1
+        arena_perf_alloc_cyc = arena_perf_alloc_cyc + (heap_perf_now() - t0)
+    }
+    heap_perf_clk = 0
+    uint64 off = 0
+    if p != 0 { off = p - arena_heap_lo() }
+    arena_trace_put(1, n, off)
+    return p
+}
+
+fn arena_coalesce_timed(uint64 end) {
+    uint64 t0 = heap_perf_now()
+    heap_coalesce_in(arena_heap_lo(), end)
+    if heap_perf_clk != 0 {
+        arena_perf_coal_n = arena_perf_coal_n + 1
+        arena_perf_coal_cyc = arena_perf_coal_cyc + (heap_perf_now() - t0)
+    }
+}
+
+fn arena_trace_put(uint64 op, uint64 a, uint64 b) {
+    if arena_trace_buf == 0 { return }
+    if arena_trace_n >= arena_trace_cap { arena_trace_lost = arena_trace_lost + 1  return }
+    uint64 e = arena_trace_buf + arena_trace_n * 24
+    store64(e, op)
+    store64(e + 8, a)
+    store64(e + 16, b)
+    arena_trace_n = arena_trace_n + 1
+}
+
+// START A TRACE: the heap as it stands now, block by block, then every
+// operation from here on. `buf` holds `cap` records and belongs to the caller.
+// Returns the number of blocks written, or 0 if they did not fit (the trace is
+// then off: a replay cannot start from a heap it does not have).
+fn arena_trace_start(uint64 buf, uint64 cap) -> uint64 {
+    arena_trace_buf = 0
+    arena_trace_n = 0
+    arena_trace_lost = 0
+    if arena_ready == 0 { return 0 }
+    if buf == 0 { return 0 }
+    arena_trace_cap = cap
+    arena_trace_buf = buf
+    uint64 end = arena_heap_hi()
+    arena_trace_put(7, end - arena_heap_lo(), arena_dirty)
+    uint64 b = arena_heap_lo()
+    uint64 nb = 0
+    while b < end {
+        uint64 sz = load64(b)
+        arena_trace_put(8, sz, load64(b + 8))
+        nb = nb + 1
+        if sz == 0 { b = end } else { b = b + 16 + sz }
+    }
+    if arena_trace_lost != 0 { arena_trace_buf = 0  return 0 }
+    return nb
+}
+fn arena_trace_stop() { arena_trace_buf = 0 }
+
+// A digest of the heap's block list -- every (size, used) pair in order --
+// FNV-1a over the 16 bytes of each header. Equal digests from the guest and from
+// a host replay are the claim that the replay reproduced the heap, not merely
+// ended at the same byte count.
+fn arena_state_digest() -> uint64 {
+    uint64 h = 0xcbf29ce484222325
+    if arena_ready == 0 { return h }
+    uint64 end = arena_heap_hi()
+    uint64 b = arena_heap_lo()
+    while b < end {
+        uint64 sz = load64(b)
+        uint64 used = 0
+        if load64(b + 8) != 0 { used = 1 }
+        uint64 i = 0
+        while i < 8 {
+            h = (h ^ ((sz >> (i * 8)) & 0xFF)) * 0x100000001b3
+            i = i + 1
+        }
+        h = (h ^ used) * 0x100000001b3
+        if sz == 0 { return h }
+        b = b + 16 + sz
+    }
+    return h
+}
+
+// How many blocks the heap is cut into right now: the length of every walk.
+fn arena_block_count() -> uint64 {
+    if arena_ready == 0 { return 0 }
+    uint64 end = arena_heap_hi()
+    uint64 b = arena_heap_lo()
+    uint64 n = 0
+    while b < end {
+        uint64 sz = load64(b)
+        n = n + 1
+        if sz == 0 { return n }
+        b = b + 16 + sz
+    }
+    return n
+}

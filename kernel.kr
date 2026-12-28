@@ -57,6 +57,7 @@ import "tests/fixtures/arx_svc_fixture.kr"
 import "tests/fixtures/arx_exit_fixture.kr"
 import "core/arxsvc.kr"
 import "arch/x86_64/arxsvc_x86.kr"
+import "arch/x86_64/perf_x86.kr"
 // SP1 Plan B: UI services 13-16. The compositor is shared and architecture-neutral; the PC layer
 // answers its hooks with this desktop (D2). Exactly one layer per kernel.
 import "core/compositor.kr"
@@ -2405,6 +2406,7 @@ fn cmd_help() {
     putsn("  dindtest            write, verify and free a 14 MiB file")
     putsn("  fsspan              prove the 2nd bitmap block on a > 128 MiB volume")
     putsn("  crcbench            time CRC32C against a 4 KiB read; judged at the 25% budget")
+    putsn("  perf on|off|trace|prof <hz>|show|reset|dump|trapbench  where a program's time goes")
     putsn("  fsck [fix]          check the volume; fix repairs it e2fsck-style (salvage, /lost+found)")
     putsn("  fsjrn               crash-injection self-test of the FS redo-journal engine")
     putsn("  jfsprep yes         REFORMAT this device to a journalled volume and self-test it")
@@ -3595,13 +3597,17 @@ fn run_arx(uint64 arg, uint64 ring3, uint64 name) {
         // here would make run3 differ from run by two things instead of one.
         uint64 top = svc_stack_base + SVC_STACK_BYTES - 64
         top = top & 0xFFFFFFFFFFFFFFF0
+        perf_run_begin()
         rc = ring3_run(entry, top, sarg)
+        perf_run_end()
     } else {
         // GS PUT BACK FIRST, as ring3_run does for ring 3: a program that exited through the SYSCALL
         // door left it swapped, and a ring-0 program reaching that door would enter with GS base 0
         // and write through address zero (Fable B3 review M1)
         sysfast_gs_reset()
+        perf_run_begin()
         rc = svc_run_program(entry, sarg)
+        perf_run_end()
     }
     // THE ONE TEARDOWN POINT (SPEC 8, D6, D7): the program is gone (svc_kernel_rsp is 0), so no
     // compositor path can read its buffer; a surface it made is released before the image is.
@@ -6476,6 +6482,7 @@ fn dispatch(uint64 cmd, uint64 args) {
     }
     if cstr_eq(cmd, "fstest") != 0 { cmd_fstest(); return }
     if cstr_eq(cmd, "fsspan") != 0 { fs_span_test(); return }
+    if cstr_eq(cmd, "perf") != 0 { cmd_perf(args); return }
     if cstr_eq(cmd, "crcbench") != 0 {
         if fs_gate("crcbench") == 0 { return }
         if bd_backend() == BD_BACKEND_RAM {
@@ -7957,7 +7964,14 @@ fn pit_init() {
 
 // The actual work: bump the tick and acknowledge the PIC. A normal function,
 // so the compiler's frame math applies; the naked stub around it saves state.
-fn irq0_handle() {
+fn irq0_handle(uint64 frame) {
+    // THE SAMPLER (`perf prof`, arch/x86_64/perf_x86.kr) sees the interrupted
+    // frame first. Above 100 Hz most interrupts exist only for it: those are
+    // acknowledged here and are not ticks -- tick_count, the preemption budget
+    // and the UI verdicts all keep their 100 Hz.
+    if perf_prof_on != 0 {
+        if perf_tick(frame) == 0 { outb(0x20, 0x20)  return }
+    }
     tick_count = tick_count + 1
     outb(0x20, 0x20)                 // EOI to the master PIC
     // PREEMPTION. EOI FIRST, DELIBERATELY: svc_proc_exit does not return here,
@@ -8026,7 +8040,14 @@ fn irq0_stub() {
     asm { "push r13" }
     asm { "push r14" }
     asm { "push r15" }
-    irq0_handle()
+    // THE FRAME, for the sampler: the interrupted RIP at +120 and CS at +128.
+    // The same one-local, one-call shape as syscall_stub (core/syscall.kr),
+    // which is what the compiler is known to lower without touching the stack:
+    // the local lives in r10/r11, both pushed above, and the call's result is
+    // not captured, so no `mov rbx, rax` follows it.
+    uint64 frame = 0
+    asm { "mov rax, rsp" } out(rax -> frame)
+    irq0_handle(frame)
     asm { "pop r15" }
     asm { "pop r14" }
     asm { "pop r13" }

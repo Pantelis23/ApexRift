@@ -71,10 +71,56 @@ fn heap_poison(uint64 p, uint64 n) {
     memset(p, HEAP_POISON_BYTE, n)
 }
 
+// THE PERF HOOK (tools/perf-selfcompile.sh, `perf on` in the x86_64 shell).
+//
+// A cycle clock, fn() -> uint64, called through call_ptr so this file keeps its
+// one property: no dependency on anything -- not a timer, not an architecture.
+// 0 is the ordinary state and the only one outside a measurement. arena.kr sets
+// it around ITS OWN calls only (and puts it back to 0), so the kernel heap's
+// allocations, which share heap_fit_in, are never mixed into the arena's split.
+//
+// The split it measures is the one the brief asks for: the SEARCH (the
+// first-fit walk plus the split) against the POISON (the memset of the
+// payload). Off, the cost is two calls that return 0 and one compare per
+// allocation, beside a walk over every block of the heap.
+static uint64 heap_perf_clk = 0
+static uint64 heap_perf_fit_cyc = 0
+static uint64 heap_perf_poison_cyc = 0
+static uint64 heap_perf_poison_bytes = 0
+
+fn heap_perf_now() -> uint64 {
+    if heap_perf_clk == 0 { return 0 }
+    return call_ptr(heap_perf_clk)
+}
+
 // One first-fit pass over an arbitrary [base, end) region. Returns the payload
 // address, or 0 if no free block is big enough -- 0 is unambiguous because
 // every heap base in this tree is far above it.
+//
+// TWO HALVES, ONE PATH: heap_fit_take does the search and the split,
+// heap_fit_in poisons what it took. Split only so the perf hook can time the
+// halves apart; there is still exactly one splitter and exactly one poison, and
+// every caller still reaches both through this function.
 fn heap_fit_in(uint64 base, uint64 end, uint64 want) -> uint64 {
+    uint64 t0 = heap_perf_now()
+    uint64 p = heap_fit_take(base, end, want)
+    uint64 t1 = heap_perf_now()
+    // POISON THE PAYLOAD BEFORE HANDING IT OVER. See heap_poison.
+    // load64(p - 16) rather than `want`: when the block was not split the
+    // caller owns the whole of it, and the bytes past its request are exactly
+    // the ones nobody would think to initialise.
+    if p != 0 { heap_poison(p, load64(p - 16)) }
+    if heap_perf_clk != 0 {
+        heap_perf_fit_cyc = heap_perf_fit_cyc + (t1 - t0)
+        heap_perf_poison_cyc = heap_perf_poison_cyc + (heap_perf_now() - t1)
+        if p != 0 { heap_perf_poison_bytes = heap_perf_poison_bytes + load64(p - 16) }
+    }
+    return p
+}
+
+// The search and the split, nothing else: the first free block of at least
+// `want` bytes, split when the remainder can hold a header and 16 bytes.
+fn heap_fit_take(uint64 base, uint64 end, uint64 want) -> uint64 {
     uint64 b = base
     while b < end {
         uint64 sz = load64(b)
@@ -89,11 +135,6 @@ fn heap_fit_in(uint64 base, uint64 end, uint64 want) -> uint64 {
                 } else {
                     store64(b + 8, 1)                // take the whole block
                 }
-                // POISON THE PAYLOAD BEFORE HANDING IT OVER. See heap_poison.
-                // load64(b) rather than `want`: when the block was not split the
-                // caller owns the whole of it, and the bytes past its request are
-                // exactly the ones nobody would think to initialise.
-                heap_poison(b + 16, load64(b))
                 return b + 16
             }
         }

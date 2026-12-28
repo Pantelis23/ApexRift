@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/perf_prog.kr -- the program tools/check_perf.sh measures (concatenated with tools/krc_shim.kr).
+//
+// EVERY COUNT IS KNOWN IN ADVANCE, which is what lets the rows pin numbers instead of trusting the
+// instrument that produced them. Allocations: the slot table, PP_N - 1 sized from a fixed LCG, and
+// the shim's one for argv -- PP_N + 1 = 401. Frees: one each time a slot is reused, PP_N - 1 -
+// PP_SLOTS = 335 (the table and the last 64 are left to the kernel's reclaim). Then cmdline,
+// progname, one con_write and exit:
+//     syscalls = 401 + 335 + 4 = 740
+// Then pp_burn spins with no syscall long enough for the sampler to land in it many times: the
+// profile row expects pp_burn to be the hottest function, which is what proves a sampled RIP was
+// mapped to the right name.
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+static uint64 PP_N = 400
+static uint64 PP_SLOTS = 64
+static uint64 PP_BURN = 40000000
+static uint64 pp_sink = 0
+
+fn pp_burn(uint64 n) -> uint64 {
+    uint64 s = 0
+    uint64 j = 0
+    while j < n {
+        s = s + ((j * j) ^ (s >> 3))
+        j = j + 1
+    }
+    return s
+}
+
+fn main() -> uint64 {
+    uint64 live = alloc(PP_SLOTS * 8)
+    memset(live, 0, PP_SLOTS * 8)
+    uint64 x = 12345
+    uint64 i = 0
+    while i < PP_N - 1 {
+        x = x * 6364136223846793005 + 1442695040888963407
+        uint64 n = ((x >> 33) % 3000) + 1
+        uint64 p = alloc(n)
+        store8(p, 1)
+        uint64 slot = i % PP_SLOTS
+        if load64(live + slot * 8) != 0 { dealloc(load64(live + slot * 8)) }
+        store64(live + slot * 8, p)
+        i = i + 1
+    }
+    pp_sink = pp_burn(PP_BURN)
+    print_str("perfprog done\n")
+    return 0
+}
