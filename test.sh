@@ -9570,7 +9570,11 @@ if [ -f "$APXSTD" ]; then
         diff <(printf '%s\n' "$a") <(printf '%s\n' "$b") | head -8 | sed 's/^/        /'
     fi
     # The kernel decodes them as literals, so the table must also match dispatch.
-    if grep -qE "if n == 1 +\{ return svc_con_write" "$DIR/core/syscall.kr"; then
+    # Slot 1 goes through kcon_write (arch/x86_64/vgacon_x86.kr, perf-mem Task 2): svc_con_write inside
+    # one console batch, its result returned unchanged.
+    if grep -qE "if n == 1 +\{ return kcon_write\(a1, a2\) \}" "$DIR/core/syscall.kr" \
+       && grep -qE "^    uint64 r = svc_con_write\(buf, len\)$" "$DIR/arch/x86_64/vgacon_x86.kr" \
+       && [ "$(sed -n '/^fn kcon_write(/,/^}/p' "$DIR/arch/x86_64/vgacon_x86.kr" | grep -c '^    return r$')" = 1 ]; then
         PASS=$((PASS+1)); echo "  PASS: sys_dispatch still decodes 1 as con_write"
     else
         FAIL=$((FAIL+1)); echo "  FAIL: sys_dispatch no longer decodes 1 as con_write"
@@ -15314,7 +15318,10 @@ done
 for UT_M in CON_WRITE:con_write:1 F_OPEN:f_open:2 F_READ:f_read:3 F_WRITE:f_write:4 F_CLOSE:f_close:5 F_SIZE:f_size:6 MEM_ALLOC:mem_alloc:7 MEM_FREE:mem_free:8 PROC_EXIT:proc_exit:9 CMDLINE:cmdline:10 TIME_NS:time_ns:11 PROGNAME:progname:12 SURFACE_INFO::13 PRESENT::14 EVENT_WAIT::15 CLOCK::16; do
     UT_N="${UT_M%%:*}"; UT_R="${UT_M#*:}"; UT_FN="${UT_R%%:*}"; UT_K="${UT_R#*:}"
     if [ -n "$UT_FN" ]; then
-        UT_KD="$(sed -n "s/^    if n == \([0-9]*\) *{ return svc_${UT_FN}(.*/\1/p" "$DIR/core/syscall.kr")"
+        # con_write's entry is kcon_write, svc_con_write inside one console batch (perf-mem Task 2; the
+        # syscall ABI agreement row ties the two together).
+        UT_EN="svc_${UT_FN}"; [ "$UT_FN" = con_write ] && UT_EN=kcon_write
+        UT_KD="$(sed -n "s/^    if n == \([0-9]*\) *{ return ${UT_EN}(.*/\1/p" "$DIR/core/syscall.kr")"
         [ "$UT_KD" = "$UT_K" ] || UT_BAD="$UT_BAD the dispatcher's svc_$UT_FN is number [$UT_KD], not $UT_K;"
     fi
     for UT_F in ui_trap_x86.kr ui_trap_a64.kr; do
