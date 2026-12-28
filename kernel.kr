@@ -7967,12 +7967,13 @@ fn pit_init() {
 // so the compiler's frame math applies; the naked stub around it saves state.
 fn irq0_handle(uint64 frame) {
     // THE SAMPLER (`perf prof`, arch/x86_64/perf_x86.kr) sees the interrupted
-    // frame first. Above 100 Hz most interrupts exist only for it: those are
-    // acknowledged here and are not ticks -- tick_count, the preemption budget
-    // and the UI verdicts all keep their 100 Hz.
-    if perf_prof_on != 0 {
-        if perf_tick(frame) == 0 { outb(0x20, 0x20)  return }
-    }
+    // frame first. Above 100 Hz most interrupts exist only for it: perf_tick
+    // acknowledges those itself and returns 0, and they are not ticks --
+    // tick_count, the preemption budget and the UI verdicts all keep their
+    // 100 Hz. One unconditional call (it returns 1 at once when the sampler is
+    // off): a branch here cost this frame 80 bytes on the IST1 path S-UISTACK
+    // budgets.
+    if perf_tick(frame) == 0 { return }
     tick_count = tick_count + 1
     outb(0x20, 0x20)                 // EOI to the master PIC
     // PREEMPTION. EOI FIRST, DELIBERATELY: svc_proc_exit does not return here,

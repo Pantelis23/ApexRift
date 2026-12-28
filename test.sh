@@ -17979,7 +17979,7 @@ echo "=== perf: the self-compile's instruments (syscall histogram, allocator spl
 # `perf trapbench`, and under `perf trace` + `perf prof 1000`, then replays the dumped trace on the host
 # with tools/allocreplay.kr. One row per ID; every row is judged from numbers whose right value is known
 # without the instrument (the source's counts, the guest's own offsets and digest, the TSC). The pin
-# row needs exactly 10 ok lines and the check's own exit 0. Mutants: tools/mutate_perf.sh.
+# row needs exactly 12 ok lines and the check's own exit 0. Mutants: tools/mutate_perf.sh.
 # tools/perf-selfcompile.sh is the baseline driver built on the same instruments; it is not a row (it
 # takes minutes, and it MEASURES, which a gate on a shared machine must not depend on).
 PF_OUT="$(IMG="$IMG" timeout 600 bash "$DIR/tools/check_perf.sh" 2>&1)"; PF_RC=$?
@@ -17995,15 +17995,17 @@ pf_row () {  # pf_row <ID> <text>
 }
 pf_row P1 'the syscall histogram sums to the kernel'"'"'s ring-3 count and to the source'"'"'s 740'
 pf_row P2 'its slots are the right slots: mem_alloc 401, mem_free 335'
+pf_row P2b 'the handler cycles are per slot: all fit in the run, con_write timed, mem_alloc above mem_free, slot 0 none'
 pf_row P3 'allocreplay replays the guest'"'"'s arena trace on the host: every offset and the final heap digest equal'
 pf_row P4 'a tampered allocation offset and a tampered guest digest are each refused with E561'
 pf_row P5 'the guest'"'"'s allocator instrument and the host replay agree on allocations, bytes asked and bytes poisoned, and the cycle split nests'
 pf_row P6 'the sampler takes samples at 1000 Hz, loses none, and tick_count stays at 100 Hz against the TSC'
 pf_row P7 'the profile names the hot function (pp_burn) and maps every sample inside the image'
 pf_row P8 'off is off: no syscall or allocation counted before perf on, while the run is still timed'
+pf_row P8b 'perf off puts the machine back: nothing more counted, tick_count at 100 Hz against the TSC'
 pf_row P9 'perf prof refuses 50 and 150 Hz with E556'
-pf_row P10 'trapbench: an int 0x80 round trip costs more than its loop, and SYSCALL was timed'
-PF_PIN='check_perf: 10/10 ok, 0 bad'
+pf_row P10 'trapbench: an int 0x80 round trip costs more than its loop, and SYSCALL was timed through its own door'
+PF_PIN='check_perf: 12/12 ok, 0 bad'
 if [ "$(printf '%s\n' "$PF_OUT" | tail -1)" = "$PF_PIN" ] && [ "$PF_RC" = 0 ]; then
     PASS=$((PASS+1)); echo "  PASS: P-count check_perf pins '$PF_PIN'"
 else

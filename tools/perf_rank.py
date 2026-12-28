@@ -24,26 +24,47 @@ import perf_report as P
 def dump(tag):
     return P.read_dump(os.path.join(out, "%s-%s.dump" % (acc, tag)))
 
+def die(msg):
+    print("perf_rank: " + msg)
+    sys.exit(1)
+
+def text(tag):
+    try:
+        return open(os.path.join(out, "%s-%s.txt" % (acc, tag))).read()
+    except OSError:
+        return ""
+
 def runcyc(tag):
-    m = re.search(r'^perf last_run_cycles +(\d+)$', open(os.path.join(out, "%s-%s.txt" % (acc, tag))).read(), re.M)
+    m = re.search(r'^perf last_run_cycles +(\d+)$', text(tag), re.M)
     return int(m.group(1)) if m else None
-meds = []
+
+# A TIMED RUN THAT FAULTED has no cycles line (or no trapbench line): it is
+# named and left out, never fed to a median as None.
+meds, tb, skipped = [], [], []
 i = 1
 while os.path.exists(os.path.join(out, "%s-time%d.txt" % (acc, i))):
-    meds.append(runcyc("time%d" % i)); i += 1
+    t = text("time%d" % i)
+    rc = runcyc("time%d" % i)
+    m = re.search(r'^perf trapbench n=\d+ int80=(\d+) syscall=(\d+) loop=(\d+)$', t, re.M)
+    if rc is None or m is None:
+        skipped.append("%s-time%d" % (acc, i))
+    else:
+        meds.append(rc)
+        tb.append(tuple(int(x) for x in m.groups()))
+    i += 1
+if skipped:
+    print("left out (no cycles or no trapbench line, see their logs): " + " ".join(skipped))
+if not meds:
+    die("no timed run in %s finished with both a cycles line and a trapbench line" % out)
 med = statistics.median(meds)
-SRC = min(("count", "prof"), key=lambda t: abs(runcyc(t) - med))
+cands = [t for t in ("count", "prof") if runcyc(t) is not None and os.path.exists(os.path.join(out, "%s-%s.dump" % (acc, t)))]
+if "prof" not in cands:
+    die("the profiled run (%s-prof) has no cycles line or no dump" % acc)
+SRC = min(cands, key=lambda t: abs(runcyc(t) - med))
 c = dump(SRC)
 h = dict(zip(P.HDR, c[P.tag("PHDR")])); sc = c[P.tag("PYSC")]; al = dict(zip(P.ALOC, c[P.tag("PALOC")]))
 n = [sc[2*i] for i in range(17)]; cy = [sc[2*i+1] for i in range(17)]
 run = h["run_cyc"]
-tb = []
-i = 1
-while os.path.exists(os.path.join(out, "%s-time%d.txt" % (acc, i))):
-    t = open(os.path.join(out, "%s-time%d.txt" % (acc, i))).read()
-    m = re.search(r'^perf trapbench n=\d+ int80=(\d+) syscall=(\d+) loop=(\d+)$', t, re.M)
-    if m: tb.append(tuple(int(x) for x in m.groups()))
-    i += 1
 i80 = statistics.median(x[0] for x in tb); sysc = statistics.median(x[1] for x in tb); loop = statistics.median(x[2] for x in tb)
 trap = (i80 - loop) * sum(n)
 rows = []
@@ -62,7 +83,7 @@ user = run - kern
 # user split from the profile
 p = dump("prof")
 ph = dict(zip(P.HDR, p[P.tag("PHDR")]))
-raw = p[P.tag("PSMPL")]; smp = raw[0::2]
+smp = p[P.tag("PSMPL")]
 syms, dead, code, memoff = P.symbol_map(os.path.join(out, "krc.arx"), os.path.join(out, "krc.s"))
 import bisect
 starts = [s for s, _, _ in syms]; base = ph["img_base"]

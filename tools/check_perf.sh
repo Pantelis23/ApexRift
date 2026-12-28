@@ -16,8 +16,11 @@
 #   P1  the syscall histogram is the syscalls: its slots sum to the kernel's own ring-3 count, and to
 #       the 740 the program's source makes
 #   P2  the slots are the right slots: mem_alloc 401 and mem_free 335, as the source makes
+#   P2b the handler cycles are the handlers': all slots' together <= the run's, con_write's > 0,
+#       mem_alloc's > mem_free's, and none charged to slot 0
 #   P3  allocreplay replays the guest's trace on the host: every allocation at the guest's offset and
-#       the final heap digest equal (REPLAY MATCH, exit 0)
+#       the final heap digest equal (REPLAY MATCH, exit 0). The dump is taken after `perf off` and a
+#       trapbench that allocates in the arena, so the digest must be the one fixed at `perf off`
 #   P4  the replay checks are live: an allocation offset tampered in a copy of the dump is E561, and so
 #       is the guest's digest tampered alone
 #   P5  the guest's allocator instrument and the host replay agree exactly: allocations, bytes asked
@@ -30,15 +33,18 @@
 #   P7  the profile names the hot function: pp_burn has the most samples, and none fall outside the image
 #   P8  off is off: a run before `perf on` counts no syscall and no allocation, but the always-on run
 #       bracket still timed it
+#   P8b off puts the machine back: after `perf off` a run counts nothing more and tick_count is at
+#       100 Hz again against the TSC
 #   P9  perf prof refuses a rate the tick cannot divide (50 and 150: E556)
 #   P10 trapbench: an int 0x80 round trip costs more than the loop around it, and SYSCALL was timed
+#       through its own door (more than the loop, less than int 0x80)
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 KRC="${KRC:-$DIR/ci/.krc/kernrift/build/krc2}"
 [ -x "$KRC" ] || KRC="$DIR/../KernRift/build/krc2"
 W="$(mktemp -d -p /var/tmp ax-perf-chk.XXXXXX)"
 trap 'rm -rf "$W"' EXIT
-OK=0; BAD=0; ROWS=10
+OK=0; BAD=0; ROWS=12
 row() { # <id> <0|1> <detail>
     if [ "$2" = 1 ]; then OK=$((OK+1)); echo "$1: ok $3"; else BAD=$((BAD+1)); echo "$1: FAIL $3"; fi
 }
@@ -55,14 +61,15 @@ cat "$DIR/tools/perf_prog.kr" "$DIR/tools/krc_shim.kr" > "$W/pp.kr"
     && "$KRC" --asm-strict --arch=x86_64 --target=linux --emit=elfexe "$DIR/tools/allocreplay.kr" -o "$W/allocreplay" >>"$W/pp.log" 2>&1 \
     || { echo "check_perf: the program or allocreplay does not compile"; tail -5 "$W/pp.log"; BAD=$ROWS; finish; }
 
-OUT="$(printf '\nmkdir /bin\nimport opt/pp /bin/pp\necho PP_OFF\nrun /bin/pp\nperf show\necho PP_BENCH\nperf trapbench\necho PP_PROF\nperf prof 50\nperf prof 150\nperf trace\nperf prof 1000\nrun /bin/pp\nperf show\nperf dump\nperf off\necho PP_END\npoweroff\n' \
+OUT="$(printf '\nmkdir /bin\nimport opt/pp /bin/pp\necho PP_OFF\nrun /bin/pp\nperf show\necho PP_BENCH\nperf trapbench\necho PP_PROF\nperf prof 50\nperf prof 150\nperf trace\nperf prof 1000\nrun /bin/pp\nperf off\nperf trapbench\nperf show\nperf dump\necho PP_AFTER\nrun /bin/pp\nperf show\necho PP_END\npoweroff\n' \
     | timeout 300 qemu-system-x86_64 -m 1024 -no-reboot -display none -serial stdio -nic none \
         -kernel "$IMG" -fw_cfg "name=opt/pp,file=$W/pp.arx" -debugcon "file:$W/dump.bin" 2>/dev/null \
     | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/\r//g')"
 printf '%s\n' "$OUT" > "$W/serial.txt"
 SEG_OFF="$(printf '%s\n' "$OUT" | sed -n '/^PP_OFF$/,/^PP_BENCH$/p')"
 SEG_BENCH="$(printf '%s\n' "$OUT" | sed -n '/^PP_BENCH$/,/^PP_PROF$/p')"
-SEG_PROF="$(printf '%s\n' "$OUT" | sed -n '/^PP_PROF$/,/^PP_END$/p')"
+SEG_PROF="$(printf '%s\n' "$OUT" | sed -n '/^PP_PROF$/,/^PP_AFTER$/p')"
+SEG_AFTER="$(printf '%s\n' "$OUT" | sed -n '/^PP_AFTER$/,/^PP_END$/p')"
 CHK="$(python3 -I "$DIR/tools/perf_report.py" "$W/dump.bin" --check 2>&1)"
 kv() { printf '%s\n' "$CHK" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
 
@@ -80,7 +87,20 @@ if [ "$(kv alloc_slot)" = 401 ] && [ "$(kv free_slot)" = 335 ]; then
 else
     row P2 0 "mem_alloc '$(kv alloc_slot)' (want 401), mem_free '$(kv free_slot)' (want 335)"
 fi
-# P3
+# P2b: THE CYCLES, not only the counts. Every handler's cycles together fit inside the run's; the
+# one con_write was timed; mem_alloc (search, poison, peak walk) costs more than mem_free (a flag);
+# and nothing was charged to slot 0, which the program never calls. (Not "mem_alloc >= arena_alloc":
+# the launch makes 3 arena allocations of its own, outside any syscall -- 404 against 401 -- and
+# arena_alloc's clock counts those too.)
+HC="$(kv hist_cyc)"; WC="$(kv conw_cyc)"; MC="$(kv alloc_slot_cyc)"; FC0="$(kv free_slot_cyc)"; RC0="$(kv run_cyc)"
+if [ -n "$HC" ] && [ -n "$MC" ] && [ -n "$FC0" ] && [ "$HC" -gt 0 ] && [ "$HC" -le "${RC0:-0}" ] && [ "$MC" -gt "$FC0" ] \
+   && [ "${WC:-0}" -gt 0 ] && [ "$(kv bad_slot_cyc)" = 0 ]; then
+    row P2b 1 "handler cycles: all $HC <= run $RC0, con_write $WC, mem_alloc $MC > mem_free $FC0, slot 0 none"
+else
+    row P2b 0 "all '$HC' vs run '$RC0', con_write '$WC', mem_alloc '$MC' vs mem_free '$FC0', slot 0 '$(kv bad_slot_cyc)'"
+fi
+# P3 (the dump is taken after `perf off` and a trapbench that allocates in the arena: the digest the
+# replay must reach is the one fixed when the trace stopped)
 RP="$("$W/allocreplay" "$W/dump.bin" --stats 2>&1)"; RPRC=$?
 if [ "$RPRC" = 0 ] && printf '%s\n' "$RP" | grep -q '^allocreplay: REPLAY MATCH'; then
     row P3 1 "$(printf '%s\n' "$RP" | grep '^allocreplay: final' | head -1)"
@@ -154,6 +174,21 @@ if [ "$OFFN" = 0 ] && [ "$OFFA" = 0 ] && [ -n "$OFFC" ] && [ "$OFFC" -gt 0 ] && 
 else
     row P8 0 "off: syscalls '$OFFN', allocations '$OFFA', run cycles '$OFFC'"
 fi
+# P8b: `perf off` puts the machine back. After it, the same program runs with every instrument off:
+# nothing more is counted (the arena's clock hook is cleared) and tick_count is back at 100 Hz
+# against the TSC (the PIT reprogrammed, the divisor 1).
+AFN="$(printf '%s\n' "$SEG_AFTER" | sed -n 's/^perf sys_total_n *\([0-9]*\)$/\1/p')"
+AFA="$(printf '%s\n' "$SEG_AFTER" | sed -n 's/^perf alloc_n *\([0-9]*\)$/\1/p')"
+AFC="$(printf '%s\n' "$SEG_AFTER" | sed -n 's/^perf last_run_cycles *\([0-9]*\)$/\1/p')"
+AFT="$(printf '%s\n' "$SEG_AFTER" | sed -n 's/^perf last_run_ticks *\([0-9]*\)$/\1/p')"
+PRN="$(printf '%s\n' "$SEG_PROF" | sed -n 's/^perf sys_total_n *\([0-9]*\)$/\1/p')"
+PRA="$(printf '%s\n' "$SEG_PROF" | sed -n 's/^perf alloc_n *\([0-9]*\)$/\1/p')"
+P8BOK=0
+if [ -n "$AFN" ] && [ "$AFN" = "$PRN" ] && [ -n "$AFA" ] && [ "$AFA" = "$PRA" ] && [ -n "$AFC" ] && [ -n "$AFT" ] && [ -n "$HZ" ] && [ "$HZ" -gt 0 ]; then
+    AEXP=$(( AFC * 100 / HZ ))
+    [ "$AEXP" -gt 0 ] && [ $(( AFT * 100 )) -ge $(( AEXP * 70 )) ] && [ $(( AFT * 100 )) -le $(( AEXP * 130 + 100 )) ] && P8BOK=1
+fi
+row P8b "$P8BOK" "after perf off: syscalls $AFN (was $PRN), allocations $AFA (was $PRA); ticks $AFT against ${AEXP:-?} at 100 Hz from the TSC"
 # P9
 N556="$(printf '%s\n' "$SEG_PROF" | grep -c '^perf: .*(E556)$')"
 if [ "$N556" = 2 ] && printf '%s\n' "$SEG_PROF" | grep -q '^perf: prof hz=1000$'; then
@@ -166,8 +201,8 @@ TB="$(printf '%s\n' "$SEG_BENCH" | grep '^perf trapbench n=')"
 TI="$(printf '%s\n' "$TB" | sed -n 's/.* int80=\([0-9]*\) .*/\1/p')"
 TS="$(printf '%s\n' "$TB" | sed -n 's/.* syscall=\([0-9]*\) .*/\1/p')"
 TL="$(printf '%s\n' "$TB" | sed -n 's/.* loop=\([0-9]*\)$/\1/p')"
-if [ -n "$TI" ] && [ -n "$TL" ] && [ -n "$TS" ] && [ "$TI" -gt $(( TL * 4 )) ] && [ "$TS" -gt "$TL" ] && [ "$TL" -gt 0 ]; then
-    row P10 1 "int 0x80 $TI cycles, SYSCALL $TS, loop $TL"
+if [ -n "$TI" ] && [ -n "$TL" ] && [ -n "$TS" ] && [ "$TI" -gt $(( TL * 4 )) ] && [ "$TS" -gt "$TL" ] && [ "$TS" -lt "$TI" ] && [ "$TL" -gt 0 ]; then
+    row P10 1 "int 0x80 $TI cycles, SYSCALL $TS (faster, so it was the SYSCALL door), loop $TL"
 else
     row P10 0 "trapbench line '$TB'"
 fi

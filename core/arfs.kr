@@ -594,7 +594,8 @@ fn ar_strerror_tab() -> uint64 {
 555:a disk request is still in flight after a timeout; power-cycle instead of starting another kernel\0
 556:perf prof takes a rate of 100 to 10000 Hz in steps of 100\0
 557:perf trace: the heap has more blocks than the trace buffer holds, so no trace was started\0
-558:perf trapbench: the ring-3 timing loop did not exit cleanly; no figure is reported\0
+558:perf trapbench: a ring-3 timing loop gave no figure; none is reported\0
+563:perf trace: there is no arena heap to record\0
 "
 }
 

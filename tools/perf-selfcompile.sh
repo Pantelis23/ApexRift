@@ -2,10 +2,15 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # tools/perf-selfcompile.sh -- the baseline: where krc's self-compile inside ApexRift spends its time.
 #
-# usage: tools/perf-selfcompile.sh [--accel tcg|kvm|both] [--runs N] [--hz HZ] [--out DIR]
+# usage: tools/perf-selfcompile.sh [--accel tcg|kvm|both] [--runs N] [--hz HZ] [--redirect] [--out DIR]
 #   --accel   tcg (what the gates run), kvm (-enable-kvm -cpu host, closer to hardware), or both (default)
 #   --runs    timed runs per accelerator, all instruments OFF (default 3); the figure is their median
 #   --hz      the sampling rate of the profile run (default 1000; 100..10000 in steps of 100)
+#   --redirect  the compile's output (krc's warnings) goes to a file, `run ... > /krc.log`, not
+#             the console. THE CONFIGURATION THE MEMORY TASKS ARE JUDGED IN: under KVM every byte
+#             the console prints is a VM exit to QEMU's emulated VGA text window, CRTC cursor and
+#             UART -- about half the compile, and swinging with the host's load -- which says
+#             nothing about the kernel's allocator or traps and drowns their changes.
 #   --out     where the logs, dumps and summary go (default: a new /var/tmp/ax-perf-run.XXXXXX)
 #
 # THE SAME COMPILE tools/selfhost-ring3.sh gates -- krc at ring 3 compiling its own source plus the
@@ -23,18 +28,25 @@
 #      (tools/allocreplay.kr --stats, and --time for the host's own allocator cost).
 #   4. the ranked table of where the time goes, tools/perf_rank.py, from all of the above.
 #
+# THE COMPILE IS THE FIRST THING EVERY BOOT DOES TO THE ARENA. `perf trapbench` allocates its code
+# there and launches 15 ring-3 loops, and x86_64 never resets the arena's free list between
+# programs (arena_reclaim only marks blocks free), so a bench run first would start the measured
+# compile from another heap layout than the timed ones. It runs after the compile, after `perf off`
+# (which also fixes the trace's final heap digest before the bench touches the heap).
+#
 # The load average is printed before every boot: this machine is shared, and a figure taken under
 # load says so. Nothing here is a gate; it measures. summary.txt in --out has every figure.
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
-ACCEL=both; RUNS=3; HZ=1000; OUT=""
-usage() { echo "usage: tools/perf-selfcompile.sh [--accel tcg|kvm|both] [--runs N] [--hz HZ] [--out DIR]"; exit 2; }
+ACCEL=both; RUNS=3; HZ=1000; OUT=""; REDIRECT=0
+usage() { echo "usage: tools/perf-selfcompile.sh [--accel tcg|kvm|both] [--runs N] [--hz HZ] [--redirect] [--out DIR]"; exit 2; }
 while [ $# -gt 0 ]; do
     case "$1" in
         --accel) ACCEL="${2:-}"; shift 2 ;;
         --runs)  RUNS="${2:-}"; shift 2 ;;
         --hz)    HZ="${2:-}"; shift 2 ;;
         --out)   OUT="${2:-}"; shift 2 ;;
+        --redirect) REDIRECT=1; shift ;;
         *) usage ;;
     esac
 done
@@ -96,6 +108,8 @@ boot() {
     fi
 }
 COMPILE="run /bin/krc --arch=x86_64 --target=none --emit=arx /self.kr -o /r3.arx"
+[ "$REDIRECT" = 1 ] && COMPILE="$COMPILE > /krc.log"
+echo "console: $([ "$REDIRECT" = 1 ] && echo "redirected to /krc.log (--redirect)" || echo "the compile prints to the console")"
 FAILED=0
 ACCELS="$ACCEL"; [ "$ACCEL" = both ] && ACCELS="tcg kvm"
 for A in $ACCELS; do
@@ -104,9 +118,9 @@ for A in $ACCELS; do
         boot "$A" "$A-time$i" "$COMPILE" "perf show" "perf trapbench" "sum /r3.arx" || FAILED=1
     done
     echo "=== $A: counted run (perf on) ==="
-    boot "$A" "$A-count" "perf trapbench" "perf on" "$COMPILE" "perf show" "perf dump" "perf off" "sum /r3.arx" || FAILED=1
+    boot "$A" "$A-count" "perf on" "$COMPILE" "perf off" "perf trapbench" "perf show" "perf dump" "sum /r3.arx" || FAILED=1
     echo "=== $A: profiled run (perf trace + perf prof $HZ) ==="
-    boot "$A" "$A-prof" "perf trapbench" "perf trace" "perf prof $HZ" "$COMPILE" "perf show" "perf dump" "perf off" "sum /r3.arx" || FAILED=1
+    boot "$A" "$A-prof" "perf trace" "perf prof $HZ" "$COMPILE" "perf off" "perf trapbench" "perf show" "perf dump" "sum /r3.arx" || FAILED=1
     python3 -I "$DIR/tools/perf_report.py" "$OUT/$A-count.dump" > "$OUT/$A-count.report" 2>&1
     python3 -I "$DIR/tools/perf_report.py" "$OUT/$A-prof.dump" --arx "$OUT/krc.arx" --asm "$OUT/krc.s" > "$OUT/$A-prof.report" 2>&1
     "$OUT/allocreplay" "$OUT/$A-prof.dump" --stats > "$OUT/$A-replay.txt" 2>&1 || FAILED=1

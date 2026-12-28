@@ -57,6 +57,17 @@ mutate "P2 every number lands in slot 0" arch/x86_64/perf_x86.kr \
 '    if slot >= PERF_SLOTS { slot = 0 }
     return slot' '    slot = 0
     return slot'
+mutate "P2b a call's cycles go to the slot of the call before (the slot is never taken)" arch/x86_64/perf_x86.kr \
+'    perf_sys_cur = slot
+' ''
+mutate "P2b the handler's cycles are never added" arch/x86_64/perf_x86.kr \
+'+ (t1 - perf_sys_t0)' '+ 0'
+mutate "P2b every call's cycles are charged to slot 0" arch/x86_64/perf_x86.kr \
+'    perf_sc_cyc[perf_sys_cur] = perf_sc_cyc[perf_sys_cur] + (t1 - perf_sys_t0)' \
+'    perf_sc_cyc[0] = perf_sc_cyc[0] + (t1 - perf_sys_t0)'
+mutate "P3 the replay's target digest is the heap at dump time, not at perf off" arch/x86_64/perf_x86.kr \
+'            perf_trc_digest_set = 1
+' ''
 mutate "P3 frees go untraced" core/arena.kr \
 '    arena_trace_put(2, p - arena_heap_lo(), 0)
 ' ''
@@ -81,19 +92,29 @@ mutate "P6 the sampler records nothing" arch/x86_64/perf_x86.kr \
 '                perf_smp_n = perf_smp_n + 1
 ' ''
 mutate "P7 the sample is the frame's rax, not its rip" arch/x86_64/perf_x86.kr \
-'                store64(perf_smp_buf + perf_smp_n * 16, load64(frame + 120))' \
-'                store64(perf_smp_buf + perf_smp_n * 16, load64(frame + 112))'
+'                store64(perf_smp_buf + perf_smp_n * 8, load64(frame + 120))' \
+'                store64(perf_smp_buf + perf_smp_n * 8, load64(frame + 112))'
 mutate "P7 the image base is not captured" arch/x86_64/perf_x86.kr \
 '    perf_img_base = arx_last_prot_base()
 ' ''
 mutate "P8 syscalls are counted with perf off" arch/x86_64/perf_x86.kr \
 '    if perf_sys_on == 0 { return }
     uint64 slot = perf_sys_slot(frame)' '    uint64 slot = perf_sys_slot(frame)'
+mutate "P8b perf off leaves the PIT at the sampling rate" arch/x86_64/perf_x86.kr \
+'    perf_sub = 0
+    pit_init()
+' '    perf_sub = 0
+'
+mutate "P8b perf off leaves the arena's clock hook set" arch/x86_64/perf_x86.kr \
+'        perf_sys_on = 0
+        arena_perf_clk = 0' '        perf_sys_on = 0'
 mutate "P9 a rate the tick cannot divide is taken" arch/x86_64/perf_x86.kr \
 '    if (hz % 100) != 0 { return E_PERF_HZ }
 ' ''
 mutate "P10 the int 0x80 loop runs nops" arch/x86_64/perf_x86.kr \
 '    perf_tb_int80 = perf_tb_median(code, 0xCD, 0x80)' '    perf_tb_int80 = perf_tb_median(code, 0x90, 0x90)'
+mutate "P10 the SYSCALL bench goes through int 0x80" arch/x86_64/perf_x86.kr \
+'perf_tb_sysc = perf_tb_median(code, 0x0F, 0x05)' 'perf_tb_sysc = perf_tb_median(code, 0xCD, 0x80)'
 restore
 echo "=== $KILLED killed, $SURV survived (of $N) ==="
 [ "$SURV" = 0 ] && [ "$KILLED" = "$N" ]

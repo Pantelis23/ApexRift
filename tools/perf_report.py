@@ -230,7 +230,8 @@ def main():
     if check:
         # THE HISTOGRAM IS THE SYSCALLS, not a sample of them: its slots must sum to the count the
         # kernel's own ring-3 counter printed, which the gate compares.
-        kv = [("hist_sum", sum(n)), ("alloc_slot", n[7]), ("free_slot", n[8])]
+        kv = [("hist_sum", sum(n)), ("alloc_slot", n[7]), ("free_slot", n[8]),
+              ("hist_cyc", sum(cy)), ("conw_cyc", cy[1]), ("alloc_slot_cyc", cy[7]), ("free_slot_cyc", cy[8]), ("bad_slot_cyc", cy[0])]
         kv += [(k, al[k]) for k in ALOC]
         kv += [(k, h[k]) for k in ("trace_n", "trace_lost", "smp_n", "smp_lost", "smp_kernel", "run_cyc",
                                    "run_ticks", "tsc_hz", "prof_hz", "trap_int80", "trap_syscall", "trap_loop")]
@@ -271,9 +272,9 @@ def main():
     print()
     print("kernel (handlers + %d traps x %d cyc): %d cyc = %.2f%%; user (the rest): %d cyc = %.2f%%"
           % (tn, rt, kern, pct(kern), run - kern, 100 - pct(kern)))
-    raw = sec.get(tag("PSMPL"), ())
-    smp = raw[0::2]
-    callers = raw[1::2]
+    if h["version"] != 2:
+        die("dump format version %d; this reader takes 2 (one rip per sample)" % h["version"])
+    smp = sec.get(tag("PSMPL"), ())
     print("samples: %d at %d Hz (lost %d, kernel-mode %d)" % (len(smp), h["prof_hz"], h["smp_lost"], h["smp_kernel"]))
     if not smp or not arx or not asm:
         return
@@ -288,8 +289,7 @@ def main():
         return syms[k][2]
 
     counts, after_trap, outside = {}, 0, 0
-    pairs = {}
-    for rip, cal in zip(smp, callers):
+    for rip in smp:
         nm = name_of(rip)
         if nm is None:
             outside += 1
@@ -298,20 +298,15 @@ def main():
         if co >= 2 and code[co - 2] == 0xCD and code[co - 1] == 0x80:
             after_trap += 1
         counts[nm] = counts.get(nm, 0) + 1
-        cn = name_of(cal) if cal else None
-        pairs.setdefault(nm, {})
-        pairs[nm][cn or "?"] = pairs[nm].get(cn or "?", 0) + 1
     tot = len(smp)
     print("symbols: %d live functions mapped (%d dead in the listing); %d samples outside the image"
           % (len(syms), dead, outside))
     print("samples right after int 0x80 (time spent in the kernel): %d = %.1f%%" % (after_trap, 100.0 * after_trap / tot))
     print()
-    print("| rank | function | samples | % of samples | likely callers (stack scan) |")
-    print("|---|---|---|---|---|")
+    print("| rank | function | samples | % of samples |")
+    print("|---|---|---|---|")
     for r, (name, c) in enumerate(sorted(counts.items(), key=lambda x: (-x[1], x[0]))[:top], 1):
-        cs = sorted(pairs[name].items(), key=lambda x: (-x[1], x[0]))[:3]
-        cl = ", ".join("%s %d%%" % (cn, round(100.0 * cc / c)) for cn, cc in cs)
-        print("| %d | %s | %d | %.1f | %s |" % (r, name, c, 100.0 * c / tot, cl))
+        print("| %d | %s | %d | %.1f |" % (r, name, c, 100.0 * c / tot))
 
 
 if __name__ == "__main__":
