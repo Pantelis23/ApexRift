@@ -74,6 +74,14 @@ python3 "$DIR/tools/check_mmu_abi.py" "$RECWBIN" || abi_fail=1
 #   mixed        a clean raw site, then the compiled sequence                     PASS, checked 1 skipped 1
 #   parambet     prologue, nop, str: no mrs right before -- skipped like compiled code, which is why the
 #                source rule below exists (every raw `str x1, [x0]` must follow an mrs x1)
+# Review N3: x0 written by forms the old writer list did not name -- each FAIL, checked 1 skipped 0:
+#   mrs0_before  prologue, `mrs x0, cntvct_el0`, mrs x1, str (passed as "none write x0" before N3)
+#   mrs0_between prologue, mrs x1, `mrs x0, cntvct_el0`, str (was skipped as a NOTE before N3)
+#   csel_before  prologue, `csel x0, x1, x2, eq`, mrs x1, str
+#   ldur_before  prologue, `ldur x0, [x1, #-8]`, mrs x1, str
+#   ldrb_before  prologue, `ldrb w0, [x1]`, mrs x1, str
+#   call_before  prologue, `bl` (a call returns in x0), mrs x1, str
+#   wback_before prologue, `ldr x1, [x0], #8` (post-index writeback moves x0), mrs x1, str
 MMU_T="$(mktemp -d)"
 P='\xff\x43\x00\xd1'; MRS1='\x41\xe0\x3b\xd5'; MOV0='\x00\x00\x80\xd2'; STR='\x01\x00\x00\xf9'
 DAIF='\xdf\x42\x03\xd5'; MRS2='\x02\x42\x3b\xd5'; NOP='\x1f\x20\x03\xd5'; CMP='\x40\x23\x00\x91\x01\x00\x80\xd2'
@@ -83,6 +91,14 @@ printf "$P$MRS1$MRS2$STR" > "$MMU_T/rng.bin"
 printf "$NOP$CMP$STR" > "$MMU_T/compiled.bin"
 printf "$P$MRS1$STR$NOP$CMP$STR" > "$MMU_T/mixed.bin"
 printf "$P$NOP$STR" > "$MMU_T/parambet.bin"
+MRS0='\x40\xe0\x3b\xd5'
+printf "$P$MRS0$MRS1$STR" > "$MMU_T/mrs0_before.bin"
+printf "$P$MRS1$MRS0$STR" > "$MMU_T/mrs0_between.bin"
+printf "$P\x20\x00\x82\x9a$MRS1$STR" > "$MMU_T/csel_before.bin"
+printf "$P\x20\x80\x5f\xf8$MRS1$STR" > "$MMU_T/ldur_before.bin"
+printf "$P\x20\x00\x40\x39$MRS1$STR" > "$MMU_T/ldrb_before.bin"
+printf "$P\xfe\xff\xff\x97$MRS1$STR" > "$MMU_T/call_before.bin"
+printf "$P\x01\x84\x40\xf8$MRS1$STR" > "$MMU_T/wback_before.bin"
 MMU_BAD=""
 mmu_case() {  # <image> <want rc 0|1> <checked> <skipped>
     python3 "$DIR/tools/check_mmu_abi.py" "$MMU_T/$1.bin" > "$MMU_T/$1.out" 2>&1; local rc=$?
@@ -96,8 +112,9 @@ mmu_case rng 0 1 0
 mmu_case compiled 0 0 1
 mmu_case mixed 0 1 1
 mmu_case parambet 0 0 1
+for c in mrs0_before mrs0_between csel_before ldur_before ldrb_before call_before wback_before; do mmu_case $c 1 1 0; done
 if [ -z "$MMU_BAD" ]; then
-    echo "  PASS: check_mmu_abi tells the raw word from compiled code: 6 synthetic images, each SUMMARY count pinned"
+    echo "  PASS: check_mmu_abi tells the raw word from compiled code and sees every x0 writer: 13 synthetic images, each SUMMARY count pinned"
 else
     echo "  FAIL: check_mmu_abi tells the raw word from compiled code:$MMU_BAD"; abi_fail=1
 fi
@@ -193,9 +210,18 @@ if [ $board_fail -eq 0 ]; then
     "$KRC" --asm-strict --freestanding --emit=image --image-header --arch=arm64 --target=none \
         --stack-top=0x41000000 --load-addr=0x40080000 \
         "$DIR/boards/begonia/begonia.kr" -o "$DIR/board_compile.img" >/dev/null 2>&1
-    python3 "$DIR/tools/check_mmu_abi.py" "$DIR/board_compile.img" >/dev/null 2>&1 \
+    # AND ITS COUNTS ARE PINNED (review N3 (b)): 40 raw `str x1, [x0]` sites checked, 1 compiled
+    # occurrence skipped (arena_reclaim's store64). A raw site turned into a NOTE, or a new compiled
+    # match, changes the pair and goes red here; a deliberate change re-pins it with the reason.
+    BEG_MMU="$(python3 "$DIR/tools/check_mmu_abi.py" "$DIR/board_compile.img" 2>&1)" \
         && echo "  PASS: begonia.kr's raw asm words still get x0 unclobbered" \
         || { echo "  FAIL: check_mmu_abi on begonia.kr"; board_fail=1; }
+    if printf '%s\n' "$BEG_MMU" | grep -qxF "  SUMMARY: str x1, [x0] checked 40 skipped 1"; then
+        echo "  PASS: check_mmu_abi on begonia checked 40 raw str x1 sites and skipped 1 compiled one (pinned)"
+    else
+        echo "  FAIL: check_mmu_abi on begonia: the str x1 counts drifted from 'checked 40 skipped 1' ($(printf '%s\n' "$BEG_MMU" | grep -o 'SUMMARY: str x1.*')) -- re-pin with the reason"
+        board_fail=1
+    fi
     # NO FP/SIMD IN THE KERNEL (phone-observe Task 5 review M1). The exception
     # stubs save the general registers and no FP state, which is right only
     # while no service and no interrupt-side hook touches a V register, FPCR or

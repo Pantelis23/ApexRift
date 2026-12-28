@@ -25,6 +25,7 @@ on hardware with no console. So it is checked here and the build fails instead.
 
 Usage: check_mmu_abi.py <arm64 image>
 """
+import re
 import subprocess
 import sys
 
@@ -101,15 +102,15 @@ TARGETS = {
 # begonia image over a loop body with no prologue in reach. krc never emits an
 # `mrs` or `msr` of its own, so an occurrence counts as the raw word only if the
 # instructions IMMEDIATELY BEFORE IT, read backwards, are system-register
-# instructions only -- `mrs` into a register other than x0/x1, or `msr daifset` --
-# ending at `mrs x1, ...`. In the tree that is `mrs x1; str` (the st_* functions),
+# instructions only -- any other `mrs` (into x0 too: it is then walked over and
+# FAILS the x0 check, review N3), or `msr daifset` -- ending at `mrs x1, ...`. In the tree that is `mrs x1; str` (the st_* functions),
 # `mrs x1; msr daifset; str` (a64_st_daif_masked) and `mrs x1; mrs x2; str`
 # (rng_hw_a64's RNDR + NZCV). An asm block is emitted verbatim, so the compiler
 # cannot put anything between its statements, and no compiled instruction can
 # stand in the run. (An `mrs x1` merely somewhere in the
 # window, the first version of this rule, would have let a future raw site that
 # stores a parameter rather than an mrs result pass as a NOTE: review M1.) The x0
-# check is unchanged and runs over the WHOLE window, prologue to word. Each
+# check runs over the WHOLE window, prologue to word (writes_x0, below). Each
 # target with a signature ends with a SUMMARY line of how many occurrences were
 # checked and how many skipped, which test-arm64.sh's self-test pins.
 SIGNATURE = {"str x1, [x0]": ("mrs", "x1")}
@@ -129,7 +130,11 @@ def raw_shape(body, sig):
         ins = body[k]
         if is_op(ins, sig[0], sig[1]):
             return True
-        if is_op(ins, "mrs") and not (is_op(ins, "mrs", "x0") or is_op(ins, "mrs", "x1")):
+        # any other mrs, x0 INCLUDED: krc never emits mrs, so walking over one
+        # cannot mistake compiled code for the raw word, and an `mrs x0` here
+        # then reaches the x0 check below and FAILS rather than being skipped
+        # as a NOTE (review N3; it used to stop the walk).
+        if is_op(ins, "mrs"):
             k -= 1
             continue
         if is_op(ins, "msr") and ins.split()[1].lower().startswith("daifset"):
@@ -138,10 +143,52 @@ def raw_shape(body, sig):
         return False
     return False
 
-# Instructions whose destination is x0/w0. `str x0, [..]` READS x0, which is fine;
-# only a write is fatal, so the check is on the destination operand.
-WRITERS = ("mov", "movz", "movk", "movn", "ldr", "ldp", "add", "sub", "orr",
-           "and", "eor", "lsl", "lsr", "mul", "adrp", "adr", "bl", "blr")
+# WHICH INSTRUCTIONS WRITE x0 (review N3). This was an allow-list of writer
+# mnemonics, and it had no `mrs` in it: `mrs x0, cntvct_el0` ahead of the raw
+# word passed as "none write x0" -- exactly the hazard this script exists for.
+# Now the rule is inverted: ANY instruction whose destination is x0/w0 is a
+# writer, unless it is one of the forms that only READ their first operand.
+# Spelled out, with where each form keeps its destination:
+#   - stores read their first operand -- except the exclusive stores (stxr,
+#     stlxr, stxp, ...), whose FIRST operand is the status register they write;
+#   - compares, tests, msr, cache/TLB maintenance, prefetches, barriers and
+#     branches write no general register (cbz/tbz READ theirs);
+#   - pairs write BOTH listed registers (ldp x1, x0, [..]);
+#   - the atomics swp*/ld<op>* write their SECOND operand (the old value);
+#   - a call (bl/blr) returns in x0, so any call in the window is a writer;
+#   - writeback addressing on base x0 ([x0, #8]! or [x0], #8) changes x0.
+NON_WRITERS = {"cmp", "cmn", "tst", "ccmp", "ccmn", "fcmp", "fcmpe", "msr",
+               "dc", "ic", "tlbi", "at", "prfm", "prfum", "b", "br", "ret",
+               "cbz", "cbnz", "tbz", "tbnz", "nop", "hint", "dsb", "dmb",
+               "isb", "sev", "sevl", "wfe", "wfi", "yield", "hvc", "svc",
+               "smc", "brk", "hlt", "eret", "clrex", "bti", "paciasp",
+               "autiasp", "sb", "csdb"}
+PAIRS = {"ldp", "ldnp", "ldpsw", "ldxp", "ldaxp"}
+
+
+def writes_x0(ins):
+    parts = ins.split(None, 1)
+    if not parts:
+        return False
+    op = parts[0].lower()
+    rest = parts[1] if len(parts) > 1 else ""
+    ops = [o.strip() for o in rest.split(",")]
+
+    def x0(t):
+        return t in ("x0", "w0")
+    if re.search(r"\[\s*x0\b[^\]]*\]\s*!", rest) or re.search(r"\[\s*x0\s*\]\s*,", rest):
+        return True
+    if op in ("bl", "blr") or op.startswith("blra"):
+        return True
+    if op.startswith("st"):
+        return bool(re.match(r"^stl?x(r[bh]?|p)$", op)) and x0(ops[0])
+    if op in NON_WRITERS or op.startswith("b."):
+        return False
+    if re.match(r"^(swp|ld(add|clr|eor|set|smax|smin|umax|umin))", op):
+        return len(ops) > 1 and x0(ops[1])
+    if op in PAIRS:
+        return x0(ops[0]) or (len(ops) > 1 and x0(ops[1]))
+    return x0(ops[0])
 
 
 def disasm(blob):
@@ -214,15 +261,7 @@ def main():
                 skipped += 1
                 continue
             checked += 1
-            bad = []
-            for ins in body:
-                op = ins.split()[0]
-                if op not in WRITERS:
-                    continue
-                rest = ins[len(op):].strip()
-                dest = rest.split(",")[0].strip()
-                if dest in ("x0", "w0"):
-                    bad.append(ins)
+            bad = [ins for ins in body if writes_x0(ins)]
             if bad:
                 fails.append((tag, bad))
                 print("  FAIL: %s -- x0 is written before the raw word:" % tag)
