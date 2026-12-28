@@ -24,8 +24,8 @@
 # on this side can recover it and somebody has to hold its power button. Run it
 # when the power path itself changed. Optional arguments select rounds:
 #
-#     tools/mutate_poweroff.sh          # all of them
-#     tools/mutate_poweroff.sh M5       # just one
+#     APEX_HANDSET=1 APEX_FLASH=1 tools/mutate_poweroff.sh          # all of them
+#     APEX_HANDSET=1 APEX_FLASH=1 tools/mutate_poweroff.sh M5       # just one
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 . "$DIR/tools/handset_guard.sh" flash || exit 5
@@ -82,7 +82,7 @@ run_case() {
         echo
         echo "  STOPPED AT $name: the handset is not answering and cannot be"
         echo "  recovered from this side. HOLD ITS POWER BUTTON until the screen"
-        echo "  lights, then re-run:  tools/mutate_poweroff.sh $name"
+        echo "  lights, then re-run:  APEX_HANDSET=1 APEX_FLASH=1 tools/mutate_poweroff.sh $name"
         exit 2
     }
     clear_request

@@ -16,11 +16,11 @@ time -- a name put together from pieces, a path read from a file or a command's 
 than the pinned blocks below, what a person types -- is out of its reach. The excuse tables, the variable pins, the
 pinned blocks and the read-only rules for Python close the routes found so far, by exact text; a route nobody has
 named is not seen. THE BACKSTOP IS AT RUN TIME: every phone script sources tools/handset_guard.sh before it does
-anything. TODAY that guard lets `talk` through unless APEX_NO_HANDSET is set (any non-empty value); only `mutant` and `flash`
-need an opt-in, APEX_MUTANT=1 and APEX_FLASH=1, and APEX_NO_HANDSET refuses those too (exit 5). So a route this scan
-misses, run without APEX_NO_HANDSET, can talk to the phone. The change that makes the guard refuse unless asked is
-the planned APEX_HANDSET=1 opt-in branch (user decision 2026-12-21, after this merge). This check makes sure every
-phone script still asks; it cannot prove that nothing else reaches the phone.
+anything, and since 2026-12-28 that guard REFUSES UNLESS ASKED (user decision 2026-12-21, "Require a yes"): every mode
+needs APEX_HANDSET=1, exactly; `mutant` and `flash` need APEX_MUTANT=1 or APEX_FLASH=1 on top; APEX_NO_HANDSET (any
+non-empty value) refuses all of them and wins over APEX_HANDSET=1 (exit 5). So a route this scan misses still meets a
+no, unless the person running it typed the yes. This check makes sure every phone script still asks, and that the
+guard and hardtest.sh still default to no; it cannot prove that nothing else reaches the phone.
 
 NOT SEEN either: scripts outside these folders (the ledger, scratch trees). A script found by a glob is not followed; each asks for
 itself. And only the name says that a script swaps mutants in: one that edits a kernel and is
@@ -132,7 +132,7 @@ VARS = {
     'hardtest.sh': {
         'HANDSET_CAMPAIGNS': ('mutate_begonia_journal mutate_blockdev_ufs mutate_poweroff mutate_shsplit mutate_ufs_window', [
             'for hname in $HANDSET_CAMPAIGNS $PHONE_IMAGE_CAMPAIGNS; do',
-            '    if [ -n "${APEX_NO_HANDSET:-}" ] && printf \'%s\' " $HANDSET_CAMPAIGNS " | grep -q " $mname "; then',
+            '    if [ -n "$HANDSET_OFF" ] && printf \'%s\' " $HANDSET_CAMPAIGNS " | grep -q " $mname "; then',
         ]),
     },
 }
@@ -207,6 +207,24 @@ EXEC_OK = {
                                     ["    import subprocess, tempfile, struct",
                                      '                r = subprocess.run(["bash", os.path.join(ROOT, "tools", "image-slots.sh"), path], capture_output=True, text=True, timeout=30)']),
 }
+# DENY BY DEFAULT, BY TEXT. The rows below RUN the guard, which proves what it does today; these pins make a change to
+# the default a change to this file as well, so it cannot slip in as an edit to one line of the guard or of hardtest.sh.
+# Each is a code line, EXACT and WHOLE. The guard must test APEX_HANDSET itself; hardtest.sh must decide HANDSET_OFF from
+# both variables, so a gate run that did not say APEX_HANDSET=1 skips the handset campaigns instead of starting them.
+DEFAULT_NO = {
+    GUARD: ['if [ "${APEX_HANDSET:-}" != 1 ]; then',
+            '    echo "REFUSED: $(basename "$0") reaches the phone. Set APEX_HANDSET=1 to allow it" >&2; exit 5'],
+    "hardtest.sh": ['HANDSET_OFF=""',
+                    'if [ -n "${APEX_NO_HANDSET:-}" ]; then HANDSET_OFF="APEX_NO_HANDSET is set"',
+                    'elif [ "${APEX_HANDSET:-}" != 1 ]; then HANDSET_OFF="APEX_HANDSET is not 1"; fi'],
+}
+def default_no(files):
+    """The pins above that are not a code line of their file, exactly."""
+    bad = []
+    for f, pins in DEFAULT_NO.items():
+        body = [l for l in files.get(f, "").split("\n") if not re.match(r"\s*(#|$)", l)]
+        bad += ["%s lost its deny-by-default line %r" % (f, p) for p in pins if p not in body]
+    return bad
 BEFORE = ("set -u", 'DIR="$(cd "$(dirname "$0")/.." && pwd)"', 'cd "$DIR" || exit 1')
 
 def stem(f): return re.sub(r"\.(sh|py)$", "", f.rsplit("/", 1)[-1])
@@ -353,12 +371,26 @@ def main():
     rows = [("every script that reaches the phone asks the guard first", bad)]
     REF, OK = (5, False), (0, True)
     no, fl, mu = {"APEX_NO_HANDSET": "1"}, {"APEX_FLASH": "1"}, {"APEX_MUTANT": "1"}
-    cases = [("talk", {}, OK), ("talk", no, REF), ("talk", {"APEX_NO_HANDSET": "0"}, REF),
-             ("flash", {}, REF), ("flash", fl, OK), ("flash", {"APEX_FLASH": "yes"}, REF), ("flash", mu, REF), ("flash", {**fl, **no}, REF),
-             ("mutant", {}, REF), ("mutant", mu, OK), ("mutant", {"APEX_MUTANT": "yes"}, REF), ("mutant", fl, REF), ("mutant", {**mu, **no}, REF),
-             ("", {**fl, **mu}, REF), ("talk", {"missing": True}, REF)]
+    # The yes. Every OK case carries it, and each mode is refused without it, whatever else is set.
+    y = {"APEX_HANDSET": "1"}
+    cases = [("talk", {}, REF), ("talk", y, OK), ("talk", {"APEX_HANDSET": "yes"}, REF), ("talk", {"APEX_HANDSET": "0"}, REF),
+             ("talk", {"APEX_HANDSET": ""}, REF), ("talk", {"APEX_HANDSET": " 1"}, REF),
+             ("talk", {**y, **no}, REF), ("talk", {**y, "APEX_NO_HANDSET": "0"}, REF), ("talk", no, REF),
+             ("flash", {**y, **fl}, OK), ("flash", fl, REF), ("flash", y, REF), ("flash", {**y, "APEX_FLASH": "yes"}, REF),
+             ("flash", {**y, **mu}, REF), ("flash", {**y, **fl, **no}, REF),
+             ("mutant", {**y, **mu}, OK), ("mutant", mu, REF), ("mutant", y, REF), ("mutant", {**y, "APEX_MUTANT": "yes"}, REF),
+             ("mutant", {**y, **fl}, REF), ("mutant", {**y, **mu, **no}, REF),
+             ("", {**y, **fl, **mu}, REF), ("talk", {**y, "missing": True}, REF)]
     rows.append(("the guard refuses with exit 5, and only when it should",
                  ["%s %s gave %s" % (a, e, guard(a, **e)) for a, e, w in cases if guard(a, **e) != w]))
+    nod = default_no(files)
+    # And the pins can fail: each one deleted from its file is called lost.
+    for f, pins in DEFAULT_NO.items():
+        for pin in pins:
+            cut = "\n".join(l for l in files.get(f, "").split("\n") if l != pin)
+            if not any(b.startswith(f + " lost its deny-by-default line") for b in default_no({**files, f: cut})):
+                nod.append("%s: its line %r deleted, and the check does not see it" % (f, pin))
+    rows.append(("the guard and hardtest.sh still default to no without APEX_HANDSET=1", nod))
     miss = []
     for where in ("new.sh", "tools/new.sh", "tests/new.sh"):
         for what, text in REFUSE:

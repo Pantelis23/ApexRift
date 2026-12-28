@@ -17932,6 +17932,143 @@ else
 fi
 rm -rf "$VT_D"
 
+# @@section handset-guard
+APX_SEEN="$APX_SEEN handset-guard"
+echo "=== the phone needs a yes: APEX_HANDSET=1 (tools/handset_guard.sh) ==="
+# DENY BY DEFAULT (user, 2026-12-21: "Require a yes"). Every script that can reach the
+# phone sources tools/handset_guard.sh first, and since 2026-12-28 it refuses unless
+# APEX_HANDSET is exactly 1; mutant and flash need APEX_MUTANT=1 / APEX_FLASH=1 on top,
+# and APEX_NO_HANDSET refuses everything, winning over the yes.
+#
+# NO PHONE IS TOUCHED HERE. The guard is sourced by a STUB script in a scratch
+# directory that only prints THROUGH when the guard lets it past; nothing in it opens a
+# device. Each variable is set on the stub's own command line (env), never exported into
+# this shell, and every APEX_ variable the guard reads is cleared first, so a value left
+# in the caller's environment cannot decide a row. A refusal must be exit 5, must not
+# print THROUGH, and must name the variable that would have allowed it and the script.
+HG_G="$DIR/tools/handset_guard.sh"
+HG_D="$(mktemp -d)"
+printf '%s\n' '#!/bin/bash' 'set -u' '. "$1" "$2" || exit 5' 'echo THROUGH' > "$HG_D/stubphone.sh"
+hg_case() {  # hg_case <mode> <pass|refuse> <text the refusal must name> <row> [VAR=value ...]
+    local mode="$1" want="$2" name="$3" row="$4" out rc=0; shift 4
+    out="$(env -u APEX_HANDSET -u APEX_NO_HANDSET -u APEX_FLASH -u APEX_MUTANT "$@" \
+        bash "$HG_D/stubphone.sh" "$HG_G" "$mode" 2>&1)" || rc=$?
+    if [ "$want" = pass ]; then
+        if [ "$rc" = 0 ] && [ "$out" = THROUGH ]; then
+            PASS=$((PASS+1)); echo "  PASS: $row"
+        else
+            FAIL=$((FAIL+1)); echo "  FAIL: $row (exit $rc: $(printf '%s' "$out" | head -1))"
+        fi
+    elif [ "$rc" = 5 ] && ! printf '%s\n' "$out" | grep -q '^THROUGH$' \
+         && printf '%s' "$out" | grep -qF "$name" && printf '%s' "$out" | grep -qF 'stubphone.sh'; then
+        PASS=$((PASS+1)); echo "  PASS: $row"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL: $row (exit $rc, wanted 5 naming '$name': $(printf '%s' "$out" | head -1))"
+    fi
+}
+hg_case talk   refuse 'Set APEX_HANDSET=1' "talk with neither variable is refused, exit 5, naming APEX_HANDSET=1"
+hg_case mutant refuse 'Set APEX_HANDSET=1' "mutant with neither variable is refused, exit 5, naming APEX_HANDSET=1"
+hg_case flash  refuse 'Set APEX_HANDSET=1' "flash with neither variable is refused, exit 5, naming APEX_HANDSET=1"
+hg_case mutant refuse 'Set APEX_HANDSET=1' "mutant with APEX_MUTANT=1 but no APEX_HANDSET is refused, naming APEX_HANDSET=1" APEX_MUTANT=1
+hg_case flash  refuse 'Set APEX_HANDSET=1' "flash with APEX_FLASH=1 but no APEX_HANDSET is refused, naming APEX_HANDSET=1" APEX_FLASH=1
+hg_case talk   pass   '' "talk with APEX_HANDSET=1 is let through" APEX_HANDSET=1
+hg_case mutant refuse 'Set APEX_MUTANT=1' "mutant with APEX_HANDSET=1 alone is refused, naming APEX_MUTANT=1" APEX_HANDSET=1
+hg_case flash  refuse 'Set APEX_FLASH=1' "flash with APEX_HANDSET=1 alone is refused, naming APEX_FLASH=1" APEX_HANDSET=1
+hg_case mutant pass   '' "mutant with APEX_HANDSET=1 and APEX_MUTANT=1 is let through" APEX_HANDSET=1 APEX_MUTANT=1
+hg_case flash  pass   '' "flash with APEX_HANDSET=1 and APEX_FLASH=1 is let through" APEX_HANDSET=1 APEX_FLASH=1
+hg_case talk   refuse 'APEX_NO_HANDSET is set' "APEX_NO_HANDSET=1 wins over APEX_HANDSET=1 for talk" APEX_HANDSET=1 APEX_NO_HANDSET=1
+hg_case flash  refuse 'APEX_NO_HANDSET is set' "APEX_NO_HANDSET=1 wins over APEX_HANDSET=1 APEX_FLASH=1 for flash" APEX_HANDSET=1 APEX_FLASH=1 APEX_NO_HANDSET=1
+hg_case talk   refuse 'Set APEX_HANDSET=1' "APEX_HANDSET=yes is refused: the yes is exactly 1" APEX_HANDSET=yes
+hg_case talk   refuse 'Set APEX_HANDSET=1' "APEX_HANDSET=0 is refused" APEX_HANDSET=0
+hg_case talk   refuse 'Set APEX_HANDSET=1' "APEX_HANDSET set but empty is refused" APEX_HANDSET=
+rm -rf "$HG_D"
+# THE HARD GATE'S OWN DECISION, WITH NO PHONE. hardtest.sh's section 4 and 4b are cut out
+# of hardtest.sh itself (its campaign lists and the HANDSET_OFF decision, then everything
+# from "--- 4." to "--- 5."), and run against a scratch tree whose tools/mutate_*.sh are
+# STUBS that only write their name to a log: one per handset campaign and per phone-image
+# campaign hardtest.sh names, and one desktop campaign as the control. The scratch has no
+# build-phone/Image. The real campaigns are never in reach: the cut code globs
+# "$DIR"/tools/mutate_*.sh and $DIR is the scratch -- and should a real one run anyway,
+# APEX_FLASH and APEX_MUTANT are cleared, so its own guard refuses it before any device.
+#   neither variable     every handset campaign, the image campaign and each 4b row is a
+#                        counted skip saying "APEX_HANDSET is not 1"; no FAIL; no handset
+#                        stub ran; the desktop stub did.
+#   APEX_NO_HANDSET=1    the same, saying "APEX_NO_HANDSET is set" (what CI sets).
+#   APEX_HANDSET=1       every handset stub RAN, the absent image is a FAIL, and 4b is a
+#                        counted skip with its USER STOP reason (stubs only: no phone).
+#   both                 APEX_NO_HANDSET wins: the first case's skips, its reason.
+HT_D="$(mktemp -d)"
+HT_H="$DIR/hardtest.sh"
+HT_HC="$(sed -n 's/^HANDSET_CAMPAIGNS="\(.*\)"$/\1/p' "$HT_H")"
+HT_PI="$(sed -n 's/^PHONE_IMAGE_CAMPAIGNS="\(.*\)"$/\1/p' "$HT_H")"
+HT_NR="$(awk '/^HANDSET_ROWS="/ { on = 1 } on { n++ } on && /"$/ { print n; exit }' "$HT_H")"
+mkdir -p "$HT_D/tree/tools" "$HT_D/work"
+for HT_N in $HT_HC $HT_PI mutate_ht_desktop_control; do
+    printf '%s\n' '#!/bin/sh' 'basename "$0" .sh >> "$HT_RANLOG"' 'exit 0' > "$HT_D/tree/tools/$HT_N.sh"
+    chmod +x "$HT_D/tree/tools/$HT_N.sh"
+done
+{
+    printf '%s\n' 'set -u' 'DIR="$1"; WORK="$2"; PASS=0; FAIL=0; SKIP=0' \
+        'ok()   { PASS=$((PASS+1)); echo "  PASS: $1"; }' \
+        'bad()  { FAIL=$((FAIL+1)); echo "  FAIL: $1"; }' \
+        'nrun() { SKIP=$((SKIP+1)); echo "  SKIP: $1"; }'
+    awk '/^HANDSET_CAMPAIGNS="/ { on = 1 } on { print } /^PHONE_IMAGE_CAMPAIGNS="/ { exit }' "$HT_H"
+    awk '/^# --- 4\. / { on = 1 } /^# --- 5\. / { exit } on { print }' "$HT_H"
+    echo 'echo "TALLY $PASS $FAIL $SKIP"'
+} > "$HT_D/cut.sh"
+ht_run() {  # ht_run <tag> [VAR=value ...] -- leaves the output in $HT_D/<tag>.out, the stub log in <tag>.ran
+    local tag="$1"; shift
+    : > "$HT_D/$tag.ran"
+    env -u APEX_HANDSET -u APEX_NO_HANDSET -u APEX_FLASH -u APEX_MUTANT HT_RANLOG="$HT_D/$tag.ran" "$@" \
+        timeout 60 bash "$HT_D/cut.sh" "$HT_D/tree" "$HT_D/work" > "$HT_D/$tag.out" 2>&1
+}
+HT_NH="$(printf '%s\n' $HT_HC | grep -c .)"; HT_NI="$(printf '%s\n' $HT_PI | grep -c .)"
+ht_skips() {  # ht_skips <tag> <reason> -- empty when the run is the all-skips case, else what is wrong
+    local tag="$1" why="$2" want=$((HT_NH + HT_NI + HT_NR)) n
+    grep -q "^TALLY 1 0 $want\$" "$HT_D/$tag.out" || { echo "tally $(grep '^TALLY' "$HT_D/$tag.out"), wanted 'TALLY 1 0 $want'"; return; }
+    n="$(grep -c "^  SKIP: .*, and $why\$" "$HT_D/$tag.out")"
+    [ "$n" = "$want" ] || { echo "$n of $want skips say '$why'"; return; }
+    [ "$(cat "$HT_D/$tag.ran")" = mutate_ht_desktop_control ] || echo "stubs run: $(tr '\n' ' ' < "$HT_D/$tag.ran")"
+}
+if [ "$HT_NH" -lt 1 ] || [ "$HT_NI" -lt 1 ] || [ "${HT_NR:-0}" -lt 1 ] || ! grep -q '^HANDSET_OFF=' "$HT_D/cut.sh" \
+   || ! grep -q '^for mut in "$DIR"/tools/mutate_\*.sh; do$' "$HT_D/cut.sh"; then
+    FAIL=$((FAIL+4)); echo "  FAIL: could not cut hardtest.sh's handset decision out (campaigns $HT_NH, image $HT_NI, rows ${HT_NR:-none})"
+else
+    ht_run none
+    HT_W="$(ht_skips none 'APEX_HANDSET is not 1')"
+    if [ -z "$HT_W" ]; then
+        PASS=$((PASS+1)); echo "  PASS: hardtest with neither variable counts the $HT_NH handset campaigns, the image campaign and the 4b rows as skips, and fails nothing"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL: hardtest with neither variable: $HT_W"; sed -n '1,12p' "$HT_D/none.out" | sed 's/^/      /'
+    fi
+    ht_run ci APEX_NO_HANDSET=1
+    HT_W="$(ht_skips ci 'APEX_NO_HANDSET is set')"
+    if [ -z "$HT_W" ]; then
+        PASS=$((PASS+1)); echo "  PASS: hardtest with APEX_NO_HANDSET=1 (CI) skips the same set, saying APEX_NO_HANDSET is set"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL: hardtest with APEX_NO_HANDSET=1: $HT_W"; sed -n '1,12p' "$HT_D/ci.out" | sed 's/^/      /'
+    fi
+    ht_run both APEX_HANDSET=1 APEX_NO_HANDSET=1
+    HT_W="$(ht_skips both 'APEX_NO_HANDSET is set')"
+    if [ -z "$HT_W" ]; then
+        PASS=$((PASS+1)); echo "  PASS: hardtest with APEX_HANDSET=1 and APEX_NO_HANDSET=1 skips them all: APEX_NO_HANDSET wins"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL: hardtest with both variables: $HT_W"; sed -n '1,12p' "$HT_D/both.out" | sed 's/^/      /'
+    fi
+    ht_run yes APEX_HANDSET=1
+    HT_RAN="$(sort "$HT_D/yes.ran" | tr '\n' ' ')"
+    HT_WANT="$(printf '%s\n' $HT_HC mutate_ht_desktop_control | sort | tr '\n' ' ')"
+    if grep -q "^TALLY [0-9]* 1 $HT_NR\$" "$HT_D/yes.out" && [ "$HT_RAN" = "$HT_WANT" ] \
+       && grep -q '^  FAIL: .* baseline -- build-phone/Image is absent' "$HT_D/yes.out" \
+       && [ "$(grep -c '^  SKIP: .*USER STOP' "$HT_D/yes.out")" = "$HT_NR" ]; then
+        PASS=$((PASS+1)); echo "  PASS: hardtest with APEX_HANDSET=1 runs every handset campaign (stubs), and the absent phone image is red"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL: hardtest with APEX_HANDSET=1: ran [$HT_RAN], wanted [$HT_WANT]; $(grep '^TALLY' "$HT_D/yes.out")"
+        sed -n '1,12p' "$HT_D/yes.out" | sed 's/^/      /'
+    fi
+fi
+rm -rf "$HT_D"
+
 # @@section arm64
 APX_SEEN="$APX_SEEN arm64"
 echo "=== arm64 (delegated to test-arm64.sh) ==="
@@ -17986,10 +18123,10 @@ APX_FORM="$(awk '
     prev != "" { if ($0 != "APX_SEEN=\"$APX_SEEN " prev "\"") bad = bad " " prev "-no-seen-line"; prev = "" }
     /^# @@section / { n++; if (seen[$3]++) bad = bad " dup-" $3; if (pel == 0) bad = bad " before-preamble-" $3; last = NR; prev = $3 }
     END { if (pe != 1) bad = bad " preamble-end-x" pe; if (tl != 1) bad = bad " tail-x" tl
-          if (tll < last) bad = bad " tail-before-a-section"; if (n != 13) bad = bad " sections-" n
+          if (tll < last) bad = bad " tail-before-a-section"; if (n != 14) bad = bad " sections-" n
           print (bad == "" ? "OK" : bad) }' "$DIR/test.sh")"
 if [ "$APX_FORM" = OK ]; then
-    PASS=$((PASS+1)); echo "  PASS: the section markers are well formed (13 sections, one tail)"
+    PASS=$((PASS+1)); echo "  PASS: the section markers are well formed (14 sections, one tail)"
 else
     FAIL=$((FAIL+1)); echo "  FAIL: section markers:$APX_FORM"
 fi

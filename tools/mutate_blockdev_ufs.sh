@@ -18,8 +18,8 @@
 # write opcode. It has had WRITE(10) since cb9c106 (2026-08-31), and the claim stayed.
 # On 2026-12-14 mutant M2, which opens the write latch, let `ufs mount`'s own probe write a
 # zeroed block over the ArFS superblock. It also flashes the boot
-# partition five times, three of them with a guard removed: APEX_FLASH=1, and only with the
-# owner's word.
+# partition five times, three of them with a guard removed: APEX_HANDSET=1 APEX_FLASH=1, and only
+# with the owner's word.
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 . "$DIR/tools/handset_guard.sh" flash || exit 5

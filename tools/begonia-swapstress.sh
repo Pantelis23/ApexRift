@@ -13,7 +13,7 @@
 # does not), swaps, records the outcome and reads the USB counters back. The
 # rate is the output, not an anecdote.
 #
-# Usage: tools/begonia-swapstress.sh [-n rounds] [--radio]
+# Usage: APEX_HANDSET=1 tools/begonia-swapstress.sh [-n rounds] [--radio]
 #
 #   --radio  bring the connsys radio up before each swap. Both wedges seen so
 #            far had it up and all eight cleans had it down, and WPDMA's rings

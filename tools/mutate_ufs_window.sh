@@ -10,7 +10,7 @@
 #
 # `ufs wincheck` itself writes nothing. THE REST OF THE RUN IS NOT HARMLESS: each case
 # flashes the boot partition, and a kernel with a guard removed then boots, mounts the
-# owner's volume and writes its log. APEX_FLASH=1, and only with the owner's word.
+# owner's volume and writes its log. APEX_HANDSET=1 APEX_FLASH=1, and only with the owner's word.
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 . "$DIR/tools/handset_guard.sh" flash || exit 5

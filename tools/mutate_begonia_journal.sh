@@ -96,7 +96,7 @@
 # combination of the test hooks * 9 self-test mode reached the exit path.
 #
 # HOT SWAP ONLY (tools/begonia-swap.sh). No fastboot, no `kstage arm`, never a
-# format. It needs APEX_MUTANT=1 (exit 5 without it): it opens the volume for
+# format. It needs APEX_HANDSET=1 APEX_MUTANT=1 (exit 5 without): it opens the volume for
 # writing and then runs mutated kernels, which can damage the volume by themselves.
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
