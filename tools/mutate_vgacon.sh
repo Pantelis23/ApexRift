@@ -50,17 +50,21 @@ for f in $FILES; do mkdir -p "$ORIG/$(dirname "$f")"; cp "$DIR/$f" "$ORIG/$f"; d
 restore() { local rf; for rf in $FILES; do cp "$ORIG/$rf" "$DIR/$rf"; done; }
 trap 'restore; rm -rf "$W"' EXIT
 KILLED=0; SURV=0; N=0
-# mutate "<row> <name>" <file> 'old' 'new'
+# mutate "<row> <name>" <file> 'old' 'new' ['old2' 'new2' ...]   (every pair applied to <file>)
 mutate() {
-    local name="$1" f="$2" old="$3" new="$4" out row="${1%% *}"
+    local name="$1" f="$2" out row="${1%% *}"
+    shift 2
     N=$((N+1))
     restore
-    OLD="$old" NEW="$new" python3 - "$DIR/$f" <<'PY' || { echo "  $name: PATCH FAILED"; SURV=$((SURV+1)); return; }
+    while [ $# -ge 2 ]; do
+        OLD="$1" NEW="$2" python3 - "$DIR/$f" <<'PY' || { echo "  $name: PATCH FAILED"; SURV=$((SURV+1)); return; }
 import os,sys
 p=sys.argv[1]; s=open(p,encoding='utf-8').read(); o=os.environ["OLD"]
 assert s.count(o)==1, "matches %d times" % s.count(o)
 open(p,'w',encoding='utf-8').write(s.replace(o,os.environ["NEW"]))
 PY
+        shift 2
+    done
     out="$(judge)"
     if [ "$out" = "COMPILE FAIL" ]; then echo "  $name: DID NOT COMPILE (not a kill)"; SURV=$((SURV+1)); return; fi
     if printf '%s\n' "$out" | grep -q "^$row FAIL"; then
@@ -169,6 +173,14 @@ mutate "VC3a the allowed read-back in cmd_vgacheck starts writing the window" ke
 ' '    store8(cell + 160, 86)
     uint64 c0 = load8(cell) & 0xFF
 '
+mutate "VC3a a top-level static past cmd_vgacheck's brace carries the address to a writer" kernel.kr \
+'    uint64 cell = 0xB8000 + (row * 80 + col) * 2
+' '    uint64 cell = VGA_BASE_X + (row * 80 + col) * 2
+' \
+'fn cmd_systest() {' 'static uint64 VGA_BASE_X = 0xB8000
+fn cmd_systest() {' \
+'fn cmd_help() {' 'fn cmd_help() {
+    store16(VGA_BASE_X, 0x0741)'
 restore
 echo "=== $KILLED killed, $SURV survived (of $N) ==="
 [ "$SURV" = 0 ] && [ "$KILLED" = "$N" ]

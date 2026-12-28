@@ -1840,16 +1840,19 @@ for f in files:
     # ANY MENTION of the window's address is refused, not only a store whose first argument names it
     # (review N2): `cell = 0xB8000 + ...` then store16(cell, ...) would pass a store-shaped rule unseen.
     # One named exception: cmd_vgacheck's read-back, and only while its body stays free of writers.
+    # The exception covers a line only if it lies INSIDE the allowed function's matched body (`fn name(`
+    # to its closing `}` at column 0), not merely after its `fn` line: a top-level static placed past
+    # the closing brace is refused like any other mention (review R1).
+    spans = []
+    for af, an in WIN_ALLOW:
+        if af != f: continue
+        mm = re.search(r'^fn ' + an + r'\(.*?^\}', bare, re.M | re.S)
+        if mm and not re.search(r'(?<![A-Za-z0-9_])(store8|store16|store32|store64|memcpy|memset)\(', mm.group(0)):
+            spans.append((bare.count('\n', 0, mm.start()), bare.count('\n', 0, mm.end()), an))
     for k, l in enumerate(bare.split('\n')):
         if not WIN.search(l): continue
-        fn = ''
-        for j in range(k, -1, -1):
-            mm = re.match(r'fn (\w+)\(', bare.split('\n')[j])
-            if mm: fn = mm.group(1); break
-        if (f, fn) in WIN_ALLOW:
-            body = re.search(r'^fn ' + fn + r'\(.*?^\}', bare, re.M | re.S).group(0)
-            if not re.search(r'(?<![A-Za-z0-9_])(store8|store16|store32|store64|memcpy|memset)\(', body):
-                allowed.append(f + ':' + fn); continue
+        inside = [an for lo, hi, an in spans if lo <= k <= hi]
+        if inside: allowed.append(f + ':' + inside[0]); continue
         bad.append('%s:%d:the window address' % (f, k + 1))
     lines = bare.split('\n')
     for k, l in enumerate(lines):
