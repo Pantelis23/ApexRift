@@ -29,6 +29,15 @@
 # So the run-time default is no: a script that reaches the phone by a route nobody saw is
 # still refused here, because nobody typed APEX_HANDSET=1. The scan stays as a second line.
 #
+# THE CONSOLE TOOL ASKS FOR ITSELF. tools/krconsole.kr makes the same test at the top of main()
+# and exits 5, so a script that never sources this file, or a person typing the tool's name,
+# meets the same no. hardtest.sh takes the three variables out of its environment and hands
+# them back only to the handset campaigns it lists.
+#
+# WHAT IS STILL OUTSIDE IT. fastboot and adb are system binaries this repo cannot make ask;
+# begonia-cycle.sh is the only script that runs fastboot, and it sources this file (flash). A
+# session to the phone over WiFi (ARSH) is not guarded either; no script opens one today.
+#
 # A REBOOT DOES NOT UNDO A SWAP. It brings the flashed kernel back, and nothing else: whatever
 # the swapped kernel wrote to the volume stays, and begonia-swap.sh itself writes the image to
 # /staged.img on the way. `talk` is for kernels somebody means to run.

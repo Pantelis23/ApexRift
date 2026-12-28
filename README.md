@@ -325,10 +325,14 @@ KVM; `hardtest.sh` repeats it and takes hours.
 `1`; those that flash it also need **`APEX_FLASH=1`**, and the campaign that swaps
 mutated kernels in needs **`APEX_MUTANT=1`**, for example
 `APEX_HANDSET=1 tools/begonia-swap.sh`. Five mutation campaigns drive a real
-Redmi Note 8 Pro over USB, and one needs the built phone image: without
-`APEX_HANDSET=1`, `hardtest.sh` skips exactly those six, by name, and counts
-them on its tally line. With it (`APEX_HANDSET=1 APEX_FLASH=1 APEX_MUTANT=1
-./hardtest.sh`, the phone attached), they run, and a missing phone fails.
+Redmi Note 8 Pro over USB: without `APEX_HANDSET=1`, `hardtest.sh` skips
+those five by name and counts them on its tally line. With it
+(`APEX_HANDSET=1 APEX_FLASH=1 APEX_MUTANT=1 ./hardtest.sh`, the phone
+attached), they run, and a missing phone fails; only those five are handed
+the yes. A sixth campaign needs the built phone image (`build-phone/Image`,
+which needs phone-os-project): it is a counted skip where phone-os-project is
+absent or `APEX_NO_HANDSET` is set, and a failure otherwise. The console tool
+(`build-tools/krconsole`) refuses without the yes as well.
 **`APEX_NO_HANDSET=1`** refuses everything even when `APEX_HANDSET=1` is set; CI
 sets it.
 

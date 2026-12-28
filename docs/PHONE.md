@@ -5552,7 +5552,10 @@ image and no journal.
   `APEX_HANDSET=1 APEX_MUTANT=1 tools/mutate_begonia_journal.sh`. `APEX_NO_HANDSET` still
   refuses, and wins over the yes. The text scan kept missing routes that carry a script's name
   in a variable or an argument; a refusal at run time does not depend on seeing them.
-  `hardtest.sh` without `APEX_HANDSET=1` skips the handset campaigns and counts them.
+  `hardtest.sh` without `APEX_HANDSET=1` skips the handset campaigns and counts them; with
+  it, it takes the three variables out of its own environment and hands them back only to the
+  five campaigns it lists, so nothing else it starts sees the yes. The console tool
+  (`tools/krconsole.kr`) asks for itself too: `APEX_HANDSET=1 build-tools/krconsole ...`.
 - `ufs rescue` rebuilds the block.
 
 **Everything must be checked before block 0 is written.** `fs_mount` looks at block 0 alone, this

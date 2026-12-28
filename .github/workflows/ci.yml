@@ -35,6 +35,13 @@ jobs:
   kernrift-gate:
     name: KernRift gate (boot + full assertion suite)
     runs-on: ubuntu-latest
+    env:
+      # NO PHONE HERE. Deny-by-default (tools/handset_guard.sh, the console
+      # tool) already keeps this job off one; APEX_NO_HANDSET wins over an
+      # APEX_HANDSET=1 that leaked into the environment, the same reason the
+      # hard-gate job below sets it. test.sh's own handset rows clear it on
+      # their command lines, so it changes no row.
+      APEX_NO_HANDSET: "1"
     steps:
       - uses: actions/checkout@v4
 

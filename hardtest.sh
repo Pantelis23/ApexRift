@@ -37,6 +37,17 @@ set -u
 # exported one would turn every gate run below into it. The pass test matches
 # only the plain tally, not "(NOT A GATE): ..." and not "... before it stopped".
 unset APEX_ONLY APEX_ONLY_CHILD
+# THE YES IS FOR THE NAMED HANDSET CAMPAIGNS, NOT FOR EVERYTHING THIS GATE STARTS.
+# A merge-time run says APEX_HANDSET=1 APEX_FLASH=1 APEX_MUTANT=1 for the five
+# campaigns on HANDSET_CAMPAIGNS below. Left in the environment, it would also
+# reach five full test.sh runs and every desktop campaign for hours, and one of
+# those reaching a phone script by a route the text scan misses is the
+# 2026-12-14 incident again, this time with the guard saying yes. So the three
+# are recorded here and taken out of the environment before anything runs;
+# section 4 hands them back on the command line of a listed campaign only. An
+# unlisted campaign, handset or not, meets the guard's default no and goes red.
+HS_YES="${APEX_HANDSET:-}"; HS_FLASH="${APEX_FLASH:-}"; HS_MUTANT="${APEX_MUTANT:-}"
+unset APEX_HANDSET APEX_FLASH APEX_MUTANT
 DIR="$(cd "$(dirname "$0")" && pwd)"
 RUNS="${HARD_RUNS:-5}"
 # KRC_LOCAL=1 opts IN to the sibling KernRift working tree. Deliberate, and a
@@ -85,8 +96,10 @@ nrun() { SKIP=$((SKIP+1)); echo "  SKIP: $1"; }
 # everyone to stop reading it -- which is what happened: a real, intermittent
 # desktop flake sat underneath them for at least two runs and nobody looked.
 #
-# SO THE SKIP IS BY NAME, AND NARROW. Only campaigns on this list may skip. A NEW handset campaign is not on it, so it FAILS in CI
-# until someone adds it deliberately -- which keeps the property section 4
+# SO THE SKIP IS BY NAME, AND NARROW. Only campaigns on this list may skip. A
+# NEW handset campaign is not on it, so it FAILS -- in CI, locally, and on the
+# yes run too, since only listed campaigns are handed the yes -- until someone
+# adds it deliberately, which keeps the property section 4
 # exists for: a campaign that has stopped measuring must not be able to go
 # quiet. The list is checked against the filesystem below, so a rename or a
 # deletion is caught rather than silently excusing nothing.
@@ -110,15 +123,16 @@ HANDSET_CAMPAIGNS="mutate_begonia_journal mutate_blockdev_ufs mutate_poweroff mu
 # red. Under deny-by-default that would be a gate that can never pass without
 # typing the yes -- a red that trains people to set APEX_HANDSET=1 out of habit,
 # which is the one thing the yes must never become. So without it each handset
-# campaign, the phone-image campaign when its image is absent, and each 4b row
-# is a NAMED, COUNTED skip with the reason, on the tally line. Nothing is
+# campaign and each 4b row is a NAMED, COUNTED skip with the reason, on the
+# tally line. Nothing is
 # silent: the count says what this run did not measure. The skip costs nothing
 # in safety either way -- the campaigns' guard would refuse them before any
 # device access -- it only keeps that refusal from reading as a regression.
 #
-# APEX_HANDSET=1 RUNS THEM FOR REAL, and an unplugged phone, a missing image or a
-# missing APEX_FLASH/APEX_MUTANT is then red, as it always was: the merge-time
-# run with the phone attached is where the yes is typed.
+# APEX_HANDSET=1 RUNS THEM FOR REAL, and an unplugged phone or a missing
+# APEX_FLASH/APEX_MUTANT is then red, as it always was: the merge-time run with
+# the phone attached is where the yes is typed. (The phone IMAGE is a build
+# product, not consent; its campaign below does not read the yes at all.)
 #
 # APEX_NO_HANDSET STILL WINS. CI sets it (ci.yml): with deny-by-default it is no
 # longer what keeps the runner off a phone, but it pins that answer against an
@@ -126,7 +140,7 @@ HANDSET_CAMPAIGNS="mutate_begonia_journal mutate_blockdev_ufs mutate_poweroff mu
 # skip the reason a reader of a CI log expects.
 HANDSET_OFF=""
 if [ -n "${APEX_NO_HANDSET:-}" ]; then HANDSET_OFF="APEX_NO_HANDSET is set"
-elif [ "${APEX_HANDSET:-}" != 1 ]; then HANDSET_OFF="APEX_HANDSET is not 1"; fi
+elif [ "$HS_YES" != 1 ]; then HANDSET_OFF="APEX_HANDSET is not 1"; fi
 
 # --- campaigns that cannot measure anything without the phone IMAGE ----------
 #
@@ -135,11 +149,13 @@ elif [ "${APEX_HANDSET:-}" != 1 ]; then HANDSET_OFF="APEX_HANDSET is not 1"; fi
 # its 52 mutants survive by construction (krc-repin, 2026-11-30). It used to
 # run here with no image and PASS its baseline, which proved nothing. It now
 # refuses with exit 3 when the image is absent, and this list lets that refusal
-# be a COUNTED, NAMED skip on a run that did not say APEX_HANDSET=1 (the image
-# comes from phone-os-project, which only the phone's machine has) -- and a FAIL
-# on one that did. With the image present it runs either way: it boots the
-# image under a64emu and never touches the phone.
+# be a COUNTED, NAMED skip under APEX_NO_HANDSET=1 or where phone-os-project is
+# absent (a machine without it cannot build the image) -- and a FAIL otherwise,
+# whatever APEX_HANDSET says: a missing build product on the machine that can
+# build it is a red, and the fix is one build that never touches the phone.
+# phone-os-project is looked for where test-arm64.sh looks for it.
 PHONE_IMAGE_CAMPAIGNS="mutate_a64emu_machine"
+PHONE_OS_DIR="${APEX_PHONE_OS:-$DIR/../../phone-os-project}"
 
 # --- 1. flake detection ------------------------------------------------------
 echo "=== 1. flake detection ($RUNS full gate runs) ==="
@@ -501,14 +517,23 @@ for mut in "$DIR"/tools/mutate_*.sh; do
         continue
     fi
     if printf '%s' " $PHONE_IMAGE_CAMPAIGNS " | grep -q " $mname " && [ ! -f "$DIR/build-phone/Image" ]; then
-        if [ -n "$HANDSET_OFF" ]; then
-            nrun "$mname baseline -- needs build-phone/Image (phone-os-project), and $HANDSET_OFF"
+        if [ -n "${APEX_NO_HANDSET:-}" ]; then
+            nrun "$mname baseline -- needs build-phone/Image (phone-os-project), and APEX_NO_HANDSET is set"
+        elif [ ! -d "$PHONE_OS_DIR" ]; then
+            nrun "$mname baseline -- needs build-phone/Image, and phone-os-project is absent"
         else
             bad "$mname baseline -- build-phone/Image is absent; without it the campaign measures nothing"
         fi
         continue
     fi
-    if MUTATE_BASELINE_ONLY=1 "$mut" >"$WORK/$mname.log" 2>&1; then
+    # THE YES GOES BACK ONLY HERE, on a listed handset campaign's own command
+    # line (see the top of this file). Every other campaign runs without it.
+    if printf '%s' " $HANDSET_CAMPAIGNS " | grep -q " $mname "; then
+        env APEX_HANDSET="$HS_YES" APEX_FLASH="$HS_FLASH" APEX_MUTANT="$HS_MUTANT" MUTATE_BASELINE_ONLY=1 "$mut" >"$WORK/$mname.log" 2>&1
+    else
+        MUTATE_BASELINE_ONLY=1 "$mut" >"$WORK/$mname.log" 2>&1
+    fi
+    if [ $? = 0 ]; then
         ok "$mname baseline"
     else
         bad "$mname baseline"

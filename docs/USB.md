@@ -821,6 +821,14 @@ log**: every capture is appended to `build-phone/console-sessions.log` with a
 timestamp, the device, what was sent and how many bytes came back, so what was
 asked of the phone is a record rather than terminal scrollback.
 
+**It refuses unless asked (2026-12-28).** Like every script that reaches the
+phone (`tools/handset_guard.sh`), the tool itself exits 5 before it parses an
+argument or opens anything unless `APEX_HANDSET` is exactly `1`, and
+`APEX_NO_HANDSET` refuses even then:
+`APEX_HANDSET=1 build-tools/krconsole 5 /tmp/out --cmd '\025\rversion\r'`.
+The scripts that run it source the guard first, so the yes is already in the
+environment they hand it.
+
 The syscall layer is `tools/hostsys.kr`, built on the `syscall_raw` builtin --
 no assembly. `tools/hostsys_witness.kr` runs before the tool is handed over and
 proves the layer reaches the kernel: bytes read back matching bytes written,
