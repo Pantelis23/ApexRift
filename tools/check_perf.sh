@@ -20,7 +20,8 @@
 #       the final heap digest equal (REPLAY MATCH, exit 0)
 #   P4  the replay checks are live: an allocation offset tampered in a copy of the dump is E561, and so
 #       is the guest's digest tampered alone
-#   P5  the guest's allocator instrument and the host replay agree exactly: allocations and bytes poisoned
+#   P5  the guest's allocator instrument and the host replay agree exactly: allocations and bytes poisoned;
+#       and the cycle split is nested: search, poison and peak walk each > 0, their sum <= the allocations' total
 #   P6  the sampler: samples taken, none lost, at most 5% in kernel mode (the launch and the teardown
 #       inside the run bracket are kernel code; a syscall is not, IF is clear), and at 1000 Hz tick_count still runs
 #       at 100 Hz (ticks x tsc_hz / 100 within 30% of the run's cycles)
@@ -115,10 +116,14 @@ fi
 # P5
 RA="$(printf '%s\n' "$RP" | sed -n 's/^allocreplay: allocs \([0-9]*\) .*/\1/p')"
 RB="$(printf '%s\n' "$RP" | sed -n 's/^stats: bytes poisoned \([0-9]*\) .*/\1/p')"
-if [ -n "$RA" ] && [ "$RA" = "$(kv alloc_n)" ] && [ -n "$RB" ] && [ "$RB" = "$(kv poison_bytes)" ] && [ "$RB" -gt 0 ]; then
-    row P5 1 "guest and replay: $RA allocations, $RB bytes poisoned"
+# and the split is a split: search, poison and the peak walk each timed (> 0), and nested inside the
+# allocation's own time, so their sum cannot exceed it
+AC="$(kv alloc_cyc)"; FC="$(kv fit_cyc)"; PC="$(kv poison_cyc)"; KC="$(kv peak_cyc)"; CC="$(kv coal_cyc)"
+if [ -n "$RA" ] && [ "$RA" = "$(kv alloc_n)" ] && [ -n "$RB" ] && [ "$RB" = "$(kv poison_bytes)" ] && [ "$RB" -gt 0 ] \
+   && [ "${FC:-0}" -gt 0 ] && [ "${PC:-0}" -gt 0 ] && [ "${KC:-0}" -gt 0 ] && [ $(( FC + PC + KC + CC )) -le "${AC:-0}" ]; then
+    row P5 1 "guest and replay: $RA allocations, $RB bytes poisoned; search $FC + poison $PC + peak walk $KC <= $AC cycles"
 else
-    row P5 0 "guest alloc_n '$(kv alloc_n)' poison '$(kv poison_bytes)'; replay allocs '$RA' poison '$RB'"
+    row P5 0 "guest alloc_n '$(kv alloc_n)' poison '$(kv poison_bytes)'; replay allocs '$RA' poison '$RB'; cycles fit '$FC' poison '$PC' peak '$KC' coal '$CC' of '$AC'"
 fi
 # P6
 SN="$(kv smp_n)"; TK="$(kv run_ticks)"; CY="$(kv run_cyc)"; HZ="$(kv tsc_hz)"

@@ -1,0 +1,100 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Mutation gate for the perf instruments (arch/x86_64/perf_x86.kr, the hooks in core/arena.kr,
+# core/heap_core.kr, core/syscall.kr and kernel.kr, and tools/allocreplay.kr), judged by
+# tools/check_perf.sh (rows P1-P10; test.sh section perf).
+#
+# THE MUTATION PHASE RUNS ONLY IN A SCRATCH COPY (git archive HEAD | tar -x): restore() is
+# `cp orig $F` and would eat uncommitted edits in a live worktree, so it refuses while $DIR/.git
+# exists. MUTATE_BASELINE_ONLY=1 stops after the baseline, before that refusal.
+#
+# A kill is a check_perf row that went red; a mutant that does not compile is NOT a kill. Every
+# mutant names the row expected to kill it, and the kill is counted only if THAT row is the one
+# that failed -- a mutant killed by an unrelated row would prove nothing about the row it targets.
+set -u
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$DIR" || exit 1
+echo "=== baseline ==="
+OUT="$(bash tools/check_perf.sh 2>&1)" || { echo "  baseline: FAIL"; printf '%s\n' "$OUT"; exit 1; }
+echo "  baseline: PASS ($(printf '%s\n' "$OUT" | tail -1))"
+[ -n "${MUTATE_BASELINE_ONLY:-}" ] && exit 0
+if [ -e "$DIR/.git" ]; then
+    echo "mutate_perf: $DIR/.git exists -- the mutation phase runs only in a git-archive scratch copy"
+    exit 2
+fi
+FILES="arch/x86_64/perf_x86.kr core/arena.kr core/heap_core.kr core/syscall.kr kernel.kr tools/allocreplay.kr"
+ORIG="$(mktemp -d)"
+for f in $FILES; do mkdir -p "$ORIG/$(dirname "$f")"; cp "$DIR/$f" "$ORIG/$f"; done
+restore() { for f in $FILES; do cp "$ORIG/$f" "$DIR/$f"; done; }
+trap 'restore; rm -rf "$ORIG"' EXIT
+KILLED=0; SURV=0; N=0
+# mutate "<row> <name>" <file> 'old' 'new'
+mutate() {
+    local name="$1" f="$2" old="$3" new="$4" out row="${1%% *}"
+    N=$((N+1))
+    restore
+    OLD="$old" NEW="$new" python3 - "$DIR/$f" <<'PY' || { echo "  $name: PATCH FAILED"; SURV=$((SURV+1)); return; }
+import os,sys
+p=sys.argv[1]; s=open(p,encoding='utf-8').read(); o=os.environ["OLD"]
+assert s.count(o)==1, "matches %d times" % s.count(o)
+open(p,'w',encoding='utf-8').write(s.replace(o,os.environ["NEW"]))
+PY
+    out="$(bash tools/check_perf.sh 2>&1)"
+    if printf '%s\n' "$out" | grep -q 'does not compile'; then
+        echo "  $name: DID NOT COMPILE (not a kill)"; SURV=$((SURV+1)); return
+    fi
+    if printf '%s\n' "$out" | grep -q "^$row: FAIL"; then
+        echo "  $name: killed by $row ($(printf '%s\n' "$out" | grep -c ': FAIL') row(s) red)"; KILLED=$((KILLED+1))
+    else
+        echo "  $name: SURVIVED ($row stayed green; red: $(printf '%s\n' "$out" | grep ': FAIL' | cut -d: -f1 | tr '\n' ' '))"
+        SURV=$((SURV+1))
+    fi
+}
+PX=arch/x86_64/perf_x86.kr
+mutate "P1 the pre-hook stops counting" $PX \
+'    perf_sc_n[slot] = perf_sc_n[slot] + 1
+    return rdtsc()' '    return rdtsc()'
+mutate "P2 every number lands in slot 0" $PX \
+'    if slot >= PERF_SLOTS { slot = 0 }
+    return slot' '    slot = 0
+    return slot'
+mutate "P3 frees go untraced" core/arena.kr \
+'    arena_trace_put(2, p - arena_heap_lo(), 0)
+' ''
+mutate "P3 the snapshot records each block 16 bytes long" core/arena.kr \
+'        arena_trace_put(8, sz, load64(b + 8))' '        arena_trace_put(8, sz + 16, load64(b + 8))'
+mutate "P3 an allocation is traced with the rounded size" core/arena.kr \
+'    arena_trace_put(1, n, off)' '    arena_trace_put(1, (n + 15) & 0xFFFFFFFFFFFFFFF0, off)'
+mutate "P4 the replay stops checking offsets" tools/allocreplay.kr \
+'            if off != rec_b(k) { diverged(k, "an allocation'"'"'s offset", rec_b(k), off) }
+' ''
+mutate "P4 the replay stops checking the final digest" tools/allocreplay.kr \
+'    if dg != want_dg { diverged(rp_trn, "the final heap digest", want_dg, dg) }
+' ''
+mutate "P5 poisoned bytes counted as one header" core/heap_core.kr \
+'        if p != 0 { heap_perf_poison_bytes = heap_perf_poison_bytes + load64(p - 16) }' \
+'        if p != 0 { heap_perf_poison_bytes = heap_perf_poison_bytes + 16 }'
+mutate "P5 the poison is never timed" core/heap_core.kr \
+'        heap_perf_poison_cyc = heap_perf_poison_cyc + (heap_perf_now() - t1)
+' ''
+mutate "P6 every sampler interrupt is also a tick" $PX \
+'    if perf_sub >= perf_div { perf_sub = 0  return 1 }' '    if perf_sub >= 1 { perf_sub = 0  return 1 }'
+mutate "P6 the sampler records nothing" $PX \
+'                perf_smp_n = perf_smp_n + 1
+' ''
+mutate "P7 the sample is the frame's rax, not its rip" $PX \
+'                store64(perf_smp_buf + perf_smp_n * 16, load64(frame + 120))' \
+'                store64(perf_smp_buf + perf_smp_n * 16, load64(frame + 112))'
+mutate "P7 the image base is not captured" $PX \
+'    perf_img_base = arx_last_prot_base()
+' ''
+mutate "P8 syscalls are counted with perf off" core/syscall.kr \
+'    if perf_sys_on != 0 { t0 = perf_sys_pre(frame) }' '    t0 = perf_sys_pre(frame)'
+mutate "P9 a rate the tick cannot divide is taken" $PX \
+'    if (hz % 100) != 0 { return E_PERF_HZ }
+' ''
+mutate "P10 the int 0x80 loop runs nops" $PX \
+'    perf_tb_int80 = perf_tb_median(code, 0xCD, 0x80)' '    perf_tb_int80 = perf_tb_median(code, 0x90, 0x90)'
+restore
+echo "=== $KILLED killed, $SURV survived (of $N) ==="
+[ "$SURV" = 0 ] && [ "$KILLED" = "$N" ]
