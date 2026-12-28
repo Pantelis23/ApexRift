@@ -37,7 +37,9 @@
 #       100 Hz again against the TSC
 #   P9  perf prof refuses a rate the tick cannot divide (50 and 150: E556)
 #   P10 trapbench: an int 0x80 round trip costs more than the loop around it, and SYSCALL was timed
-#       through its own door (more than the loop, less than int 0x80)
+#       through its own door (more than the loop, and under 2/3 of int 0x80: it measures about half
+#       under both TCG and KVM. A bare "less than" let the mutant that times int 0x80 twice through
+#       on a coin flip, two medians of the same door differing only by noise)
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 KRC="${KRC:-$DIR/ci/.krc/kernrift/build/krc2}"
@@ -201,8 +203,8 @@ TB="$(printf '%s\n' "$SEG_BENCH" | grep '^perf trapbench n=')"
 TI="$(printf '%s\n' "$TB" | sed -n 's/.* int80=\([0-9]*\) .*/\1/p')"
 TS="$(printf '%s\n' "$TB" | sed -n 's/.* syscall=\([0-9]*\) .*/\1/p')"
 TL="$(printf '%s\n' "$TB" | sed -n 's/.* loop=\([0-9]*\)$/\1/p')"
-if [ -n "$TI" ] && [ -n "$TL" ] && [ -n "$TS" ] && [ "$TI" -gt $(( TL * 4 )) ] && [ "$TS" -gt "$TL" ] && [ "$TS" -lt "$TI" ] && [ "$TL" -gt 0 ]; then
-    row P10 1 "int 0x80 $TI cycles, SYSCALL $TS (faster, so it was the SYSCALL door), loop $TL"
+if [ -n "$TI" ] && [ -n "$TL" ] && [ -n "$TS" ] && [ "$TI" -gt $(( TL * 4 )) ] && [ "$TS" -gt "$TL" ] && [ $(( TS * 3 )) -lt $(( TI * 2 )) ] && [ "$TL" -gt 0 ]; then
+    row P10 1 "int 0x80 $TI cycles, SYSCALL $TS (under 2/3 of it, so it was the SYSCALL door), loop $TL"
 else
     row P10 0 "trapbench line '$TB'"
 fi
