@@ -89,6 +89,7 @@ F_BDCRYPT="$DIR/core/blockdev_crypt.kr"
 F_STACKPY="$DIR/tools/stack_depth.py"
 F_UEFILIST="$DIR/tools/uefi_listing.py"
 F_RUNWAIT="$DIR/tools/check_runwait.py"
+F_PERFX86="$DIR/arch/x86_64/perf_x86.kr"
 GATE_LOCK_WAIT="${GATE_LOCK_WAIT:-3600}"
 CE_NEEDLE=""
 SU_NEED=""
@@ -5429,12 +5430,16 @@ mutate "$F_STACKPY" "SDs [S-UISTACK] xbegin is not a branch witness" \
 
 # the liveness hook's declaration (phone-observe's prog_live_tick, on the tick's path)
 mutate "$F_TEST" "B7n [S-UISTACK] prog_live_tick's indirect call is not declared (the hook is a call_ptr)" \
-    'bd_block_count=,prog_live_tick= \' \
-    'bd_block_count= \'
+    'bd_block_count=,prog_live_tick=,heap_perf_now=perf_clock \' \
+    'bd_block_count=,heap_perf_now=perf_clock \'
 mutate "$F_COMPPC" "B7o [S-UISTACK] the x86_64 kernel starts setting the liveness hook (prog_live_set in a file it builds)" \
     'fn comp_pc_drain() {' \
     'fn comp_pc_probe_live() { prog_live_set(0) }
 fn comp_pc_drain() {'
+# the perf clock's declaration (perf-mem): heap_perf_now's one target is perf_clock, proved by the US_PC store check
+mutate "$F_PERFX86" "B7x [S-UISTACK] the perf clock pointer is set to a function other than perf_clock (heap_perf_now's declared target set is wrong)" \
+    'arena_perf_clk = fn_addr("perf_clock")' \
+    'arena_perf_clk = fn_addr("perf_calibrate")'
 # S-QWAIT (the XB15 flake): waitl must count an exact LINE, and the hostile group's app-line waits must be waitl
 mutate "$F_QMP" "B7p [S-QWAIT] waitl counts the text anywhere, like wait (a quoted termdump row satisfies it)" \
     '(l == text if op == "waitl"' \
