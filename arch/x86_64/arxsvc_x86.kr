@@ -222,6 +222,7 @@ fn ring3_run(uint64 entry, uint64 stack_top, uint64 arg) -> uint64 {
     uint64 r = ring3_trampoline(entry, sp, fn_addr("svc_save_ksp"),
                                 SEL_UDATA, SEL_UCODE, arg)
     svc_kernel_rsp = 0
+    vc_reset()          // no console batch survives a launch (arch/x86_64/vgacon_x86.kr)
     svc_arena_reclaim()
     return r
 }

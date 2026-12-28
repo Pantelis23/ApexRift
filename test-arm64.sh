@@ -65,27 +65,77 @@ echo "=== compile (arch/arm64/a64_sysreg.kr witness) ==="
 # qemu.
 abi_fail=0
 python3 "$DIR/tools/check_mmu_abi.py" "$RECWBIN" || abi_fail=1
-# CHECK_MMU_ABI TELLS the raw word from compiled code (its SIGNATURE rule, perf-mem Task 2): three
-# synthetic images, words verified with llvm-mc. (1) a prologue, `mrs x1, cntvct_el0`, an x0 write,
-# `str x1, [x0]` -- the raw word with a clobber -- must FAIL; (2) the same with the write BEFORE the mrs
-# must FAIL too; (3) compiled code's `add x0, x26, #8; mov x1, #0; str x1, [x0]`, no mrs -- what
-# arena_reclaim compiles to -- must pass as a NOTE, not be refused.
-MMU_T="$(mktemp -d)"; : > "$MMU_T/a.out"; : > "$MMU_T/b.out"; : > "$MMU_T/c.out"
-printf '\xff\x43\x00\xd1\x41\xe0\x3b\xd5\x00\x00\x80\xd2\x01\x00\x00\xf9' > "$MMU_T/clob_after.bin"
-printf '\xff\x43\x00\xd1\x00\x00\x80\xd2\x41\xe0\x3b\xd5\x01\x00\x00\xf9' > "$MMU_T/clob_before.bin"
-printf '\x1f\x20\x03\xd5\x40\x23\x00\x91\x01\x00\x80\xd2\x01\x00\x00\xf9' > "$MMU_T/compiled.bin"
-if ! python3 "$DIR/tools/check_mmu_abi.py" "$MMU_T/clob_after.bin" >"$MMU_T/a.out" 2>&1 \
-   && grep -q '^  FAIL: str x1, \[x0\] -- x0 is written' "$MMU_T/a.out" \
-   && ! python3 "$DIR/tools/check_mmu_abi.py" "$MMU_T/clob_before.bin" >"$MMU_T/b.out" 2>&1 \
-   && grep -q '^  FAIL: str x1, \[x0\] -- x0 is written' "$MMU_T/b.out" \
-   && python3 "$DIR/tools/check_mmu_abi.py" "$MMU_T/compiled.bin" >"$MMU_T/c.out" 2>&1 \
-   && grep -q '^  NOTE: str x1, \[x0\] -- compiled code' "$MMU_T/c.out"; then
-    echo "  PASS: check_mmu_abi tells the raw word from compiled code: an x0 write after or before the mrs fails, compiled code is a NOTE"
+# CHECK_MMU_ABI TELLS the raw word from compiled code (its SIGNATURE rule, perf-mem Task 2 and its review
+# M1): synthetic images, words verified with llvm-mc, and each SUMMARY count pinned.
+#   clob_before  prologue, an x0 write, `mrs x1, cntvct_el0`, `str x1, [x0]`     FAIL, checked 1 skipped 0
+#   clob_daif    prologue, an x0 write, mrs x1, `msr daifset, #2`, str           FAIL, checked 1 skipped 0
+#   rng          prologue, mrs x1, `mrs x2, nzcv`, str (rng_hw_a64's shape)       PASS, checked 1 skipped 0
+#   compiled     `add x0, x26, #8; mov x1, #0; str x1, [x0]` (arena_reclaim)      PASS, checked 0 skipped 1
+#   mixed        a clean raw site, then the compiled sequence                     PASS, checked 1 skipped 1
+#   parambet     prologue, nop, str: no mrs right before -- skipped like compiled code, which is why the
+#                source rule below exists (every raw `str x1, [x0]` must follow an mrs x1)
+MMU_T="$(mktemp -d)"
+P='\xff\x43\x00\xd1'; MRS1='\x41\xe0\x3b\xd5'; MOV0='\x00\x00\x80\xd2'; STR='\x01\x00\x00\xf9'
+DAIF='\xdf\x42\x03\xd5'; MRS2='\x02\x42\x3b\xd5'; NOP='\x1f\x20\x03\xd5'; CMP='\x40\x23\x00\x91\x01\x00\x80\xd2'
+printf "$P$MOV0$MRS1$STR" > "$MMU_T/clob_before.bin"
+printf "$P$MOV0$MRS1$DAIF$STR" > "$MMU_T/clob_daif.bin"
+printf "$P$MRS1$MRS2$STR" > "$MMU_T/rng.bin"
+printf "$NOP$CMP$STR" > "$MMU_T/compiled.bin"
+printf "$P$MRS1$STR$NOP$CMP$STR" > "$MMU_T/mixed.bin"
+printf "$P$NOP$STR" > "$MMU_T/parambet.bin"
+MMU_BAD=""
+mmu_case() {  # <image> <want rc 0|1> <checked> <skipped>
+    python3 "$DIR/tools/check_mmu_abi.py" "$MMU_T/$1.bin" > "$MMU_T/$1.out" 2>&1; local rc=$?
+    [ "$rc" -ne 0 ] && rc=1
+    grep -qxF "  SUMMARY: str x1, [x0] checked $3 skipped $4" "$MMU_T/$1.out" && [ "$rc" = "$2" ] \
+        || MMU_BAD="$MMU_BAD $1(rc $rc, $(grep -o 'SUMMARY.*' "$MMU_T/$1.out"))"
+}
+mmu_case clob_before 1 1 0
+mmu_case clob_daif 1 1 0
+mmu_case rng 0 1 0
+mmu_case compiled 0 0 1
+mmu_case mixed 0 1 1
+mmu_case parambet 0 0 1
+if [ -z "$MMU_BAD" ]; then
+    echo "  PASS: check_mmu_abi tells the raw word from compiled code: 6 synthetic images, each SUMMARY count pinned"
 else
-    echo "  FAIL: check_mmu_abi tells the raw word from compiled code ($(cat "$MMU_T/a.out" "$MMU_T/b.out" "$MMU_T/c.out" | grep -E 'FAIL|NOTE|PASS' | head -4 | tr '\n' ' '))"
-    abi_fail=1
+    echo "  FAIL: check_mmu_abi tells the raw word from compiled code:$MMU_BAD"; abi_fail=1
 fi
 rm -rf "$MMU_T"
+# AND EVERY RAW `str x1, [x0]` IN THE SOURCE HAS THAT SHAPE (review M1 (b)): in its asm block the statements
+# right before it are system-register reads into other registers or `msr daifset`, ending at `mrs x1, ...`.
+# With this, a NOTE from the checker can only ever be compiled code: a raw site that stored a parameter
+# instead of an mrs result would be refused here, not skipped there.
+MMU_SRC="$(python3 - "$DIR" <<'PYEOF'
+import os, re, sys
+root, bad, n = sys.argv[1], [], 0
+for d in ('arch', 'boards', 'core'):
+    for dp, _, fs in os.walk(os.path.join(root, d)):
+        for f in fs:
+            if not f.endswith('.kr'): continue
+            path = os.path.join(dp, f)
+            src = open(path).read()
+            for m in re.finditer(r'asm\s*\{(.*?)\}', src, re.S):
+                stmts = re.findall(r'"([^"]*)"', re.sub(r'//[^\n]*', '', m.group(1)))
+                for i, st in enumerate(stmts):
+                    if st.strip() != 'str x1, [x0]': continue
+                    n += 1
+                    k, ok = i - 1, False
+                    while k >= 0:
+                        t = stmts[k].strip().lower()
+                        if re.match(r'mrs x1,', t): ok = True; break
+                        if re.match(r'mrs x([2-9]|[12][0-9]|30),', t) or t.startswith('msr daifset'): k -= 1; continue
+                        break
+                    if not ok: bad.append(os.path.relpath(path, root))
+print('%d %s' % (n, ' '.join(bad) or 'none'))
+PYEOF
+)"
+MMU_SN="${MMU_SRC%% *}"; MMU_SB="${MMU_SRC#* }"
+if [ "${MMU_SN:-0}" -ge 20 ] && [ "$MMU_SB" = none ]; then
+    echo "  PASS: every raw str x1, [x0] in the source ($MMU_SN) follows an mrs x1 in its asm block"
+else
+    echo "  FAIL: raw str x1, [x0] sites not after an mrs x1: $MMU_SB (of $MMU_SN)"; abi_fail=1
+fi
 
 # It reads the scripts and runs none of them. See tools/handset_guard.sh.
 echo "=== no script reaches the phone without asking ==="
@@ -955,7 +1005,7 @@ fi
 # refused with 507, never silently re-rooted), and an EL0 program loaded relative
 # to a directory. tools/mutate_phrun.sh names, for every row, the mutant that must
 # turn it red.
-PHR_DECLARED=44
+PHR_DECLARED=45
 echo "=== phone run: /bin, the working directory and the file loader ==="
 PHR_BIN="$DIR/arm64_phrun.img"
 PHR_LOG="$DIR/arm64_phrun.log"
@@ -975,7 +1025,7 @@ if "$KRC" --asm-strict --freestanding --emit=image --image-header --arch=arm64 -
     for r in shp-bare shp-slash shp-empty shp-cap shp-dots shp-label-basename shp-label-cap shp-hex-byte-ok shp-hex-byte-bad cwd-default-root cwd-cd-dir \
              cwd-cd-file-145 cwd-cd-missing cwd-slots-independent cwd-path cwd-path-depth-142 \
              cwd-stale-507 cwd-stale-mount cwd-root-no-stale load-relative \
-             claim-forgets-kernel-blocks claim-resets-heap arena-reinit-after-overwrite arena-live-matches-walk \
+             claim-forgets-kernel-blocks claim-resets-heap arena-reinit-after-overwrite arena-live-matches-walk arena-forged-free \
              load-no-buffer-506 load-buffer-freed load-module-283 \
              rmdir-empty-ok rmdir-nonempty-92 rmdir-root-91 rmdir-own-cwd-91 \
              rmdir-other-cwd-508 rmdir-other-ancestor-508 rmdir-other-stale-ok \

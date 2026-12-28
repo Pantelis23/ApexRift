@@ -5,8 +5,9 @@
 #   VC1  `contest`: vgacon leaves std's window bytes, row, column and CRTC cursor in all 9 cases, and
 #        its batched serial line took 72 bytes in 5..8 status reads ("contest: OK")
 #   VC2  that line reached the serial transcript whole
-#   VC3a/VC3b/VC3c  the source rules (no std vga_ writer in kernel.kr, every direct cursor move followed
-#        by vc_cursor_set_elsewhere(), con_write and write() batched)
+#   VC3a-VC3d  the source rules over kernel.kr's import closure (no std vga_ writer or window store, every
+#        direct cursor move followed by vc_cursor_set_elsewhere(), con_write and write() batched, both
+#        launchers reset the batch)
 # One TCG boot per mutant runs `contest`; the source rules are test.sh's own reader, cut out of it.
 #
 # THE MUTATION PHASE RUNS ONLY IN A SCRATCH COPY (git archive HEAD | tar -x): restore() is `cp orig $F`
@@ -30,20 +31,20 @@ judge() {  # prints one line per row: "<row> ok|FAIL"
     if printf '%s\n' "$out" | grep -qF "contest: OK"; then echo "VC1 ok"; else echo "VC1 FAIL"; fi
     if printf '%s\n' "$out" | grep -qF "contest-serial 0123456789012345678901234567890123456789012345678901234"; then
         echo "VC2 ok"; else echo "VC2 FAIL"; fi
-    python3 "$W/vc3.py" "$DIR/kernel.kr" "$DIR/core/syscall.kr" | sed -n 's/^\(PASS\|FAIL\) \(VC3[abc]\) .*/\2 \1/p' \
+    python3 "$W/vc3.py" "$DIR/kernel.kr" "$DIR/core/syscall.kr" "$DIR" | sed -n 's/^\(PASS\|FAIL\) \(VC3[abcd]\) .*/\2 \1/p' \
         | sed 's/ PASS$/ ok/'
 }
 echo "=== baseline ==="
 B="$(judge)"
 if printf '%s\n' "$B" | grep -q 'FAIL'; then echo "  baseline: FAIL"; printf '%s\n' "$B"; rm -rf "$W"; exit 1; fi
-[ "$(printf '%s\n' "$B" | grep -c ' ok$')" = 5 ] || { echo "  baseline: not 5 rows"; printf '%s\n' "$B"; rm -rf "$W"; exit 1; }
-echo "  baseline: PASS (5 rows ok)"
+[ "$(printf '%s\n' "$B" | grep -c ' ok$')" = 6 ] || { echo "  baseline: not 6 rows"; printf '%s\n' "$B"; rm -rf "$W"; exit 1; }
+echo "  baseline: PASS (6 rows ok)"
 [ -n "${MUTATE_BASELINE_ONLY:-}" ] && { rm -rf "$W"; exit 0; }
 if [ -e "$DIR/.git" ]; then
     echo "mutate_vgacon: $DIR/.git exists -- the mutation phase runs only in a git-archive scratch copy"
     rm -rf "$W"; exit 2
 fi
-FILES="arch/x86_64/vgacon_x86.kr kernel.kr core/syscall.kr"
+FILES="arch/x86_64/vgacon_x86.kr arch/x86_64/arxsvc_x86.kr arch/x86_64/perf_x86.kr kernel.kr core/syscall.kr"
 ORIG="$W/orig"
 for f in $FILES; do mkdir -p "$ORIG/$(dirname "$f")"; cp "$DIR/$f" "$ORIG/$f"; done
 restore() { local rf; for rf in $FILES; do cp "$ORIG/$rf" "$DIR/$rf"; done; }
@@ -83,12 +84,16 @@ mutate "VC1 a cell is not mirrored into the shadow" arch/x86_64/vgacon_x86.kr \
 '    if vc_valid != 0 { store16(VC_SHADOW + off, v) }
 ' ''
 mutate "VC1 vc_end never moves the cursor" arch/x86_64/vgacon_x86.kr \
-'        vc_n_cursor = vc_n_cursor + 1
-        vga_sync_cursor()
-    }
-}' '        vc_n_cursor = vc_n_cursor + 1
-    }
-}'
+'    if vc_batch != 0 { return }
+    vc_ser_room = 0
+    if vc_cur_dirty != 0 {
+        vc_cur_dirty = 0
+        vc_n_cursor = vc_n_cursor + 1
+        vga_sync_cursor()' '    if vc_batch != 0 { return }
+    vc_ser_room = 0
+    if vc_cur_dirty != 0 {
+        vc_cur_dirty = 0
+        vc_n_cursor = vc_n_cursor + 1'
 mutate "VC1 a batch still moves the cursor per character" arch/x86_64/vgacon_x86.kr \
 '    if vc_batch != 0 { vc_cur_dirty = 1  return }
 ' ''
@@ -130,6 +135,31 @@ mutate "VC3c write() puts its bytes outside a batch" kernel.kr \
     uint64 i = 0
     while i < len { putc(load8(buf + i)); i = i + 1 }' '    uint64 i = 0
     while i < len { putc(load8(buf + i)); i = i + 1 }'
+mutate "VC1 vc_reset leaves a stranded batch open" arch/x86_64/vgacon_x86.kr \
+'fn vc_reset() {
+    vc_batch = 0' 'fn vc_reset() {
+    vc_batch = vc_batch'
+mutate "VC1 vc_reset leaves the cursor where the batch began" arch/x86_64/vgacon_x86.kr \
+'    vc_batch = 0
+    vc_ser_room = 0
+    if vc_cur_dirty != 0 {
+        vc_cur_dirty = 0
+        vc_n_cursor = vc_n_cursor + 1
+        vga_sync_cursor()' '    vc_batch = 0
+    vc_ser_room = 0
+    if vc_cur_dirty != 0 {
+        vc_cur_dirty = 0
+        vc_n_cursor = vc_n_cursor + 1'
+mutate "VC3d ring3_run no longer resets the console batch" arch/x86_64/arxsvc_x86.kr \
+'    vc_reset()          // no console batch survives a launch (arch/x86_64/vgacon_x86.kr)
+' ''
+mutate "VC3d the ring-0 launch no longer resets the console batch" kernel.kr \
+'        vc_reset()      // no console batch survives a launch (arch/x86_64/vgacon_x86.kr)
+' ''
+mutate "VC3a another linked file stores to the text window" arch/x86_64/perf_x86.kr \
+'fn perf_usage() { sh_usage(' 'fn perf_usage() { store16(VGA_MEM, 0x0741)  sh_usage('
+mutate "VC3a another linked file clears through std's vga_clear" arch/x86_64/perf_x86.kr \
+'fn perf_usage() { sh_usage(' 'fn perf_usage() { vga_clear()  sh_usage('
 restore
 echo "=== $KILLED killed, $SURV survived (of $N) ==="
 [ "$SURV" = 0 ] && [ "$KILLED" = "$N" ]

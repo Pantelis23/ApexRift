@@ -46,13 +46,36 @@ static uint64 vc_ser_probed_port = 0
 
 // What the self-test (`contest`) and `perf show` read: the work this file did.
 static uint64 vc_n_cursor = 0        // hardware cursor moves (4 port writes each)
-static uint64 vc_n_lsr = 0           // line-status reads
+static uint64 vc_n_lsr = 0           // line-status reads (spins included: timing, report only)
+static uint64 vc_n_refill = 0        // FIFO refills: a THRE wait that ended with the FIFO empty
 static uint64 vc_n_ser = 0           // bytes written to the UART by a batch
 static uint64 vc_n_scroll = 0        // scrolls
 static uint64 vc_n_scroll_st = 0     // VGA words stored by scrolls
 static uint64 vc_n_reload = 0        // shadow reloads from VGA memory
 
 fn vc_invalidate() { vc_valid = 0 }
+
+// NOTHING MAY UNWIND THROUGH AN OPEN BATCH, and that is an invariant, not luck.
+// vc_batch counts nesting; a batch left open would leave it >= 1 forever, so the
+// hardware cursor would only ever be marked stale (vc_end never reaches 0) and the
+// FIFO room would stop being reset at edges, letting a std writer (comp_pc.kr's
+// [ui] lines, termdump) follow batch bytes into a FIFO that is not empty.
+// WHAT KEEPS IT TODAY: a batch is opened only by kcon_write (inside the int 0x80 /
+// SYSCALL service, IRQs masked, so neither the preemption kill nor a UI verdict
+// lands inside it; apex_fault_dispatch kills only CPL-3 faults) and by the kernel's
+// write() (ring-0 code that nothing kills). No IRQ handler prints.
+// AND IF IT EVER STOPS HOLDING: vc_reset() runs after every program launch returns
+// (ring3_run, and kernel.kr after svc_run_program), so a kill path that unwinds
+// through a batch strands it for one program at most.
+fn vc_reset() {
+    vc_batch = 0
+    vc_ser_room = 0
+    if vc_cur_dirty != 0 {
+        vc_cur_dirty = 0
+        vc_n_cursor = vc_n_cursor + 1
+        vga_sync_cursor()
+    }
+}
 
 fn vc_begin() {
     vc_batch = vc_batch + 1
@@ -196,6 +219,7 @@ fn vc_ser_byte(uint64 c) {
             cpu_relax()
             vc_n_lsr = vc_n_lsr + 1
         }
+        vc_n_refill = vc_n_refill + 1
         vc_ser_room = vc_ser_fifo_depth()
     }
     outb(serial_port + UART_DATA, c & 0xFF)
@@ -214,6 +238,11 @@ fn vc_serial_putc(uint64 c) {
 
 // THE con_write SYSCALL (core/syscall.kr slot 1): one batch around the bytes.
 // svc_con_write itself stays in core/arxsvc.kr, shared with arm64, untouched.
+// THE RING-0 PATH IS NOT BATCHED, on purpose: a run0 program reaches con_write
+// through the services table (core/arxsvc.kr, svc_table + 8 = svc_con_write) with
+// IRQs ON and no service bracket, so it can be preempted and killed inside the
+// call -- exactly the unwind the invariant above forbids. It pays a cursor move
+// per character, as before.
 fn kcon_write(uint64 buf, uint64 len) -> uint64 {
     vc_begin()
     uint64 r = svc_con_write(buf, len)
@@ -371,10 +400,39 @@ fn cmd_contest() {
     }
     uint64 sc = vc_n_scroll - s0
     uint64 st = vc_n_scroll_st - st0
+    // THE STRANDED BATCH: one opened and never closed (what an unwinding kill would
+    // leave), then vc_reset as the launchers call it. The batch must be closed, the
+    // cursor where the characters left it, and the next unbatched character must
+    // move the cursor again.
     vc_t_restore()
-    // the UART half: 70 bytes and a newline, one batch
+    vc_begin()
+    vc_putc(65)
+    vc_putc(66)
+    vc_reset()
+    if bad == 0 { if vc_batch != 0 { bad = 11 } }
+    if bad == 0 { if vc_crtc_pos() != vga_row * VGA_COLS + vga_col { bad = 12 } }
+    vc_putc(67)
+    if bad == 0 { if vc_crtc_pos() != vga_row * VGA_COLS + vga_col { bad = 12 } }
+    vc_t_restore()
+    // THE UART HALF: 70 bytes and a newline, one batch. Judged by REFILLS, not by
+    // status reads: how long THRE takes to come back is the line's speed and the
+    // host's pipe (a real 16550 at 115200 baud drains 16 bytes in ~1.4 ms; a
+    // backed-up QEMU chardev holds THRE clear), so the reads are reported only.
+    // A refill is one wait that ended with the FIFO empty, and the number of them
+    // is fixed by the depth: exactly ceil(72 / depth). The depth expected is read
+    // from IIR HERE, independently of vc_ser_fifo_depth: 16 when IIR says FIFOs
+    // are on (a 16550A, and QEMU), 1 otherwise (an 8250, a buggy 16550, x86emu).
+    // No serial port (serial_echo 0): the half is skipped, not failed.
+    uint64 want_depth = 1
+    if (inb(serial_port + 2) & 0xC0) == 0xC0 { want_depth = 16 }
     uint64 l0 = vc_n_lsr
+    uint64 f0 = vc_n_refill
     uint64 b0 = vc_n_ser
+    uint64 wire = 0
+    uint64 refills = 0
+    if serial_echo == 0 {
+        putsn("contest: serial skipped (no UART)")
+    } else {
     vc_begin()
     uint64 j = 0
     uint64 m = "contest-serial "
@@ -383,16 +441,18 @@ fn cmd_contest() {
     while j < 55 { vc_serial_putc(48 + (j % 10))  j = j + 1 }
     vc_serial_putc(10)
     vc_end()
-    uint64 lsr = vc_n_lsr - l0
-    uint64 wire = vc_n_ser - b0
-    // 72 bytes on the wire (the LF goes as CR LF), and no fewer than ceil(72/16) = 5
-    // status reads: a FIFO holds 16, so a batch that read less wrote past it. The
-    // UART can make a read wait, so 8 is the upper bound; without a FIFO it is 72.
+    wire = vc_n_ser - b0
+    refills = vc_n_refill - f0
+    // 72 bytes on the wire (the LF goes as CR LF); fewer refills than ceil(72/depth)
+    // wrote past the FIFO, more wasted the batching
     if bad == 0 { if wire != 72 { bad = 9 } }
-    if bad == 0 { if lsr < 5 { bad = 10 } }
-    if bad == 0 { if lsr > 8 { bad = 8 } }
+    if bad == 0 { if refills != (72 + want_depth - 1) / want_depth { bad = 10 } }
+    }
+    // captured BEFORE printing: puts goes through write(), a batch of its own
+    uint64 lsr = vc_n_lsr - l0
     puts("contest: cases 9 scrolls ")  put_u64(sc)  puts(" scroll_stores ")  put_u64(st)
-    puts(" (std: ")  put_u64(sc * 500)  puts(") lsr_reads ")  put_u64(lsr)  puts(" for ")  put_u64(wire)  puts(" bytes")  nl()
+    puts(" (std: ")  put_u64(sc * 500)  puts(") refills ")  put_u64(refills)  puts(" depth ")  put_u64(want_depth)
+    puts(" lsr_reads ")  put_u64(lsr)  puts(" for ")  put_u64(wire)  puts(" bytes")  nl()
     if bad != 0 {
         puts("contest: FAIL code ")  put_u64(bad)  puts(" case ")  put_u64(which)  nl()
         return

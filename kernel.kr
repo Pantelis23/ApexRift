@@ -3615,6 +3615,7 @@ fn run_arx(uint64 arg, uint64 ring3, uint64 name) {
         sysfast_gs_reset()
         perf_run_begin()
         rc = svc_run_program(entry, sarg)
+        vc_reset()      // no console batch survives a launch (arch/x86_64/vgacon_x86.kr)
         perf_run_end()
     }
     // THE ONE TEARDOWN POINT (SPEC 8, D6, D7): the program is gone (svc_kernel_rsp is 0), so no

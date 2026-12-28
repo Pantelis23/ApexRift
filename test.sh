@@ -1790,12 +1790,14 @@ check "text output reaches VGA memory"  "vga readback : VGA present at 0xB8000"
 # line-status reads for 72 bytes. Mutants: tools/mutate_vgacon.sh.
 check "VC1 contest: the vgacon path leaves std's screen, row, column and cursor in all 9 cases"  "contest: OK"
 check "VC2 contest: a batched serial line arrives whole through the UART FIFO"  "contest-serial 0123456789012345678901234567890123456789012345678901234"
-# VC3: THE SHADOW'S ONE RULE, as source. Outside vgacon_x86.kr, kernel.kr may not write the text window
-# through a std vga_ writer (the shadow would go stale and the next scroll would draw the old screen),
-# and every direct cursor move is followed by vc_cursor_set_elsewhere() (a batch's pending move would
-# override it). The syscall's con_write and the write builtin each sit in one batch.
-VCOUT="$(python3 - "$SRC" "$DIR/core/syscall.kr" <<'PYEOF'
-import re, sys
+# VC3: THE SHADOW'S ONE RULE, as source, over EVERY FILE THE x86 IMAGE LINKS (kernel.kr's import closure;
+# review M3). Outside std/vga_text.kr and vgacon_x86.kr, no file may write the text window through a std
+# vga_ writer or a store/memcpy/memset to VGA_MEM or 0xB8000 (the shadow would go stale and the next scroll
+# would draw the old screen), and every direct cursor move is followed by vc_cursor_set_elsewhere() (a
+# batch's pending move would override it). The syscall's con_write and the write builtin each sit in one
+# batch (VC3c), and both launchers reset the batch when a program returns (VC3d, review M4).
+VCOUT="$(python3 - "$SRC" "$DIR/core/syscall.kr" "$DIR" <<'PYEOF'
+import os, re, sys
 def strip(s):
     out, i, n = [], 0, len(s)
     while i < n:
@@ -1813,19 +1815,47 @@ def strip(s):
         else:
             out.append(c); i += 1
     return ''.join(out)
-bare = strip(open(sys.argv[1]).read())
+root = sys.argv[3]
+seen, todo = [], [os.path.relpath(sys.argv[1], root)]
+while todo:
+    f = todo.pop()
+    if f in seen: continue
+    seen.append(f)
+    for m in re.finditer(r'^import "([^"]+)"', open(os.path.join(root, f)).read(), re.M):
+        cand = os.path.normpath(os.path.join(os.path.dirname(f), m.group(1)))
+        if not os.path.exists(os.path.join(root, cand)): cand = os.path.normpath(m.group(1))
+        todo.append(cand)
+EXEMPT = ('std/vga_text.kr', 'arch/x86_64/vgacon_x86.kr')
+files = [f for f in seen if f not in EXEMPT]
+writers = ('vga_putc(', 'vga_puts(', 'vga_putsn(', 'vga_clear(', 'vga_scroll(', 'vga_fill_row(',
+           'vga_put_cell(', 'vga_write_at(', 'vga_newline(')
+bad, moves, unfollowed = [], 0, []
+for f in files:
+    bare = strip(open(os.path.join(root, f)).read())
+    for w in writers:
+        if re.search(r'(?<![A-Za-z0-9_])' + re.escape(w), bare): bad.append(f + ':' + w)
+    if re.search(r'(?<![A-Za-z0-9_])(store8|store16|store32|store64|memcpy|memset)\(\s*(VGA_MEM|0xB8000|0xb8000)\b', bare):
+        bad.append(f + ':a store to the window')
+    lines = bare.split('\n')
+    for k, l in enumerate(lines):
+        if re.search(r'(?<![A-Za-z0-9_])(vga_set_pos|vga_move_cursor)\(', l):
+            moves += 1
+            if k + 1 >= len(lines) or 'vc_cursor_set_elsewhere()' not in lines[k + 1]: unfollowed.append(f + ':' + str(k + 1))
+ok = 'kernel.kr' in seen and 'arch/x86_64/vgacon_x86.kr' in seen and len(seen) > 100
+print(('PASS ' if ok and not bad else 'FAIL ') + 'VC3a none of the %d files the x86 image links writes the text window except through vgacon (direct: %s)' % (len(files), ' '.join(bad) or 'none'))
+print(('PASS ' if ok and moves and not unfollowed else 'FAIL ') + 'VC3b every direct cursor move in those files (%d) is followed by vc_cursor_set_elsewhere() (not: %s)' % (moves, ' '.join(unfollowed) or 'none'))
+kb = strip(open(sys.argv[1]).read())
 sc = strip(open(sys.argv[2]).read())
-bad = [w for w in ('vga_putc(', 'vga_puts(', 'vga_putsn(', 'vga_clear(', 'vga_scroll(', 'vga_fill_row(',
-                   'vga_put_cell(', 'vga_write_at(', 'vga_newline(') if re.search(r'(?<![A-Za-z0-9_])' + re.escape(w), bare)]
-print(('PASS ' if not bad else 'FAIL ') + 'VC3a kernel.kr writes the text window only through vgacon (direct: %s)' % (' '.join(bad) or 'none'))
-lines = bare.split('\n')
-moves = [k for k, l in enumerate(lines) if re.search(r'(?<![A-Za-z0-9_])(vga_set_pos|vga_move_cursor)\(', l)]
-unfollowed = [k + 1 for k in moves if k + 1 >= len(lines) or 'vc_cursor_set_elsewhere()' not in lines[k + 1]]
-print(('PASS ' if moves and not unfollowed else 'FAIL ') + 'VC3b every direct cursor move in kernel.kr (%d) is followed by vc_cursor_set_elsewhere() (not: %s)' % (len(moves), unfollowed or 'none'))
-m = re.search(r'^fn write\(.*?^\}', bare, re.M | re.S)
+m = re.search(r'^fn write\(.*?^\}', kb, re.M | re.S)
 wb = m.group(0) if m else ''
 ok = 'if n == 1  { return kcon_write(a1, a2) }' in sc and wb.find('vc_begin()') >= 0 and wb.find('vc_begin()') < wb.find('putc(') < wb.find('vc_end()')
 print(('PASS ' if ok else 'FAIL ') + 'VC3c the con_write syscall goes through kcon_write, and write() puts its bytes inside vc_begin/vc_end')
+ax = strip(open(os.path.join(root, 'arch/x86_64/arxsvc_x86.kr')).read())
+m = re.search(r'^fn ring3_run\(.*?^\}', ax, re.M | re.S)
+rb = m.group(0) if m else ''
+ok = (rb.find('ring3_trampoline(') >= 0 and rb.find('ring3_trampoline(') < rb.find('vc_reset()')
+      and re.search(r'rc = svc_run_program\(entry, sarg\)\n\s*vc_reset\(\)', kb) is not None)
+print(('PASS ' if ok else 'FAIL ') + 'VC3d ring3_run and the ring-0 launch reset the console batch when the program returns')
 PYEOF
 )"
 VCN=0
@@ -1836,7 +1866,7 @@ while IFS= read -r vcl; do
         *) FAIL=$((FAIL+1)); echo "  FAIL: the vgacon source reader said: $vcl" ;;
     esac
 done <<< "$VCOUT"
-[ "$VCN" = 3 ] || { FAIL=$((FAIL+1)); echo "  FAIL: the vgacon source reader printed $VCN rows, want 3"; }
+[ "$VCN" = 4 ] || { FAIL=$((FAIL+1)); echo "  FAIL: the vgacon source reader printed $VCN rows, want 4"; }
 check "unknown syscall refused"         "unknown 99   : refused"
 
 # --- the refusal and exhaustion paths reach the crash record ------------------
