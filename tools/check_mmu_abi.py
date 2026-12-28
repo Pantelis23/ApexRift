@@ -99,12 +99,44 @@ TARGETS = {
 # picks x0/x1 -- perf-mem Task 2's core/arena.kr change moved arena_reclaim's
 # `store64(b + 8, 0)` onto exactly those registers and this checker refused the
 # begonia image over a loop body with no prologue in reach. krc never emits an
-# `mrs` of its own, so an occurrence counts as the raw word only if its window
-# (prologue to word) contains `mrs x1, ...`. The x0 check itself is unchanged and
-# still runs over the WHOLE window: an x0 write inserted between the prologue and
-# the mrs, or between the mrs and the str, still fails (self-tests in
-# test-arm64.sh, "check_mmu_abi tells").
+# `mrs` or `msr` of its own, so an occurrence counts as the raw word only if the
+# instructions IMMEDIATELY BEFORE IT, read backwards, are system-register
+# instructions only -- `mrs` into a register other than x0/x1, or `msr daifset` --
+# ending at `mrs x1, ...`. In the tree that is `mrs x1; str` (the st_* functions),
+# `mrs x1; msr daifset; str` (a64_st_daif_masked) and `mrs x1; mrs x2; str`
+# (rng_hw_a64's RNDR + NZCV). An asm block is emitted verbatim, so the compiler
+# cannot put anything between its statements, and no compiled instruction can
+# stand in the run. (An `mrs x1` merely somewhere in the
+# window, the first version of this rule, would have let a future raw site that
+# stores a parameter rather than an mrs result pass as a NOTE: review M1.) The x0
+# check is unchanged and runs over the WHOLE window, prologue to word. Each
+# target with a signature ends with a SUMMARY line of how many occurrences were
+# checked and how many skipped, which test-arm64.sh's self-test pins.
 SIGNATURE = {"str x1, [x0]": ("mrs", "x1")}
+
+
+def is_op(ins, op, dest=None):
+    if not ins.split() or ins.split()[0] != op:
+        return False
+    if dest is None:
+        return True
+    return ins[len(op):].strip().split(",")[0].strip() == dest
+
+
+def raw_shape(body, sig):
+    k = len(body) - 1
+    while k >= 0:
+        ins = body[k]
+        if is_op(ins, sig[0], sig[1]):
+            return True
+        if is_op(ins, "mrs") and not (is_op(ins, "mrs", "x0") or is_op(ins, "mrs", "x1")):
+            k -= 1
+            continue
+        if is_op(ins, "msr") and ins.split()[1].lower().startswith("daifset"):
+            k -= 1
+            continue
+        return False
+    return False
 
 # Instructions whose destination is x0/w0. `str x0, [..]` READS x0, which is fine;
 # only a write is fatal, so the check is on the destination operand.
@@ -163,6 +195,7 @@ def main():
         if not offsets:
             print("  SKIP: %s not present in this image" % name)
             continue
+        checked = skipped = 0
         for n, at in enumerate(offsets):
             tag = name if len(offsets) == 1 else "%s  [occurrence %d/%d]" % (
                 name, n + 1, len(offsets))
@@ -175,12 +208,12 @@ def main():
                     start = i
             body = window[start:]
             sig = SIGNATURE.get(name)
-            if sig is not None and not any(
-                    ins.split()[0] == sig[0] and ins[len(sig[0]):].strip().split(",")[0].strip() == sig[1]
-                    for ins in body):
-                print("  NOTE: %s -- compiled code, not the raw word (no %s %s in its window)"
+            if sig is not None and not raw_shape(body, sig):
+                print("  NOTE: %s -- compiled code, not the raw word (no %s %s right before it)"
                       % (tag, sig[0], sig[1]))
+                skipped += 1
                 continue
+            checked += 1
             bad = []
             for ins in body:
                 op = ins.split()[0]
@@ -198,6 +231,8 @@ def main():
             else:
                 print("  PASS: %s  (%d instructions from prologue, none write x0)"
                       % (tag, len(body)))
+        if name in SIGNATURE:
+            print("  SUMMARY: %s checked %d skipped %d" % (name, checked, skipped))
     if fails:
         print("=== mmu abi: FAIL -- krc's prologue now clobbers x0; "
               "arch/arm64/mmu_arm64.kr and/or arch/arm64/a64_sysreg.kr must "
