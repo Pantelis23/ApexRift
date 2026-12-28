@@ -18014,9 +18014,45 @@ if [ "$(grep -c '"/nonexistent/kx-' "$KX/tools/kc.kr")" = 2 ] && ! grep -q '"/de
     kx_case 5 'APEX_NO_HANDSET is set' 'cannot open' "the console tool refuses APEX_HANDSET=1 when APEX_NO_HANDSET=1" APEX_HANDSET=1 APEX_NO_HANDSET=1
     kx_case 1 "$KX/no-such-port" 'REFUSED' "the console tool with APEX_HANDSET=1 gets past its guard and fails on the open of a path that is not there" APEX_HANDSET=1
 else
-    FAIL=$((FAIL+4)); echo "  FAIL: the console tool's scratch copy (device literals replaced) did not build: $(head -3 "$KX/build.txt" 2>/dev/null | tr '\n' ' ')"
+    FAIL=$((FAIL+5)); echo "  FAIL: the console tool's scratch copy (device literals replaced) did not build: $(head -3 "$KX/build.txt" 2>/dev/null | tr '\n' ' ')"
 fi
 rm -rf "$KX"
+# A BUILD THAT DOES NOT ASK IS NOT HANDED OUT. tools/build-krconsole.sh rebuilds by mtime,
+# which misses a binary newer than its sources (a copied tree, a carried-over build-tools/),
+# so it also ASKS the binary, with no arguments and neither variable: every version of the
+# tool ever committed stops at its usage error before it opens anything, so the question
+# reaches no device. Run here in a scratch tree: a copy of the build script, the same
+# device-literal-free copy of the tool as above, and a fake stale binary dated 2099 that
+# answers like a build from before the check (exit 2, no refusal). The script must rebuild
+# and hand out a binary that refuses; given a source with the check deleted, it must refuse
+# to hand anything out. (The path the script prints is run with no arguments only.)
+KB="$(mktemp -d)"; mkdir -p "$KB/tools" "$KB/std" "$KB/build-tools"
+cp "$DIR/tools/hostsys.kr" "$DIR/tools/hostsys_witness.kr" "$KB/tools/"; cp "$DIR/std/cstr.kr" "$DIR/std/io.kr" "$KB/std/"
+cp "$DIR/tools/build-krconsole.sh" "$KB/tools/kb.sh"
+sed -e 's|"/dev/apexrift"|"/nonexistent/kx-default"|' -e 's|"/dev/ttyACM0"|"/nonexistent/kx-fallback"|' "$DIR/tools/krconsole.kr" > "$KB/tools/krconsole.kr"
+printf '%s\n' '#!/bin/sh' 'exit 2' > "$KB/build-tools/krconsole" && chmod +x "$KB/build-tools/krconsole" && touch -d '2099-01-01' "$KB/build-tools/krconsole"
+cp -r "$KB" "$KB.nocheck"
+sed -i '/^    if kc_handset_yes() == 0 { h_exit(5) }$/d' "$KB.nocheck/tools/krconsole.kr"
+# (hostsys_witness.kr opens /dev/ptmx, a pty of its own, as build-krconsole.sh always runs it.)
+if [ "$(grep -l '"/dev/' "$KB/tools/"*.kr)" = "$KB/tools/hostsys_witness.kr" ] && ! grep -q 'kc_handset_yes() == 0' "$KB.nocheck/tools/"*.kr; then
+    KB_RC=0; KB_OUT="$(env -u APEX_HANDSET -u APEX_NO_HANDSET KRC="$KRC" timeout 120 bash "$KB/tools/kb.sh" 2>&1)" || KB_RC=$?
+    KB_BIN="$(printf '%s\n' "$KB_OUT" | tail -1)"; KB_ANS=""; KB_ARC=0
+    case "$KB_BIN" in "$KB"/build-tools/*) KB_ANS="$(env -u APEX_HANDSET -u APEX_NO_HANDSET timeout 10 "$KB_BIN" 2>&1)" || KB_ARC=$? ;; esac
+    if [ "$KB_RC" = 0 ] && [ "$KB_ARC" = 5 ] && printf '%s' "$KB_ANS" | grep -qx 'REFUSED: [a-z]* reaches the phone. Set APEX_HANDSET=1 to allow it'; then
+        PASS=$((PASS+1)); echo "  PASS: the console build script rebuilds a stale binary that does not ask, though it is newer than its sources"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL: the console build script with a stale binary: exit $KB_RC, the binary answers $KB_ARC '$KB_ANS' ($(printf '%s' "$KB_OUT" | head -2 | tr '\n' ' '))"
+    fi
+    KB_RC=0; KB_OUT="$(env -u APEX_HANDSET -u APEX_NO_HANDSET KRC="$KRC" timeout 120 bash "$KB.nocheck/tools/kb.sh" 2>&1)" || KB_RC=$?
+    if [ "$KB_RC" = 1 ] && printf '%s\n' "$KB_OUT" | grep -q 'this build does not refuse without APEX_HANDSET=1 -- refusing to use it$'; then
+        PASS=$((PASS+1)); echo "  PASS: the console build script refuses to hand out a build whose source lost the check"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL: the console build script with the check deleted: exit $KB_RC ($(printf '%s' "$KB_OUT" | head -2 | tr '\n' ' '))"
+    fi
+else
+    FAIL=$((FAIL+2)); echo "  FAIL: the scratch tree for the console build script's own check could not be set up"
+fi
+rm -rf "$KB" "$KB.nocheck"
 # THE HARD GATE'S OWN DECISION, WITH NO PHONE. hardtest.sh's own text is cut out and run:
 # the lines that record the yes and take it out of the environment, its campaign lists
 # through PHONE_OS_DIR (the HANDSET_OFF decision included), then everything from "--- 4."

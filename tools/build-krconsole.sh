@@ -32,6 +32,26 @@ if [ "$stale" = 1 ]; then
     chmod +x "$BIN"
 fi
 
+# A BUILD THAT DOES NOT ASK FOR THE YES IS NOT HANDED OUT (2026-12-28). The tool
+# refuses with exit 5 unless APEX_HANDSET is exactly 1; a binary built before
+# that check went in would not, and the mtime test above misses it whenever the
+# binary is newer than a source that has the check (a copied tree, a clock, a
+# build-tools/ carried over). So the binary is ASKED, with neither variable set
+# and NO ARGUMENTS: every krconsole.kr ever committed (since ac5c84c) ends with
+# a usage error at `cli_argc < 2` before it opens anything, so an old build
+# answers exit 2 and opens nothing, and a current one answers the refusal.
+# A wrong answer rebuilds once; a second wrong answer refuses this build.
+kc_asks() {
+    local out rc=0
+    out="$(env -u APEX_HANDSET -u APEX_NO_HANDSET "$BIN" 2>&1)" || rc=$?
+    [ "$rc" = 5 ] && [ "$out" = "REFUSED: krconsole reaches the phone. Set APEX_HANDSET=1 to allow it" ]
+}
+if ! kc_asks; then
+    "$KRC" --asm-strict --arch=x86_64 --target=linux --emit=elfexe \
+        "$DIR/tools/krconsole.kr" -o "$BIN" >/dev/null 2>&1 && chmod +x "$BIN"
+    kc_asks || { echo "krconsole: this build does not refuse without APEX_HANDSET=1 -- refusing to use it"; exit 1; }
+fi
+
 # THE WITNESS IS NOT OPTIONAL AND NOT CACHED. hostsys.kr's syscall numbers are
 # constants, and a wrong one is a perfectly formed syscall that no static check
 # can see -- syscall 17 instead of 16 compiles and runs. So the layer is

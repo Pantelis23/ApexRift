@@ -99,10 +99,10 @@ nrun() { SKIP=$((SKIP+1)); echo "  SKIP: $1"; }
 # SO THE SKIP IS BY NAME, AND NARROW. Only campaigns on this list may skip. A
 # NEW handset campaign is not on it, so it FAILS -- in CI, locally, and on the
 # yes run too, since only listed campaigns are handed the yes -- until someone
-# adds it deliberately, which keeps the property section 4
-# exists for: a campaign that has stopped measuring must not be able to go
-# quiet. The list is checked against the filesystem below, so a rename or a
-# deletion is caught rather than silently excusing nothing.
+# adds it deliberately. That keeps the property section 4 exists for: a
+# campaign that has stopped measuring must not be able to go quiet. The list is
+# checked against the filesystem below, so a rename or a deletion is caught
+# rather than silently excusing nothing.
 #
 # A campaign that flashes also needs APEX_FLASH=1, and the journal one APEX_MUTANT=1
 # (tools/handset_guard.sh). With APEX_HANDSET=1 and without that, its baseline row goes red
@@ -124,10 +124,10 @@ HANDSET_CAMPAIGNS="mutate_begonia_journal mutate_blockdev_ufs mutate_poweroff mu
 # typing the yes -- a red that trains people to set APEX_HANDSET=1 out of habit,
 # which is the one thing the yes must never become. So without it each handset
 # campaign and each 4b row is a NAMED, COUNTED skip with the reason, on the
-# tally line. Nothing is
-# silent: the count says what this run did not measure. The skip costs nothing
-# in safety either way -- the campaigns' guard would refuse them before any
-# device access -- it only keeps that refusal from reading as a regression.
+# tally line. Nothing is silent: the count says what this run did not measure.
+# The skip costs nothing in safety either way -- the campaigns' guard would
+# refuse them before any device access -- it only keeps that refusal from
+# reading as a regression.
 #
 # APEX_HANDSET=1 RUNS THEM FOR REAL, and an unplugged phone or a missing
 # APEX_FLASH/APEX_MUTANT is then red, as it always was: the merge-time run with
