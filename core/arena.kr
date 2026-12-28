@@ -90,9 +90,27 @@ fn arena_peak_reset() { arena_peak = 0 }
 // scribbles on them, or frees a pointer it was never given, can make the walk
 // and the counter disagree -- the walk then reports the scribbles. The counter
 // only feeds the high-water statistic, never a decision, and arena_reclaim
-// recounts it from the headers at every exit, so a disagreement cannot outlive
-// the program that caused it. arena_free saturates rather than wrap.
+// recounts it from the headers at every exit, so the COUNTER's disagreement
+// cannot outlive the program that caused it. arena_free saturates rather than
+// wrap.
+//
+// THE PEAK CAN OUTLIVE IT, and that is said rather than hidden: a peak noted
+// while the counter was low stays low after the recount (review M2). Exact
+// needs a way to tell a real block start from a forged one (a block-start
+// bitmap, perf-mem Task 2 Part B). Until then the inexactness is VISIBLE:
+// arena_peak_inexact is set, and stays set until arena_heap_reset, whenever
+//   - a free of a USED-looking header is refused its uncount because the
+//     header is one this allocator could not have written (forged),
+//   - the saturating subtract fires (a header claiming more than is in use),
+//   - arena_reclaim finds the counter and the headers disagree at an exit
+//     (a forged header plausible enough to pass the two checks above).
+// `perf show` prints it, and begonia's run report marks the peak inexact.
+// A free that is simply out of range (refused before anything is read), or a
+// double free (the used flag is clear), cannot move the counter and does not
+// set it.
 static uint64 arena_used = 0
+static uint64 arena_peak_inexact = 0
+fn arena_peak_is_inexact() -> uint64 { return arena_peak_inexact }
 fn arena_live_bytes() -> uint64 {
     if arena_ready == 0 { return 0 }
     return arena_used
@@ -156,6 +174,7 @@ fn arena_heap_reset() {
     if ar_arena_len <= AR_STACK_BYTES { return }
     arena_trace_put(5, 0, 0)
     arena_used = 0
+    arena_peak_inexact = 0
     store64(arena_heap_lo(), ar_arena_len - AR_STACK_BYTES - 16)
     store64(arena_heap_lo() + 8, 0)
     arena_ready = 1
@@ -309,7 +328,7 @@ fn arena_reclaim(uint64 k0, uint64 k1, uint64 k2, uint64 k3) -> uint64 {
         b = b + 16 + sz
     }
     arena_live_checks = arena_live_checks + 1
-    if before != arena_used { arena_live_mismatch = arena_live_mismatch + 1 }
+    if before != arena_used { arena_live_mismatch = arena_live_mismatch + 1  arena_peak_inexact = 1 }
     arena_used = kept
     arena_dirty = 1
     return n
@@ -357,7 +376,9 @@ fn arena_free(uint64 p) -> uint64 {
     if load64(p - 8) != 0 {
         uint64 sz = load64(p - 16)
         if arena_hdr_plausible(p - 16, sz) != 0 {
-            if sz <= arena_used { arena_used = arena_used - sz } else { arena_used = 0 }
+            if sz <= arena_used { arena_used = arena_used - sz } else { arena_used = 0  arena_peak_inexact = 1 }
+        } else {
+            arena_peak_inexact = 1
         }
     }
     store64(p - 16 + 8, 0)

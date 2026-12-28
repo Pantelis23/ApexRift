@@ -626,6 +626,64 @@ fn main() -> uint64 {
     puts(" exit checks ")  a64_dec(arena_live_checks)  puts(" bad ")  a64_dec(arena_live_mismatch)  nl()
     row("arena-live-matches-walk", lv)
 
+    // FORGED FREES (perf-mem Task 2 review I2, M2): a ring-3 program can write a
+    // pseudo-header inside its own block and free the pointer past it. Three
+    // forgeries inside an 8 KiB block A (and a fourth, (d), below): (a) a plausible header claiming more than
+    // is in use -- the subtract saturates at 0, never wraps; (b) a size running past
+    // the heap and (c) a size that is not a multiple of 16 -- both refused, the
+    // counter untouched. After each: the counter never exceeds the walk, the peak
+    // is unchanged, and the sticky arena_peak_inexact is set. A claim (arena_heap_reset)
+    // clears it.
+    uint64 ff = 1
+    uint64 fa = arena_alloc(8192)
+    if fa == 0 { ff = 0 }
+    if fa != 0 {
+        uint64 pk = arena_peak_bytes()
+        arena_peak_inexact = 0
+        // (a)
+        store64(fa + 16, 0x10000)
+        store64(fa + 24, 1)
+        arena_free(fa + 32)
+        if arena_live_bytes() != 0 { ff = 0 }
+        if arena_live_bytes() > arena_in_use() { ff = 0 }
+        if arena_peak_bytes() != pk { ff = 0 }
+        if arena_peak_is_inexact() == 0 { ff = 0 }
+        // (b)
+        arena_live_resync()
+        arena_peak_inexact = 0
+        uint64 lv0 = arena_live_bytes()
+        store64(fa + 16, (arena_heap_hi() - arena_heap_lo()) & 0xFFFFFFFFFFFFFFF0)
+        store64(fa + 24, 1)
+        arena_free(fa + 32)
+        if arena_live_bytes() != lv0 { ff = 0 }
+        if arena_peak_bytes() != pk { ff = 0 }
+        if arena_peak_is_inexact() == 0 { ff = 0 }
+        // (c)
+        arena_peak_inexact = 0
+        store64(fa + 16, 24)
+        store64(fa + 24, 1)
+        arena_free(fa + 32)
+        if arena_live_bytes() != lv0 { ff = 0 }
+        if arena_peak_is_inexact() == 0 { ff = 0 }
+        // (d) a forgery plausible enough to pass both checks lowers the counter
+        // silently -- until the exit check: arena_reclaim finds the headers and the
+        // counter disagree, marks the peak inexact, and the counter is the walk again
+        arena_peak_inexact = 0
+        store64(fa + 16, 16)
+        store64(fa + 24, 1)
+        arena_free(fa + 32)
+        if arena_live_bytes() != lv0 - 16 { ff = 0 }
+        if arena_peak_is_inexact() != 0 { ff = 0 }
+        svc_arena_reclaim()
+        if arena_peak_is_inexact() == 0 { ff = 0 }
+        if arena_live_bytes() != arena_in_use() { ff = 0 }
+        puts("  forged frees: live ")  a64_dec(arena_live_bytes())  puts(" walk ")  a64_dec(arena_in_use())
+        puts(" inexact ")  a64_dec(arena_peak_is_inexact())  nl()
+        phr_claim()
+        if arena_peak_is_inexact() != 0 { ff = 0 }
+    }
+    row("arena-forged-free", ff)
+
     // ---- arx_load's allocation (506) and the module refusal (283) ---------------
     // begonia's alloc returns 0 when no block fits; arx_load used to read the file
     // into address 0. A 128 KiB file with a valid header, the allocator capped at

@@ -117,8 +117,8 @@ mutate "P10 the SYSCALL bench goes through int 0x80" arch/x86_64/perf_x86.kr \
 'ts = perf_tb_once(code, 0x0F, 0x05)' 'ts = perf_tb_once(code, 0xCD, 0x80)'
 # P11 (perf-mem Task 2: the running in-use counter arena_note_peak reads, against the full walk)
 mutate "P11 a free never uncounts its block" core/arena.kr \
-'            if sz <= arena_used { arena_used = arena_used - sz } else { arena_used = 0 }' \
-'            if sz <= arena_used { } else { arena_used = 0 }'
+'            if sz <= arena_used { arena_used = arena_used - sz } else { arena_used = 0  arena_peak_inexact = 1 }' \
+'            if sz <= arena_used { } else { arena_used = 0  arena_peak_inexact = 1 }'
 mutate "P11 an allocation is counted at 16 bytes, not its block" core/arena.kr \
 '    arena_used = arena_used + load64(p - 16)' '    arena_used = arena_used + 16'
 mutate "P11 arena_reclaim does not recount what it kept" core/arena.kr \
@@ -137,6 +137,9 @@ mutate "P11 [guest] perf show prints the counter as 0" arch/x86_64/perf_x86.kr \
 '    perf_kv("perf heap_live        ", arena_live_bytes())' '    perf_kv("perf heap_live        ", 0)'
 mutate "P11 the replay checks the counter only once" tools/allocreplay.kr \
 '    rp_checked = rp_checked + 1' '    rp_checked = 1'
+mutate "P11 [guest] every free marks the peak inexact" core/arena.kr \
+'        if arena_hdr_plausible(p - 16, sz) != 0 {' '        arena_peak_inexact = 1
+        if arena_hdr_plausible(p - 16, sz) != 0 {'
 restore
 echo "=== $KILLED killed, $SURV survived (of $N) ==="
 [ "$SURV" = 0 ] && [ "$KILLED" = "$N" ]

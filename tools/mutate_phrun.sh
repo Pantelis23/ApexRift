@@ -22,7 +22,7 @@
 # Task 5 owns SL1-SL3 (shp_label, QEMU), P3-P3f (R3), P4, P4b (R4), P12-P12c (R12),
 # P13, P13b (R13); P12d (Task 5 review M1).
 # Task 6 owns P5, P5b (R5), P6, P6b (R6), P7-P7d (R7); its review, Q1-Q5 (R6b).
-# perf-mem Task 2 owns PM1-PM3 (arena-live-matches-walk).
+# perf-mem Task 2 owns PM1-PM3 (arena-live-matches-walk) and, from its review, PM4-PM11 (arena-forged-free).
 # Task 6b owns Z1, Z1b, Z2, Z3 (the claim's core helpers, QEMU), W1 (R16), W2, W3
 # (R17), W4 (R18), W5-W7, W15, W16 (R19), W11-W14 (R23), F10 (R8f), P13c (R13);
 # its review, MD1 (core/arx.kr: a module load must not walk the arena, QEMU),
@@ -1018,11 +1018,39 @@ mutate "PM1 [arena-live-matches-walk] arena_heap_reset keeps the running in-use 
 ' '    arena_trace_put(5, 0, 0)
 '
 mutate "PM2 [arena-live-matches-walk] a free never uncounts its block" core/arena.kr \
-'            if sz <= arena_used { arena_used = arena_used - sz } else { arena_used = 0 }' \
-'            if sz <= arena_used { } else { arena_used = 0 }'
+'            if sz <= arena_used { arena_used = arena_used - sz } else { arena_used = 0  arena_peak_inexact = 1 }' \
+'            if sz <= arena_used { } else { arena_used = 0  arena_peak_inexact = 1 }'
 mutate "PM3 [arena-live-matches-walk] arena_reclaim never counts its check" core/arena.kr \
 '    arena_live_checks = arena_live_checks + 1
 ' ''
+mutate "PM4 [arena-forged-free] arena_hdr_plausible accepts every header" core/arena.kr \
+'fn arena_hdr_plausible(uint64 h, uint64 sz) -> uint64 {
+    if sz == 0 { return 0 }' 'fn arena_hdr_plausible(uint64 h, uint64 sz) -> uint64 {
+    return 1
+    if sz == 0 { return 0 }'
+mutate "PM5 [arena-forged-free] the uncount wraps instead of saturating" core/arena.kr \
+'            if sz <= arena_used { arena_used = arena_used - sz } else { arena_used = 0  arena_peak_inexact = 1 }' \
+'            arena_used = arena_used - sz'
+mutate "PM6 [arena-forged-free] the multiple-of-16 check is dropped" core/arena.kr \
+'    if (sz & 15) != 0 { return 0 }
+' ''
+mutate "PM7 [arena-forged-free] the range check is dropped" core/arena.kr \
+'    if sz > arena_heap_hi() - h - 16 { return 0 }
+' ''
+mutate "PM8 [arena-forged-free] a refused uncount does not mark the peak inexact" core/arena.kr \
+'        } else {
+            arena_peak_inexact = 1
+        }' '        }'
+mutate "PM9 [arena-forged-free] the saturating subtract does not mark the peak inexact" core/arena.kr \
+'else { arena_used = 0  arena_peak_inexact = 1 }' 'else { arena_used = 0 }'
+mutate "PM10 [arena-forged-free] arena_heap_reset keeps the inexact flag" core/arena.kr \
+'    arena_used = 0
+    arena_peak_inexact = 0
+' '    arena_used = 0
+'
+mutate "PM11 [arena-forged-free] an exit-time disagreement does not mark the peak inexact" core/arena.kr \
+'    if before != arena_used { arena_live_mismatch = arena_live_mismatch + 1  arena_peak_inexact = 1 }' \
+'    if before != arena_used { arena_live_mismatch = arena_live_mismatch + 1 }'
 mutate "Z2 [claim-forgets-kernel-blocks] svc_arena_forget keeps the program name" core/arxsvc.kr \
 '    svc_progname_buf = 0
     ring3_thunk_blk = 0

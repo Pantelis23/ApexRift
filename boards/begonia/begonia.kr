@@ -3491,6 +3491,8 @@ fn beg_run_report(uint64 rc, uint64 t0, uint64 t1) -> uint64 {
     beg_sh_dec("exit", rc)
     if beg_hz != 0 { beg_sh_dec("elapsed ms", ((t1 - t0) * 1000) / beg_hz) }
     beg_sh_dec("arena peak", arena_peak_bytes())
+    // A forged free or a counter/header disagreement may have left the peak low (core/arena.kr).
+    if arena_peak_is_inexact() != 0 { beg_sh_line("  arena peak is INEXACT (a free the allocator could not account)") }
     // AFTER the run, deliberately. Reported at init this counts only the stack's
     // no-execute split; the number that says W^X reached the PROGRAM is the one
     // taken once core/arx.kr has protected its segments.

@@ -44,7 +44,8 @@
 #       perf-mem Task 2) equals its oracle, the full walk: in the host replay after EVERY operation of the
 #       guest's trace, with the peak it kept equal to the walk's and to the guest's (COUNTER MATCH); in
 #       the guest, `perf show` after the runs reads heap_live = heap_inuse, and arena_reclaim's check at
-#       every program exit ran (checks > 0) and never disagreed (bad 0)
+#       every program exit ran (checks > 0) and never disagreed (bad 0), so the peak is not marked
+#       inexact (arena_peak_inexact 0)
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 KRC="${KRC:-$DIR/ci/.krc/kernrift/build/krc2}"
@@ -223,10 +224,11 @@ GIU="$(printf '%s\n' "$SHOW" | sed -n 's/^perf heap_inuse *\([0-9]*\)$/\1/p' | t
 GLV="$(printf '%s\n' "$SHOW" | sed -n 's/^perf heap_live *\([0-9]*\)$/\1/p' | tail -1)"
 GLC="$(printf '%s\n' "$SHOW" | sed -n 's/^perf heap_live_checks *\([0-9]*\)$/\1/p' | tail -1)"
 GLB="$(printf '%s\n' "$SHOW" | sed -n 's/^perf heap_live_bad *\([0-9]*\)$/\1/p' | tail -1)"
+GPI="$(printf '%s\n' "$SHOW" | sed -n 's/^perf arena_peak_inexact *\([0-9]*\)$/\1/p' | tail -1)"
 if [ "$RPRC" = 0 ] && [ -n "$RPK" ] && [ "$RPK" -gt 700 ] && [ -n "$RPP" ] && [ "$RPP" -gt 0 ] && [ "$RPP" = "$RPG" ] \
-   && [ -n "$GIU" ] && [ "$GIU" = "$GLV" ] && [ -n "$GLC" ] && [ "$GLC" -gt 0 ] && [ "$GLB" = 0 ]; then
-    row P11 1 "replay: counter = walk at $RPK checks, peak $RPP = the guest's; guest: live $GLV = walk $GIU, $GLC exit checks, 0 bad"
+   && [ -n "$GIU" ] && [ "$GIU" = "$GLV" ] && [ -n "$GLC" ] && [ "$GLC" -gt 0 ] && [ "$GLB" = 0 ] && [ "$GPI" = 0 ]; then
+    row P11 1 "replay: counter = walk at $RPK checks, peak $RPP = the guest's; guest: live $GLV = walk $GIU, $GLC exit checks, 0 bad, peak exact"
 else
-    row P11 0 "replay rc $RPRC [$RPC]; guest heap_live '$GLV' heap_inuse '$GIU' checks '$GLC' bad '$GLB'"
+    row P11 0 "replay rc $RPRC [$RPC]; guest heap_live '$GLV' heap_inuse '$GIU' checks '$GLC' bad '$GLB' inexact '$GPI'"
 fi
 finish

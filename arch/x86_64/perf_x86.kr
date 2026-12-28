@@ -478,6 +478,8 @@ fn perf_show() {
     perf_kv("perf heap_live        ", arena_live_bytes())
     perf_kv("perf heap_live_checks ", arena_live_checks)
     perf_kv("perf heap_live_bad    ", arena_live_mismatch)
+    // 1 when a forged free or a counter/header disagreement may have left the peak low (core/arena.kr)
+    perf_kv("perf arena_peak_inexact ", arena_peak_is_inexact())
     puts("perf heap_digest       ") put_hex(arena_state_digest()) nl()
     perf_kv("perf samples          ", perf_smp_n)
     perf_kv("perf samples_lost     ", perf_smp_lost)
