@@ -15018,6 +15018,32 @@ PYEOF
     h512_run 467 build-app.sh 1 'KRC=/nonexistent' env KRC=/nonexistent bash "$DIR/tools/build-app.sh" hello x86_64
     h512_run 467 build-app.sh 1 'KRC is a file that is not executable' env KRC="$DIR/docs/FONT.md" bash "$DIR/tools/build-app.sh" hello x86_64
     h512_run 467 build-app.sh 1 'KRC is a directory' env KRC="$DIR/docs" bash "$DIR/tools/build-app.sh" hello x86_64
+    # tools/allocreplay.kr (perf-mem): 562 usage (exit 2); 559 a file that is not a perf dump; 560 and
+    # 561 from two synthetic dumps -- a header whose trace_lost is 1, and a one-block heap whose single
+    # recorded allocation claims an offset the allocator cannot give (999 for the 16 it will).
+    if "$KRC" --asm-strict --arch=x86_64 --target=linux --emit=elfexe "$DIR/tools/allocreplay.kr" -o "$UW/allocreplay" >"$UW/allocreplay_build.txt" 2>&1; then
+        python3 -I - "$UW" <<'ARPY'
+import struct, sys
+d = sys.argv[1]
+def tag(s): return int.from_bytes(s.encode().ljust(8, b"\0"), "little")
+def dump(path, lost, recs):
+    w = [tag("APKPREF1"), tag("PHDR"), 20] + [0] * 20
+    w[3 + 9] = lost
+    w += [tag("PTRCE"), 3 * len(recs)] + [x for r in recs for x in r] + [tag("END"), 0]
+    open(path, "wb").write(struct.pack("<%dQ" % len(w), *w))
+dump(d + "/ar_lost.bin", 1, [(7, 1024, 0), (8, 1008, 0)])
+dump(d + "/ar_div.bin", 0, [(7, 1024, 0), (8, 1008, 0), (1, 100, 999)])
+open(d + "/ar_junk.bin", "w").write("not a perf dump\n")
+ARPY
+        h512_run 562 allocreplay 2 'no argument' "$UW/allocreplay"
+        H512_DET='usage' h512_run 562 allocreplay 2 'an unknown flag' "$UW/allocreplay" "$UW/ar_junk.bin" --bogus
+        H512_DET='no APKPREF1' h512_run 559 allocreplay 1 'a file that is not a dump' "$UW/allocreplay" "$UW/ar_junk.bin"
+        H512_DET='cannot open' h512_run 559 allocreplay 1 'no such file' "$UW/allocreplay" "$UW/ar_nonexistent.bin"
+        h512_run 560 allocreplay 1 'a trace that lost records' "$UW/allocreplay" "$UW/ar_lost.bin"
+        H512_DET="an allocation's offset" h512_run 561 allocreplay 1 'an allocation the allocator cannot reproduce' "$UW/allocreplay" "$UW/ar_div.bin"
+    else
+        H512_BAD="$H512_BAD [E559-E562: allocreplay did not build]"; H512_SEEN="$H512_SEEN 559 560 561 562"
+    fi
     H512_SEEN="$H512_SEEN 473"
     [ "${H512_473:-0}" = 1 ] || H512_BAD="$H512_BAD [E473: the existing H5.1 fontgen ulimit -v row did not pass]"
     H512_SEENS="$(printf '%s\n' $H512_SEEN | LC_ALL=C sort -u)"

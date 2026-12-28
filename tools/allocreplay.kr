@@ -21,7 +21,8 @@
 // difference is 561 with the record index. Imports are relative, so a copy built inside <dir>/tools/
 // replays <dir>/core/.
 //
-// Exit: 0 replayed and matched; 1 with E559 (not a dump), E560 (the trace lost records), E561 (diverged).
+// Exit: 0 replayed and matched; 1 with E559 (not a dump), E560 (the trace lost records), E561 (diverged);
+// 2 with E562 (usage).
 
 import "../core/heap_core.kr"
 import "../core/arena.kr"
@@ -32,6 +33,7 @@ static uint64 cli_argv = 0
 static uint64 E_REPLAY_FORMAT = 559
 static uint64 E_REPLAY_LOST = 560
 static uint64 E_REPLAY_DIVERGED = 561
+static uint64 E_REPLAY_USAGE = 562
 
 // ---- the embedder hooks arena.kr needs ------------------------------------------------------------
 fn ar_mm_set_nx(uint64 _base, uint64 _len) -> uint64 { return 1 }
@@ -40,24 +42,31 @@ fn ar_set_err(uint64 code) -> uint64 { ar_last_err = code  return 0 }
 fn rec_event(uint64 _kind, uint64 _code, uint64 _arg) { }
 
 // ---- output ---------------------------------------------------------------------------------------
+// REFUSALS GO TO STDERR, one line `allocreplay: E<code> ...` (the registry's host-code rule,
+// test.sh H5.12); the report goes to stdout.
 static u8[32] ar_num
-fn out(uint64 s) { print_str(s) }
+static uint64 ar_fd = 1
+fn out(uint64 s) {
+    uint64 n = 0
+    while load8(s + n) != 0 { n = n + 1 }
+    write(ar_fd, s, n)
+}
 fn outd(uint64 v) {
     uint64 i = 31
     store8(ar_num + i, 0)
     if v == 0 { i = i - 1  store8(ar_num + i, 48) }
     while v != 0 { i = i - 1  store8(ar_num + i, 48 + (v % 10))  v = v / 10 }
-    print_str(ar_num + i)
+    out(ar_num + i)
 }
 fn outx(uint64 v) {
     uint64 HEX = "0123456789abcdef"
     uint64 i = 0
     while i < 16 { store8(ar_num + i, load8(HEX + ((v >> ((15 - i) * 4)) & 15)))  i = i + 1 }
     store8(ar_num + 16, 0)
-    print_str("0x")
-    print_str(ar_num)
+    out("0x")
+    out(ar_num)
 }
-fn nl() { print_str("\n") }
+fn nl() { out("\n") }
 // mean to one decimal place: a/b
 fn outq(uint64 a, uint64 b) {
     if b == 0 { out("0")  return }
@@ -66,6 +75,7 @@ fn outq(uint64 a, uint64 b) {
 }
 
 fn fail(uint64 code, uint64 msg) {
+    ar_fd = 2
     out("allocreplay: E") outd(code) out(" ") out(msg) nl()
     exit(1)
 }
@@ -173,6 +183,7 @@ fn rebuild() {
 }
 
 fn diverged(uint64 k, uint64 what, uint64 want, uint64 got) {
+    ar_fd = 2
     out("allocreplay: E561 diverged at record ") outd(k) out(" (") out(what)
     out("): guest ") outx(want) out(", replay ") outx(got) nl()
     exit(1)
@@ -341,7 +352,7 @@ fn replay() {
 
 fn main() -> uint64 {
     if cli_argc < 2 {
-        out("usage: allocreplay <dump.bin> [--stats] [--time <passes>]") nl()
+        usage()
         return 2
     }
     uint64 passes = 0
@@ -351,10 +362,10 @@ fn main() -> uint64 {
         if cstr_is(a, "--stats") != 0 { st_on = 1 }
         else if cstr_is(a, "--time") != 0 {
             ai = ai + 1
-            if ai >= cli_argc { out("usage: allocreplay <dump.bin> [--stats] [--time <passes>]") nl()  return 2 }
+            if ai >= cli_argc { usage()  return 2 }
             passes = parse_dec(load64(cli_argv + ai * 8))
-            if passes == 0 { out("usage: allocreplay <dump.bin> [--stats] [--time <passes>]") nl()  return 2 }
-        } else { out("usage: allocreplay <dump.bin> [--stats] [--time <passes>]") nl()  return 2 }
+            if passes == 0 { usage()  return 2 }
+        } else { usage()  return 2 }
         ai = ai + 1
     }
     slurp(load64(cli_argv + 8))
@@ -432,6 +443,12 @@ fn main() -> uint64 {
         out(" ns_per_record ") outq(tv[passes / 2], rp_trn - rp_first_op) nl()
     }
     return 0
+}
+
+fn usage() {
+    ar_fd = 2
+    out("allocreplay: E562 usage: allocreplay <dump.bin> [--stats] [--time <passes>]") nl()
+    exit(2)
 }
 
 fn cstr_is(uint64 a, uint64 b) -> uint64 {

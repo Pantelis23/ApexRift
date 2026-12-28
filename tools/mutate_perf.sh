@@ -50,11 +50,10 @@ PY
         SURV=$((SURV+1))
     fi
 }
-PX=arch/x86_64/perf_x86.kr
-mutate "P1 the pre-hook stops counting" $PX \
+mutate "P1 the pre-hook stops counting" arch/x86_64/perf_x86.kr \
 '    perf_sc_n[slot] = perf_sc_n[slot] + 1
-    return rdtsc()' '    return rdtsc()'
-mutate "P2 every number lands in slot 0" $PX \
+    perf_sys_t0 = rdtsc()' '    perf_sys_t0 = rdtsc()'
+mutate "P2 every number lands in slot 0" arch/x86_64/perf_x86.kr \
 '    if slot >= PERF_SLOTS { slot = 0 }
     return slot' '    slot = 0
     return slot'
@@ -66,8 +65,7 @@ mutate "P3 the snapshot records each block 16 bytes long" core/arena.kr \
 mutate "P5 an allocation is traced with the rounded size" core/arena.kr \
 '    arena_trace_put(1, n, off)' '    arena_trace_put(1, (n + 15) & 0xFFFFFFFFFFFFFFF0, off)'
 mutate "P4 the replay stops checking offsets" tools/allocreplay.kr \
-'            if off != rec_b(k) { diverged(k, "an allocation'"'"'s offset", rec_b(k), off) }
-' ''
+'            if off != rec_b(k) { diverged(k, ' '            if 0 != 0 { diverged(k, '
 mutate "P4 the replay stops checking the final digest" tools/allocreplay.kr \
 '    if dg != want_dg { diverged(rp_trn, "the final heap digest", want_dg, dg) }
 ' ''
@@ -77,23 +75,24 @@ mutate "P5 poisoned bytes counted as one header" core/heap_core.kr \
 mutate "P5 the poison is never timed" core/heap_core.kr \
 '        heap_perf_poison_cyc = heap_perf_poison_cyc + (heap_perf_now() - t1)
 ' ''
-mutate "P6 every sampler interrupt is also a tick" $PX \
+mutate "P6 every sampler interrupt is also a tick" arch/x86_64/perf_x86.kr \
 '    if perf_sub >= perf_div { perf_sub = 0  return 1 }' '    if perf_sub >= 1 { perf_sub = 0  return 1 }'
-mutate "P6 the sampler records nothing" $PX \
+mutate "P6 the sampler records nothing" arch/x86_64/perf_x86.kr \
 '                perf_smp_n = perf_smp_n + 1
 ' ''
-mutate "P7 the sample is the frame's rax, not its rip" $PX \
+mutate "P7 the sample is the frame's rax, not its rip" arch/x86_64/perf_x86.kr \
 '                store64(perf_smp_buf + perf_smp_n * 16, load64(frame + 120))' \
 '                store64(perf_smp_buf + perf_smp_n * 16, load64(frame + 112))'
-mutate "P7 the image base is not captured" $PX \
+mutate "P7 the image base is not captured" arch/x86_64/perf_x86.kr \
 '    perf_img_base = arx_last_prot_base()
 ' ''
-mutate "P8 syscalls are counted with perf off" core/syscall.kr \
-'    if perf_sys_on != 0 { t0 = perf_sys_pre(frame) }' '    t0 = perf_sys_pre(frame)'
-mutate "P9 a rate the tick cannot divide is taken" $PX \
+mutate "P8 syscalls are counted with perf off" arch/x86_64/perf_x86.kr \
+'    if perf_sys_on == 0 { return }
+    uint64 slot = perf_sys_slot(frame)' '    uint64 slot = perf_sys_slot(frame)'
+mutate "P9 a rate the tick cannot divide is taken" arch/x86_64/perf_x86.kr \
 '    if (hz % 100) != 0 { return E_PERF_HZ }
 ' ''
-mutate "P10 the int 0x80 loop runs nops" $PX \
+mutate "P10 the int 0x80 loop runs nops" arch/x86_64/perf_x86.kr \
 '    perf_tb_int80 = perf_tb_median(code, 0xCD, 0x80)' '    perf_tb_int80 = perf_tb_median(code, 0x90, 0x90)'
 restore
 echo "=== $KILLED killed, $SURV survived (of $N) ==="

@@ -104,9 +104,14 @@ run P8_no_launch_reset    "$A" '    svc_in_service = 0
 '
 # And the bracket itself: without it nothing is ever marked in-service.
 run P9_no_service_bracket "$S" '    svc_service_enter()
+    perf_sys_pre(frame)
     uint64 r = sys_dispatch_body(frame)
+    perf_sys_post()
     svc_service_leave()
-    return r' '    return sys_dispatch_body(frame)'
+    return r' '    perf_sys_pre(frame)
+    uint64 r = sys_dispatch_body(frame)
+    perf_sys_post()
+    return r'
 
 echo "=== killed $KILLED, survived $SURV ==="
 [ "$SURV" -eq 0 ]

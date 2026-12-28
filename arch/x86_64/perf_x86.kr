@@ -67,6 +67,8 @@ static uint64 perf_run_tick0 = 0
 static uint64 perf_last_peak = 0
 static uint64 perf_img_base = 0        // where the running image's offset 0 sat (for the RIP map)
 static uint64 perf_img_len = 0
+static uint64 perf_img_lo = 0          // perf_img_base + 5: a return address needs its E8 inside the image
+static uint64 perf_img_span = 0        // perf_img_len - 5 (0 when the image is shorter: no word passes)
 
 // the sampler
 static uint64 perf_prof_on = 0
@@ -107,15 +109,24 @@ fn perf_sys_slot(uint64 frame) -> uint64 {
     if slot >= PERF_SLOTS { slot = 0 }
     return slot
 }
-fn perf_sys_pre(uint64 frame) -> uint64 {
+// The slot and start time are statics: a syscall is never nested (the int 0x80
+// and SYSCALL doors both run the service with interrupts off, and the x86_64
+// kernel runs programs on one core), and a local in sys_dispatch would cost
+// frame bytes on the budgeted IST1 path. The slot is taken BEFORE the handler,
+// which may overwrite the frame's rax with its result.
+static uint64 perf_sys_cur = 0
+static uint64 perf_sys_t0 = 0
+fn perf_sys_pre(uint64 frame) {
+    if perf_sys_on == 0 { return }
     uint64 slot = perf_sys_slot(frame)
+    perf_sys_cur = slot
     perf_sc_n[slot] = perf_sc_n[slot] + 1
-    return rdtsc()
+    perf_sys_t0 = rdtsc()
 }
-fn perf_sys_post(uint64 frame, uint64 t0) {
+fn perf_sys_post() {
+    if perf_sys_on == 0 { return }
     uint64 t1 = rdtsc()
-    uint64 slot = perf_sys_slot(frame)
-    perf_sc_cyc[slot] = perf_sc_cyc[slot] + (t1 - t0)
+    perf_sc_cyc[perf_sys_cur] = perf_sc_cyc[perf_sys_cur] + (t1 - perf_sys_t0)
 }
 
 fn perf_slot_name(uint64 s) -> uint64 {
@@ -146,7 +157,38 @@ fn perf_tick(uint64 frame) -> uint64 {
         if (load64(frame + 128) & 3) == 3 {
             if perf_smp_n < perf_smp_cap {
                 store64(perf_smp_buf + perf_smp_n * 16, load64(frame + 120))
-                store64(perf_smp_buf + perf_smp_n * 16 + 8, perf_caller(load64(frame + 144)))
+                // THE CALLER, BY A STACK SCAN, because krc keeps no frame
+                // pointer to walk. The first of the 16 words at the user's rsp
+                // that points into the running image just past a `call rel32`
+                // (E8 five bytes back) is taken as the return address. For a
+                // leaf -- tok_text_len and its kind, the hot functions -- that
+                // is its caller exactly; deeper in a frame it can be a stale
+                // word, so the report calls it the likely caller. Only read
+                // when the 128 bytes are inside the arena: the rsp is the
+                // program's, and nothing here may fault on its behalf.
+                // INLINE, with no call at all: this runs on the IST1 stack on
+                // top of the deepest syscall path, and S-UISTACK budgets every
+                // frame (a helper here cost 512 bytes, over the cap).
+                // Written for a small frame (every temporary costs a slot):
+                // one unsigned offset tests both arena ends (below the base it
+                // wraps past ar_arena_len), and the image window is a single
+                // compare against a span fixed at perf_run_begin.
+                uint64 rsp = load64(frame + 144)
+                uint64 caller = 0
+                uint64 off = rsp - ar_arena_base
+                if off < ar_arena_len {
+                    if ar_arena_len - off >= 128 {
+                        uint64 e = rsp + 128
+                        while rsp < e {
+                            uint64 v = load64(rsp)
+                            if v - perf_img_lo < perf_img_span {
+                                if load8(v - 5) == 0xE8 { caller = v  rsp = e }
+                            }
+                            rsp = rsp + 8
+                        }
+                    }
+                }
+                store64(perf_smp_buf + perf_smp_n * 16 + 8, caller)
                 perf_smp_n = perf_smp_n + 1
             } else {
                 perf_smp_lost = perf_smp_lost + 1
@@ -160,34 +202,15 @@ fn perf_tick(uint64 frame) -> uint64 {
     return 0
 }
 
-// THE CALLER, BY A STACK SCAN, because krc keeps no frame pointer to walk. The
-// first of the 16 words at the user's rsp that points into the running image
-// just past a `call rel32` (E8 five bytes back) is taken as the return address.
-// For a leaf -- tok_text_len and its kind, the hot functions -- that is its
-// caller exactly; deeper in a frame it can be a stale word, so the report calls
-// it the likely caller. Only read when the 128 bytes are inside the arena: the
-// rsp is the program's, and nothing here may fault on its behalf.
-fn perf_caller(uint64 rsp) -> uint64 {
-    if ar_arena_contains(rsp, 128) == 0 { return 0 }
-    uint64 i = 0
-    while i < 16 {
-        uint64 v = load64(rsp + i * 8)
-        if v >= perf_img_base + 5 {
-            if v < perf_img_base + perf_img_len {
-                if load8(v - 5) == 0xE8 { return v }
-            }
-        }
-        i = i + 1
-    }
-    return 0
-}
-
 // THE RUN BRACKET, around the program only (not the shell's load of the image,
 // which is ArFS work the compile does not do). ring3_run reclaims the arena
 // inside itself, so the end is after the reclaim.
 fn perf_run_begin() {
     perf_img_base = arx_last_prot_base()
     perf_img_len = arx_last_prot_len()
+    perf_img_lo = perf_img_base + 5
+    perf_img_span = 0
+    if perf_img_len > 5 { perf_img_span = perf_img_len - 5 }
     perf_in_run = 1
     perf_run_tick0 = tick_count
     perf_run_t0 = rdtsc()

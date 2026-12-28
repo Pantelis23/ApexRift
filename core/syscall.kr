@@ -80,11 +80,14 @@ static uint64 SYS_EBADCALL = 0xFFFFFFFFFFFFFFFF
 // IST1 stack under a UI service is no deeper with the instrument than without
 // (S-UISTACK budgets that path). Off, it is two loads and two compares.
 fn sys_dispatch(uint64 frame) -> uint64 {
+    // perf_sys_pre/post are `perf on` (arch/x86_64/perf_x86.kr). Both return at
+    // once when it is off. They are unconditional, and the start time waits in
+    // a static, because this frame sits under every syscall's deepest path and
+    // S-UISTACK budgets it: a local and two branches here cost 96 bytes.
     svc_service_enter()
-    uint64 t0 = 0
-    if perf_sys_on != 0 { t0 = perf_sys_pre(frame) }
+    perf_sys_pre(frame)
     uint64 r = sys_dispatch_body(frame)
-    if perf_sys_on != 0 { perf_sys_post(frame, t0) }
+    perf_sys_post()
     svc_service_leave()
     return r
 }

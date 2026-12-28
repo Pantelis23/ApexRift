@@ -4817,8 +4817,10 @@ mutate "$F_ARFS" "B3fr11 [S-STRERR] one record text drifts from the old rung (th
     '1:block index out of rang\0'
 mutate "$F_KERNEL" "B3fr12 [XB12] run0 no longer puts GS back (a run0 syscall after a fast-door exit resets the machine)" \
     '        sysfast_gs_reset()
+        perf_run_begin()
         rc = svc_run_program(entry, sarg)' \
-    '        rc = svc_run_program(entry, sarg)'
+    '        perf_run_begin()
+        rc = svc_run_program(entry, sarg)'
 
 # B3 fix round 3 (Fable re-review 2, I4): the analyzer reads bytes, follows declared indirect calls, keeps every edge.
 mutate "$F_BDCRYPT" "B3fr13 [S-UISTACK] bdc_read gains a u8[4096] local (the crypt layer, reached only by call_ptr, grows)" \
