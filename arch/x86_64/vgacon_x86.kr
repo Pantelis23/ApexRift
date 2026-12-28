@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// arch/x86_64/vgacon_x86.kr -- the legacy text console's output, made cheap where
+// it was real work (perf-mem Task 2, Part C).
+//
+// WHAT IT COST. Under KVM every access to the 0xB8000 window, to the CRTC cursor
+// ports and to the UART is a VM exit into QEMU. std/vga_text.kr's vga_putc
+// writes the cell (1 access) and then moves the hardware cursor (4 port
+// writes) for EVERY character, and vga_scroll reads the whole screen back
+// (480 loads) to move it up a row (480 stores, 20 for the blank row).
+// std/serial.kr polls the line status before every byte. With the self-compile's
+// output on the console, con_write was ~48 % of the run (perf-mem baseline §6).
+//
+// WHAT THIS DOES, all of it producing the SAME screen, cursor and serial bytes
+// at the end of every call that the std path produces:
+//
+//   1. THE CURSOR ONCE PER BATCH. Inside vc_begin/vc_end (one con_write syscall)
+//      a character only marks the cursor stale; vc_end moves it once, to the
+//      same place the last per-character move would have put it. Outside a
+//      batch -- a single putc, a keystroke's echo -- it moves at once, as before.
+//   2. SCROLL FROM A SHADOW, AND STORE ONLY WHAT CHANGED. VC_SHADOW mirrors the
+//      text window. A scroll reads the rows from it, not from VGA memory, and
+//      writes a VGA word only where the new screen differs from the old one --
+//      blank runs that stay blank cost nothing. The window ends byte-identical
+//      to vga_scroll's result: the shadow equals the window before, so "differs
+//      from the shadow" is "differs from the window".
+//   3. THE UART'S FIFO. With FIFOs on (IIR bits 7:6 = 11; serial_init enables
+//      them), THRE set means the 16-byte transmit FIFO is EMPTY, so 16 bytes can
+//      follow one status read. The room is reset to 0 at every batch edge, so a
+//      writer outside the batch (a fault report through std/serial.kr) can never
+//      be counted on. Without FIFOs the room is 1: a status read per byte, as
+//      before. The dead-port bound is unchanged (SERIAL_SPIN_LIMIT, byte dropped).
+//
+// THE SHADOW'S ONE RULE: anything that writes the window behind this file's back
+// must say so with vc_invalidate(), and the next scroll reloads the shadow from
+// VGA memory once. In this kernel that is vga_clear (wrapped as vc_clear) and
+// the boot-time contents the firmware left; the drift row in test.sh (ui-host,
+// VC-WRITERS) fails if kernel.kr calls a std vga_ writer other than through here.
+
+static u8[4000] VC_SHADOW
+static uint64 vc_valid = 0
+static uint64 vc_batch = 0
+static uint64 vc_cur_dirty = 0
+static uint64 vc_ser_room = 0
+static uint64 vc_ser_depth = 0       // 0 = not probed yet; else 16 (FIFO) or 1
+static uint64 vc_ser_probed_port = 0
+
+// What the self-test (`contest`) and `perf show` read: the work this file did.
+static uint64 vc_n_cursor = 0        // hardware cursor moves (4 port writes each)
+static uint64 vc_n_lsr = 0           // line-status reads
+static uint64 vc_n_ser = 0           // bytes written to the UART by a batch
+static uint64 vc_n_scroll = 0        // scrolls
+static uint64 vc_n_scroll_st = 0     // VGA words stored by scrolls
+static uint64 vc_n_reload = 0        // shadow reloads from VGA memory
+
+fn vc_invalidate() { vc_valid = 0 }
+
+fn vc_begin() {
+    vc_batch = vc_batch + 1
+    if vc_batch == 1 { vc_ser_room = 0 }
+}
+
+fn vc_end() {
+    if vc_batch == 0 { return }
+    vc_batch = vc_batch - 1
+    if vc_batch != 0 { return }
+    vc_ser_room = 0
+    if vc_cur_dirty != 0 {
+        vc_cur_dirty = 0
+        vc_n_cursor = vc_n_cursor + 1
+        vga_sync_cursor()
+    }
+}
+
+// THE HARDWARE CURSOR WAS JUST SET by someone else (vga_set_pos, vga_clear,
+// backend_home's vga_move_cursor): a pending move from earlier characters must
+// not override it at vc_end, because the std path's last move was that one.
+fn vc_cursor_set_elsewhere() { vc_cur_dirty = 0 }
+
+fn vc_cursor() {
+    if vc_batch != 0 { vc_cur_dirty = 1  return }
+    vc_n_cursor = vc_n_cursor + 1
+    vga_sync_cursor()
+}
+
+fn vc_clear() {
+    vga_clear()
+    vc_invalidate()
+    vc_cursor_set_elsewhere()
+}
+
+fn vc_reload() {
+    uint64 i = 0
+    while i < 4000 {
+        store64(VC_SHADOW + i, load64(VGA_MEM + i))
+        i = i + 8
+    }
+    vc_valid = 1
+    vc_n_reload = vc_n_reload + 1
+}
+
+fn vc_cell(uint64 row, uint64 col, uint64 ch, uint64 attr) {
+    if row >= VGA_ROWS { return }
+    if col >= VGA_COLS { return }
+    uint64 off = (row * VGA_COLS + col) * 2
+    uint64 v = (ch & 0xFF) | ((attr & 0xFF) << 8)
+    store16(VGA_MEM + off, v)
+    if vc_valid != 0 { store16(VC_SHADOW + off, v) }
+}
+
+// vga_scroll's result, from the shadow. Rows 1..24 move to 0..23 and row 24 is
+// blanked in the current attribute -- the same blank vga_fill_row writes.
+fn vc_scroll() {
+    if vc_valid == 0 { vc_reload() }
+    vc_n_scroll = vc_n_scroll + 1
+    uint64 n = (VGA_ROWS - 1) * VGA_COLS * 2
+    uint64 i = 0
+    while i < n {
+        uint64 nw = load64(VC_SHADOW + i + VGA_COLS * 2)
+        if nw != load64(VC_SHADOW + i) {
+            store64(VGA_MEM + i, nw)
+            store64(VC_SHADOW + i, nw)
+            vc_n_scroll_st = vc_n_scroll_st + 1
+        }
+        i = i + 8
+    }
+    uint64 cell = 32 | ((vga_cur_attr & 0xFF) << 8)
+    uint64 quad = cell | (cell << 16) | (cell << 32) | (cell << 48)
+    while i < VGA_ROWS * VGA_COLS * 2 {
+        if load64(VC_SHADOW + i) != quad {
+            store64(VGA_MEM + i, quad)
+            store64(VC_SHADOW + i, quad)
+            vc_n_scroll_st = vc_n_scroll_st + 1
+        }
+        i = i + 8
+    }
+}
+
+fn vc_newline() {
+    vga_col = 0
+    vga_row = vga_row + 1
+    if vga_row >= VGA_ROWS {
+        vc_scroll()
+        vga_row = VGA_ROWS - 1
+    }
+}
+
+// std/vga_text.kr's vga_putc, decision for decision; only the cursor (1) and
+// the scroll (2) differ, and neither changes what is left on the screen.
+fn vc_putc(uint64 ch) {
+    if ch == 10 { vc_newline()  vc_cursor()  return }
+    if ch == 13 { vga_col = 0  vc_cursor()  return }
+    if ch == 8 {
+        if vga_col > 0 {
+            vga_col = vga_col - 1
+            vc_cell(vga_row, vga_col, 32, vga_cur_attr)
+        }
+        vc_cursor()
+        return
+    }
+    if ch == 9 {
+        uint64 n = 8 - (vga_col % 8)
+        uint64 i = 0
+        while i < n {
+            vc_putc(32)
+            i = i + 1
+        }
+        return
+    }
+    vc_cell(vga_row, vga_col, ch, vga_cur_attr)
+    vga_col = vga_col + 1
+    if vga_col >= VGA_COLS { vc_newline() }
+    vc_cursor()
+}
+
+// --- the UART ---------------------------------------------------------------
+
+fn vc_ser_fifo_depth() -> uint64 {
+    if vc_ser_probed_port != serial_port { vc_ser_depth = 0 }
+    if vc_ser_depth == 0 {
+        vc_ser_probed_port = serial_port
+        vc_ser_depth = 1
+        // IIR bits 7:6: 11 = FIFOs enabled (16550A). Reading IIR only clears a
+        // pending THRE interrupt, and serial_init leaves UART interrupts off.
+        if (inb(serial_port + 2) & 0xC0) == 0xC0 { vc_ser_depth = 16 }
+    }
+    return vc_ser_depth
+}
+
+fn vc_ser_byte(uint64 c) {
+    if vc_ser_room == 0 {
+        uint64 spins = 0
+        vc_n_lsr = vc_n_lsr + 1
+        while serial_can_send(serial_port) == 0 {
+            spins = spins + 1
+            if spins >= SERIAL_SPIN_LIMIT { return }
+            cpu_relax()
+            vc_n_lsr = vc_n_lsr + 1
+        }
+        vc_ser_room = vc_ser_fifo_depth()
+    }
+    outb(serial_port + UART_DATA, c & 0xFF)
+    vc_n_ser = vc_n_ser + 1
+    vc_ser_room = vc_ser_room - 1
+}
+
+// serial_putc's bytes (LF as CR LF), through the FIFO inside a batch.
+fn vc_serial_putc(uint64 c) {
+    if vc_batch == 0 { serial_putc(c)  return }
+    if c == 10 { vc_ser_byte(13) }
+    vc_ser_byte(c)
+}
+
+// --- the batch edges --------------------------------------------------------
+
+// THE con_write SYSCALL (core/syscall.kr slot 1): one batch around the bytes.
+// svc_con_write itself stays in core/arxsvc.kr, shared with arm64, untouched.
+fn kcon_write(uint64 buf, uint64 len) -> uint64 {
+    vc_begin()
+    uint64 r = svc_con_write(buf, len)
+    vc_end()
+    return r
+}
+
+// --- `contest`: the equivalence self-test (session row VC1) -------------------
+//
+// THE ORACLE IS THE STD PATH ITSELF, run on the same screen. From one saved
+// screen, the same bytes go once through std/vga_text.kr's vga_putc (cursor per
+// character, scroll by reading VGA back) and once through vc_putc inside a
+// batch; the 4000 bytes of the window, the row, the column and the CRTC cursor
+// must come out equal. Three starts: the shadow stale (it must reload), the
+// shadow valid (the diff path), and unbatched (the cursor at once). The text
+// wraps, tabs, backspaces at column 0 and past it, returns, scrolls more than a
+// screen with blank and full rows, and changes the attribute mid-run so the
+// blank row's colour is checked; backend_home and backend_cursor_left end two of
+// the runs, so a cursor set elsewhere inside a batch must win at vc_end.
+// Then one batched line of 70 bytes to the UART: it must reach the serial
+// transcript whole (the row greps it) with at most one status read per 16 bytes.
+// The screen and the cursor are put back afterwards.
+static u8[4000] VC_T_SAVE
+static u8[4000] VC_T_REF
+static u8[2048] VC_T_TEXT
+static uint64 vc_t_len = 0
+
+fn vc_t_add(uint64 c) {
+    if vc_t_len < 2048 { store8(VC_T_TEXT + vc_t_len, c)  vc_t_len = vc_t_len + 1 }
+}
+fn vc_t_build() {
+    vc_t_len = 0
+    uint64 line = 0
+    while line < 34 {
+        uint64 w = (line * 37) % 97          // 0..96 wide: blank lines, short ones, and wraps past 80
+        uint64 i = 0
+        while i < w {
+            uint64 c = 33 + ((line * 7 + i * 3) % 90)
+            if (i % 23) == 11 { c = 9 }        // a tab
+            vc_t_add(c)
+            i = i + 1
+        }
+        if (line % 5) == 2 { vc_t_add(8)  vc_t_add(8)  vc_t_add(66) }  // backspaces
+        if (line % 7) == 3 { vc_t_add(13)  vc_t_add(82) }              // a carriage return
+        vc_t_add(10)
+        line = line + 1
+    }
+}
+
+fn vc_crtc_pos() -> uint64 {
+    outb(VGA_CRTC_INDEX, 14)
+    uint64 hi = inb(VGA_CRTC_DATA)
+    outb(VGA_CRTC_INDEX, 15)
+    uint64 lo = inb(VGA_CRTC_DATA)
+    return (hi << 8) | lo
+}
+fn vc_crtc_set(uint64 pos) {
+    outb(VGA_CRTC_INDEX, 15)
+    outb(VGA_CRTC_DATA, pos & 0xFF)
+    outb(VGA_CRTC_INDEX, 14)
+    outb(VGA_CRTC_DATA, (pos >> 8) & 0xFF)
+}
+
+// 8 bytes at a time; 0 when equal. (std/mem.kr's memcmp is not in this image.)
+fn vc_t_differ(uint64 a, uint64 b, uint64 n) -> uint64 {
+    uint64 i = 0
+    while i < n {
+        if load64(a + i) != load64(b + i) { return 1 }
+        i = i + 8
+    }
+    return 0
+}
+
+static uint64 vc_t_row = 0
+static uint64 vc_t_col = 0
+static uint64 vc_t_attr = 0
+static uint64 vc_t_cur = 0
+fn vc_t_restore() {
+    memcpy(VGA_MEM, VC_T_SAVE, 4000)
+    vga_row = vc_t_row
+    vga_col = vc_t_col
+    vga_cur_attr = vc_t_attr
+    vc_crtc_set(vc_t_cur)
+    vc_invalidate()
+}
+
+// One case: `mode` 0 batched from a stale shadow, 1 batched from a valid one,
+// 2 unbatched. `tail` 0 nothing, 1 backend_home, 2 backend_cursor_left(3).
+// Returns 0 when equal, else a nonzero code naming what differed.
+fn vc_t_case(uint64 mode, uint64 tail) -> uint64 {
+    // the reference: std's vga_putc, byte by byte
+    vc_t_restore()
+    uint64 i = 0
+    while i < vc_t_len {
+        if i == vc_t_len / 2 { vga_cur_attr = 0x1E }
+        vga_putc(load8(VC_T_TEXT + i))
+        i = i + 1
+    }
+    if tail == 1 { backend_home() }
+    if tail == 2 { backend_cursor_left(3) }
+    memcpy(VC_T_REF, VGA_MEM, 4000)
+    uint64 rr = vga_row
+    uint64 rc = vga_col
+    uint64 rcur = vc_crtc_pos()
+    // the same bytes through this file
+    vc_t_restore()
+    if mode == 1 { vc_reload() }
+    uint64 c0 = vc_n_cursor
+    if mode != 2 { vc_begin() }
+    i = 0
+    while i < vc_t_len {
+        if i == vc_t_len / 2 { vga_cur_attr = 0x1E }
+        vc_putc(load8(VC_T_TEXT + i))
+        i = i + 1
+    }
+    if tail == 1 { backend_home() }
+    if tail == 2 { backend_cursor_left(3) }
+    if mode != 2 { vc_end() }
+    uint64 moves = vc_n_cursor - c0
+    uint64 ncur = vc_crtc_pos()
+    if vc_t_differ(VC_T_REF, VGA_MEM, 4000) != 0 { return 1 }
+    if vga_row != rr { return 2 }
+    if vga_col != rc { return 3 }
+    if ncur != rcur { return 4 }
+    // a batch moves the cursor at most once (none when the tail set it last)
+    if mode != 2 { if moves > 1 { return 5 } }
+    if mode == 2 { if moves < vc_t_len / 2 { return 6 } }
+    // and the shadow still mirrors the window, so the NEXT scroll stays exact
+    if vc_valid != 0 { if vc_t_differ(VC_SHADOW, VGA_MEM, 4000) != 0 { return 7 } }
+    return 0
+}
+
+fn cmd_contest() {
+    if gfx_on != 0 { putsn("contest: skipped (framebuffer active)")  return }
+    if gopcon_active() != 0 { putsn("contest: skipped (GOP console)")  return }
+    vc_t_build()
+    memcpy(VC_T_SAVE, VGA_MEM, 4000)
+    vc_t_row = vga_row
+    vc_t_col = vga_col
+    vc_t_attr = vga_cur_attr
+    vc_t_cur = vc_crtc_pos()
+    uint64 s0 = vc_n_scroll
+    uint64 st0 = vc_n_scroll_st
+    uint64 bad = 0
+    uint64 which = 0
+    uint64 mode = 0
+    while mode < 3 {
+        uint64 tail = 0
+        while tail < 3 {
+            uint64 r = vc_t_case(mode, tail)
+            if r != 0 { if bad == 0 { bad = r  which = mode * 3 + tail } }
+            tail = tail + 1
+        }
+        mode = mode + 1
+    }
+    uint64 sc = vc_n_scroll - s0
+    uint64 st = vc_n_scroll_st - st0
+    vc_t_restore()
+    // the UART half: 70 bytes and a newline, one batch
+    uint64 l0 = vc_n_lsr
+    uint64 b0 = vc_n_ser
+    vc_begin()
+    uint64 j = 0
+    uint64 m = "contest-serial "
+    while load8(m + j) != 0 { vc_serial_putc(load8(m + j))  j = j + 1 }
+    j = 0
+    while j < 55 { vc_serial_putc(48 + (j % 10))  j = j + 1 }
+    vc_serial_putc(10)
+    vc_end()
+    uint64 lsr = vc_n_lsr - l0
+    uint64 wire = vc_n_ser - b0
+    // 72 bytes on the wire (the LF goes as CR LF), and no fewer than ceil(72/16) = 5
+    // status reads: a FIFO holds 16, so a batch that read less wrote past it. The
+    // UART can make a read wait, so 8 is the upper bound; without a FIFO it is 72.
+    if bad == 0 { if wire != 72 { bad = 9 } }
+    if bad == 0 { if lsr < 5 { bad = 10 } }
+    if bad == 0 { if lsr > 8 { bad = 8 } }
+    puts("contest: cases 9 scrolls ")  put_u64(sc)  puts(" scroll_stores ")  put_u64(st)
+    puts(" (std: ")  put_u64(sc * 500)  puts(") lsr_reads ")  put_u64(lsr)  puts(" for ")  put_u64(wire)  puts(" bytes")  nl()
+    if bad != 0 {
+        puts("contest: FAIL code ")  put_u64(bad)  puts(" case ")  put_u64(which)  nl()
+        return
+    }
+    putsn("contest: OK")
+}

@@ -103,7 +103,8 @@ fn sys_dispatch_body(uint64 frame) -> uint64 {
     uint64 a2 = load64(frame + SF_RSI)
     uint64 a3 = load64(frame + SF_RDX)
 
-    if n == 1  { return svc_con_write(a1, a2) }
+    // kcon_write (arch/x86_64/vgacon_x86.kr): svc_con_write inside one console batch.
+    if n == 1  { return kcon_write(a1, a2) }
     if n == 2  { return svc_f_open(a1, a2) }
     if n == 3  { return svc_f_read(a1, a2, a3) }
     if n == 4  { return svc_f_write(a1, a2, a3) }

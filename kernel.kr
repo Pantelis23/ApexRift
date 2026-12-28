@@ -58,6 +58,7 @@ import "tests/fixtures/arx_exit_fixture.kr"
 import "core/arxsvc.kr"
 import "arch/x86_64/arxsvc_x86.kr"
 import "arch/x86_64/perf_x86.kr"
+import "arch/x86_64/vgacon_x86.kr"
 // SP1 Plan B: UI services 13-16. The compositor is shared and architecture-neutral; the PC layer
 // answers its hooks with this desktop (D2). Exactly one layer per kernel.
 import "core/compositor.kr"
@@ -1577,12 +1578,12 @@ fn apply_m() {
 fn backend_putc_visible(uint64 ch) {
     if gfx_on != 0 { term_putc_grid(ch); return }
     if gopcon_active() != 0 { gopcon_putc(ch); return }
-    vga_putc(ch)
+    vc_putc(ch)
 }
 fn backend_clear() {
     if gfx_on != 0 { term_clear_grid(); return }
     if gopcon_active() != 0 { gopcon_clear(); return }
-    vga_clear()
+    vc_clear()
 }
 // CURSOR LEFT AND RIGHT WITHOUT TOUCHING A CELL. The line editor used to move
 // left by printing a backspace, and every screen here treats a backspace as an
@@ -1600,6 +1601,7 @@ fn backend_cursor_left(uint64 n) {
     uint64 col = vga_get_col()
     if n > col { col = 0 } else { col = col - n }
     vga_set_pos(vga_get_row(), col)
+    vc_cursor_set_elsewhere()
 }
 fn backend_cursor_right(uint64 n) {
     if gfx_on != 0 {
@@ -1609,11 +1611,13 @@ fn backend_cursor_right(uint64 n) {
     }
     if gopcon_active() != 0 { gopcon_cursor_right(n); return }
     vga_set_pos(vga_get_row(), vga_get_col() + n)
+    vc_cursor_set_elsewhere()
 }
 fn backend_home() {
     if gfx_on != 0 { tcx = 0; tcy = 0; return }
     if gopcon_active() != 0 { gopcon_clear(); return }
     vga_move_cursor(0, 0)
+    vc_cursor_set_elsewhere()
 }
 
 fn term_feed(uint64 ch) {
@@ -1769,14 +1773,18 @@ fn putc(uint64 c) {
         }
         return
     }
-    if serial_echo != 0 { serial_putc(c) }
+    if serial_echo != 0 { vc_serial_putc(c) }
     term_feed(c)
 }
 
+// One console batch (arch/x86_64/vgacon_x86.kr): the cursor moves once, the UART
+// is fed through its FIFO; the screen and the serial bytes are the same.
 @builtin_override
 fn write(uint64 _fd, uint64 buf, uint64 len) -> uint64 {
+    vc_begin()
     uint64 i = 0
     while i < len { putc(load8(buf + i)); i = i + 1 }
+    vc_end()
     return len
 }
 
@@ -2459,7 +2467,7 @@ fn cmd_help() {
     putsn("               chaintest dertest rsatest p256test ed25519test x25519test")
     putsn("               sha1test sha512test hkdftest polytest cctest f25test")
     putsn("               rngtest rtctest wpa2test xtstest crypttest freetest")
-    putsn("               ring3test ring3fast scrolltest")
+    putsn("               ring3test ring3fast scrolltest contest")
 }
 // THE BUILD ID, patched into the compiled image by tools/stamp-image.py.
 //
@@ -4782,7 +4790,7 @@ fn arsh_put_payload(uint64 p, uint64 n) {
         if act == ANSI_CLEAR {
             // The one cursor operation a console with no addressable cursor can
             // still honour honestly.
-            if gfx_on != 0 { term_clear_grid() } else { vga_clear() }
+            if gfx_on != 0 { term_clear_grid() } else { vc_clear() }
             i = i + 1
             continue
         }
@@ -6538,6 +6546,7 @@ fn dispatch(uint64 cmd, uint64 args) {
     if cstr_eq(cmd, "systest") != 0 { cmd_systest(); return }
     if cstr_eq(cmd, "ring3fast") != 0 { cmd_ring3fast(); return }
     if cstr_eq(cmd, "vgacheck") != 0 { cmd_vgacheck(); return }
+    if cstr_eq(cmd, "contest") != 0 { cmd_contest(); return }
     if cstr_eq(cmd, "machine")  != 0 { cmd_machine(args); return }
     if cstr_eq(cmd, "devices")  != 0 { cmd_devices(); return }
     if cstr_eq(cmd, "link")     != 0 { cmd_link(); return }
@@ -9901,7 +9910,7 @@ fn main() -> uint64 {
         wm_run()           // never returns
     }
     gfx_on = 0
-    vga_clear()
+    vc_clear()
     hlog_puts("SHELL")
     text_repl()            // never returns
     return 0

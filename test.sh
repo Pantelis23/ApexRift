@@ -367,6 +367,7 @@ SCRIPT="$SCRIPT"\
 'rec tail\n'\
 'echo SYSRECB\n'\
 'vgacheck\n'\
+'contest\n'\
 'boguscmd\n'
 
 # LAST IN THE SESSION, and it has to be: rectest writes a full lap of events and
@@ -1781,6 +1782,61 @@ check "syscall number 0 refused"        "reserved 0   : refused"
 # vga_putc writing 0xB8000 is all that is left. Reads the cells back rather than
 # trusting that putc was called.
 check "text output reaches VGA memory"  "vga readback : VGA present at 0xB8000"
+# VC1/VC2 (perf-mem Task 2, Part C): arch/x86_64/vgacon_x86.kr's console path -- the cursor once per
+# batch, the scroll from a shadow storing only changed words, the UART fed through its FIFO -- leaves the
+# SAME window bytes, row, column and CRTC cursor as std/vga_text.kr's vga_putc over the same text, from
+# a stale shadow, a valid one and unbatched, with a cursor set inside the batch (backend_home,
+# backend_cursor_left) winning at the end; and a batched serial line arrives whole in at most 8
+# line-status reads for 72 bytes. Mutants: tools/mutate_vgacon.sh.
+check "VC1 contest: the vgacon path leaves std's screen, row, column and cursor in all 9 cases"  "contest: OK"
+check "VC2 contest: a batched serial line arrives whole through the UART FIFO"  "contest-serial 0123456789012345678901234567890123456789012345678901234"
+# VC3: THE SHADOW'S ONE RULE, as source. Outside vgacon_x86.kr, kernel.kr may not write the text window
+# through a std vga_ writer (the shadow would go stale and the next scroll would draw the old screen),
+# and every direct cursor move is followed by vc_cursor_set_elsewhere() (a batch's pending move would
+# override it). The syscall's con_write and the write builtin each sit in one batch.
+VCOUT="$(python3 - "$SRC" "$DIR/core/syscall.kr" <<'PYEOF'
+import re, sys
+def strip(s):
+    out, i, n = [], 0, len(s)
+    while i < n:
+        c = s[i]
+        if c == '/' and i + 1 < n and s[i + 1] == '/':
+            j = s.find('\n', i)
+            if j < 0: j = n
+            out.append(' ' * (j - i)); i = j
+        elif c == '"':
+            j = i + 1
+            while j < n and s[j] != '"':
+                if s[j] == '\\': j += 1
+                j += 1
+            out.append('"' + ' ' * (j - i - 1) + '"'); i = j + 1
+        else:
+            out.append(c); i += 1
+    return ''.join(out)
+bare = strip(open(sys.argv[1]).read())
+sc = strip(open(sys.argv[2]).read())
+bad = [w for w in ('vga_putc(', 'vga_puts(', 'vga_putsn(', 'vga_clear(', 'vga_scroll(', 'vga_fill_row(',
+                   'vga_put_cell(', 'vga_write_at(', 'vga_newline(') if re.search(r'(?<![A-Za-z0-9_])' + re.escape(w), bare)]
+print(('PASS ' if not bad else 'FAIL ') + 'VC3a kernel.kr writes the text window only through vgacon (direct: %s)' % (' '.join(bad) or 'none'))
+lines = bare.split('\n')
+moves = [k for k, l in enumerate(lines) if re.search(r'(?<![A-Za-z0-9_])(vga_set_pos|vga_move_cursor)\(', l)]
+unfollowed = [k + 1 for k in moves if k + 1 >= len(lines) or 'vc_cursor_set_elsewhere()' not in lines[k + 1]]
+print(('PASS ' if moves and not unfollowed else 'FAIL ') + 'VC3b every direct cursor move in kernel.kr (%d) is followed by vc_cursor_set_elsewhere() (not: %s)' % (len(moves), unfollowed or 'none'))
+m = re.search(r'^fn write\(.*?^\}', bare, re.M | re.S)
+wb = m.group(0) if m else ''
+ok = 'if n == 1  { return kcon_write(a1, a2) }' in sc and wb.find('vc_begin()') >= 0 and wb.find('vc_begin()') < wb.find('putc(') < wb.find('vc_end()')
+print(('PASS ' if ok else 'FAIL ') + 'VC3c the con_write syscall goes through kcon_write, and write() puts its bytes inside vc_begin/vc_end')
+PYEOF
+)"
+VCN=0
+while IFS= read -r vcl; do
+    case "$vcl" in
+        "PASS "*) PASS=$((PASS+1)); VCN=$((VCN+1)); echo "  PASS: ${vcl#PASS }" ;;
+        "FAIL "*) FAIL=$((FAIL+1)); VCN=$((VCN+1)); echo "  FAIL: ${vcl#FAIL }" ;;
+        *) FAIL=$((FAIL+1)); echo "  FAIL: the vgacon source reader said: $vcl" ;;
+    esac
+done <<< "$VCOUT"
+[ "$VCN" = 3 ] || { FAIL=$((FAIL+1)); echo "  FAIL: the vgacon source reader printed $VCN rows, want 3"; }
 check "unknown syscall refused"         "unknown 99   : refused"
 
 # --- the refusal and exhaustion paths reach the crash record ------------------
