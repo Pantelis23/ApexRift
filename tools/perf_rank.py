@@ -62,7 +62,10 @@ if "prof" not in cands:
     die("the profiled run (%s-prof) has no cycles line or no dump" % acc)
 SRC = min(cands, key=lambda t: abs(runcyc(t) - med))
 c = dump(SRC)
-h = dict(zip(P.HDR, c[P.tag("PHDR")])); sc = c[P.tag("PYSC")]; al = dict(zip(P.ALOC, c[P.tag("PALOC")]))
+h = dict(zip(P.HDR, c[P.tag("PHDR")]))
+if h["version"] != 2:
+    die("%s-%s.dump is format version %d; this ranker takes 2 (one rip per sample; v1 interleaved callers)" % (acc, SRC, h["version"]))
+sc = c[P.tag("PYSC")]; al = dict(zip(P.ALOC, c[P.tag("PALOC")]))
 n = [sc[2*i] for i in range(17)]; cy = [sc[2*i+1] for i in range(17)]
 run = h["run_cyc"]
 i80 = statistics.median(x[0] for x in tb); sysc = statistics.median(x[1] for x in tb); loop = statistics.median(x[2] for x in tb)
@@ -83,6 +86,8 @@ user = run - kern
 # user split from the profile
 p = dump("prof")
 ph = dict(zip(P.HDR, p[P.tag("PHDR")]))
+if ph["version"] != 2:
+    die("%s-prof.dump is format version %d; this ranker takes 2 (one rip per sample; v1 interleaved callers)" % (acc, ph["version"]))
 smp = p[P.tag("PSMPL")]
 syms, dead, code, memoff = P.symbol_map(os.path.join(out, "krc.arx"), os.path.join(out, "krc.s"))
 import bisect

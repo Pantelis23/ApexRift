@@ -166,8 +166,10 @@ fn perf_slot_name(uint64 s) -> uint64 {
 // THE RIP ALONE, and no caller. A stack scan for the caller (krc keeps no frame
 // pointer) gave stale words for anything but a leaf, and it cost this frame
 // 500 bytes on the IST1 path S-UISTACK budgets, for an instrument that is
-// almost always off. Kept to a few slots on purpose: it sits on top of the
-// deepest syscall path.
+// almost always off. Its emitted frame is still about 440 bytes (sub rsp,0x188
+// plus pushes). That is safe ONLY because perf_tick stays shallower than
+// irq0_handle's other callees, so it is not on S-UISTACK's worst IST1 path;
+// anything added here must keep it that way (S-UISTACK will say if it does not).
 fn perf_tick(uint64 frame) -> uint64 {
     if perf_prof_on == 0 { return 1 }
     if perf_in_run != 0 {

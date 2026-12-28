@@ -223,6 +223,10 @@ def main():
             die("unknown argument " + a)
     sec = read_dump(path)
     h = dict(zip(HDR, sec[tag("PHDR")]))
+    # Before --check as well: a v1 dump's samples are [rip, caller] pairs, and reading them as one
+    # rip each would count every caller as a second sample, silently.
+    if h["version"] != 2:
+        die("dump format version %d; this reader takes 2 (one rip per sample)" % h["version"])
     sc = sec[tag("PYSC")]
     al = dict(zip(ALOC, sec[tag("PALOC")]))
     n = [sc[2 * i] for i in range(17)]
@@ -272,8 +276,6 @@ def main():
     print()
     print("kernel (handlers + %d traps x %d cyc): %d cyc = %.2f%%; user (the rest): %d cyc = %.2f%%"
           % (tn, rt, kern, pct(kern), run - kern, 100 - pct(kern)))
-    if h["version"] != 2:
-        die("dump format version %d; this reader takes 2 (one rip per sample)" % h["version"])
     smp = sec.get(tag("PSMPL"), ())
     print("samples: %d at %d Hz (lost %d, kernel-mode %d)" % (len(smp), h["prof_hz"], h["smp_lost"], h["smp_kernel"]))
     if not smp or not arx or not asm:
