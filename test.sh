@@ -15750,8 +15750,16 @@ USEOF
     # in any directory the x86_64 kernel imports from (the arm64-only tests/arm64_* and boards/ are not among them). A kernel that set it would have to declare the hook's real depth.
     US_LV="$(grep -rl 'prog_live_set(' "$DIR/kernel.kr" "$DIR/arch/x86_64" "$DIR/core" "$DIR/crypto" "$DIR/net" "$DIR/std" "$DIR/tests" --include=*.kr 2>/dev/null | grep -v -e 'core/arxsvc.kr$' -e '/tests/arm64_')"
     [ -z "$US_LV" ] || US_BAD="$US_BAD the x86_64 kernel tree calls prog_live_set in $US_LV (the liveness hook is no longer the empty target set S-UISTACK declares);"
-    for US_CASE in locked:10240:bd_read_block=,bd_write_block=,bd_zero_block=,bd_block_count=,prog_live_tick= \
-                   unlocked:10752:bd_read_block=bdc_read,bd_write_block=bdc_write,bd_zero_block=bdc_zero,bd_block_count=bdc_blocks,prog_live_tick=; do
+    # heap_perf_now (core/heap_core.kr) is `perf on`'s clock: a call_ptr through heap_perf_clk, which only ever
+    # holds 0 or arena_perf_clk, and arena_perf_clk only 0 or fn_addr("perf_clock") (arch/x86_64/perf_x86.kr). So
+    # its target set is exactly perf_clock -- DECLARED, with both assignments proved right here: any other store to
+    # either pointer anywhere in the kernel's tree turns the row red.
+    US_PC="$(grep -rn -e 'heap_perf_clk = ' -e 'arena_perf_clk = ' "$DIR/kernel.kr" "$DIR/arch/x86_64" "$DIR/core" "$DIR/crypto" "$DIR/net" "$DIR/std" --include=*.kr 2>/dev/null \
+        | grep -v -e ':static uint64 heap_perf_clk = 0$' -e ':static uint64 arena_perf_clk = 0$' -e ':    heap_perf_clk = arena_perf_clk$' -e ':    heap_perf_clk = 0$' \
+                  -e ':        arena_perf_clk = fn_addr("perf_clock")$' -e ':        arena_perf_clk = 0$' | sed 's/:.*//' | sort -u | tr '\n' ' ')"
+    [ -z "$US_PC" ] || US_BAD="$US_BAD heap_perf_clk or arena_perf_clk is stored something other than 0 or perf_clock in $US_PC (heap_perf_now's declared target set is perf_clock alone);"
+    for US_CASE in locked:10240:bd_read_block=,bd_write_block=,bd_zero_block=,bd_block_count=,prog_live_tick=,heap_perf_now=perf_clock \
+                   unlocked:10752:bd_read_block=bdc_read,bd_write_block=bdc_write,bd_zero_block=bdc_zero,bd_block_count=bdc_blocks,prog_live_tick=,heap_perf_now=perf_clock; do
         US_NAME="${US_CASE%%:*}"; US_R2="${US_CASE#*:}"; US_CAP="${US_R2%%:*}"; US_IND="${US_R2#*:}"
         for US_LST in $US_LISTS; do
             US_LN="${US_LST%%:*}"; US_LR="${US_LST#*:}"; US_LF="${US_LR%%:*}"; US_LX="${US_LR#*:}"
