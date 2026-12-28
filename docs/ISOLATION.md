@@ -746,10 +746,18 @@ since it swaps the base and nothing could then address through it.
 
 Checked rather than assumed. `SYSCALL` takes CS from `STAR[47:32]` and SS from
 that +8; `SYSRET` (64-bit) takes CS from `STAR[63:48]` **+16** and SS from that
-**+8**, forcing RPL 3 on both. With this tree's layout — null, KCODE `0x08`,
-KDATA `0x10`, UDATA `0x18`, UCODE `0x20` — a `STAR` of `0x0010_0008_0000_0000`
-yields kernel `0x08`/`0x10` and user `0x23`/`0x1B`, which are `SEL_KCODE`,
-`SEL_KDATA`, `SEL_UCODE` and `SEL_UDATA` exactly. **Nothing had to move.**
+**+8**. Intel forces RPL 3 on both; **AMD forces it on CS only**, and loads SS as
+`STAR[63:48]+8` with the RPL bits as written. So the base must carry RPL 3
+itself. With this tree's layout — null, KCODE `0x08`, KDATA `0x10`, UDATA `0x18`,
+UCODE `0x20` — a `STAR` of `0x0013_0008_0000_0000` yields kernel `0x08`/`0x10`
+and user `0x23`/`0x1B` on both vendors, which are `SEL_KCODE`, `SEL_KDATA`,
+`SEL_UCODE` and `SEL_UDATA` exactly. **Nothing had to move.**
+
+The first version used a base of `0x10`, which is right on Intel and in TCG and
+x86emu (all three force RPL 3 on SS too). On an AMD Ryzen under KVM, SYSRET then
+returned to ring 3 with SS `0x18` (RPL 0), and the next interrupt's `iretq`
+faulted with `#GP(0x18)`. Found by `perf trapbench` on 2026-12-28 (branch
+perf-mem); Linux uses its RPL-3 `__USER32_CS` as the base for the same reason.
 
 ### It synthesises the trap gate's frame
 
