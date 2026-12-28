@@ -6787,18 +6787,18 @@ fi
 # read back. No handset needed.
 # IT BUILDS INTO A TEMPORARY DIRECTORY (KRCONSOLE_OUT), NEVER build-tools/: a build
 # empties its output path while it runs, and a phone script in this checkout may
-# be mid-sequence with build-tools/krconsole. The row also checks that the two
-# files at build-tools/ are exactly as they were (inode, mtime, size, or the same
-# "no such file"). The handset-guard section cuts this block out (between the two
-# @@krconsole-row lines) and runs it against a scratch tree to prove that.
+# be mid-sequence with build-tools/krconsole. The handset-guard section cuts this
+# block out (between the two @@krconsole-row lines) and runs it against a scratch
+# tree whose build-tools/ must come through untouched: that is the proof. The row
+# itself does not stat the live build-tools/, because a phone script in this
+# checkout may rebuild it during the row, and that is no defect of the gate.
 # @@krconsole-row begin
-KCO="$(mktemp -d)"; KC_LIVE="$(stat -c '%i %Y %s' "$DIR/build-tools/krconsole" "$DIR/build-tools/hostsys_witness" 2>&1)"
+KCO="$(mktemp -d)"
 KC_RC=0; KC_OUT="$(KRCONSOLE_OUT="$KCO" bash "$DIR/tools/build-krconsole.sh" 2>&1)" || KC_RC=$?
-KC_NOW="$(stat -c '%i %Y %s' "$DIR/build-tools/krconsole" "$DIR/build-tools/hostsys_witness" 2>&1)"
-if [ "$KC_RC" = 0 ] && [ "$KC_OUT" = "$KCO/krconsole" ] && [ -x "$KCO/krconsole" ] && [ "$KC_NOW" = "$KC_LIVE" ]; then
+if [ "$KC_RC" = 0 ] && [ "$KC_OUT" = "$KCO/krconsole" ] && [ -x "$KCO/krconsole" ]; then
     PASS=$((PASS+1)); echo "  PASS: tools/krconsole.kr builds and the hostsys witness passes"
 else
-    FAIL=$((FAIL+1)); echo "  FAIL: tools/krconsole.kr: exit $KC_RC, build-tools/ $([ "$KC_NOW" = "$KC_LIVE" ] && echo untouched || echo CHANGED): $(printf '%s' "$KC_OUT" | head -2 | tr '\n' ' ')"
+    FAIL=$((FAIL+1)); echo "  FAIL: tools/krconsole.kr: exit $KC_RC: $(printf '%s' "$KC_OUT" | head -2 | tr '\n' ' ')"
 fi
 rm -rf "$KCO"
 # @@krconsole-row end

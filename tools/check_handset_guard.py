@@ -66,12 +66,10 @@ NAMED_ONLY = {
         "    'begonia-swap.sh uploads then stages then loads then jumps in that order')",
         "    'the known-good fallback fires before the handset gives up and goes to fastboot')",
         '    PASS=$((PASS+1)); echo "  PASS: tools/krconsole.kr builds and the hostsys witness passes"',
-        # The session row's own check that build-tools/ is untouched (stat only), its result and its message; and the
-        # handset-guard row that cuts that block out (sed -n only) and makes two fake files in a scratch build-tools/.
-        'KCO="$(mktemp -d)"; KC_LIVE="$(stat -c \'%i %Y %s\' "$DIR/build-tools/krconsole" "$DIR/build-tools/hostsys_witness" 2>&1)"',
-        'KC_NOW="$(stat -c \'%i %Y %s\' "$DIR/build-tools/krconsole" "$DIR/build-tools/hostsys_witness" 2>&1)"',
-        'if [ "$KC_RC" = 0 ] && [ "$KC_OUT" = "$KCO/krconsole" ] && [ -x "$KCO/krconsole" ] && [ "$KC_NOW" = "$KC_LIVE" ]; then',
-        '    FAIL=$((FAIL+1)); echo "  FAIL: tools/krconsole.kr: exit $KC_RC, build-tools/ $([ "$KC_NOW" = "$KC_LIVE" ] && echo untouched || echo CHANGED): $(printf \'%s\' "$KC_OUT" | head -2 | tr \'\\n\' \' \')"',
+        # The session row's result check and its message; and the handset-guard row that cuts that block out (sed -n
+        # only) and makes two fake files in a scratch build-tools/.
+        'if [ "$KC_RC" = 0 ] && [ "$KC_OUT" = "$KCO/krconsole" ] && [ -x "$KCO/krconsole" ]; then',
+        '    FAIL=$((FAIL+1)); echo "  FAIL: tools/krconsole.kr: exit $KC_RC: $(printf \'%s\' "$KC_OUT" | head -2 | tr \'\\n\' \' \')"',
         'for KS_F in krconsole hostsys_witness; do',
         'sed -n \'/^# @@krconsole-row begin$/,/^# @@krconsole-row end$/p\' "$DIR/test.sh" > "$KS/row.sh"',
     ],
