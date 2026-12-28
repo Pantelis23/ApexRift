@@ -1316,12 +1316,17 @@ check "ring3test finishes"           "RING3TEST DONE"
 #
 # THE CONFIGURATION ROWS ARE READ BACK FROM THE MSRs, not echoed from what was
 # written. STAR's two halves are what make the selectors right -- 0x08 gives the
-# kernel CS 0x08 and SS 0x10, 0x10 gives SYSRET CS 0x23 and SS 0x1B, which are
+# kernel CS 0x08 and SS 0x10, 0x13 gives SYSRET CS 0x23 and SS 0x1B, which are
 # SEL_UCODE and SEL_UDATA -- and a wrong STAR does not fault at `wrmsr`. It
 # faults on the way OUT of the first real syscall, somewhere else entirely.
+# 19 (0x13), NOT 16: the base must carry RPL 3 because AMD's SYSRET takes SS's RPL
+# from it (Intel forces 3). With 16, a Ryzen under KVM returned with SS = 0x18 and
+# the next timer interrupt in ring 3 died with #GP(0x18) at irq0_stub's iretq
+# (`perf trapbench`, 2026-12-28; core/syscall.kr). TCG forces 3 like Intel, so this
+# row is the only thing here that can hold the value.
 check "the SYSCALL door is enabled"   "SYSCALL      : enabled"
 check "STAR names the kernel selectors" "STAR kernel : 8"
-check "STAR names the user selectors"   "STAR user   : 16"
+check "STAR names the user selectors"   "STAR user   : 19"
 check "LSTAR holds an entry point"      "LSTAR set   : yes"
 # WHERE THE DOOR LANDS (KernRift #160 AR-4). sysfast_init stores the kernel RSP the fast door switches to;
 # syscall_fast_stub's 20 pushes keep its phase, so a top 8 mod 16 enters sys_dispatch 8 off the ABI. Silent under a
@@ -17958,7 +17963,7 @@ pf_row P1 'the syscall histogram sums to the kernel'"'"'s ring-3 count and to th
 pf_row P2 'its slots are the right slots: mem_alloc 401, mem_free 335'
 pf_row P3 'allocreplay replays the guest'"'"'s arena trace on the host: every offset and the final heap digest equal'
 pf_row P4 'a tampered allocation offset and a tampered guest digest are each refused with E561'
-pf_row P5 'the guest'"'"'s allocator instrument and the host replay agree on allocations and bytes poisoned'
+pf_row P5 'the guest'"'"'s allocator instrument and the host replay agree on allocations, bytes asked and bytes poisoned, and the cycle split nests'
 pf_row P6 'the sampler takes samples at 1000 Hz, loses none, and tick_count stays at 100 Hz against the TSC'
 pf_row P7 'the profile names the hot function (pp_burn) and maps every sample inside the image'
 pf_row P8 'off is off: no syscall or allocation counted before perf on, while the run is still timed'

@@ -5926,8 +5926,9 @@ fn cmd_systest() {
     else {
         putsn("enabled")
         // READ BACK FROM THE MSRs, not echoed. STAR's two halves are what make
-        // the selectors right: 0x08 gives the kernel CS 0x08 and SS 0x10; 0x10
-        // gives SYSRET CS 0x23 and SS 0x1B, which are SEL_UCODE and SEL_UDATA.
+        // the selectors right: 0x08 gives the kernel CS 0x08 and SS 0x10; 0x13
+        // gives SYSRET CS 0x23 and SS 0x1B, which are SEL_UCODE and SEL_UDATA
+        // (RPL 3 in the base, because AMD does not force it onto SS).
         // A wrong STAR does not fault at wrmsr -- it faults on the way out of
         // the first real syscall, somewhere else entirely.
         puts("   STAR kernel : "); print((sysfast_star() >> 32) & 0xFFFF); nl()

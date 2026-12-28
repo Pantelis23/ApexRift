@@ -237,10 +237,20 @@ fn syscall_init() {
 //
 // THE GDT ALREADY SUITS BOTH INSTRUCTIONS, checked rather than assumed. SYSCALL
 // takes CS from STAR[47:32] and SS from that +8; SYSRET (64-bit) takes CS from
-// STAR[63:48] +16 and SS from that +8, forcing RPL 3 on both. With this tree's
-// layout -- null, KCODE 0x08, KDATA 0x10, UDATA 0x18, UCODE 0x20 -- a STAR of
-// 0x0010_0008_0000_0000 gives kernel 0x08/0x10 and user 0x23/0x1B, which are
-// SEL_KCODE, SEL_KDATA, SEL_UCODE and SEL_UDATA exactly. Nothing had to move.
+// STAR[63:48] +16 and SS from that +8. With this tree's layout -- null, KCODE
+// 0x08, KDATA 0x10, UDATA 0x18, UCODE 0x20 -- a STAR of 0x0013_0008_0000_0000
+// gives kernel 0x08/0x10 and user 0x23/0x1B, which are SEL_KCODE, SEL_KDATA,
+// SEL_UCODE and SEL_UDATA exactly. Nothing had to move.
+//
+// THE USER BASE CARRIES RPL 3 ITSELF (0x13, not 0x10), because only Intel forces
+// it. Intel's SYSRET ORs 3 into both selectors; AMD's ORs it into CS and loads SS
+// with the base's own RPL. With 0x10, an AMD CPU returned to ring 3 with SS =
+// 0x18, RPL 0 -- harmless until the next interrupt taken in ring 3, whose iretq
+// re-checks the saved SS against CPL 3 and raises #GP(0x18) in irq0_stub, killing
+// the machine. Found by `perf trapbench` under KVM on a Ryzen 7900X (2026-12-28):
+// a SYSCALL loop, a timer tick, the fault, every few runs. TCG follows Intel, so
+// no gate here could see it. Linux uses its RPL-3 __USER32_CS as the base for
+// the same reason. Intel ignores the extra bits, so 0x13 is right on both.
 static uint64 MSR_STAR    = 0xC0000081
 static uint64 MSR_LSTAR   = 0xC0000082
 static uint64 MSR_SFMASK  = 0xC0000084
@@ -411,8 +421,9 @@ fn sysfast_init() -> uint64 {
     store64(SYS_PERCPU + SYS_PC_CS, SEL_UCODE)
     wrmsr(MSR_KGSBASE, SYS_PERCPU)
 
-    // Kernel CS 0x08 (SS becomes 0x10); SYSRET base 0x10 (CS 0x23, SS 0x1B).
-    wrmsr(MSR_STAR, (0x10 << 48) | (0x08 << 32))
+    // Kernel CS 0x08 (SS becomes 0x10); SYSRET base 0x13 (CS 0x23, SS 0x1B --
+    // the base's RPL 3 is what AMD gives SS; see the note above).
+    wrmsr(MSR_STAR, (0x13 << 48) | (0x08 << 32))
     wrmsr(MSR_LSTAR, fn_addr("syscall_fast_stub"))
 
     // BITS SET HERE ARE CLEARED IN RFLAGS ON ENTRY, and IF is the one that
