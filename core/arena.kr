@@ -105,6 +105,11 @@ fn arena_peak_reset() { arena_peak = 0 }
 //   - arena_reclaim finds the counter and the headers disagree at an exit
 //     (a forged header plausible enough to pass the two checks above).
 // `perf show` prints it, and begonia's run report marks the peak inexact.
+// HOW LONG "UNTIL arena_heap_reset" IS differs by target (review N1): its only
+// kernel caller is begonia.kr (each program launch/claim), so on begonia the
+// peak and its flag are per program. x86 never resets the heap: there the peak
+// and its flag cover the WHOLE BOOT, and one misbehaving program leaves the
+// flag at 1 until the next boot.
 // A free that is simply out of range (refused before anything is read), or a
 // double free (the used flag is clear), cannot move the counter and does not
 // set it.

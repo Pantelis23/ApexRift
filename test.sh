@@ -1792,7 +1792,8 @@ check "VC1 contest: the vgacon path leaves std's screen, row, column and cursor 
 check "VC2 contest: a batched serial line arrives whole through the UART FIFO"  "contest-serial 0123456789012345678901234567890123456789012345678901234"
 # VC3: THE SHADOW'S ONE RULE, as source, over EVERY FILE THE x86 IMAGE LINKS (kernel.kr's import closure;
 # review M3). Outside std/vga_text.kr and vgacon_x86.kr, no file may write the text window through a std
-# vga_ writer or a store/memcpy/memset to VGA_MEM or 0xB8000 (the shadow would go stale and the next scroll
+# vga_ writer, nor even NAME its address (VGA_MEM, 0xB8000, 753664; review N2) bar cmd_vgacheck's
+# store-free read-back (the shadow would go stale and the next scroll
 # would draw the old screen), and every direct cursor move is followed by vc_cursor_set_elsewhere() (a
 # batch's pending move would override it). The syscall's con_write and the write builtin each sit in one
 # batch (VC3c), and both launchers reset the batch when a program returns (VC3d, review M4).
@@ -1829,20 +1830,34 @@ EXEMPT = ('std/vga_text.kr', 'arch/x86_64/vgacon_x86.kr')
 files = [f for f in seen if f not in EXEMPT]
 writers = ('vga_putc(', 'vga_puts(', 'vga_putsn(', 'vga_clear(', 'vga_scroll(', 'vga_fill_row(',
            'vga_put_cell(', 'vga_write_at(', 'vga_newline(')
-bad, moves, unfollowed = [], 0, []
+bad, moves, unfollowed, allowed = [], 0, [], []
+WIN = re.compile(r'(?<![A-Za-z0-9_])(VGA_MEM|0x0*[bB]8000|753664)(?![A-Za-z0-9_])')
+WIN_ALLOW = (('kernel.kr', 'cmd_vgacheck'),)
 for f in files:
     bare = strip(open(os.path.join(root, f)).read())
     for w in writers:
         if re.search(r'(?<![A-Za-z0-9_])' + re.escape(w), bare): bad.append(f + ':' + w)
-    if re.search(r'(?<![A-Za-z0-9_])(store8|store16|store32|store64|memcpy|memset)\(\s*(VGA_MEM|0xB8000|0xb8000)\b', bare):
-        bad.append(f + ':a store to the window')
+    # ANY MENTION of the window's address is refused, not only a store whose first argument names it
+    # (review N2): `cell = 0xB8000 + ...` then store16(cell, ...) would pass a store-shaped rule unseen.
+    # One named exception: cmd_vgacheck's read-back, and only while its body stays free of writers.
+    for k, l in enumerate(bare.split('\n')):
+        if not WIN.search(l): continue
+        fn = ''
+        for j in range(k, -1, -1):
+            mm = re.match(r'fn (\w+)\(', bare.split('\n')[j])
+            if mm: fn = mm.group(1); break
+        if (f, fn) in WIN_ALLOW:
+            body = re.search(r'^fn ' + fn + r'\(.*?^\}', bare, re.M | re.S).group(0)
+            if not re.search(r'(?<![A-Za-z0-9_])(store8|store16|store32|store64|memcpy|memset)\(', body):
+                allowed.append(f + ':' + fn); continue
+        bad.append('%s:%d:the window address' % (f, k + 1))
     lines = bare.split('\n')
     for k, l in enumerate(lines):
         if re.search(r'(?<![A-Za-z0-9_])(vga_set_pos|vga_move_cursor)\(', l):
             moves += 1
             if k + 1 >= len(lines) or 'vc_cursor_set_elsewhere()' not in lines[k + 1]: unfollowed.append(f + ':' + str(k + 1))
 ok = 'kernel.kr' in seen and 'arch/x86_64/vgacon_x86.kr' in seen and len(seen) > 100
-print(('PASS ' if ok and not bad else 'FAIL ') + 'VC3a none of the %d files the x86 image links writes the text window except through vgacon (direct: %s)' % (len(files), ' '.join(bad) or 'none'))
+print(('PASS ' if ok and not bad and allowed == ['kernel.kr:cmd_vgacheck'] else 'FAIL ') + 'VC3a none of the %d files the x86 image links names or writes the text window except vgacon (direct: %s; allowed read-back: %s)' % (len(files), ' '.join(bad) or 'none', ' '.join(allowed) or 'none'))
 print(('PASS ' if ok and moves and not unfollowed else 'FAIL ') + 'VC3b every direct cursor move in those files (%d) is followed by vc_cursor_set_elsewhere() (not: %s)' % (moves, ' '.join(unfollowed) or 'none'))
 kb = strip(open(sys.argv[1]).read())
 sc = strip(open(sys.argv[2]).read())

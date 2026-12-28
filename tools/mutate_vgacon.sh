@@ -3,9 +3,9 @@
 # Mutation gate for the text console's cheap path (arch/x86_64/vgacon_x86.kr, its wiring in kernel.kr
 # and core/syscall.kr; perf-mem Task 2, Part C), judged by the rows test.sh's session section runs:
 #   VC1  `contest`: vgacon leaves std's window bytes, row, column and CRTC cursor in all 9 cases, and
-#        its batched serial line took 72 bytes in 5..8 status reads ("contest: OK")
+#        its batched serial line put 72 bytes on the wire in exactly ceil(72/depth) FIFO refills ("contest: OK")
 #   VC2  that line reached the serial transcript whole
-#   VC3a-VC3d  the source rules over kernel.kr's import closure (no std vga_ writer or window store, every
+#   VC3a-VC3d  the source rules over kernel.kr's import closure (no std vga_ writer, no mention of the window's address bar cmd_vgacheck's read-back, every
 #        direct cursor move followed by vc_cursor_set_elsewhere(), con_write and write() batched, both
 #        launchers reset the batch)
 # One TCG boot per mutant runs `contest`; the source rules are test.sh's own reader, cut out of it.
@@ -160,6 +160,15 @@ mutate "VC3a another linked file stores to the text window" arch/x86_64/perf_x86
 'fn perf_usage() { sh_usage(' 'fn perf_usage() { store16(VGA_MEM, 0x0741)  sh_usage('
 mutate "VC3a another linked file clears through std's vga_clear" arch/x86_64/perf_x86.kr \
 'fn perf_usage() { sh_usage(' 'fn perf_usage() { vga_clear()  sh_usage('
+mutate "VC3a another linked file writes the window through a computed address" arch/x86_64/perf_x86.kr \
+'fn perf_usage() { sh_usage(' 'fn perf_usage() { uint64 cell = 0xB8000 + 160  store16(cell, 0x0741)  sh_usage('
+mutate "VC3a another linked file names the window in decimal" arch/x86_64/perf_x86.kr \
+'fn perf_usage() { sh_usage(' 'fn perf_usage() { uint64 cell = 753664  store16(cell + 160, 0x0741)  sh_usage('
+mutate "VC3a the allowed read-back in cmd_vgacheck starts writing the window" kernel.kr \
+'    uint64 c0 = load8(cell) & 0xFF
+' '    store8(cell + 160, 86)
+    uint64 c0 = load8(cell) & 0xFF
+'
 restore
 echo "=== $KILLED killed, $SURV survived (of $N) ==="
 [ "$SURV" = 0 ] && [ "$KILLED" = "$N" ]
