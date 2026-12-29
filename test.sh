@@ -17998,6 +17998,18 @@ vt_until() { # <name> <fixed string> <seconds>
     while [ "$SECONDS" -lt "$end" ]; do grep -aqF "$2" "$VT_D/$1.log" 2>/dev/null && return 0; sleep 0.1; done
     return 1
 }
+# THE SAME WAIT ON THE TEXT A PERSON SEES: CRs and ESC sequences stripped first. The shell's prompt is
+# coloured (ESC[1;32m apex ESC[0m ' > '), so `apex > ` never occurs in the raw log and a raw vt_until
+# for it can only time out -- which the flush scenario below did, silently, for its whole 30 s, every
+# run (found 2026-12-29 beside the UEFI command rows' identical wait).
+vt_until_text() { # <name> <fixed string> <seconds>
+    local end=$((SECONDS + $3))
+    while [ "$SECONDS" -lt "$end" ]; do
+        tr -d '\r' < "$VT_D/$1.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' | grep -aqF "$2" && return 0
+        sleep 0.1
+    done
+    return 1
+}
 vt_secs() { sed -n 's/^\[vblk\] request timed out after \([0-9]*\) RTC seconds.*/\1/p' "$VT_D/$1.log" | head -1; }
 vt_polls() { sed -n 's/^\[vblk\] request timed out after [0-9]* RTC seconds, \([0-9]*\) polls.*/\1/p' "$VT_D/$1.log" | head -1; }
 vt_budget_ok() { # <name>: the report is one the 30 s budget can produce
@@ -18047,9 +18059,10 @@ fi
 head -c 4194304 /dev/zero > "$VT_D/slow.raw"
 VT_FMT2="$(vt_boot '\nfs format\nYES\npoweroff\n' '')"
 cp "$VT_D/slow.raw" "$VT_D/flush.raw"; dd if=/dev/zero of="$VT_D/flush.raw" bs=4096 count=1 conv=notrunc 2>/dev/null
-mkfifo "$VT_D/mon.in" "$VT_D/mon.out"; : >"$VT_D/flush.log"
+mkfifo "$VT_D/mon.in" "$VT_D/mon.out"; : >"$VT_D/flush.log"; rm -f "$VT_D/flush.prompt"
 {
-    vt_until flush 'apex > ' 30
+    # The breakpoint goes in once the shell is at its prompt, and the wait says whether it saw it.
+    vt_until_text flush 'apex > ' 30 && : > "$VT_D/flush.prompt"
     printf 'qemu-io vtf "break flush_to_disk F"\n' 1<>"$VT_D/mon.in"; sleep 1
     printf '\nfs rescue write\n';  vt_until flush 'type YES' 30
     printf 'YES\n';                 vt_until flush '(E8)' 140
@@ -18067,6 +18080,12 @@ if printf '%s\n' "$VT_FMT2" | grep -qF 'formatted; a fresh ArFS volume is mounte
 else
     FAIL=$((FAIL+1)); echo "  FAIL: a virtio flush that never completes is a timeout (E8)"
     tr -d '\r' < "$VT_D/flush.log" | grep -aE '\[fs\]|\[vblk\]|\(E[0-9]+\)|blkdebug|^fs' | sed 's/^/        /' | head -8
+fi
+# THE WAIT ITSELF: red if it ran out its 30 s instead of seeing the prompt (the raw-byte wait always did).
+if [ -e "$VT_D/flush.prompt" ]; then
+    PASS=$((PASS+1)); echo "  PASS: the flush scenario armed its breakpoint after the shell's prompt was seen, not on a timeout"
+else
+    FAIL=$((FAIL+1)); echo "  FAIL: the flush scenario's prompt wait timed out (30 s) instead of seeing the prompt"
 fi
 if grep -aqF '(E554)' "$VT_D/flush.log"; then
     PASS=$((PASS+1)); echo "  PASS: after a timeout the disk is disabled: the next request is refused (E554)"
