@@ -10376,19 +10376,42 @@ UFEOF
             USQ=$!
             cat "$USP.out" > "$USOUT" 2>/dev/null &
             USC=$!
+            # THE PROMPT IS MATCHED WITH ITS ESCAPES STRIPPED. It is coloured -- ESC[1;32m apex ESC[0m ' > '
+            # -- so the raw bytes never contain `apex >` (the kexec row below found the same). This wait
+            # grepped the raw log for it, never matched, and typed on its 120 s TIMEOUT instead; and the
+            # USDONE wait below ran its own 120 s from the same start, so the whole session had to land in
+            # the `sleep 1` between them. Whichever loop of 240 forks finished first decided the rows: on a
+            # loaded WSL2 host the writer often lost, QEMU was killed before the input was sent, and the
+            # log ended at the prompt with not even an echo (perf-mem merge, 2026-12-29; reproduced here
+            # by finishing the writer 1.5 s after the waiter, on main and perf-mem alike).
+            # NOW: the writer types only once the prompt is SEEN and marks it ($USP.prompt), always marks
+            # the send ($USP.sent), and the USDONE deadline starts at the send, not at QEMU's start.
+            rm -f "$USP.prompt" "$USP.sent"
             ( for _ in $(seq 1 240); do
-                  grep -aq 'apex >' "$USOUT" 2>/dev/null && break; sleep 0.5
+                  if tr -d '\r' < "$USOUT" 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' | grep -aq 'apex > '; then
+                      : > "$USP.prompt"; break
+                  fi
+                  sleep 0.5
               done
               printf 'echo USMARK\nsum /bin/krc\nrun /bin/krc --version\necho USDONE\npoweroff\n' \
-                  > "$USP.in" ) &
+                  > "$USP.in"
+              : > "$USP.sent" ) &
             USW=$!
+            for _ in $(seq 1 250); do [ -e "$USP.sent" ] && break; sleep 0.5; done
             for _ in $(seq 1 240); do
                 grep -aq 'USDONE' "$USOUT" 2>/dev/null && break; sleep 0.5
             done
             sleep 1
             kill "$USQ" "$USC" "$USW" 2>/dev/null; wait "$USQ" "$USC" "$USW" 2>/dev/null
             USTXT="$(tr -d '\r' < "$USOUT" 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g')"
-            rm -f "$USP.in" "$USP.out"
+            # THE REGRESSION ROW for the above: the input went in after the prompt was seen, not on a
+            # timeout. Red on the old wait whatever the race did (it could never see the prompt).
+            if [ -e "$USP.prompt" ]; then
+                PASS=$((PASS+1)); echo "  PASS: the UEFI command rows typed only after the shell's prompt was seen"
+            else
+                FAIL=$((FAIL+1)); echo "  FAIL: the UEFI command rows typed only after the shell's prompt was seen (the wait timed out; last bytes: $(printf '%s' "$USTXT" | tail -c 40 | tr '\n' '|'))"
+            fi
+            rm -f "$USP.in" "$USP.out" "$USP.prompt" "$USP.sent"
             # THE CONTROL, and it needs the anchors. Every typed line is echoed
             # back beside the prompt, so a bare grep for the marker matches the
             # ECHO of input that was never executed -- which is precisely the
