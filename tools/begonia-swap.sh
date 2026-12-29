@@ -20,7 +20,7 @@
 # back to a flash would hide exactly the failures this exists to find;
 # tools/begonia-cycle.sh is still there to recover by hand.
 #
-# Usage: tools/begonia-swap.sh [--no-build] [--force]
+# Usage: APEX_HANDSET=1 tools/begonia-swap.sh [--no-build] [--force]
 #
 # --force SWAPS EVEN WHEN THE PHONE ALREADY RUNS THIS BUILD ID, which is how a
 # caller gets a fresh boot of the build it already has (tools/

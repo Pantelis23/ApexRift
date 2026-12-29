@@ -35,6 +35,13 @@ jobs:
   kernrift-gate:
     name: KernRift gate (boot + full assertion suite)
     runs-on: ubuntu-latest
+    env:
+      # NO PHONE HERE. Deny-by-default (tools/handset_guard.sh, the console
+      # tool) already keeps this job off one; APEX_NO_HANDSET wins over an
+      # APEX_HANDSET=1 that leaked into the environment, the same reason the
+      # hard-gate job below sets it. test.sh's own handset rows clear it on
+      # their command lines, so it changes no row.
+      APEX_NO_HANDSET: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -150,8 +157,14 @@ jobs:
       # this makes CI honest, not quiet. Section 4b adds one more counted skip
       # on EVERY run, set or not: the handset rows a person proves by hand at a
       # plan's USER STOP (HANDSET_ROWS), which no gate may type on the phone.
-      # Locally the variable is unset and an unplugged phone still goes red,
-      # which is the case that behaviour was designed for.
+      #
+      # SINCE 2026-12-28 THE PHONE NEEDS A YES (APEX_HANDSET=1): with it unset,
+      # as here, tools/handset_guard.sh refuses and hardtest.sh skips the same
+      # set. So this variable is no longer what keeps the runner off a phone.
+      # It stays because it WINS over APEX_HANDSET=1: if that ever leaked into
+      # this job's environment, the guard and the gate still say no. Removing
+      # it would weaken that and gain nothing. Locally, a run with
+      # APEX_HANDSET=1 and an unplugged phone still goes red.
       APEX_NO_HANDSET: "1"
     steps:
       - uses: actions/checkout@v4

@@ -16,11 +16,11 @@ time -- a name put together from pieces, a path read from a file or a command's 
 than the pinned blocks below, what a person types -- is out of its reach. The excuse tables, the variable pins, the
 pinned blocks and the read-only rules for Python close the routes found so far, by exact text; a route nobody has
 named is not seen. THE BACKSTOP IS AT RUN TIME: every phone script sources tools/handset_guard.sh before it does
-anything. TODAY that guard lets `talk` through unless APEX_NO_HANDSET is set (any non-empty value); only `mutant` and `flash`
-need an opt-in, APEX_MUTANT=1 and APEX_FLASH=1, and APEX_NO_HANDSET refuses those too (exit 5). So a route this scan
-misses, run without APEX_NO_HANDSET, can talk to the phone. The change that makes the guard refuse unless asked is
-the planned APEX_HANDSET=1 opt-in branch (user decision 2026-12-21, after this merge). This check makes sure every
-phone script still asks; it cannot prove that nothing else reaches the phone.
+anything, and since 2026-12-28 that guard REFUSES UNLESS ASKED (user decision 2026-12-21, "Require a yes"): every mode
+needs APEX_HANDSET=1, exactly; `mutant` and `flash` need APEX_MUTANT=1 or APEX_FLASH=1 on top; APEX_NO_HANDSET (any
+non-empty value) refuses all of them and wins over APEX_HANDSET=1 (exit 5). So a route this scan misses still meets a
+no, unless the person running it typed the yes. This check makes sure every phone script still asks, and that the
+guard and hardtest.sh still default to no; it cannot prove that nothing else reaches the phone.
 
 NOT SEEN either: scripts outside these folders (the ledger, scratch trees). A script found by a glob is not followed; each asks for
 itself. And only the name says that a script swaps mutants in: one that edits a kernel and is
@@ -42,21 +42,36 @@ NAMED_ONLY = {
     # Builds the console tool and compiles it again to show the errors. Never runs it.
     'tools/build-krconsole.sh': [
         'BIN="$OUTDIR/krconsole"',
-        'for src in "$DIR/tools/krconsole.kr" "$DIR/tools/hostsys.kr" \\',
-        '        "$DIR/tools/krconsole.kr" -o "$BIN" >/dev/null 2>&1 || {',
-        '        echo "krconsole: BUILD FAILED"',
-        '            "$DIR/tools/krconsole.kr" -o "$BIN" 2>&1 | grep -E \'error\' | head -10',
-        '    echo "krconsole: the hostsys witness would not BUILD -- refusing this build"',
-        '    echo "krconsole: the hostsys witness FAILED -- refusing to use this build"',
+        # Compiles the source to a fresh file, $NEW, every call; and the build-failure report.
+        '    "$DIR/tools/krconsole.kr" -o "$NEW" >/dev/null 2>&1 || {',
+        '    echo "krconsole: BUILD FAILED"',
+        '        "$DIR/tools/krconsole.kr" -o "$NEW" 2>&1 | grep -E \'error\' | head -10',
+        # Any failure: say why and exit 1. Runs nothing ($BIN was deleted first; the EXIT trap removes $NEW).
+        'kc_fail() { echo "krconsole: $1"; exit 1; }',
+        # Compare the fresh build's two answers with the tool's two refusal texts.
+        'if [ "$kc_rc" != 5 ] || [ "$kc_out" != "REFUSED: krconsole reaches the phone, and APEX_NO_HANDSET is set" ]; then',
+        'if [ "$kc_rc" != 5 ] || [ "$kc_out" != "REFUSED: krconsole reaches the phone. Set APEX_HANDSET=1 to allow it" ]; then',
     ],
     # Source files handed to a rule checker, strings inside such a checker, and the row that builds the console tool.
     'test.sh': [
+        # The handset-guard section asks whether the build script left a file at its scratch output path; runs nothing.
+        '        if [ "$rc" = 1 ] && printf \'%s\\n\' "$out" | grep -qF "$2" && [ ! -e "$1/FAKE-RAN" ] && [ ! -e "$1/build-tools/krconsole" ] \\',
+        # ... and no krconsole.new.* left there; and, for the run killed during the witness, that one IS left (the run
+        # got past both probes) while nothing is at the path. find only lists; nothing is run.
+        '           && [ -z "$(find "$1/build-tools" -name \'krconsole.new.*\')" ]; then',
+        '    if [ "$KB_RC" = 137 ] && [ ! -e "$KB.killed/FAKE-RAN" ] && [ ! -e "$KB.killed/build-tools/krconsole" ] \\',
+        '       && [ -n "$(find "$KB.killed/build-tools" -name \'krconsole.new.*\')" ]; then',
         'HLOUT="$(python3 - "$BEGSRC" "$DIR/boards/begonia/board_begonia.kr" "$DIR/boards/begonia/mtu3.kr" "$DIR/tools/begonia-swap.sh" "$DIR/boards/begonia/fallback.kr" "$DIR/boards/begonia/link_wifi.kr" "$DIR/arch/arm64/mmu_arm64.kr" "$DIR/net/arsh_srv.kr" <<\'PYEOF\'',
         'SEQ = [\'tools/upload-arx.sh\', \'KSOUT="$(run\', \'KLOUT="$(run\', \'"kexec go"\']',
         "    'begonia-swap.sh uploads then stages then loads then jumps in that order')",
         "    'the known-good fallback fires before the handset gives up and goes to fastboot')",
         '    PASS=$((PASS+1)); echo "  PASS: tools/krconsole.kr builds and the hostsys witness passes"',
-        '    FAIL=$((FAIL+1)); echo "  FAIL: tools/krconsole.kr: $(bash "$DIR/tools/build-krconsole.sh" 2>&1 | head -2 | tr \'\\n\' \' \')"',
+        # The session row's result check and its message; and the handset-guard row that cuts that block out (sed -n
+        # only) and makes two fake files in a scratch build-tools/.
+        'if [ "$KC_RC" = 0 ] && [ "$KC_OUT" = "$KCO/krconsole" ] && [ -x "$KCO/krconsole" ]; then',
+        '    FAIL=$((FAIL+1)); echo "  FAIL: tools/krconsole.kr: exit $KC_RC: $(printf \'%s\' "$KC_OUT" | head -2 | tr \'\\n\' \' \')"',
+        'for KS_F in krconsole hostsys_witness; do',
+        'sed -n \'/^# @@krconsole-row begin$/,/^# @@krconsole-row end$/p\' "$DIR/test.sh" > "$KS/row.sh"',
     ],
     # The list of campaigns it skips. It starts each through a glob, and each asks for itself.
     'hardtest.sh': [
@@ -103,13 +118,25 @@ NAMED_ONLY = {
 VARS = {
     'tools/build-krconsole.sh': {
         'BIN': ('krconsole', [
-            '[ -x "$BIN" ] || stale=1',
-            '    [ "$src" -nt "$BIN" ] && stale=1',
-            '    chmod +x "$BIN"',
+            'NEW="$BIN.new.$$"',
+            'rm -f "$BIN"',
+            'mv -f "$NEW" "$BIN"',
             'echo "$BIN"',
         ]),
+        # The build just compiled from this tree's source. It is run twice, each under `timeout 10`: with NO
+        # ARGUMENTS, APEX_HANDSET removed and APEX_NO_HANDSET=1; then with neither variable and every device it could
+        # open pointed at /nonexistent/kb-probe by --dev (the default port and its fallback are read only without
+        # --dev), the capture at /dev/null and no session log. The file found at $BIN is never run.
+        'NEW': ('krconsole', [
+            'NEW="$BIN.new.$$"',
+            "trap 'rm -f \"$NEW\"' EXIT",
+            'chmod +x "$NEW"',
+            'kc_out="$(env -u APEX_HANDSET APEX_NO_HANDSET=1 timeout 10 "$NEW" 2>&1)" || kc_rc=$?',
+            'kc_out="$(env -u APEX_HANDSET -u APEX_NO_HANDSET timeout 10 "$NEW" 1 /dev/null --no-log --dev /nonexistent/kb-probe 2>&1)" || kc_rc=$?',
+            'mv -f "$NEW" "$BIN"',
+        ]),
         'WITNESS': ('krconsole', [
-            '    "$DIR/tools/hostsys_witness.kr" -o "$WITNESS" >/dev/null 2>&1 || {',
+            '    "$DIR/tools/hostsys_witness.kr" -o "$WITNESS" >/dev/null 2>&1 \\',
             'chmod +x "$WITNESS"',
             '"$WITNESS" >/dev/null 2>&1 || {',
             '    "$WITNESS" 2>&1 | grep -E \'FAIL\'',
@@ -132,7 +159,9 @@ VARS = {
     'hardtest.sh': {
         'HANDSET_CAMPAIGNS': ('mutate_begonia_journal mutate_blockdev_ufs mutate_poweroff mutate_shsplit mutate_ufs_window', [
             'for hname in $HANDSET_CAMPAIGNS $PHONE_IMAGE_CAMPAIGNS; do',
-            '    if [ -n "${APEX_NO_HANDSET:-}" ] && printf \'%s\' " $HANDSET_CAMPAIGNS " | grep -q " $mname "; then',
+            '    if [ -n "$HANDSET_OFF" ] && printf \'%s\' " $HANDSET_CAMPAIGNS " | grep -q " $mname "; then',
+            # Picks the line that hands a LISTED campaign the yes; what it runs is "$mut", from the glob.
+            '    if printf \'%s\' " $HANDSET_CAMPAIGNS " | grep -q " $mname "; then',
         ]),
     },
 }
@@ -175,7 +204,29 @@ def block(text, start, end):
 # phone line added to that script reaches it. Any other spelling (backticks, the output into a file and read back)
 # names krconsole and reaches the phone by itself.
 BUILD_ONLY = {
-    "test.sh": ['if bash "$DIR/tools/build-krconsole.sh" >/dev/null 2>&1; then'],
+    # The session row: builds the tool into a temporary directory (KRCONSOLE_OUT), never build-tools/; runs nothing.
+    "test.sh": ['KC_RC=0; KC_OUT="$(KRCONSOLE_OUT="$KCO" bash "$DIR/tools/build-krconsole.sh" 2>&1)" || KC_RC=$?',
+                # The scratch tree for the session row's own check: copies of the script and sources, and the same
+                # device-literal-free copy of the tool. Each writes into the scratch only.
+                'cp "$DIR/tools/hostsys.kr" "$DIR/tools/hostsys_witness.kr" "$DIR/tools/build-krconsole.sh" "$KS/tools/"; cp "$DIR/std/cstr.kr" "$DIR/std/io.kr" "$KS/std/"',
+                'sed -e \'s|"/dev/apexrift"|"/nonexistent/kx-default"|\' -e \'s|"/dev/ttyACM0"|"/nonexistent/kx-fallback"|\' "$DIR/tools/krconsole.kr" > "$KS/tools/krconsole.kr"',
+                # The handset-guard section's scratch copy of the console tool. This line REPLACES both device literals
+                # with paths under /nonexistent, and the row refuses to run the copy while a "/dev/ string is left in
+                # it. The copy is what runs; this line only writes it.
+                'sed -e \'s|"/dev/apexrift"|"/nonexistent/kx-default"|\' -e \'s|"/dev/ttyACM0"|"/nonexistent/kx-fallback"|\' "$DIR/tools/krconsole.kr" > "$KX/tools/kc.kr"',
+                # The same section's scratch tree for build-krconsole.sh's own check: a copy of the script, the same
+                # device-literal-free copy of the tool (the row refuses to go on while a "/dev/ string other than the
+                # witness's /dev/ptmx is left), a fake binary at the output path (a three-line shell script that
+                # leaves a marker if run), and the check deleted from a second copy. Each writes into the scratch only;
+                # the copy of the script is what runs.
+                'cp "$DIR/tools/build-krconsole.sh" "$KB/tools/kb.sh"',
+                'sed -e \'s|"/dev/apexrift"|"/nonexistent/kx-default"|\' -e \'s|"/dev/ttyACM0"|"/nonexistent/kx-fallback"|\' "$DIR/tools/krconsole.kr" > "$KB/tools/krconsole.kr"',
+                'printf \'%s\\n\' \'#!/bin/sh\' \'touch "$(dirname "$0")/../FAKE-RAN"\' \'exit 2\' > "$KB/build-tools/krconsole" && chmod +x "$KB/build-tools/krconsole" && touch -d \'2099-01-01\' "$KB/build-tools/krconsole"',
+                'sed -i \'/^    if kc_handset_yes() == 0 { h_exit(5) }$/d\' "$KB.nocheck/tools/krconsole.kr"',
+                # Two more scratch copies of the source: one whose APEX_HANDSET test always grants, one that does not
+                # compile. Each writes into the scratch only.
+                'sed -i \'s/^    uint64 granted = 0$/    uint64 granted = 1/\' "$KB.weak/tools/krconsole.kr"',
+                'printf \'%s\\n\' \'fn main() { this is not KernRift\' > "$KB.broken/tools/krconsole.kr"'],
 }
 # AN EXCUSED .py IS HELD TO READ-ONLY CODE, AS FAR AS A TEXT CHECK CAN: no code line may name these means to start a
 # process or connect:
@@ -207,6 +258,116 @@ EXEC_OK = {
                                     ["    import subprocess, tempfile, struct",
                                      '                r = subprocess.run(["bash", os.path.join(ROOT, "tools", "image-slots.sh"), path], capture_output=True, text=True, timeout=30)']),
 }
+# DENY BY DEFAULT, BY TEXT. The rows below RUN the guard, which proves what it does today; these pins make a change to
+# the default a change to this file as well, so it cannot slip in as an edit to one line of the guard or of hardtest.sh.
+# Each is a code line, EXACT and WHOLE. The guard must test APEX_HANDSET itself; hardtest.sh must decide HANDSET_OFF from
+# both variables, so a gate run that did not say APEX_HANDSET=1 skips the handset campaigns instead of starting them.
+# hardtest.sh also records the yes and takes it out of the environment before it starts anything, and hands it back
+# on one line only, a listed handset campaign's. The console tool (a .kr, read for this and nothing else) asks itself.
+KRCONSOLE = "tools/krconsole.kr"
+CI, CI_NO = ".github/workflows/ci.yml", '      APEX_NO_HANDSET: "1"'
+DEFAULT_NO = {
+    GUARD: ['if [ "${APEX_HANDSET:-}" != 1 ]; then',
+            '    echo "REFUSED: $(basename "$0") reaches the phone. Set APEX_HANDSET=1 to allow it" >&2; exit 5'],
+    "hardtest.sh": ['HS_YES="${APEX_HANDSET:-}"; HS_FLASH="${APEX_FLASH:-}"; HS_MUTANT="${APEX_MUTANT:-}"',
+                    'unset APEX_HANDSET APEX_FLASH APEX_MUTANT',
+                    'HANDSET_OFF=""',
+                    'if [ -n "${APEX_NO_HANDSET:-}" ]; then HANDSET_OFF="APEX_NO_HANDSET is set"',
+                    'elif [ "$HS_YES" != 1 ]; then HANDSET_OFF="APEX_HANDSET is not 1"; fi'],
+    KRCONSOLE: ['    if kc_handset_yes() == 0 { h_exit(5) }',
+                '    uint64 yes = h_getenv("APEX_HANDSET")',
+                '            if load8(yes + 1) == 0 { granted = 1 }'],
+}
+def default_no(files):
+    """The pins above that are not a code line of their file, exactly; and the two orderings they rely on."""
+    bad = []
+    for f, pins in DEFAULT_NO.items():
+        body = [l for l in files.get(f, "").split("\n") if not re.match(r"\s*(#|//|$)", l)]
+        bad += ["%s lost its deny-by-default line %r" % (f, p) for p in pins if p not in body]
+    # The unset comes before anything starts: above the line that sets DIR, which every later command follows.
+    h = files.get("hardtest.sh", "").split("\n")
+    u, d = 'unset APEX_HANDSET APEX_FLASH APEX_MUTANT', 'DIR="$(cd "$(dirname "$0")" && pwd)"'
+    if u in h and d in h and h.index(u) > h.index(d):
+        bad.append("hardtest.sh unsets the yes after it has started work")
+    # Both CI jobs say no, whatever leaks into their environment: the test.sh job and the hard-gate job.
+    if CI in files:
+        n = files[CI].split("\n").count(CI_NO)
+        if n != 2:
+            bad.append("%s has %d lines %r, wanted 2 (the test.sh job and the hard-gate job)" % (CI, n, CI_NO.strip()))
+    # The console tool asks before anything else in main().
+    k = [l for l in files.get(KRCONSOLE, "").split("\n") if not re.match(r"\s*(#|//|$)", l)]
+    if 'fn main() {' in k and (len(k) <= k.index('fn main() {') + 1 or k[k.index('fn main() {') + 1] != DEFAULT_NO[KRCONSOLE][0]):
+        bad.append("%s: the yes is not the first thing main() asks" % KRCONSOLE)
+    return bad
+
+# ONLY A PERSON TYPES THE YES. The default no holds only while no script sets APEX_HANDSET itself, so any code line in
+# a scanned file that does fails, unless it is one of today's exact lines below. Shell lines have their quoted strings
+# blanked first (a usage text or a message that SHOWS the yes sets nothing); then `APEX_HANDSET=` not after `-u `, or
+# an `export`/`declare`/`typeset`/`readonly`/`local` naming it, counts. On the raw line, a Python `environ[...]`,
+# `putenv(...)` or `setdefault(...)` naming it, a subscript assignment `[...'APEX_HANDSET'] =` on ANY dict (a copied env
+# is as good as os.environ), or a `"APEX_HANDSET":` key, counts; so does a quote that OPENS on the assignment word,
+# `env "APEX_HANDSET=1" ...` or `export 'APEX_HANDSET=1'` -- the blanking above would hide those, while a usage text
+# has the name mid-string and stays clean. In a workflow file (.github/workflows/*.yml), any `APEX_HANDSET:` key or
+# assignment counts. HANDSET_OFF, HS_YES, HS_FLASH and HS_MUTANT, which carry the yes inside hardtest.sh, may be
+# assigned (or read into) on their pinned lines only.
+SETS_YES = re.compile(r"(?<!-u )\bAPEX_HANDSET\s*\+?=|\b(?:export|declare|typeset|readonly|local)\b[^#;]*\bAPEX_HANDSET\b")
+SETS_YES_RAW = re.compile(r"""environ\s*\[\s*["']APEX_HANDSET|(?:putenv|setdefault)\s*\(\s*["']APEX_HANDSET|["']APEX_HANDSET["']\s*:"""
+                          r"""|\[\s*["']APEX_HANDSET["']\s*\]\s*(?:\|\||\+)?=(?!=)|(?:^|[\s;|&(])["']APEX_HANDSET\s*=""")
+SETS_YES_YML = re.compile(r"(?<![\w-])APEX_HANDSET\s*[:=]")
+CARRIERS = re.compile(r"(?<![\w$])(?:HANDSET_OFF|HS_YES|HS_FLASH|HS_MUTANT)\s*\+?="
+                      r"|\b(?:export|declare|typeset|readonly|local|read)\b[^#;]*\b(?:HANDSET_OFF|HS_YES|HS_FLASH|HS_MUTANT)\b")
+YES_OK = {
+    "hardtest.sh": ['        env APEX_HANDSET="$HS_YES" APEX_FLASH="$HS_FLASH" APEX_MUTANT="$HS_MUTANT" MUTATE_BASELINE_ONLY=1 "$mut" >"$WORK/$mname.log" 2>&1'],
+    # The handset-guard section: the yes on the env line of a stub, of the console tool's scratch copy (no device path
+    # in it), or of hardtest's cut code against stub campaigns.
+    "test.sh": [
+        "hg_case talk   pass   '' \"talk with APEX_HANDSET=1 is let through\" APEX_HANDSET=1",
+        "hg_case mutant refuse 'Set APEX_MUTANT=1' \"mutant with APEX_HANDSET=1 alone is refused, naming APEX_MUTANT=1\" APEX_HANDSET=1",
+        "hg_case flash  refuse 'Set APEX_FLASH=1' \"flash with APEX_HANDSET=1 alone is refused, naming APEX_FLASH=1\" APEX_HANDSET=1",
+        "hg_case mutant pass   '' \"mutant with APEX_HANDSET=1 and APEX_MUTANT=1 is let through\" APEX_HANDSET=1 APEX_MUTANT=1",
+        "hg_case flash  pass   '' \"flash with APEX_HANDSET=1 and APEX_FLASH=1 is let through\" APEX_HANDSET=1 APEX_FLASH=1",
+        "hg_case talk   refuse 'APEX_NO_HANDSET is set' \"APEX_NO_HANDSET=1 wins over APEX_HANDSET=1 for talk\" APEX_HANDSET=1 APEX_NO_HANDSET=1",
+        "hg_case flash  refuse 'APEX_NO_HANDSET is set' \"APEX_NO_HANDSET=1 wins over APEX_HANDSET=1 APEX_FLASH=1 for flash\" APEX_HANDSET=1 APEX_FLASH=1 APEX_NO_HANDSET=1",
+        "hg_case talk   refuse 'Set APEX_HANDSET=1' \"APEX_HANDSET=yes is refused: the yes is exactly 1\" APEX_HANDSET=yes",
+        "hg_case talk   refuse 'Set APEX_HANDSET=1' \"APEX_HANDSET=0 is refused\" APEX_HANDSET=0",
+        "hg_case talk   refuse 'Set APEX_HANDSET=1' \"APEX_HANDSET set but empty is refused\" APEX_HANDSET=",
+        "    kx_case 5 'Set APEX_HANDSET=1' 'cannot open' \"the console tool refuses APEX_HANDSET=yes\" APEX_HANDSET=yes",
+        "    kx_case 5 'Set APEX_HANDSET=1' 'cannot open' \"the console tool refuses APEX_HANDSET=11: one byte, and it is 1\" APEX_HANDSET=11",
+        "    kx_case 5 'APEX_NO_HANDSET is set' 'cannot open' \"the console tool refuses APEX_HANDSET=1 when APEX_NO_HANDSET=1\" APEX_HANDSET=1 APEX_NO_HANDSET=1",
+        "    kx_case 1 \"$KX/no-such-port\" 'REFUSED' \"the console tool with APEX_HANDSET=1 gets past its guard and fails on the open of a path that is not there\" APEX_HANDSET=1",
+        "    ht_run both APEX_HANDSET=1 APEX_NO_HANDSET=1",
+        "    ht_run yes APEX_HANDSET=1 APEX_FLASH=scoped APEX_MUTANT=scoped"],
+}
+# NOT THIS FILE. Like the scan, this row skips itself: its tables and its probes name every spelling above, as data.
+# Its one use of the yes is the guard cases in main(), which go to guard() and nowhere else, and guard() runs
+# tools/handset_guard.sh, which touches nothing.
+def sets_yes(files):
+    """Code lines that set the yes, or a variable that carries it, off their excused or pinned lines."""
+    bad = []
+    pinned = DEFAULT_NO["hardtest.sh"]
+    for f, text in files.items():
+        if f == SELF: continue
+        for l in text.split("\n"):
+            if re.match(r"\s*(#|$)", l) or l in YES_OK.get(f, ()): continue
+            blank = STRINGS.sub("''", l)
+            if f.endswith(".yml"):
+                if SETS_YES_YML.search(l):
+                    bad.append("%s sets APEX_HANDSET, and only a person may: %s" % (f, l.strip()))
+                continue
+            if SETS_YES.search(blank) or SETS_YES_RAW.search(l):
+                bad.append("%s sets APEX_HANDSET, and only a person may: %s" % (f, l.strip()))
+            elif CARRIERS.search(blank) and not (f == "hardtest.sh" and l in pinned):
+                bad.append("%s assigns a variable that carries the yes, off its pinned line: %s" % (f, l.strip()))
+    for f, pins in YES_OK.items():
+        for pin in pins:
+            if pin not in files.get(f, "").split("\n"):
+                bad.append("%s has a dead APEX_HANDSET excuse (no line is exactly %r)" % (f, pin))
+    # A pinned line is allowed once: a second copy of `HANDSET_OFF=""` further down is an assignment off its place.
+    h = files.get("hardtest.sh", "").split("\n")
+    for pin in pinned:
+        if h.count(pin) > 1:
+            bad.append("hardtest.sh assigns a variable that carries the yes %d times on a pinned line: %s" % (h.count(pin), pin.strip()))
+    return bad
 BEFORE = ("set -u", 'DIR="$(cd "$(dirname "$0")/.." && pwd)"', 'cd "$DIR" || exit 1')
 
 def stem(f): return re.sub(r"\.(sh|py)$", "", f.rsplit("/", 1)[-1])
@@ -353,12 +514,72 @@ def main():
     rows = [("every script that reaches the phone asks the guard first", bad)]
     REF, OK = (5, False), (0, True)
     no, fl, mu = {"APEX_NO_HANDSET": "1"}, {"APEX_FLASH": "1"}, {"APEX_MUTANT": "1"}
-    cases = [("talk", {}, OK), ("talk", no, REF), ("talk", {"APEX_NO_HANDSET": "0"}, REF),
-             ("flash", {}, REF), ("flash", fl, OK), ("flash", {"APEX_FLASH": "yes"}, REF), ("flash", mu, REF), ("flash", {**fl, **no}, REF),
-             ("mutant", {}, REF), ("mutant", mu, OK), ("mutant", {"APEX_MUTANT": "yes"}, REF), ("mutant", fl, REF), ("mutant", {**mu, **no}, REF),
-             ("", {**fl, **mu}, REF), ("talk", {"missing": True}, REF)]
+    # The yes. Every OK case carries it, and each mode is refused without it, whatever else is set.
+    y = {"APEX_HANDSET": "1"}
+    cases = [("talk", {}, REF), ("talk", y, OK), ("talk", {"APEX_HANDSET": "yes"}, REF), ("talk", {"APEX_HANDSET": "0"}, REF),
+             ("talk", {"APEX_HANDSET": ""}, REF), ("talk", {"APEX_HANDSET": " 1"}, REF),
+             ("talk", {**y, **no}, REF), ("talk", {**y, "APEX_NO_HANDSET": "0"}, REF), ("talk", no, REF),
+             ("flash", {**y, **fl}, OK), ("flash", fl, REF), ("flash", y, REF), ("flash", {**y, "APEX_FLASH": "yes"}, REF),
+             ("flash", {**y, **mu}, REF), ("flash", {**y, **fl, **no}, REF),
+             ("mutant", {**y, **mu}, OK), ("mutant", mu, REF), ("mutant", y, REF), ("mutant", {**y, "APEX_MUTANT": "yes"}, REF),
+             ("mutant", {**y, **fl}, REF), ("mutant", {**y, **mu, **no}, REF),
+             ("", {**y, **fl, **mu}, REF), ("talk", {**y, "missing": True}, REF)]
     rows.append(("the guard refuses with exit 5, and only when it should",
                  ["%s %s gave %s" % (a, e, guard(a, **e)) for a, e, w in cases if guard(a, **e) != w]))
+    yml = {os.path.relpath(p, ROOT): open(p, encoding="utf-8").read() for p in sorted(glob.glob(os.path.join(ROOT, ".github/workflows/*.yml")))}
+    kfiles = {**files, **yml, KRCONSOLE: open(os.path.join(ROOT, KRCONSOLE), encoding="utf-8").read()}
+    nod = default_no(kfiles)
+    # And the pins can fail: each one deleted from its file is called lost, and each ordering broken is seen.
+    for f, pins in DEFAULT_NO.items():
+        for pin in pins:
+            cut = "\n".join(l for l in kfiles.get(f, "").split("\n") if l != pin)
+            if not any(b.startswith(f + " lost its deny-by-default line") for b in default_no({**kfiles, f: cut})):
+                nod.append("%s: its line %r deleted, and the check does not see it" % (f, pin))
+    H, U = "hardtest.sh", "unset APEX_HANDSET APEX_FLASH APEX_MUTANT\n"
+    late = kfiles[H].replace(U, "", 1).replace('RUNS="${HARD_RUNS:-5}"\n', 'RUNS="${HARD_RUNS:-5}"\n' + U, 1)
+    if late == kfiles[H] or not any("unsets the yes after" in b for b in default_no({**kfiles, H: late})):
+        nod.append("hardtest.sh: the unset moved below DIR=, and the check does not see it")
+    A, B = "    if kc_handset_yes() == 0 { h_exit(5) }\n", "    if cli_argc < 2 { kc_usage()  h_exit(2) }\n"
+    second = kfiles[KRCONSOLE].replace(A + B, B + A, 1)
+    if second == kfiles[KRCONSOLE] or not any("not the first thing" in b for b in default_no({**kfiles, KRCONSOLE: second})):
+        nod.append("%s: the yes moved below the first line of main(), and the check does not see it" % KRCONSOLE)
+    if CI not in kfiles:
+        nod.append("%s is not there to be read" % CI)
+    else:
+        one = kfiles[CI].replace(CI_NO + "\n", "", 1)
+        if one == kfiles[CI] or not any(b.startswith(CI + " has 1 lines") for b in default_no({**kfiles, CI: one})):
+            nod.append("%s: one of its APEX_NO_HANDSET lines deleted, and the check does not see it" % CI)
+    rows.append(("the guard, hardtest.sh and the console tool still default to no without APEX_HANDSET=1", nod))
+    sy = sets_yes({**files, **yml})
+    # It can fail: each way of setting the yes, put in hardtest.sh, in test.sh and in a new script, is caught; a
+    # message that only SHOWS the yes, and an `env -u` of it, are not.
+    SH_ADDS = ("export APEX_HANDSET=1", "APEX_HANDSET=1", "APEX_HANDSET=1 tools/x.sh", "env APEX_HANDSET=1 bash x",
+               "declare -x APEX_HANDSET=1", "export APEX_HANDSET", 'HANDSET_OFF=""', "HS_YES=1", "read -r HS_YES < f",
+               'env "APEX_HANDSET=1" tools/begonia-swap.sh', "export 'APEX_HANDSET=1'", 'x; "APEX_HANDSET=1" y')
+    PY_ADDS = ("os.environ['APEX_HANDSET'] = '1'", "os.environ.setdefault('APEX_HANDSET', '1')",
+               "e = {'APEX_HANDSET': '1'}", 'os.putenv("APEX_HANDSET", "1")', 'e["APEX_HANDSET"] = "1"',
+               "env [ 'APEX_HANDSET' ]='1'")
+    for f in ("hardtest.sh", "test.sh", "tools/new.sh", "tools/new.py"):
+        for add in (PY_ADDS if f.endswith(".py") else SH_ADDS):
+            if not any(b.startswith(f + " ") for b in sets_yes({**files, f: files.get(f, "") + "\n" + add + "\n"})):
+                sy.append("%s gains %r, and the check does not see it" % (f, add))
+    # Not setting it: a usage text or a re-run hint that shows the yes mid-string (today's upload-arx.sh and
+    # mutate_poweroff.sh forms), an env -u of it, and a Python comparison of an env value.
+    CLEAN = {"tools/new.sh": 'echo "usage: APEX_HANDSET=1 tools/new.sh"\nenv -u APEX_HANDSET true\n'
+                             'FILE="${1:?usage: APEX_HANDSET=1 upload-arx.sh <file> [--run [args]]}"\n'
+                             'echo "  lights, then re-run:  APEX_HANDSET=1 APEX_FLASH=1 tools/x.sh $name"\n',
+             "tools/new.py": 'if e["APEX_HANDSET"] == "1":\n    pass\n'}
+    for f, text in CLEAN.items():
+        if any(b.startswith(f + " ") for b in sets_yes({**files, f: text})):
+            sy.append("%s: a text that only SHOWS or compares the yes is called setting it" % f)
+    # The workflow file: a job-level yes is caught.
+    if CI in yml and not any(b.startswith(CI + " ") for b in sets_yes({**files, **yml, CI: yml[CI] + '\n      APEX_HANDSET: "1"\n'})):
+        sy.append("%s gains APEX_HANDSET: \"1\", and the check does not see it" % CI)
+    for f, pins in YES_OK.items():
+        cut = "\n".join(l for l in files.get(f, "").split("\n") if l != pins[0])
+        if not any(b.startswith(f + " has a dead APEX_HANDSET excuse") for b in sets_yes({**files, f: cut})):
+            sy.append("%s: its excused line %r deleted, and the excuse is not called dead" % (f, pins[0]))
+    rows.append(("only a person sets APEX_HANDSET: no script does, outside the excused test lines", sy))
     miss = []
     for where in ("new.sh", "tools/new.sh", "tests/new.sh"):
         for what, text in REFUSE:

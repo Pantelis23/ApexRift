@@ -267,7 +267,7 @@ fn kc_log(uint64 path, uint64 dev, uint64 secs, uint64 unsent) {
 }
 
 fn kc_usage() {
-    kc_err("usage: krconsole SECONDS [OUTFILE] [--cmd STR] [--delay S] [--dev PATH]")
+    kc_err("usage: APEX_HANDSET=1 krconsole SECONDS [OUTFILE] [--cmd STR] [--delay S] [--dev PATH]")
     kc_err("                 [--log PATH] [--write-timeout S] [--no-log]")
     kc_err("  --cmd translates \\n and \\r, so ordinary shell quotes suffice")
 }
@@ -279,7 +279,39 @@ fn kc_usage() {
 // capture began mid-word in whatever the device happened to be saying next.
 // This is trap 2 in the header above, walked into by the code that documents it.
 
+// THE PHONE NEEDS A YES HERE TOO (2026-12-28). tools/handset_guard.sh refuses
+// unless APEX_HANDSET is exactly 1, but only scripts that source it ask, and
+// what makes them source it is a text scan (tools/check_handset_guard.py) that
+// cannot follow a path read back from a file or a name built at run time. This
+// tool is the one every console route goes through, so it asks for itself:
+// before it parses an argument, before it opens anything. Same rule and same
+// words as the guard: APEX_NO_HANDSET (any non-empty value) refuses and wins;
+// otherwise APEX_HANDSET must be the one byte "1". Exit 5, as the guard does.
+// The scripts that run this tool source the guard first, so the yes is already
+// in the environment they hand it.
+fn kc_handset_yes() -> uint64 {
+    uint64 no = h_getenv("APEX_NO_HANDSET")
+    if no != 0 {
+        if load8(no) != 0 {
+            kc_err("REFUSED: krconsole reaches the phone, and APEX_NO_HANDSET is set")
+            return 0
+        }
+    }
+    uint64 yes = h_getenv("APEX_HANDSET")
+    uint64 granted = 0
+    if yes != 0 {
+        if load8(yes) == 49 {
+            if load8(yes + 1) == 0 { granted = 1 }
+        }
+    }
+    if granted == 0 {
+        kc_err("REFUSED: krconsole reaches the phone. Set APEX_HANDSET=1 to allow it")
+    }
+    return granted
+}
+
 fn main() {
+    if kc_handset_yes() == 0 { h_exit(5) }
     if cli_argc < 2 { kc_usage()  h_exit(2) }
 
     // SECONDS MUST ACTUALLY BE A NUMBER, and this used not to be checked.

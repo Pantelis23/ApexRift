@@ -14,7 +14,7 @@
 set -u
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 . "$DIR/tools/handset_guard.sh" talk || exit 5
-FILE="${1:?usage: upload-arx.sh <file> [--run [args]]}"
+FILE="${1:?usage: APEX_HANDSET=1 upload-arx.sh <file> [--run [args]]}"
 shift
 RUN=0; ARGS=""
 if [ "${1:-}" = "--run" ]; then RUN=1; shift; ARGS="${*:-}"; fi

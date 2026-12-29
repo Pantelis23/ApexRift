@@ -308,7 +308,7 @@ The gates:
 ```sh
 ./test.sh             # the x86_64 gate against booted images; runs ./test-arm64.sh too
 ./test-arm64.sh       # the arm64 gate on its own, including a64emu against QEMU
-APEX_NO_HANDSET=1 ./hardtest.sh   # flake, vacuity, stress and mutation campaigns
+./hardtest.sh                     # flake, vacuity, stress and mutation campaigns
 ./tools/run-krc-in-apexrift.sh    # self-host, and checksum both halves
 ./tools/run-uefi-probe.sh --shot  # UEFI + GOP, with a screendump check
 ```
@@ -320,13 +320,21 @@ that run the Windows client. A row whose tool is missing says so and skips
 loudly rather than passing. `test.sh` takes about half an hour on a desktop with
 KVM; `hardtest.sh` repeats it and takes hours.
 
-**`APEX_NO_HANDSET=1`** is for any machine without the phone attached. Five
-mutation campaigns drive a real Redmi Note 8 Pro over USB, and one needs the
-built phone image; with the variable set, `hardtest.sh` skips exactly those
-six, by name, and counts them on its tally line. Without it, a missing phone
-fails, which is what the developer's own machine wants. The scripts in `tools/` that
-reach the phone refuse while it is set. Those that flash it also need **`APEX_FLASH=1`**,
-and the campaign that swaps mutated kernels in needs **`APEX_MUTANT=1`**.
+**Nothing touches the phone unless you say `APEX_HANDSET=1`.** Every script in
+`tools/` that can reach the phone refuses (exit 5) unless `APEX_HANDSET` is exactly
+`1`; those that flash it also need **`APEX_FLASH=1`**, and the campaign that swaps
+mutated kernels in needs **`APEX_MUTANT=1`**, for example
+`APEX_HANDSET=1 tools/begonia-swap.sh`. Five mutation campaigns drive a real
+Redmi Note 8 Pro over USB: without `APEX_HANDSET=1`, `hardtest.sh` skips
+those five by name and counts them on its tally line. With it
+(`APEX_HANDSET=1 APEX_FLASH=1 APEX_MUTANT=1 ./hardtest.sh`, the phone
+attached), they run, and a missing phone fails; only those five are handed
+the yes. A sixth campaign needs the built phone image (`build-phone/Image`,
+which needs phone-os-project): it is a counted skip where phone-os-project is
+absent or `APEX_NO_HANDSET` is set, and a failure otherwise. The console tool
+(`build-tools/krconsole`) refuses without the yes as well.
+**`APEX_NO_HANDSET=1`** refuses everything even when `APEX_HANDSET=1` is set; CI
+sets it.
 
 CI (`.github/workflows/ci.yml`) runs `./test.sh` and the hard gate on GitHub's
 runners from a fresh clone, bootstrapping the compiler the same way.

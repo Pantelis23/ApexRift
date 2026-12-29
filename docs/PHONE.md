@@ -1954,7 +1954,7 @@ file has needed twice. Every mutant in it breaks the chain *before* the charge
 state -- the flag refused, never read, the rails never dropped, the cap
 forbidding entry, the state falling straight through -- because a mutant that
 reached the charge state would leave the handset needing a finger and stop the
-campaign dead. `tools/mutate_poweroff.sh M5` runs one round.
+campaign dead. `APEX_HANDSET=1 APEX_FLASH=1 tools/mutate_poweroff.sh M5` runs one round.
 
 **Two things that campaign got wrong on its first run, both now fixed in it.**
 M2 removes the read of the stay-off request -- which is also the branch that
@@ -2183,7 +2183,7 @@ that runs before anybody has typed anything cannot change the volume it reads.
 
 ## Developing by hot swap (2026-09-15)
 
-`tools/begonia-swap.sh [--no-build] [--no-preflight]` is how a kernel reaches this
+`APEX_HANDSET=1 tools/begonia-swap.sh [--no-build] [--no-preflight]` is how a kernel reaches this
 handset during development. It builds, **runs the image under a64emu before the
 phone sees it** (Stage 0 below), uploads `build-phone/Image` (13.5 MB, ~15 s,
 FNV-verified), checks that `kexec` accepts it, runs `kexec go` and polls
@@ -2602,7 +2602,8 @@ if there is none to compare. So the phone ends on a fresh boot of the baseline
 build with the flag clear, even in `hardtest.sh`'s baseline-only mode, where it
 already runs that build. If that final swap fails, the campaign exits 4,
 whatever it reported before, so it can never pass while leaving the phone on a
-mutant. **With the phone unplugged**, the
+mutant. **With the phone unplugged** (on a run with `APEX_HANDSET=1`; without it the
+gate skips these campaigns and counts them), the
 campaign's swap fails and it exits 3, so `hardtest.sh` section 4 goes red. The
 other handset campaigns behave the same way: `begonia-cycle.sh` exits 2, then
 `mutate_shsplit.sh` reports `CYCLE FAILED` and `mutate_blockdev_ufs.sh` fails its
@@ -5545,6 +5546,16 @@ image and no journal.
   `mutate_begonia_journal.sh`, which opens the volume for writing and swaps mutated kernels in,
   needs `APEX_MUTANT=1`. A reboot brings the flashed kernel back, not what the mutant wrote.
   `tools/check_handset_guard.py` fails when a script does not ask.
+- **Since 2026-12-28 the guard refuses unless asked** (the user's decision of 2026-12-21,
+  "Require a yes"): every one of those scripts needs `APEX_HANDSET=1`, exactly, as well,
+  so `APEX_HANDSET=1 tools/begonia-swap.sh`, `APEX_HANDSET=1 APEX_FLASH=1 tools/begonia-cycle.sh`,
+  `APEX_HANDSET=1 APEX_MUTANT=1 tools/mutate_begonia_journal.sh`. `APEX_NO_HANDSET` still
+  refuses, and wins over the yes. The text scan kept missing routes that carry a script's name
+  in a variable or an argument; a refusal at run time does not depend on seeing them.
+  `hardtest.sh` without `APEX_HANDSET=1` skips the handset campaigns and counts them; with
+  it, it takes the three variables out of its own environment and hands them back only to the
+  five campaigns it lists, so nothing else it starts sees the yes. The console tool
+  (`tools/krconsole.kr`) asks for itself too: `APEX_HANDSET=1 build-tools/krconsole ...`.
 - `ufs rescue` rebuilds the block.
 
 **Everything must be checked before block 0 is written.** `fs_mount` looks at block 0 alone, this
