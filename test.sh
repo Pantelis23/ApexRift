@@ -17997,29 +17997,38 @@ vt_qemu() { # <name> <image> <qemu args...>   (stdin is the guest's serial input
     # The group's stderr is dropped so that the shell does not report the KILL.
     { timeout -s KILL 240 qemu-system-x86_64 -m 512 -nic none -no-reboot -display none -serial stdio -kernel "$img" \
         -pidfile "$VT_D/$n.pid" "$@" >"$VT_D/$n.log"; } 2>/dev/null
+    # QEMU HAS RETURNED, however it ended (powered off, refused to start, KILLed by vt_end or its timeout),
+    # and its log is complete: every wait below stops on this (reviews M1, N1-N3).
+    : > "$VT_D/$n.done"
 }
-vt_until() { # <name> <fixed string> <seconds>
+vt_fresh() { # <name>: before a launch -- an empty log, and no marker or pid left by an earlier guest
+    : >"$VT_D/$1.log"; rm -f "$VT_D/$1.done" "$VT_D/$1.pid"
+}
+# THE ONE WAIT: until the fixed string is in the log, the seconds run out, or the guest is gone. When
+# $1.done appears the log gets ONE MORE look before giving up, so a marker printed just before QEMU
+# exited still counts (review N2). <mode> raw greps the bytes; text strips CRs and ESC sequences first.
+vt_has() { # <name> <fixed string> <raw|text>
+    if [ "$3" = text ]; then
+        tr -d '\r' < "$VT_D/$1.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' | grep -aqF "$2"
+    else
+        grep -aqF "$2" "$VT_D/$1.log" 2>/dev/null
+    fi
+}
+vt_wait() { # <name> <fixed string> <seconds> <raw|text>
     local end=$((SECONDS + $3))          # wall time, however loaded the host is
-    while [ "$SECONDS" -lt "$end" ]; do grep -aqF "$2" "$VT_D/$1.log" 2>/dev/null && return 0; sleep 0.1; done
-    return 1
-}
-# THE SAME WAIT ON THE TEXT A PERSON SEES: CRs and ESC sequences stripped first. The shell's prompt is
-# coloured (ESC[1;32m apex ESC[0m ' > '), so `apex > ` never occurs in the raw log and a raw vt_until
-# for it can only time out -- which the flush scenario below did, silently, for its whole 30 s, every
-# run (found 2026-12-29 beside the UEFI command rows' identical wait).
-# AND IT ENDS WHEN ITS QEMU DOES (review M1): it runs inside the group that feeds the guest, which cannot
-# see the job's $!, so it watches the pid vt_qemu has QEMU write -- remembered once seen, since QEMU may
-# remove the file as it exits. (A QEMU that dies before writing it still costs the full wait.)
-vt_until_text() { # <name> <fixed string> <seconds>
-    local end=$((SECONDS + $3)) pid=""
     while [ "$SECONDS" -lt "$end" ]; do
-        tr -d '\r' < "$VT_D/$1.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' | grep -aqF "$2" && return 0
-        [ -z "$pid" ] && [ -s "$VT_D/$1.pid" ] && pid="$(cat "$VT_D/$1.pid")"
-        [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && return 1
+        vt_has "$1" "$2" "$4" && return 0
+        if [ -e "$VT_D/$1.done" ]; then vt_has "$1" "$2" "$4"; return; fi
         sleep 0.1
     done
     return 1
 }
+vt_until() { vt_wait "$1" "$2" "$3" raw; }    # <name> <fixed string> <seconds>
+# THE SAME WAIT ON THE TEXT A PERSON SEES. The shell's prompt is coloured (ESC[1;32m apex ESC[0m ' > '),
+# so `apex > ` never occurs in the raw log and a raw vt_until for it can only time out -- which the flush
+# scenario below did, silently, for its whole 30 s, every run (found 2026-12-29 beside the UEFI command
+# rows' identical wait).
+vt_until_text() { vt_wait "$1" "$2" "$3" text; }    # <name> <fixed string> <seconds>
 vt_secs() { sed -n 's/^\[vblk\] request timed out after \([0-9]*\) RTC seconds.*/\1/p' "$VT_D/$1.log" | head -1; }
 vt_polls() { sed -n 's/^\[vblk\] request timed out after [0-9]* RTC seconds, \([0-9]*\) polls.*/\1/p' "$VT_D/$1.log" | head -1; }
 vt_budget_ok() { # <name>: the report is one the 30 s budget can produce
@@ -18029,6 +18038,7 @@ vt_budget_ok() { # <name>: the report is one the 30 s budget can produce
 }
 vt_end() { # <name> <the job's $!>
     { kill -0 "$2" && [ -s "$VT_D/$1.pid" ] && kill -9 "$(cat "$VT_D/$1.pid")"; wait "$2"; } 2>/dev/null
+    rm -f "$VT_D/$1.done"
     return 0
 }
 # null-co with a 200 s latency. cyls/heads/secs: without them QEMU guesses the
@@ -18044,7 +18054,7 @@ VT_NULL=(-drive if=none,id=vtd,driver=null-co,size=16M,read-zeroes=on,latency-ns
 # And the reported seconds are WALL seconds: the time measured here, from the last
 # line the kernel prints before the mount (not from QEMU's launch), must be within
 # -5/+12 s of the number the kernel gave.
-: >"$VT_D/dead.log"
+vt_fresh dead
 vt_qemu dead "$IMG" "${VT_NULL[@]}" </dev/null & VT_J=$!
 vt_until dead '[build] ' 30; VT_T0=$EPOCHREALTIME
 vt_until dead '[vblk] request timed out' 180; VT_T1=$EPOCHREALTIME
@@ -18069,7 +18079,7 @@ fi
 head -c 4194304 /dev/zero > "$VT_D/slow.raw"
 VT_FMT2="$(vt_boot '\nfs format\nYES\npoweroff\n' '')"
 cp "$VT_D/slow.raw" "$VT_D/flush.raw"; dd if=/dev/zero of="$VT_D/flush.raw" bs=4096 count=1 conv=notrunc 2>/dev/null
-mkfifo "$VT_D/mon.in" "$VT_D/mon.out"; : >"$VT_D/flush.log"; rm -f "$VT_D/flush.prompt" "$VT_D/flush.pid"
+mkfifo "$VT_D/mon.in" "$VT_D/mon.out"; vt_fresh flush; rm -f "$VT_D/flush.prompt"
 {
     # The breakpoint goes in once the shell is at its prompt, and the wait says whether it saw it.
     vt_until_text flush 'apex > ' 30 && : > "$VT_D/flush.prompt"
@@ -18095,7 +18105,7 @@ fi
 if [ -e "$VT_D/flush.prompt" ]; then
     PASS=$((PASS+1)); echo "  PASS: the flush scenario armed its breakpoint after the shell's prompt was seen, not on a timeout"
 else
-    FAIL=$((FAIL+1)); echo "  FAIL: the flush scenario's prompt wait timed out (30 s) instead of seeing the prompt"
+    FAIL=$((FAIL+1)); echo "  FAIL: the flush scenario's prompt wait timed out (30 s) or QEMU exited before the prompt was seen"
 fi
 if grep -aqF '(E554)' "$VT_D/flush.log"; then
     PASS=$((PASS+1)); echo "  PASS: after a timeout the disk is disabled: the next request is refused (E554)"
@@ -18121,7 +18131,7 @@ vt_variant() { # <name> <sed script> <string the edited driver must hold>
     grep -qF "$3" "$VT_D/$1/core/virtio_blk.kr" || return 1
     "$KRC" --asm-strict --arch=x86_64 --target=none --emit=image --stack-top=0x3F0000 --load-addr=0x400000 \
         "$VT_D/$1/kernel.kr" -o "$VT_D/$1.img" >"$VT_D/$1.build" 2>&1 || return 1
-    : >"$VT_D/$1.log"
+    vt_fresh "$1"
     vt_qemu "$1" "$VT_D/$1.img" "${VT_NULL[@]}" </dev/null & local job=$!
     vt_until "$1" '[vblk] request timed out' 200
     vt_end "$1" "$job"
