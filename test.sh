@@ -10397,9 +10397,14 @@ UFEOF
                   > "$USP.in"
               : > "$USP.sent" ) &
             USW=$!
-            for _ in $(seq 1 250); do [ -e "$USP.sent" ] && break; sleep 0.5; done
+            # BOTH WAITS END WHEN QEMU DOES (review M1), as rw_dead's do: a guest that died early is a red
+            # run in seconds, not after these loops' 245 s. The output check comes first in each pass, so
+            # the normal poweroff -- QEMU exiting right after USDONE -- still ends on the match.
+            # The deadline counts from the send only to bound this harness wait; it asserts nothing -- a
+            # late or missing send already turns the prompt-seen and USMARK rows red (review M2, rejected).
+            for _ in $(seq 1 250); do [ -e "$USP.sent" ] && break; kill -0 "$USQ" 2>/dev/null || break; sleep 0.5; done
             for _ in $(seq 1 240); do
-                grep -aq 'USDONE' "$USOUT" 2>/dev/null && break; sleep 0.5
+                grep -aq 'USDONE' "$USOUT" 2>/dev/null && break; kill -0 "$USQ" 2>/dev/null || break; sleep 0.5
             done
             sleep 1
             kill "$USQ" "$USC" "$USW" 2>/dev/null; wait "$USQ" "$USC" "$USW" 2>/dev/null
@@ -10409,7 +10414,7 @@ UFEOF
             if [ -e "$USP.prompt" ]; then
                 PASS=$((PASS+1)); echo "  PASS: the UEFI command rows typed only after the shell's prompt was seen"
             else
-                FAIL=$((FAIL+1)); echo "  FAIL: the UEFI command rows typed only after the shell's prompt was seen (the wait timed out; last bytes: $(printf '%s' "$USTXT" | tail -c 40 | tr '\n' '|'))"
+                FAIL=$((FAIL+1)); echo "  FAIL: the UEFI command rows typed only after the shell's prompt was seen (the wait timed out or QEMU exited first; last bytes: $(printf '%s' "$USTXT" | tail -c 40 | tr '\n' '|'))"
             fi
             rm -f "$USP.in" "$USP.out" "$USP.prompt" "$USP.sent"
             # THE CONTROL, and it needs the anchors. Every typed line is echoed
@@ -18002,10 +18007,15 @@ vt_until() { # <name> <fixed string> <seconds>
 # coloured (ESC[1;32m apex ESC[0m ' > '), so `apex > ` never occurs in the raw log and a raw vt_until
 # for it can only time out -- which the flush scenario below did, silently, for its whole 30 s, every
 # run (found 2026-12-29 beside the UEFI command rows' identical wait).
+# AND IT ENDS WHEN ITS QEMU DOES (review M1): it runs inside the group that feeds the guest, which cannot
+# see the job's $!, so it watches the pid vt_qemu has QEMU write -- remembered once seen, since QEMU may
+# remove the file as it exits. (A QEMU that dies before writing it still costs the full wait.)
 vt_until_text() { # <name> <fixed string> <seconds>
-    local end=$((SECONDS + $3))
+    local end=$((SECONDS + $3)) pid=""
     while [ "$SECONDS" -lt "$end" ]; do
         tr -d '\r' < "$VT_D/$1.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' | grep -aqF "$2" && return 0
+        [ -z "$pid" ] && [ -s "$VT_D/$1.pid" ] && pid="$(cat "$VT_D/$1.pid")"
+        [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && return 1
         sleep 0.1
     done
     return 1
@@ -18059,7 +18069,7 @@ fi
 head -c 4194304 /dev/zero > "$VT_D/slow.raw"
 VT_FMT2="$(vt_boot '\nfs format\nYES\npoweroff\n' '')"
 cp "$VT_D/slow.raw" "$VT_D/flush.raw"; dd if=/dev/zero of="$VT_D/flush.raw" bs=4096 count=1 conv=notrunc 2>/dev/null
-mkfifo "$VT_D/mon.in" "$VT_D/mon.out"; : >"$VT_D/flush.log"; rm -f "$VT_D/flush.prompt"
+mkfifo "$VT_D/mon.in" "$VT_D/mon.out"; : >"$VT_D/flush.log"; rm -f "$VT_D/flush.prompt" "$VT_D/flush.pid"
 {
     # The breakpoint goes in once the shell is at its prompt, and the wait says whether it saw it.
     vt_until_text flush 'apex > ' 30 && : > "$VT_D/flush.prompt"
